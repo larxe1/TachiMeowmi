@@ -14,6 +14,15 @@ internal abstract class BaseColorScheme {
     private val surfaceContainerHigh = Color(0xFF131313)
     private val surfaceContainerHighest = Color(0xFF1B1B1B)
 
+    protected open val amoledOnBackground: Color = Color.White
+    protected open val amoledOnSurface: Color = Color.White
+    protected open val amoledSurfaceVariant: Color = surfaceContainer
+    protected open val amoledSurfaceContainerLowest: Color = surfaceContainer
+    protected open val amoledSurfaceContainerLow: Color = surfaceContainer
+    protected open val amoledSurfaceContainer: Color = surfaceContainer
+    protected open val amoledSurfaceContainerHigh: Color = surfaceContainerHigh
+    protected open val amoledSurfaceContainerHighest: Color = surfaceContainerHighest
+
     fun getColorScheme(
         isDark: Boolean,
         isAmoled: Boolean,
@@ -25,20 +34,20 @@ internal abstract class BaseColorScheme {
 
         val amoledScheme = darkScheme.copy(
             background = Color.Black,
-            onBackground = Color.White,
+            onBackground = amoledOnBackground,
             surface = Color.Black,
-            onSurface = Color.White,
+            onSurface = amoledOnSurface,
         )
 
         if (!overrideDarkSurfaceContainers) return amoledScheme
 
         return amoledScheme.copy(
-            surfaceVariant = surfaceContainer, // Navigation bar background (ThemePrefWidget)
-            surfaceContainerLowest = surfaceContainer,
-            surfaceContainerLow = surfaceContainer,
-            surfaceContainer = surfaceContainer, // Navigation bar background
-            surfaceContainerHigh = surfaceContainerHigh,
-            surfaceContainerHighest = surfaceContainerHighest,
+            surfaceVariant = amoledSurfaceVariant, // Navigation bar background (ThemePrefWidget)
+            surfaceContainerLowest = amoledSurfaceContainerLowest,
+            surfaceContainerLow = amoledSurfaceContainerLow,
+            surfaceContainer = amoledSurfaceContainer, // Navigation bar background
+            surfaceContainerHigh = amoledSurfaceContainerHigh,
+            surfaceContainerHighest = amoledSurfaceContainerHighest,
         )
     }
 }

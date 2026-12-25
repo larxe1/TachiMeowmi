@@ -12,12 +12,12 @@ import eu.kanade.presentation.theme.colorscheme.BaseColorScheme
 import eu.kanade.presentation.theme.colorscheme.CatppuccinColorScheme
 import eu.kanade.presentation.theme.colorscheme.GreenAppleColorScheme
 import eu.kanade.presentation.theme.colorscheme.LavenderColorScheme
+import eu.kanade.presentation.theme.colorscheme.MeowmiEditorialColorScheme
 import eu.kanade.presentation.theme.colorscheme.MidnightDuskColorScheme
 import eu.kanade.presentation.theme.colorscheme.MonetColorScheme
 import eu.kanade.presentation.theme.colorscheme.MonochromeColorScheme
 import eu.kanade.presentation.theme.colorscheme.NordColorScheme
 import eu.kanade.presentation.theme.colorscheme.StrawberryColorScheme
-import eu.kanade.presentation.theme.colorscheme.TachiyomiColorScheme
 import eu.kanade.presentation.theme.colorscheme.TakoColorScheme
 import eu.kanade.presentation.theme.colorscheme.TealTurqoiseColorScheme
 import eu.kanade.presentation.theme.colorscheme.TidalWaveColorScheme
@@ -25,6 +25,8 @@ import eu.kanade.presentation.theme.colorscheme.TokyoNightColorScheme
 import eu.kanade.presentation.theme.colorscheme.YinYangColorScheme
 import eu.kanade.presentation.theme.colorscheme.YotsubaColorScheme
 import mihon.app.di.appGraph
+import tachiyomi.presentation.core.theme.MeowmiShapes
+import tachiyomi.presentation.core.theme.MeowmiTypography
 
 @Composable
 fun TachiyomiTheme(
@@ -65,6 +67,8 @@ private fun BaseTachiyomiTheme(
                 isAmoled = isAmoled,
             )
         },
+        shapes = MeowmiShapes,
+        typography = MeowmiTypography,
         content = content,
     )
 }
@@ -75,20 +79,37 @@ private fun getThemeColorScheme(
     isDark: Boolean,
     isAmoled: Boolean,
 ): ColorScheme {
-    val colorScheme = if (appTheme == AppTheme.MONET) {
-        MonetColorScheme(context)
+    return if (appTheme == AppTheme.MONET) {
+        MonetColorScheme(context).getColorScheme(
+            isDark = isDark,
+            isAmoled = isAmoled,
+            overrideDarkSurfaceContainers = false,
+        )
     } else {
-        colorSchemes.getOrDefault(appTheme, TachiyomiColorScheme)
+        resolveColorScheme(
+            appTheme = appTheme,
+            isDark = isDark,
+            isAmoled = isAmoled,
+        )
     }
+}
+
+internal fun resolveColorScheme(
+    appTheme: AppTheme,
+    isDark: Boolean,
+    isAmoled: Boolean,
+): ColorScheme {
+    require(appTheme != AppTheme.MONET) { "Use getThemeColorScheme with Context for MONET" }
+    val colorScheme = colorSchemes.getOrDefault(appTheme, MeowmiEditorialColorScheme)
     return colorScheme.getColorScheme(
         isDark = isDark,
         isAmoled = isAmoled,
-        overrideDarkSurfaceContainers = appTheme != AppTheme.MONET,
+        overrideDarkSurfaceContainers = true,
     )
 }
 
 private val colorSchemes: Map<AppTheme, BaseColorScheme> = mapOf(
-    AppTheme.DEFAULT to TachiyomiColorScheme,
+    AppTheme.DEFAULT to MeowmiEditorialColorScheme,
     AppTheme.CATPPUCCIN to CatppuccinColorScheme,
     AppTheme.TOKYONIGHT to TokyoNightColorScheme,
     AppTheme.GREEN_APPLE to GreenAppleColorScheme,
