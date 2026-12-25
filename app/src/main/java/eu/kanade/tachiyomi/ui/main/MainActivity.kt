@@ -70,6 +70,7 @@ import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiUpdateStateStore
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.UpdateScope
+import app.tachimeowmi.updater.AppUpdateManager
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.NavigatorDisposeBehavior
@@ -87,6 +88,7 @@ import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
 import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.DefaultNavigatorScreenTransition
+import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
@@ -211,6 +213,10 @@ class MainActivity : BaseActivity() {
         if (!isTaskRoot) {
             finish()
             return
+        }
+
+        if (isLaunch && BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_DEBUG_AUTO_START_UPDATE, false) == true) {
+            AppUpdateManager.getInstance(this).checkAndAutoInstallForDebug()
         }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(processVaultLockObserver)
@@ -426,7 +432,17 @@ class MainActivity : BaseActivity() {
                 componentActivity.addOnNewIntentListener(consumer)
                 awaitClose { componentActivity.removeOnNewIntentListener(consumer) }
             }
-                .collectLatest { handleIntentAction(it, navigator) }
+                .collectLatest { newIntent ->
+                    if (
+                        BuildConfig.DEBUG &&
+                        newIntent.getBooleanExtra(EXTRA_DEBUG_AUTO_START_UPDATE, false)
+                    ) {
+                        AppUpdateManager.getInstance(this@MainActivity).checkAndAutoInstallForDebug()
+                        ready = true
+                    } else {
+                        handleIntentAction(newIntent, navigator)
+                    }
+                }
         }
     }
 
@@ -753,3 +769,4 @@ private const val SPLASH_EXIT_ANIM_DURATION = 400L // ms
 private val MIGRATING_SCREEN_MIN_DURATION = 1.seconds
 private val APP_UPDATE_CHECK_INTERVAL = 6.hours
 private val AUTO_UPDATE_ON_OPEN_STALE_THRESHOLD = 4.hours
+private const val EXTRA_DEBUG_AUTO_START_UPDATE = "debug_auto_start_update"

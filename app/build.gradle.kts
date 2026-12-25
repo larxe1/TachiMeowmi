@@ -37,8 +37,13 @@ android {
     defaultConfig {
         applicationId = "app.tachimeowmi"
 
-        versionCode = 1
-        versionName = "0.1.0"
+        val testVersionCodeOverride = providers.gradleProperty("testVersionCodeOverride")
+            .orNull?.toIntOrNull()
+        val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
+            .orNull?.takeIf { it.isNotBlank() }
+
+        versionCode = testVersionCodeOverride ?: 1
+        versionName = testVersionNameOverride ?: "0.1.0"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_updates_tab_title">Updates</string>
+    <string name="meowmi_updates_segment_updates">Updates</string>
+    <string name="meowmi_updates_segment_history">History</string>
+    <string name="meowmi_updates_scope_reading">Reading</string>
+    <string name="meowmi_updates_scope_all_active">All Active</string>
+    <string name="meowmi_updates_scope_everything">Everything</string>
+    <string name="meowmi_updates_check_now">Check Updates</string>
+    <string name="meowmi_updates_checking">Checking…</string>
+    <string name="meowmi_updates_last_checked">Last checked %1$s</string>
+    <string name="meowmi_updates_progress_line">Checking %1$d/%2$d · %3$d new</string>
+    <string name="meowmi_updates_progress_indeterminate">Checking %1$d · %2$d new</string>
+    <string name="meowmi_updates_failures_chip">Failed / Cloudflare (%1$d)</string>
+    <string name="meowmi_updates_failures_title">Failed updates</string>
+    <string name="meowmi_updates_failures_dismiss">Dismiss</string>
+    <string name="meowmi_updates_failures_cloudflare_badge">Cloudflare</string>
+    <string name="meowmi_updates_failures_open_webview">Open WebView</string>
+    <string name="meowmi_updates_failures_retry">Retry</string>
+    <string name="meowmi_updates_failures_open_manga">Open Manga</string>
+    <string name="meowmi_updates_single_refresh_done">Updated %1$s · %2$d new</string>
+    <string name="meowmi_updates_single_refresh_failed">Failed to update %1$s</string>
+    <string name="meowmi_updates_battery_prompt">Keep updates running</string>
+    <string name="meowmi_updates_battery_allow">Allow</string>
+</resources>

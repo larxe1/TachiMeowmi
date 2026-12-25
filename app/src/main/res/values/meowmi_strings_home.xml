@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_home_tab">Home</string>
+    <string name="meowmi_home_continue_reading">Continue Reading</string>
+    <string name="meowmi_home_resume">Resume</string>
+    <string name="meowmi_home_chapter_progress">Ch. %1$s · %2$d%%</string>
+    <string name="meowmi_home_shelves">Shelves</string>
+    <string name="meowmi_home_collections">Collections</string>
+    <string name="meowmi_home_vault">Hidden Vault</string>
+    <string name="meowmi_home_vault_unlock">Unlock Vault</string>
+    <string name="meowmi_home_vault_lock">Lock Vault</string>
+    <string name="meowmi_home_vault_titles">Titles</string>
+    <string name="meowmi_home_vault_flag_secure">FLAG_SECURE</string>
+    <string name="meowmi_home_vault_empty">No hidden titles</string>
+    <string name="meowmi_home_vault_manage_categories">Hidden Categories</string>
+    <string name="meowmi_home_vault_auth_title">Unlock Hidden Vault</string>
+    <string name="meowmi_home_vault_auth_subtitle">Authenticate to access hidden titles</string>
+    <string name="meowmi_home_vault_no_lockscreen_title">Unlock without device lock?</string>
+    <string name="meowmi_home_vault_no_lockscreen_confirm">Unlock</string>
+    <string name="meowmi_home_vault_no_lockscreen_cancel">Cancel</string>
+    <string name="meowmi_home_vault_categories_empty">No categories yet</string>
+    <string name="meowmi_home_vault_open_desc">Open Hidden Vault</string>
+    <string name="meowmi_home_vault_unlocked_desc">Hidden Vault unlocked</string>
+    <string name="meowmi_home_downloaded_desc">Downloaded</string>
+</resources>

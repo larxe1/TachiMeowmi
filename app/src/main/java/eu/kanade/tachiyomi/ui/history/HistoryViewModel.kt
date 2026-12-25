@@ -4,6 +4,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiVaultController
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -24,9 +26,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -70,6 +72,8 @@ class HistoryViewModel(
     private val setMangaCategories: SetMangaCategories,
     private val updateManga: UpdateManga,
     private val sourceManager: SourceManager,
+    private val meowmiVaultController: MeowmiVaultController,
+    private val meowmiShelfRepository: MeowmiShelfRepository,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -83,17 +87,27 @@ class HistoryViewModel(
 
     private val dialog = MutableStateFlow<Dialog?>(null)
 
-    private val history = searchQuery
-        .flatMapLatest { query ->
+    private val effectiveHiddenCategoryIds: Flow<Set<Long>> = combine(
+        meowmiVaultController.isUnlocked,
+        meowmiShelfRepository.hiddenCategoryIdsFlow,
+    ) { isUnlocked, hiddenIds ->
+        if (isUnlocked) emptySet() else hiddenIds
+    }.distinctUntilChanged()
+
+    private val history = combine(
+        searchQuery.flatMapLatest { query ->
             getHistory.subscribe(query ?: "")
                 .distinctUntilChanged()
                 .catch { error ->
                     logcat(LogPriority.ERROR, error)
                     _events.send(Event.InternalError)
                 }
-                .map { it.toHistoryUiModels() }
-                .flowOn(Dispatchers.Default)
-        }
+        },
+        effectiveHiddenCategoryIds,
+    ) { items, hiddenIds ->
+        filterHiddenHistory(items, hiddenIds).toHistoryUiModels()
+    }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope + subscriberGate, SharingStarted.Eagerly, emptyList())
 
     val state: StateFlow<State> = combine(
@@ -118,12 +132,48 @@ class HistoryViewModel(
             }
     }
 
+    private suspend fun filterHiddenHistory(
+        items: List<HistoryWithRelations>,
+        hiddenIds: Set<Long>,
+    ): List<HistoryWithRelations> {
+        if (hiddenIds.isEmpty() || items.isEmpty()) return items
+        val visibilityCache = HashMap<Long, Boolean>(items.size)
+        return items.filter { entry ->
+            visibilityCache.getOrPut(entry.mangaId) {
+                getCategories.await(entry.mangaId).none { it.id in hiddenIds }
+            }
+        }
+    }
+
     suspend fun getNextChapter(): Chapter? {
-        return getNextChapters.await(onlyUnread = false).firstOrNull()
+        val hiddenIds = if (meowmiVaultController.isUnlocked.value) {
+            emptySet()
+        } else {
+            meowmiShelfRepository.hiddenCategoryIds()
+        }
+        if (hiddenIds.isEmpty()) {
+            return getNextChapters.await(onlyUnread = false).firstOrNull()
+        }
+        val recentHistory = getHistory.subscribe("").first()
+        val visibilityCache = HashMap<Long, Boolean>()
+        val nextVisibleEntry = recentHistory.firstOrNull { entry ->
+            visibilityCache.getOrPut(entry.mangaId) {
+                getCategories.await(entry.mangaId).none { it.id in hiddenIds }
+            }
+        } ?: return null
+        return getNextChapters.await(nextVisibleEntry.mangaId, nextVisibleEntry.chapterId, onlyUnread = false)
+            .firstOrNull()
     }
 
     fun getNextChapterForManga(mangaId: Long, chapterId: Long) {
         viewModelScope.launch {
+            if (!meowmiVaultController.isUnlocked.value) {
+                val hiddenIds = meowmiShelfRepository.hiddenCategoryIds()
+                if (hiddenIds.isNotEmpty() && getCategories.await(mangaId).any { it.id in hiddenIds }) {
+                    _events.send(Event.OpenChapter(null))
+                    return@launch
+                }
+            }
             sendNextChapterEvent(getNextChapters.await(mangaId, chapterId, onlyUnread = false))
         }
     }

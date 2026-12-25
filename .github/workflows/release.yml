@@ -1,176 +1,171 @@
 name: Release
+
 on:
   push:
     tags:
-      - v*
+      - 'v*'
+  workflow_dispatch:
 
-env:
-  MIHON_GITHUB_RELEASE: true
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  get_tag:
-    if: github.repository == 'mihonapp/mihon'
-    name: Extract tag name
-    runs-on: 'ubuntu-26.04'
-    outputs:
-      tag: ${{ steps.extract.outputs.tag }}
-
-    steps:
-      - name: Get tag name
-        id: extract
-        run: echo "tag=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
-
-  build:
-    if: github.repository == 'mihonapp/mihon'
-    name: Build
-    runs-on: 'ubuntu-26.04'
-    needs: get_tag
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          java-version-file: .github/.java-version
-          distribution: temurin
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-        with:
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-
-      - name: Decode signing keystore
-        run: echo "$SIGNING_KEY" | base64 -d > "${{ runner.temp }}/antsy.keystore"
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-
-      - name: Build
-        run: ./gradlew assembleRelease -Pdist=github
-        env:
-          storeFile: ${{ runner.temp }}/antsy.keystore
-          storePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyAlias: ${{ secrets.ALIAS }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-
-      - name: Rename APK
-        run: |
-          set -e
-
-          mv app/build/outputs/apk/release/app-universal-release.apk mihon-${{ needs.get_tag.outputs.tag }}.apk
-          mv app/build/outputs/apk/release/app-arm64-v8a-release.apk mihon-arm64-v8a-${{ needs.get_tag.outputs.tag }}.apk
-          mv app/build/outputs/apk/release/app-armeabi-v7a-release.apk mihon-armeabi-v7a-${{ needs.get_tag.outputs.tag }}.apk
-          mv app/build/outputs/apk/release/app-x86-release.apk mihon-x86-${{ needs.get_tag.outputs.tag }}.apk
-          mv app/build/outputs/apk/release/app-x86_64-release.apk mihon-x86_64-${{ needs.get_tag.outputs.tag }}.apk
-
-      - name: Upload APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mihon
-          path: |
-            mihon-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-arm64-v8a-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-armeabi-v7a-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-x86-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-x86_64-${{ needs.get_tag.outputs.tag }}.apk
-
-  build_foss:
-    if: github.repository == 'mihonapp/mihon'
-    name: Build (FOSS)
-    runs-on: ubuntu-26.04
-    needs: get_tag
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          java-version-file: .github/.java-version
-          distribution: temurin
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-        with:
-          cache-disabled: true
-
-      - name: Decode signing keystore
-        run: echo "$SIGNING_KEY" | base64 -d > "${{ runner.temp }}/antsy.keystore"
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-
-      - name: Build
-        run: ./gradlew assembleFoss -Pdist=foss
-        env:
-          storeFile: ${{ runner.temp }}/antsy.keystore
-          storePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyAlias: ${{ secrets.ALIAS }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-
-      - name: Rename APK
-        run: |
-          set -e
-
-          mv app/build/outputs/apk/foss/app-universal-foss.apk mihon-${{ needs.get_tag.outputs.tag }}-foss.apk
-
-      - name: Upload APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mihon-foss
-          path: mihon-${{ needs.get_tag.outputs.tag }}-foss.apk
-
   release:
-    if: github.repository == 'mihonapp/mihon'
-    name: Create GitHub Release
-    runs-on: ubuntu-26.04
-    needs: [get_tag, build, build_foss]
+    name: Build, Verify & Publish Release
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
-          merge-multiple: true
+          distribution: temurin
+          java-version: '21'
 
-      - name: Delete all artifacts
-        uses: geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118 # v6.0.0
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify version.json and build.gradle.kts lockstep
+        shell: bash
+        run: |
+          set -euo pipefail
+          META_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('version.json','utf8')).version.replace(/^v/,'').trim()")
+          META_BUILD=$(node -p "JSON.parse(require('fs').readFileSync('version.json','utf8')).build")
+          GRADLE_VERSION=$(grep -oP '^\s*versionName\s*=\s*(?:[^\n]*\?:\s*)?"\K[^"]+' app/build.gradle.kts)
+          GRADLE_BUILD=$(grep -oP '^\s*versionCode\s*=\s*(?:[^\n]*\?:\s*)?\K\d+' app/build.gradle.kts)
+
+          if [[ "$META_VERSION" != "$GRADLE_VERSION" || "$META_BUILD" != "$GRADLE_BUILD" ]]; then
+            echo "::error::Version drift: version.json=($META_VERSION, $META_BUILD) vs app/build.gradle.kts=($GRADLE_VERSION, $GRADLE_BUILD)"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME}" != "v$META_VERSION" ]]; then
+            echo "::error::Pushed tag ${GITHUB_REF_NAME} does not match v$META_VERSION"
+            exit 1
+          fi
+          echo "TAG_NAME=v$META_VERSION" >> "$GITHUB_ENV"
+          echo "META_VERSION=$META_VERSION" >> "$GITHUB_ENV"
+          echo "Lockstep OK: version=$META_VERSION build=$META_BUILD"
+
+      - name: Validate Android signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          for VAR in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!VAR:-}" ]]; then
+              echo "::error::Missing required GitHub Actions secret: $VAR"
+              MISSING=1
+            fi
+          done
+          if [[ "$MISSING" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Build release APKs and run unit tests
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${{ runner.temp }}/tachimeowmi-release.jks"
+          KEYSTORE_PROPS="${PWD}/keystore.properties"
+          trap 'rm -f "$KEYSTORE_PATH" "$KEYSTORE_PROPS"' EXIT
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PATH" \
+            "$ANDROID_KEYSTORE_PASSWORD" \
+            "$ANDROID_KEY_ALIAS" \
+            "$ANDROID_KEY_PASSWORD" > "$KEYSTORE_PROPS"
+
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          for APK in \
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk \
+            app/build/outputs/apk/release/app-universal-release.apk; do
+            if [[ ! -f "$APK" ]]; then
+              echo "::error::Expected release APK missing: $APK"
+              exit 1
+            fi
+            CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$APK")
+            echo "=== apksigner: $APK ==="
+            echo "$CERT_OUTPUT"
+            if echo "$CERT_OUTPUT" | grep -q "CN=Android Debug"; then
+              echo "::error::APK $APK is signed with CN=Android Debug; refusing to publish."
+              exit 1
+            fi
+          done
+
+      - name: Clean temporary signing files
+        if: always()
+        shell: bash
+        run: rm -f "${{ runner.temp }}/tachimeowmi-release.jks" "${PWD}/keystore.properties"
+
+      - name: Prepare release assets and enrich version.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-assets/TachiMeowmi-arm64-v8a.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk release-assets/TachiMeowmi-universal.apk
+
+          ARM64_SIZE=$(stat -c%s release-assets/TachiMeowmi-arm64-v8a.apk)
+          ARM64_SHA=$(sha256sum release-assets/TachiMeowmi-arm64-v8a.apk | awk '{print tolower($1)}')
+          UNIV_SIZE=$(stat -c%s release-assets/TachiMeowmi-universal.apk)
+          UNIV_SHA=$(sha256sum release-assets/TachiMeowmi-universal.apk | awk '{print tolower($1)}')
+
+          ARM64_SIZE="$ARM64_SIZE" ARM64_SHA="$ARM64_SHA" \
+          UNIV_SIZE="$UNIV_SIZE" UNIV_SHA="$UNIV_SHA" \
+          node -e '
+            const fs = require("fs");
+            const meta = JSON.parse(fs.readFileSync("version.json", "utf8"));
+            meta.apkAssetName = "TachiMeowmi-arm64-v8a.apk";
+            meta.apkSizeBytes = Number(process.env.ARM64_SIZE);
+            meta.sha256 = process.env.ARM64_SHA.toLowerCase();
+            meta.abiAssets = {
+              "arm64-v8a": {
+                apkAssetName: "TachiMeowmi-arm64-v8a.apk",
+                apkSizeBytes: Number(process.env.ARM64_SIZE),
+                sha256: process.env.ARM64_SHA.toLowerCase()
+              },
+              "universal": {
+                apkAssetName: "TachiMeowmi-universal.apk",
+                apkSizeBytes: Number(process.env.UNIV_SIZE),
+                sha256: process.env.UNIV_SHA.toLowerCase()
+              }
+            };
+            fs.writeFileSync("release-assets/version.json", JSON.stringify(meta, null, 2) + "\n", "utf8");
+            fs.writeFileSync("release-assets/notes.txt", String(meta.releaseNotes || "").trim() + "\n", "utf8");
+          '
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          failOnError: false
-          name: |
-            mihon
-            mihon-foss
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ needs.get_tag.outputs.tag }}
-          name: Mihon ${{ needs.get_tag.outputs.tag }}
-          body: |
-            Consider supporting the development on [Patreon](https://www.patreon.com/mihon/membership) or [OpenCollective](https://opencollective.com/mihon/contribute) to keep Mihon improving!
-
-            Check out the [past release notes](https://github.com/mihonapp/mihon/releases) if you're upgrading from an earlier version.
-
-            <!-->
-
-
-
-            <!-->
-
-            > [!TIP]
-            >
-            > ### If you are unsure which version to download then go with `mihon-${{ needs.get_tag.outputs.tag }}.apk`
+          tag_name: ${{ env.TAG_NAME }}
+          name: TachiMeowmi ${{ env.TAG_NAME }}
+          body_path: release-assets/notes.txt
           files: |
-            mihon-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-${{ needs.get_tag.outputs.tag }}-foss.apk
-            mihon-arm64-v8a-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-armeabi-v7a-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-x86-${{ needs.get_tag.outputs.tag }}.apk
-            mihon-x86_64-${{ needs.get_tag.outputs.tag }}.apk
-          draft: true
-          prerelease: false
-          token: ${{ secrets.MIHON_BOT_TOKEN }}
+            release-assets/TachiMeowmi-arm64-v8a.apk
+            release-assets/TachiMeowmi-universal.apk
+            release-assets/version.json

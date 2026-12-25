@@ -9,6 +9,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,6 +46,7 @@ fun LibraryContent(
     getDisplayMode: (Int) -> PreferenceMutableState<LibraryDisplayMode>,
     getColumnsForOrientation: (Boolean) -> PreferenceMutableState<Int>,
     getItemsForCategory: (Category) -> List<LibraryItem>,
+    headerContent: (@Composable () -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.padding(
@@ -57,6 +59,19 @@ fun LibraryContent(
 
         val scope = rememberCoroutineScope()
         var isRefreshing by remember(pagerState.currentPage) { mutableStateOf(false) }
+
+        var lastSyncedPage by remember { mutableIntStateOf(currentPage) }
+        LaunchedEffect(currentPage, categories.size) {
+            if (categories.isNotEmpty() && currentPage != lastSyncedPage) {
+                val target = currentPage.coerceIn(0, categories.lastIndex)
+                lastSyncedPage = target
+                if (pagerState.currentPage != target) {
+                    pagerState.animateScrollToPage(target)
+                }
+            }
+        }
+
+        headerContent?.invoke()
 
         if (showPageTabs && categories.isNotEmpty() && (categories.size > 1 || !categories.first().isSystemCategory)) {
             LaunchedEffect(categories) {
@@ -113,6 +128,7 @@ fun LibraryContent(
         }
 
         LaunchedEffect(pagerState.currentPage) {
+            lastSyncedPage = pagerState.currentPage
             onChangeCurrentPage(pagerState.currentPage)
         }
     }

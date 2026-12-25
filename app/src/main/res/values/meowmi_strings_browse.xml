@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Source / Extension Health Badges -->
+    <string name="meowmi_browse_health_healthy">Healthy</string>
+    <string name="meowmi_browse_health_cloudflare">Cloudflare</string>
+    <string name="meowmi_browse_health_slow">Slow</string>
+    <string name="meowmi_browse_health_dead">Likely dead</string>
+    <string name="meowmi_browse_ext_update_needed">Update needed</string>
+    <string name="meowmi_browse_ext_removed">Removed</string>
+
+    <!-- Actions & Banners -->
+    <string name="meowmi_browse_check_sources">Check sources</string>
+    <string name="meowmi_browse_checking_sources">Checking %1$d/%2$d</string>
+    <string name="meowmi_browse_migrate">Migrate</string>
+    <plurals name="meowmi_browse_dead_sources_banner_plurals">
+        <item quantity="one">%1$d likely dead source</item>
+        <item quantity="other">%1$d likely dead sources</item>
+    </plurals>
+
+    <!-- Batch Migrate Screen -->
+    <string name="meowmi_browse_batch_migrate_title">Batch migrate</string>
+    <string name="meowmi_browse_batch_migrate_auto_search">Auto-search</string>
+    <string name="meowmi_browse_batch_migrate_searching">Searching %1$d/%2$d</string>
+    <string name="meowmi_browse_batch_migrate_selected">Migrate selected (%1$d)</string>
+    <string name="meowmi_browse_batch_migrate_migrating">Migrating %1$d/%2$d</string>
+    <string name="meowmi_browse_batch_migrate_no_match">No match</string>
+    <string name="meowmi_browse_batch_migrate_chapters">%1$d ch</string>
+    <string name="meowmi_browse_batch_migrate_chapters_compare">%1$d / %2$d ch</string>
+    <string name="meowmi_browse_batch_migrate_match_index">%1$d/%2$d</string>
+    <string name="meowmi_browse_batch_migrate_empty">No favorites from this source</string>
+    <string name="meowmi_browse_batch_migrate_no_sources">No healthy online sources</string>
+    <string name="meowmi_browse_batch_migrate_done_title">Migration complete</string>
+    <string name="meowmi_browse_batch_migrate_done_count">Linked and promoted %1$d of %2$d titles</string>
+    <string name="meowmi_browse_batch_migrate_done_action">Done</string>
+    <string name="meowmi_browse_batch_migrate_source_summary">%1$s · %2$d titles</string>
+    <string name="meowmi_browse_batch_migrate_matched_summary">%1$d matched · %2$d selected</string>
+    <string name="meowmi_browse_batch_migrate_retry">Search again</string>
+    <string name="meowmi_browse_batch_migrate_next_match">Next match</string>
+
+    <!-- Import from Mihon Wizard -->
+    <string name="meowmi_browse_import_title">Import from Mihon</string>
+    <string name="meowmi_browse_import_step_1_title">Restore .tachibk backup</string>
+    <string name="meowmi_browse_import_step_1_action">Choose backup</string>
+    <string name="meowmi_browse_import_step_2_title">Missing extensions (%1$d)</string>
+    <string name="meowmi_browse_import_step_2_refresh">Refresh index</string>
+    <string name="meowmi_browse_import_step_2_install_all">Install all missing</string>
+    <string name="meowmi_browse_import_step_2_installing">Installing %1$d/%2$d · %3$s</string>
+    <string name="meowmi_browse_import_step_2_none">None missing</string>
+    <string name="meowmi_browse_import_step_2_unmatched">%1$d unavailable in current stores</string>
+    <string name="meowmi_browse_import_step_2_result">Installed %1$d · Failed %2$d</string>
+    <string name="meowmi_browse_import_step_3_title">Reindex copied downloads</string>
+    <string name="meowmi_browse_import_step_3_action">Reindex</string>
+    <string name="meowmi_browse_import_step_3_indexing">Indexing…</string>
+    <string name="meowmi_browse_import_step_3_count">%1$d downloaded chapters</string>
+    <string name="meowmi_browse_import_step_4_title">Sign in to trackers</string>
+    <string name="meowmi_browse_import_step_4_action">Open tracking</string>
+    <string name="meowmi_browse_import_step_4_services">AniList · MyAnimeList · MangaUpdates</string>
+    <string name="meowmi_browse_import_step_label">Step %1$d</string>
+
+    <!-- More Tab -->
+    <string name="meowmi_browse_more_vault">Hidden vault</string>
+    <string name="meowmi_browse_more_import">Import from Mihon</string>
+    <string name="meowmi_browse_brand_name">TachiMeowmi</string>
+</resources>

@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiSourceHealthTracker
+import app.tachimeowmi.data.SourceHealthRecord
 import dev.icerock.moko.resources.StringResource
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
@@ -36,6 +38,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -49,6 +52,8 @@ class ExtensionsViewModel(
     private val extensionManager: ExtensionManager,
     private val getExtensions: GetExtensionsByType,
     private val context: Context,
+    private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
+    private val sourceManager: SourceManager,
 ) : ViewModel() {
 
     private val currentDownloads = MutableStateFlow<Map<String, InstallStep>>(hashMapOf())
@@ -62,6 +67,8 @@ class ExtensionsViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), 0)
 
     private val isRefreshing = MutableStateFlow(false)
+    private val isProbingHealth = MutableStateFlow(false)
+    private val probeProgress = MutableStateFlow<Pair<Int, Int>?>(null)
 
     private fun extensionMapper(map: Map<String, InstallStep>): (Extension) -> ExtensionUiModel.Item = {
         ExtensionUiModel.Item(it, map[it.pkgName] ?: InstallStep.Idle)
@@ -108,20 +115,41 @@ class ExtensionsViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), null)
 
+    private val healthState = combine(
+        meowmiSourceHealthTracker.healthFlow,
+        isProbingHealth,
+        probeProgress,
+    ) { healthMap, isProbing, progress ->
+        HealthState(
+            healthMap = healthMap,
+            isProbingHealth = isProbing,
+            probeProgress = progress,
+        )
+    }
+
     val state: StateFlow<State> = combine(
-        items,
-        searchQuery,
-        isRefreshing,
-        preferences.extensionUpdatesCount.changes(),
-        basePreferences.extensionInstaller.changes(),
-    ) { items, searchQuery, isRefreshing, updates, installer ->
-        State(
-            isLoading = items == null,
-            isRefreshing = isRefreshing,
-            items = items.orEmpty(),
-            updates = updates,
-            installer = installer,
-            searchQuery = searchQuery,
+        combine(
+            items,
+            searchQuery,
+            isRefreshing,
+            preferences.extensionUpdatesCount.changes(),
+            basePreferences.extensionInstaller.changes(),
+        ) { items, searchQuery, isRefreshing, updates, installer ->
+            State(
+                isLoading = items == null,
+                isRefreshing = isRefreshing,
+                items = items.orEmpty(),
+                updates = updates,
+                installer = installer,
+                searchQuery = searchQuery,
+            )
+        },
+        healthState,
+    ) { baseState, health ->
+        baseState.copy(
+            healthMap = health.healthMap,
+            isProbingHealth = health.isProbingHealth,
+            probeProgress = health.probeProgress,
         )
     }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), State())
@@ -129,6 +157,22 @@ class ExtensionsViewModel(
     init {
 
         viewModelScope.launch(Dispatchers.IO) { findAvailableExtensions() }
+    }
+
+    fun checkInstalledSources() {
+        if (isProbingHealth.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            isProbingHealth.update { true }
+            probeProgress.update { 0 to 0 }
+            try {
+                meowmiSourceHealthTracker.probeInstalledSources(sourceManager) { done, total ->
+                    probeProgress.update { done to total }
+                }
+            } finally {
+                isProbingHealth.update { false }
+                probeProgress.update { null }
+            }
+        }
     }
 
     fun searchQueryPredicate(query: String): (Extension) -> Boolean {
@@ -228,6 +272,12 @@ class ExtensionsViewModel(
         extensionManager.trust(extension)
     }
 
+    private data class HealthState(
+        val healthMap: Map<Long, SourceHealthRecord>,
+        val isProbingHealth: Boolean,
+        val probeProgress: Pair<Int, Int>?,
+    )
+
     @Immutable
     data class State(
         val isLoading: Boolean = true,
@@ -236,6 +286,9 @@ class ExtensionsViewModel(
         val updates: Int = 0,
         val installer: BasePreferences.ExtensionInstaller? = null,
         val searchQuery: String? = null,
+        val healthMap: Map<Long, SourceHealthRecord> = emptyMap(),
+        val isProbingHealth: Boolean = false,
+        val probeProgress: Pair<Int, Int>? = null,
     ) {
         val isEmpty = items.isEmpty()
     }

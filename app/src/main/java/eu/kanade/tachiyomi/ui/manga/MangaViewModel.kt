@@ -12,6 +12,18 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.ChapterVariant
+import app.tachimeowmi.data.DownloadMode
+import app.tachimeowmi.data.MeowmiDownloadOrchestrator
+import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiSourceHealthTracker
+import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.UnifiedChapter
+import app.tachimeowmi.data.UnifiedWork
+import app.tachimeowmi.data.WorkSourceLink
+import app.tachimeowmi.ui.manga.LinkCandidateUi
+import app.tachimeowmi.ui.manga.LinkSearchState
+import app.tachimeowmi.ui.manga.LinkedSourceUi
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
@@ -37,6 +49,7 @@ import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.util.formattedMessage
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
@@ -44,6 +57,9 @@ import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.getNameForMangaInfo
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
@@ -51,9 +67,18 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -70,10 +95,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.chapter.interactor.FilterChaptersForDownload
+import mihon.domain.manga.model.toDomainManga
 import mihon.domain.source.interactor.UpdateMangaFromRemote
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
@@ -85,6 +114,7 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
 import tachiyomi.domain.category.model.Category
+import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.interactor.SetMangaDefaultChapterFlags
 import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.Chapter
@@ -95,7 +125,9 @@ import tachiyomi.domain.chapter.service.getChapterSort
 import tachiyomi.domain.chapter.service.missingChaptersCount
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetDuplicateLibraryManga
+import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.GetMangaWithChapters
+import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.interactor.SetMangaChapterFlags
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaWithChapterCount
@@ -139,6 +171,12 @@ class MangaViewModel(
     private val sourceManager: SourceManager,
     private val refreshTracks: RefreshTracks,
     private val coverCache: CoverCache,
+    private val meowmiMultiSourceRepository: MeowmiMultiSourceRepository,
+    private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
+    private val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator,
+    private val getManga: GetManga,
+    private val getChaptersByMangaId: GetChaptersByMangaId,
+    private val networkToLocalManga: NetworkToLocalManga,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -203,6 +241,16 @@ class MangaViewModel(
 
     private var hasPromptedToAddBefore = false
 
+    private val trackedMangaIds = MutableStateFlow(setOf(mangaId))
+
+    private val _linkSearchState = MutableStateFlow(LinkSearchState())
+    val linkSearchState: StateFlow<LinkSearchState> = _linkSearchState.asStateFlow()
+
+    private val _primaryPromotionEvents = MutableSharedFlow<Long>(extraBufferCapacity = 1)
+    val primaryPromotionEvents: SharedFlow<Long> = _primaryPromotionEvents.asSharedFlow()
+
+    private var linkSearchJob: Job? = null
+
     private val defaultChapterFlagsJob = viewModelScope.launch {
         val manga = getMangaAndChapters.awaitManga(mangaId)
         if (!manga.favorite) {
@@ -227,6 +275,18 @@ class MangaViewModel(
         )
     }
 
+    private val multiSourceData = combine(
+        mangaAndChapters,
+        meowmiMultiSourceRepository.worksFlow,
+        meowmiSourceHealthTracker.healthFlow,
+    ) { primary, works, healthMap ->
+        buildMultiSourceUiData(primary, works, healthMap)
+    }
+        .onEach { data ->
+            trackedMangaIds.value = data.linkedSources.mapTo(HashSet()) { it.mangaId }.ifEmpty { setOf(mangaId) }
+        }
+        .flowOn(Dispatchers.IO)
+
     private val scanlators = combine(
         getAvailableScanlators.subscribe(mangaId).distinctUntilChanged(),
         getExcludedScanlators.subscribe(mangaId).distinctUntilChanged(),
@@ -250,23 +310,39 @@ class MangaViewModel(
         .onStart { emit(0 to false) }
 
     val state: StateFlow<State> = combine(
-        mangaAndChapters,
+        combine(mangaAndChapters, multiSourceData, ::Pair),
         scanlators,
         trackers,
         combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
         combine(dialog, isRefreshingData, ::Pair),
     ) {
-            mangaAndChapters,
+            (mangaAndChapters, multiSource),
             (availableScanlators, excludedScanlators),
             (trackingCount, hasLoggedInTrackers),
             (selectedIds, downloads),
             (dialog, isRefreshingData),
         ->
-        State.Success(
-            manga = mangaAndChapters.manga,
-            source = mangaAndChapters.source,
-            isFromSource = isFromSource,
-            chapters = mangaAndChapters.chapters.map { item ->
+        val effectiveChapters = if (multiSource.linkedSources.size > 1) {
+            val activeExcluded = excludedScanlators.intersect(availableScanlators)
+            multiSource.unifiedChapters
+                .filter { unified ->
+                    activeExcluded.isEmpty() || unified.displayChapter.scanlator !in activeExcluded
+                }
+                .map { unified ->
+                    val activeDownload = unified.variants.firstNotNullOfOrNull { downloads[it.chapter.id] }
+                    val baseDownloadState = when {
+                        activeDownload != null -> activeDownload
+                        unified.isDownloadedAnywhere -> Download.State.DOWNLOADED
+                        else -> Download.State.NOT_DOWNLOADED
+                    }
+                    ChapterList.Item(
+                        chapter = unified.displayChapter,
+                        downloadState = baseDownloadState,
+                        selected = unified.displayChapter.id in selectedIds,
+                    )
+                }
+        } else {
+            mangaAndChapters.chapters.map { item ->
                 val downloadState = downloads[item.id]
                 val selected = item.id in selectedIds
                 if (downloadState == null && !selected) return@map item
@@ -274,7 +350,13 @@ class MangaViewModel(
                     downloadState = downloadState ?: item.downloadState,
                     selected = selected,
                 )
-            },
+            }
+        }
+        State.Success(
+            manga = mangaAndChapters.manga,
+            source = mangaAndChapters.source,
+            isFromSource = isFromSource,
+            chapters = effectiveChapters,
             availableScanlators = availableScanlators,
             excludedScanlators = excludedScanlators,
             trackingCount = trackingCount,
@@ -282,6 +364,12 @@ class MangaViewModel(
             isRefreshingData = isRefreshingData,
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
+            unifiedWork = multiSource.unifiedWork,
+            linkedSources = multiSource.linkedSources,
+            unifiedChapters = multiSource.unifiedChapters,
+            downloadMode = multiSource.downloadMode,
+            checkAllSources = multiSource.checkAllSources,
+            sourceNamesById = multiSource.sourceNamesById,
         )
     }
         // Composition would otherwise build these on first read, on the main thread, for every new state
@@ -293,6 +381,7 @@ class MangaViewModel(
             it.hasUnreadChapters
             it.hasReadChapters
             it.missingChapterCount
+            it.unifiedChaptersByChapterId
         }
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State.Loading)
@@ -300,13 +389,13 @@ class MangaViewModel(
     init {
         viewModelScope.launch(Dispatchers.Default) {
             downloadManager.statusFlow()
-                .filter { it.manga.id == mangaId }
+                .filter { it.manga.id in trackedMangaIds.value }
                 .catch { logcat(LogPriority.ERROR, it) }
                 .collect(::updateDownloadState)
         }
         viewModelScope.launch(Dispatchers.Default) {
             downloadManager.progressFlow()
-                .filter { it.manga.id == mangaId }
+                .filter { it.manga.id in trackedMangaIds.value }
                 .catch { logcat(LogPriority.ERROR, it) }
                 .collect { downloadProgress[it.chapter.id] = it.progress }
         }
@@ -581,7 +670,9 @@ class MangaViewModel(
     }
 
     fun getDownloadProgress(chapterId: Long): Int {
-        return downloadProgress[chapterId] ?: 0
+        downloadProgress[chapterId]?.let { return it }
+        val unified = successState?.unifiedChaptersByChapterId?.get(chapterId) ?: return 0
+        return unified.variants.firstNotNullOfOrNull { downloadProgress[it.chapter.id] } ?: 0
     }
 
     private fun List<Chapter>.toChapterListItems(manga: Manga): List<ChapterList.Item> {
@@ -747,7 +838,10 @@ class MangaViewModel(
     }
 
     private fun cancelDownload(chapterId: Long) {
-        val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
+        val unified = successState?.unifiedChaptersByChapterId?.get(chapterId)
+        val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId)
+            ?: unified?.variants?.firstNotNullOfOrNull { downloadManager.getQueuedDownloadOrNull(it.chapter.id) }
+            ?: return
         viewModelScope.launch {
             downloadManager.cancelQueuedDownloads(listOf(activeDownload))
             updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
@@ -777,6 +871,18 @@ class MangaViewModel(
                     read = read,
                     chapters = chapters.toTypedArray(),
                 )
+                if (successState?.isMultiSourceMode == true) {
+                    for (chapter in chapters) {
+                        if (chapter.isRecognizedNumber) {
+                            meowmiMultiSourceRepository.syncReadProgressAcrossWork(
+                                sourceMangaId = chapter.mangaId,
+                                chapterNumber = chapter.chapterNumber,
+                                read = read,
+                                lastPageRead = if (read) chapter.lastPageRead.toLong() else 0L,
+                            )
+                        }
+                    }
+                }
             }.join()
 
             if (!read || successState?.hasLoggedInTrackers == false || autoTrackState == AutoTrackState.NEVER) {
@@ -833,8 +939,24 @@ class MangaViewModel(
      * @param chapters the list of chapters to download.
      */
     private suspend fun downloadChapters(chapters: List<Chapter>) {
-        val manga = successState?.manga ?: return
-        downloadManager.downloadChapters(manga, chapters)
+        val state = successState ?: return
+        if (state.isMultiSourceMode) {
+            val unifiedById = state.unifiedChaptersByChapterId
+            val unifiedTargets = chapters.mapNotNull { unifiedById[it.id] }
+            val unmatched = chapters.filter { it.id !in unifiedById }
+            if (unifiedTargets.isNotEmpty()) {
+                meowmiDownloadOrchestrator.downloadUnifiedChapters(
+                    primaryManga = state.manga,
+                    chapters = unifiedTargets,
+                    mode = state.downloadMode,
+                )
+            }
+            if (unmatched.isNotEmpty()) {
+                downloadManager.downloadChapters(state.manga, unmatched)
+            }
+        } else {
+            downloadManager.downloadChapters(state.manga, chapters)
+        }
     }
 
     /**
@@ -847,6 +969,19 @@ class MangaViewModel(
                 .filterNot { it.bookmark == bookmarked }
                 .map { ChapterUpdate(it.id) { bookmark = bookmarked } }
                 .let { updateChapter.awaitAll(it) }
+            if (successState?.isMultiSourceMode == true) {
+                for (chapter in chapters) {
+                    if (chapter.isRecognizedNumber) {
+                        meowmiMultiSourceRepository.syncReadProgressAcrossWork(
+                            sourceMangaId = chapter.mangaId,
+                            chapterNumber = chapter.chapterNumber,
+                            read = chapter.read,
+                            lastPageRead = chapter.lastPageRead.toLong(),
+                            bookmark = bookmarked,
+                        )
+                    }
+                }
+            }
         }
         toggleAllSelection(false)
     }
@@ -861,12 +996,371 @@ class MangaViewModel(
         // Outlives the screen, which the delete dialog usually closes along with
         appScope.launch {
             try {
-                downloadManager.deleteChapters(chapters, state.manga, state.source)
+                if (state.isMultiSourceMode) {
+                    val unifiedById = state.unifiedChaptersByChapterId
+                    val grouped = chapters
+                        .flatMap { ch ->
+                            val unified = unifiedById[ch.id]
+                            val downloadedVariants = unified?.variants?.filter { it.isDownloaded }.orEmpty()
+                            if (downloadedVariants.isNotEmpty()) {
+                                downloadedVariants.map { it.mangaId to it.chapter }
+                            } else {
+                                listOf(ch.mangaId to ch)
+                            }
+                        }
+                        .groupBy({ it.first }, { it.second })
+
+                    for ((targetMangaId, targetChapters) in grouped) {
+                        val targetManga = if (targetMangaId == state.manga.id) {
+                            state.manga
+                        } else {
+                            getManga.await(targetMangaId) ?: continue
+                        }
+                        val targetSource = sourceManager.getOrStub(targetManga.source)
+                        downloadManager.deleteChapters(targetChapters, targetManga, targetSource)
+                    }
+                } else {
+                    downloadManager.deleteChapters(chapters, state.manga, state.source)
+                }
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
             }
         }
     }
+
+    // Multi-source actions - start
+
+    private suspend fun buildMultiSourceUiData(
+        primary: MangaAndChapters,
+        works: Map<Long, UnifiedWork>,
+        healthMap: Map<Long, SourceHealthRecord>,
+    ): MultiSourceUiData {
+        val work = works.values.firstOrNull { candidate ->
+            candidate.primaryMangaId == mangaId || candidate.sources.any { it.mangaId == mangaId }
+        }
+        val orderedLinks = if (work != null && work.sources.size > 1) {
+            work.sources.sortedBy { it.priority }
+        } else {
+            listOf(
+                WorkSourceLink(
+                    workId = work?.workId ?: 0L,
+                    mangaId = mangaId,
+                    sourceId = primary.manga.source,
+                    priority = 0,
+                ),
+            )
+        }
+
+        val chaptersByMangaId = HashMap<Long, List<Chapter>>(orderedLinks.size)
+        val downloadedIdsByMangaId = HashMap<Long, Set<Long>>(orderedLinks.size)
+        val sourceNamesById = HashMap<Long, String>(orderedLinks.size)
+        val linkedSources = ArrayList<LinkedSourceUi>(orderedLinks.size)
+
+        for ((idx, link) in orderedLinks.withIndex()) {
+            val linkSource = sourceManager.getOrStub(link.sourceId)
+            val sourceName = linkSource.getNameForMangaInfo()
+                .ifBlank { linkSource.name.ifBlank { link.sourceId.toString() } }
+            sourceNamesById[link.sourceId] = sourceName
+
+            val (linkManga, linkChapters) = if (link.mangaId == mangaId) {
+                primary.manga to primary.chapters.map { it.chapter }
+            } else {
+                val secManga = getManga.await(link.mangaId)
+                val secChapters = if (secManga != null) getChaptersByMangaId.await(link.mangaId) else emptyList()
+                secManga to secChapters
+            }
+
+            val downloadedIds = if (linkManga != null && !linkManga.isLocal()) {
+                downloadManager.getDownloadedChapterIds(linkChapters, linkManga)
+            } else {
+                emptySet()
+            }
+
+            chaptersByMangaId[link.mangaId] = linkChapters
+            downloadedIdsByMangaId[link.mangaId] = downloadedIds
+
+            linkedSources.add(
+                LinkedSourceUi(
+                    mangaId = link.mangaId,
+                    sourceId = link.sourceId,
+                    sourceName = sourceName,
+                    priority = idx,
+                    health = healthMap[link.sourceId],
+                    chapterCount = linkChapters.size,
+                    downloadedCount = downloadedIds.size,
+                ),
+            )
+        }
+
+        val unifiedChapters = if (orderedLinks.size > 1) {
+            MeowmiMultiSourceRepository.mergeChapters(
+                orderedLinks = orderedLinks,
+                chaptersByMangaId = chaptersByMangaId,
+                downloadedChapterIdsByMangaId = downloadedIdsByMangaId,
+            )
+        } else {
+            emptyList()
+        }
+
+        return MultiSourceUiData(
+            unifiedWork = work,
+            linkedSources = linkedSources,
+            unifiedChapters = unifiedChapters,
+            downloadMode = work?.downloadMode ?: DownloadMode.WATERFALL_FAILOVER,
+            checkAllSources = work?.checkAllSources ?: false,
+            sourceNamesById = sourceNamesById,
+        )
+    }
+
+    fun searchSourcesToLink(query: String) {
+        val trimmed = query.trim()
+        linkSearchJob?.cancel()
+        if (trimmed.isBlank()) {
+            _linkSearchState.value = LinkSearchState(query = "")
+            return
+        }
+
+        linkSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            _linkSearchState.value = LinkSearchState(
+                query = trimmed,
+                isSearching = true,
+                hasSearched = true,
+            )
+
+            try {
+                val linkedSourceIds = successState?.linkedSources?.mapTo(HashSet()) { it.sourceId }
+                    ?: setOfNotNull(successState?.manga?.source)
+                val candidates = sourceManager.getOnlineSources()
+                    .filter { it.id !in linkedSourceIds }
+
+                if (candidates.isEmpty()) {
+                    _linkSearchState.update {
+                        it.copy(isSearching = false, results = emptyList())
+                    }
+                    return@launch
+                }
+
+                val semaphore = Semaphore(LINK_SEARCH_CONCURRENCY)
+                val matches = coroutineScope {
+                    candidates.map { onlineSource ->
+                        async {
+                            semaphore.withPermit {
+                                try {
+                                    val page = withTimeout(LINK_SEARCH_TIMEOUT_MS) {
+                                        onlineSource.getSearchManga(1, trimmed, onlineSource.getFilterList())
+                                    }
+                                    meowmiSourceHealthTracker.recordSuccess(onlineSource.id)
+                                    val sourceLabel = onlineSource.getNameForMangaInfo()
+                                        .ifBlank { onlineSource.name.ifBlank { onlineSource.id.toString() } }
+                                    page.mangas
+                                        .distinctBy { it.url }
+                                        .take(MAX_RESULTS_PER_SOURCE)
+                                        .map { sManga ->
+                                            LinkCandidateUi(
+                                                sourceId = onlineSource.id,
+                                                sourceName = sourceLabel,
+                                                sManga = sManga,
+                                            )
+                                        }
+                                } catch (e: TimeoutCancellationException) {
+                                    meowmiSourceHealthTracker.recordFailure(onlineSource.id, e)
+                                    emptyList()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Throwable) {
+                                    meowmiSourceHealthTracker.recordFailure(onlineSource.id, e)
+                                    emptyList()
+                                }
+                            }
+                        }
+                    }.awaitAll().flatten()
+                }
+
+                val normalizedQuery = trimmed.lowercase()
+                val sortedMatches = matches.sortedByDescending { candidate ->
+                    val title = candidate.sManga.title.lowercase()
+                    when {
+                        title == normalizedQuery -> 3
+                        title.startsWith(normalizedQuery) -> 2
+                        title.contains(normalizedQuery) -> 1
+                        else -> 0
+                    }
+                }
+
+                _linkSearchState.update {
+                    it.copy(
+                        isSearching = false,
+                        hasSearched = true,
+                        results = sortedMatches,
+                        error = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "Failed searching sources to link" }
+                _linkSearchState.update {
+                    it.copy(
+                        isSearching = false,
+                        hasSearched = true,
+                        error = context.getString(R.string.meowmi_manga_search_failed),
+                    )
+                }
+            }
+        }
+    }
+
+    fun linkCandidateSource(sourceId: Long, sManga: SManga) {
+        val candidateKey = "$sourceId:${sManga.url}"
+        if (_linkSearchState.value.linkingKey != null) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _linkSearchState.update { it.copy(linkingKey = candidateKey, error = null) }
+            try {
+                val persisted = networkToLocalManga(sManga.toDomainManga(sourceId))
+                val targetSource = sourceManager.getOrStub(sourceId)
+                try {
+                    updateMangaFromRemote(
+                        source = targetSource,
+                        manga = persisted,
+                        fetchDetails = true,
+                        fetchChapters = true,
+                        manualFetch = true,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logcat(LogPriority.WARN, e) { "Chapter sync failed while linking sourceId=$sourceId" }
+                }
+
+                meowmiMultiSourceRepository.linkSource(
+                    primaryMangaId = mangaId,
+                    secondaryMangaId = persisted.id,
+                    secondarySourceId = sourceId,
+                )
+
+                val sourceLabel = targetSource.getNameForMangaInfo()
+                    .ifBlank { targetSource.name.ifBlank { sourceId.toString() } }
+                _linkSearchState.update { state ->
+                    state.copy(
+                        linkingKey = null,
+                        results = state.results.filterNot { it.sourceId == sourceId },
+                    )
+                }
+                snackbarHostState.showSnackbar(
+                    message = context.getString(R.string.meowmi_manga_link_success, sourceLabel),
+                )
+            } catch (e: CancellationException) {
+                _linkSearchState.update { it.copy(linkingKey = null) }
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "Failed to link candidate sourceId=$sourceId" }
+                _linkSearchState.update {
+                    it.copy(
+                        linkingKey = null,
+                        error = context.getString(R.string.meowmi_manga_link_failed),
+                    )
+                }
+            }
+        }
+    }
+
+    fun moveLinkedSource(index: Int, delta: Int) {
+        val state = successState ?: return
+        val work = state.unifiedWork ?: return
+        val current = state.linkedSources
+        val targetIndex = index + delta
+        if (index !in current.indices || targetIndex !in current.indices) return
+
+        val reordered = current.toMutableList()
+        val moved = reordered.removeAt(index)
+        reordered.add(targetIndex, moved)
+        val reorderedIds = reordered.map { it.mangaId }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = meowmiMultiSourceRepository.reorderSources(work.workId, reorderedIds) ?: return@launch
+            if (updated.primaryMangaId != mangaId) {
+                val newPrimaryName = reordered
+                    .firstOrNull { it.mangaId == updated.primaryMangaId }
+                    ?.sourceName
+                    .orEmpty()
+                if (newPrimaryName.isNotBlank()) {
+                    withContext(Dispatchers.Main) {
+                        context.toast(context.getString(R.string.meowmi_manga_promoted_primary, newPrimaryName))
+                    }
+                }
+                _primaryPromotionEvents.tryEmit(updated.primaryMangaId)
+            }
+        }
+    }
+
+    fun unlinkLinkedSource(targetMangaId: Long) {
+        val state = successState ?: return
+        val work = state.unifiedWork ?: return
+        val removedName = state.linkedSources.firstOrNull { it.mangaId == targetMangaId }?.sourceName.orEmpty()
+        val remainingFirstId = state.linkedSources.firstOrNull { it.mangaId != targetMangaId }?.mangaId
+
+        viewModelScope.launch(Dispatchers.IO) {
+            meowmiMultiSourceRepository.unlinkSource(work.workId, targetMangaId)
+            if (removedName.isNotBlank()) {
+                withContext(Dispatchers.Main) {
+                    context.toast(context.getString(R.string.meowmi_manga_unlink_success, removedName))
+                }
+            }
+            if (targetMangaId == mangaId && remainingFirstId != null) {
+                _primaryPromotionEvents.tryEmit(remainingFirstId)
+            }
+        }
+    }
+
+    fun setDownloadMode(mode: DownloadMode) {
+        val work = successState?.unifiedWork ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            meowmiMultiSourceRepository.setDownloadMode(work.workId, mode)
+        }
+    }
+
+    fun setCheckAllSources(enabled: Boolean) {
+        val work = successState?.unifiedWork ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            meowmiMultiSourceRepository.setCheckAllSources(work.workId, enabled)
+        }
+    }
+
+    fun openUnifiedChapter(
+        context: Context,
+        unifiedChapter: UnifiedChapter,
+        preferredVariant: ChapterVariant? = null,
+    ) {
+        val dlMangaId = unifiedChapter.downloadedMangaId
+        val dlChapterId = unifiedChapter.downloadedChapterId
+        val targetMangaId: Long
+        val targetChapterId: Long
+        when {
+            preferredVariant != null -> {
+                targetMangaId = preferredVariant.mangaId
+                targetChapterId = preferredVariant.chapter.id
+            }
+            unifiedChapter.isDownloadedAnywhere && dlMangaId != null && dlChapterId != null -> {
+                targetMangaId = dlMangaId
+                targetChapterId = dlChapterId
+            }
+            else -> {
+                targetMangaId = unifiedChapter.activeMangaId
+                targetChapterId = unifiedChapter.displayChapter.id
+            }
+        }
+        context.startActivity(ReaderActivity.newIntent(context, targetMangaId, targetChapterId))
+    }
+
+    fun downloadUnifiedVariant(variant: ChapterVariant) {
+        appScope.launch(Dispatchers.IO) {
+            val targetManga = getManga.await(variant.mangaId) ?: return@launch
+            downloadManager.downloadChapters(targetManga, listOf(variant.chapter), autoStart = true)
+        }
+    }
+
+    // Multi-source actions - end
 
     private fun downloadNewChapters(chapters: List<Chapter>) {
         appScope.launch {
@@ -1093,6 +1587,21 @@ class MangaViewModel(
 
     private data class MangaAndChapters(val manga: Manga, val source: Source, val chapters: List<ChapterList.Item>)
 
+    private data class MultiSourceUiData(
+        val unifiedWork: UnifiedWork?,
+        val linkedSources: List<LinkedSourceUi>,
+        val unifiedChapters: List<UnifiedChapter>,
+        val downloadMode: DownloadMode,
+        val checkAllSources: Boolean,
+        val sourceNamesById: Map<Long, String>,
+    )
+
+    companion object {
+        private const val LINK_SEARCH_CONCURRENCY = 3
+        private const val LINK_SEARCH_TIMEOUT_MS = 10_000L
+        private const val MAX_RESULTS_PER_SOURCE = 3
+    }
+
     sealed interface State {
         @Immutable
         data object Loading : State
@@ -1110,7 +1619,20 @@ class MangaViewModel(
             val isRefreshingData: Boolean = false,
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
+            val unifiedWork: UnifiedWork? = null,
+            val linkedSources: List<LinkedSourceUi> = emptyList(),
+            val unifiedChapters: List<UnifiedChapter> = emptyList(),
+            val downloadMode: DownloadMode = DownloadMode.WATERFALL_FAILOVER,
+            val checkAllSources: Boolean = false,
+            val sourceNamesById: Map<Long, String> = emptyMap(),
         ) : State {
+            val isMultiSourceMode: Boolean
+                get() = linkedSources.size > 1
+
+            val unifiedChaptersByChapterId: Map<Long, UnifiedChapter> by lazy {
+                unifiedChapters.associateBy { it.displayChapter.id }
+            }
+
             val processedChapters by lazy {
                 chapters.applyFilters(manga).toList()
             }

@@ -1,8 +1,8 @@
 package eu.kanade.presentation.browse
 
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
@@ -17,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
@@ -35,9 +37,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.SourceHealthStatus
+import app.tachimeowmi.ui.migration.MeowmiBatchMigrateScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.icerock.moko.resources.StringResource
+import dev.zacsweers.metrox.viewmodel.metroViewModel
 import eu.kanade.presentation.browse.components.BaseBrowseItem
 import eu.kanade.presentation.browse.components.ExtensionIcon
 import eu.kanade.presentation.browse.components.ExtensionPill
@@ -45,6 +51,7 @@ import eu.kanade.presentation.browse.components.label
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
 import eu.kanade.presentation.util.rememberRequestPackageInstallsPermissionState
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.extension.model.Extension
 import eu.kanade.tachiyomi.extension.model.InstallStep
 import eu.kanade.tachiyomi.ui.browse.extension.ExtensionUiModel
@@ -60,6 +67,7 @@ import mihon.icons.materialsymbols.rounded.Info
 import mihon.icons.materialsymbols.rounded.Public
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Settings
+import mihon.icons.materialsymbols.rounded.SwapCalls
 import mihon.icons.materialsymbols.rounded.VerifiedUser
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
@@ -71,8 +79,10 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
+import tachiyomi.presentation.core.theme.MeowmiHealthColors
 import tachiyomi.presentation.core.theme.header
 import tachiyomi.presentation.core.util.plus
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 @Composable
 fun ExtensionScreen(
@@ -89,8 +99,16 @@ fun ExtensionScreen(
     onOpenExtension: (Extension.Loaded) -> Unit,
     onClickUpdateAll: () -> Unit,
     onRefresh: () -> Unit,
+    onCheckSources: (() -> Unit)? = null,
+    onMigrateSource: ((Long) -> Unit)? = null,
 ) {
     val navigator = LocalNavigator.currentOrThrow
+    val fallbackViewModel = if (onCheckSources == null) metroViewModel<ExtensionsViewModel>() else null
+    val handleCheckSources: () -> Unit = onCheckSources ?: {
+        fallbackViewModel?.checkInstalledSources()
+        Unit
+    }
+    val handleMigrateSource = onMigrateSource ?: { sourceId -> navigator.push(MeowmiBatchMigrateScreen(sourceId)) }
 
     PullRefresh(
         refreshing = state.isRefreshing,
@@ -130,6 +148,8 @@ fun ExtensionScreen(
                     onTrustExtension = onTrustExtension,
                     onOpenExtension = onOpenExtension,
                     onClickUpdateAll = onClickUpdateAll,
+                    onCheckSources = handleCheckSources,
+                    onMigrateSource = handleMigrateSource,
                 )
             }
         }
@@ -149,6 +169,8 @@ private fun ExtensionContent(
     onTrustExtension: (Extension.NotLoaded) -> Unit,
     onOpenExtension: (Extension.Loaded) -> Unit,
     onClickUpdateAll: () -> Unit,
+    onCheckSources: () -> Unit,
+    onMigrateSource: (Long) -> Unit,
 ) {
     val context = LocalContext.current
     var notLoadedState by remember { mutableStateOf<Extension.NotLoaded?>(null) }
@@ -166,6 +188,17 @@ private fun ExtensionContent(
                     },
                 )
             }
+        }
+
+        item(key = "meowmi-check-sources-row", contentType = "probe-action") {
+            CheckSourcesRow(
+                isProbing = state.isProbingHealth,
+                progress = state.probeProgress,
+                onClickCheck = onCheckSources,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MaterialTheme.padding.medium, vertical = MaterialTheme.padding.extraSmall),
+            )
         }
 
         state.items.forEach { (header, items) ->
@@ -216,9 +249,18 @@ private fun ExtensionContent(
                     }
                 },
             ) { item ->
+                val extHealth = remember(item.extension, state.healthMap) {
+                    resolveWorstHealth(item.extension, state.healthMap)
+                }
+                val migrateSourceId = remember(item.extension, state.healthMap) {
+                    resolveMigrateSourceId(item.extension, state.healthMap)
+                }
+
                 ExtensionItem(
                     modifier = Modifier.animateItem(),
                     item = item,
+                    health = extHealth,
+                    migrateSourceId = migrateSourceId,
                     onClickItem = {
                         when (it) {
                             is Extension.Available -> onInstallExtension(it)
@@ -258,6 +300,7 @@ private fun ExtensionContent(
                             }
                         }
                     },
+                    onClickMigrate = onMigrateSource,
                 )
             }
         }
@@ -290,13 +333,87 @@ private fun ExtensionContent(
 }
 
 @Composable
+private fun CheckSourcesRow(
+    isProbing: Boolean,
+    progress: Pair<Int, Int>?,
+    onClickCheck: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.End,
+    ) {
+        FilledTonalButton(
+            onClick = onClickCheck,
+            enabled = !isProbing,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            if (isProbing) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .size(14.dp),
+                    strokeWidth = 2.dp,
+                )
+                val (done, total) = progress ?: (0 to 0)
+                Text(
+                    text = androidStringResource(R.string.meowmi_browse_checking_sources, done, total),
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = androidStringResource(R.string.meowmi_browse_check_sources),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun resolveWorstHealth(
+    extension: Extension,
+    healthMap: Map<Long, SourceHealthRecord>,
+): SourceHealthRecord? {
+    if (extension !is Extension.Loaded) return null
+    val records = extension.sources.mapNotNull { healthMap[it.id] }
+    if (records.isEmpty()) return null
+    return records.maxByOrNull { record ->
+        when (record.status) {
+            SourceHealthStatus.DEAD -> 4
+            SourceHealthStatus.CLOUDFLARE -> 3
+            SourceHealthStatus.THROTTLED -> 2
+            SourceHealthStatus.HEALTHY -> 1
+        }
+    }
+}
+
+private fun resolveMigrateSourceId(
+    extension: Extension,
+    healthMap: Map<Long, SourceHealthRecord>,
+): Long? {
+    if (extension !is Extension.Loaded) return null
+    val deadSource = extension.sources.firstOrNull { healthMap[it.id]?.status == SourceHealthStatus.DEAD }
+    if (deadSource != null) return deadSource.id
+    if (extension.isObsolete) return extension.sources.firstOrNull()?.id
+    return null
+}
+
+@Composable
 private fun ExtensionItem(
     item: ExtensionUiModel.Item,
+    health: SourceHealthRecord?,
+    migrateSourceId: Long?,
     onClickItem: (Extension) -> Unit,
     onLongClickItem: (Extension) -> Unit,
     onClickItemCancel: (Extension) -> Unit,
     onClickItemAction: (Extension) -> Unit,
     onClickItemSecondaryAction: (Extension) -> Unit,
+    onClickMigrate: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val (extension, installStep) = item
@@ -316,9 +433,11 @@ private fun ExtensionItem(
             ExtensionItemActions(
                 extension = extension,
                 installStep = installStep,
+                migrateSourceId = migrateSourceId,
                 onClickItemCancel = onClickItemCancel,
                 onClickItemAction = onClickItemAction,
                 onClickItemSecondaryAction = onClickItemSecondaryAction,
+                onClickMigrate = onClickMigrate,
             )
         },
     ) {
@@ -326,6 +445,7 @@ private fun ExtensionItem(
             extension = extension,
             installStep = installStep,
             store = store,
+            health = health,
             modifier = Modifier.weight(1f),
         )
     }
@@ -336,6 +456,7 @@ private fun ExtensionItemContent(
     extension: Extension,
     installStep: InstallStep,
     store: ExtensionStore?,
+    health: SourceHealthRecord?,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -358,7 +479,7 @@ private fun ExtensionItemContent(
             )
         }
 
-        ExtensionItemMetadata(extension = extension, installStep = installStep)
+        ExtensionItemMetadata(extension = extension, installStep = installStep, health = health)
     }
 }
 
@@ -401,6 +522,7 @@ private fun ExtensionItemIcon(
 private fun ExtensionItemMetadata(
     extension: Extension,
     installStep: InstallStep,
+    health: SourceHealthRecord?,
     modifier: Modifier = Modifier,
 ) {
     FlowRow(
@@ -426,28 +548,76 @@ private fun ExtensionItemMetadata(
             )
         }
 
+        if (health != null) {
+            val (color, labelRes) = when (health.status) {
+                SourceHealthStatus.HEALTHY -> MeowmiHealthColors.healthy() to R.string.meowmi_browse_health_healthy
+                SourceHealthStatus.CLOUDFLARE ->
+                    MeowmiHealthColors.warning() to R.string.meowmi_browse_health_cloudflare
+                SourceHealthStatus.THROTTLED -> MeowmiHealthColors.throttled() to R.string.meowmi_browse_health_slow
+                SourceHealthStatus.DEAD -> MeowmiHealthColors.dead() to R.string.meowmi_browse_health_dead
+            }
+            HealthDotBadge(text = androidStringResource(labelRes), color = color)
+        }
+
+        if (extension is Extension.Installed && extension.hasUpdate) {
+            ExtensionPill(
+                text = androidStringResource(R.string.meowmi_browse_ext_update_needed),
+                color = MeowmiHealthColors.warning(),
+            )
+        }
+
         val notable = listOfNotNull(
             when (installStep) {
                 InstallStep.Pending -> MR.strings.ext_pending
                 InstallStep.Downloading -> MR.strings.ext_downloading
                 InstallStep.Installing -> MR.strings.ext_installing
                 else -> null
-            }?.let { it to MaterialTheme.colorScheme.primary },
+            }?.let { stringResource(it) to MaterialTheme.colorScheme.primary },
             when {
                 extension is Extension.NotLoaded ->
-                    extension.reason.labelRes?.let { it to MaterialTheme.colorScheme.error }
+                    extension.reason.labelRes?.let { stringResource(it) to MeowmiHealthColors.dead() }
                 extension is Extension.Loaded && extension.isObsolete ->
-                    MR.strings.ext_obsolete to MaterialTheme.colorScheme.error
+                    androidStringResource(R.string.meowmi_browse_ext_removed) to MeowmiHealthColors.dead()
                 else -> null
             },
-            extension.contentWarning.label?.let { it.title to it.color },
+            extension.contentWarning.label?.let { stringResource(it.title) to it.color },
             (extension as? Extension.Loaded)
                 ?.takeIf { !it.isShared }
-                ?.let { MR.strings.ext_installer_private to MaterialTheme.colorScheme.onSurfaceVariant },
+                ?.let {
+                    stringResource(MR.strings.ext_installer_private) to MaterialTheme.colorScheme.onSurfaceVariant
+                },
         )
         notable.forEach { (label, color) ->
-            ExtensionPill(text = stringResource(label), color = color)
+            ExtensionPill(text = label, color = color)
         }
+    }
+}
+
+@Composable
+private fun HealthDotBadge(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .background(color = color.copy(alpha = 0.12f), shape = MaterialTheme.shapes.small)
+            .padding(horizontal = MaterialTheme.padding.small, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(color = color, shape = CircleShape),
+        )
+        Text(
+            text = text,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+        )
     }
 }
 
@@ -455,14 +625,16 @@ private fun ExtensionItemMetadata(
 private fun ExtensionItemActions(
     extension: Extension,
     installStep: InstallStep,
+    migrateSourceId: Long?,
     modifier: Modifier = Modifier,
     onClickItemCancel: (Extension) -> Unit = {},
     onClickItemAction: (Extension) -> Unit = {},
     onClickItemSecondaryAction: (Extension) -> Unit = {},
+    onClickMigrate: (Long) -> Unit = {},
 ) {
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (!installStep.isCompleted()) {
@@ -473,6 +645,16 @@ private fun ExtensionItemActions(
                 )
             }
             return@Row
+        }
+
+        if (migrateSourceId != null) {
+            IconButton(onClick = { onClickMigrate(migrateSourceId) }) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.SwapCalls,
+                    tint = MeowmiHealthColors.dead(),
+                    contentDescription = androidStringResource(R.string.meowmi_browse_migrate),
+                )
+            }
         }
 
         val secondaryAction = when (extension) {

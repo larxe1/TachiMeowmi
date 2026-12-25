@@ -11,15 +11,22 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource as androidStringResource
 import androidx.compose.ui.util.fastAll
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
+import app.tachimeowmi.ui.home.MeowmiVaultNavigator
+import app.tachimeowmi.ui.home.MeowmiVaultSheet
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -71,7 +78,7 @@ data object LibraryTab : Tab {
             val image = AnimatedImageVector.animatedVectorResource(R.drawable.animated_library)
             return TabOptions(
                 index = 0u,
-                title = stringResource(MR.strings.label_library),
+                title = androidStringResource(R.string.meowmi_home_tab),
                 icon = rememberAnimatedVectorPainter(image, isSelected),
             )
         }
@@ -92,6 +99,20 @@ data object LibraryTab : Tab {
         val state by viewModel.state.collectAsStateWithLifecycle()
 
         val snackbarHostState = remember { SnackbarHostState() }
+        var showVaultSheet by rememberSaveable { mutableStateOf(false) }
+        val defaultCategoryTitle = stringResource(MR.strings.label_default)
+        val homeTitle = androidStringResource(R.string.meowmi_home_tab)
+        val customCollections = remember(
+            state.displayedCategories,
+            state.libraryData.shelfMeta,
+            state.libraryData.visibleCategoryCounts,
+            defaultCategoryTitle,
+        ) {
+            state.getCustomCollections(defaultCategoryTitle)
+        }
+        val showSmartHeader = !state.selectionMode &&
+            state.searchQuery.isNullOrEmpty() &&
+            (state.continueReading.isNotEmpty() || state.statusShelves.isNotEmpty() || customCollections.isNotEmpty())
 
         val onClickRefresh: suspend (Category?) -> Boolean = { category ->
             val started = LibraryUpdateWorker.startNow(context.workManager, category)
@@ -109,8 +130,8 @@ data object LibraryTab : Tab {
         Scaffold(
             topBar = { scrollBehavior ->
                 val title = state.getToolbarTitle(
-                    defaultTitle = stringResource(MR.strings.label_library),
-                    defaultCategoryTitle = stringResource(MR.strings.label_default),
+                    defaultTitle = homeTitle,
+                    defaultCategoryTitle = defaultCategoryTitle,
                     page = state.coercedActiveCategoryIndex,
                 )
                 LibraryToolbar(
@@ -138,7 +159,9 @@ data object LibraryTab : Tab {
                     searchQuery = state.searchQuery,
                     onSearchQueryChange = viewModel::search,
                     // For scroll overlay when no tab
-                    scrollBehavior = scrollBehavior.takeIf { !state.showCategoryTabs },
+                    scrollBehavior = scrollBehavior.takeIf { !state.showCategoryTabs && !showSmartHeader },
+                    isVaultUnlocked = state.isVaultUnlocked,
+                    onClickVault = { showVaultSheet = true },
                 )
             },
             bottomBar = {
@@ -185,7 +208,8 @@ data object LibraryTab : Tab {
                         contentPadding = contentPadding,
                         currentPage = state.coercedActiveCategoryIndex,
                         hasActiveFilters = state.hasActiveFilters,
-                        showPageTabs = state.showCategoryTabs || !state.searchQuery.isNullOrEmpty(),
+                        showPageTabs = (state.showCategoryTabs && !showSmartHeader) ||
+                            !state.searchQuery.isNullOrEmpty(),
                         onChangeCurrentPage = viewModel::updateActiveCategoryIndex,
                         onClickManga = { navigator.push(MangaScreen(it)) },
                         onContinueReadingClicked = { it: LibraryManga ->
@@ -214,6 +238,25 @@ data object LibraryTab : Tab {
                         getDisplayMode = { viewModel.getDisplayMode() },
                         getColumnsForOrientation = { viewModel.getColumnsForOrientation(it) },
                         getItemsForCategory = { state.getItemsForCategory(it) },
+                        headerContent = if (showSmartHeader) {
+                            {
+                                MeowmiSmartHomeHeader(
+                                    continueReading = state.continueReading,
+                                    statusShelves = state.statusShelves,
+                                    customCollections = customCollections,
+                                    activeCategoryId = state.activeCategory?.id,
+                                    onClickContinueManga = { navigator.push(MangaScreen(it)) },
+                                    onClickResumeChapter = { item ->
+                                        context.startActivity(
+                                            ReaderActivity.newIntent(context, item.mangaId, item.chapterId),
+                                        )
+                                    },
+                                    onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -255,6 +298,20 @@ data object LibraryTab : Tab {
             null -> {}
         }
 
+        if (showVaultSheet) {
+            MeowmiVaultSheet(
+                isUnlocked = state.isVaultUnlocked,
+                vaultItems = state.vaultItems,
+                vaultCategories = state.vaultCategories,
+                onUnlock = viewModel::unlockVault,
+                onLock = viewModel::lockVault,
+                onSetViewingVaultSurface = viewModel::setViewingVaultSurface,
+                onToggleCategoryHidden = viewModel::toggleCategoryHiddenVault,
+                onClickManga = { navigator.push(MangaScreen(it)) },
+                onDismiss = { showVaultSheet = false },
+            )
+        }
+
         BackHandler(enabled = state.selectionMode || state.searchQuery != null) {
             when {
                 state.selectionMode -> viewModel.clearSelection()
@@ -277,6 +334,7 @@ data object LibraryTab : Tab {
         LaunchedEffect(Unit) {
             launch { queryEvent.receiveAsFlow().collect(viewModel::search) }
             launch { requestSettingsSheetEvent.receiveAsFlow().collectLatest { viewModel.showSettingsDialog() } }
+            launch { MeowmiVaultNavigator.openVaultRequests.collectLatest { showVaultSheet = true } }
         }
     }
 

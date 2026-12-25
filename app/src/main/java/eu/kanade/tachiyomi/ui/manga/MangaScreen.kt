@@ -17,6 +17,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.data.UnifiedChapter
+import app.tachimeowmi.ui.manga.MeowmiChapterSourceSwitcherSheet
+import app.tachimeowmi.ui.manga.MeowmiManageSourcesSheet
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -84,6 +87,15 @@ class MangaScreen(
             }
 
         val state by viewModel.state.collectAsStateWithLifecycle()
+        val linkSearchState by viewModel.linkSearchState.collectAsStateWithLifecycle()
+
+        LaunchedEffect(viewModel) {
+            viewModel.primaryPromotionEvents.collect { newPrimaryId ->
+                if (newPrimaryId != mangaId) {
+                    navigator.replace(MangaScreen(newPrimaryId))
+                }
+            }
+        }
 
         if (state is MangaViewModel.State.Loading) {
             LoadingScreen()
@@ -92,6 +104,8 @@ class MangaScreen(
 
         val successState = state as MangaViewModel.State.Success
         val isHttpSource = remember { successState.source is HttpSource }
+        var showManageSourcesSheet by remember { mutableStateOf(false) }
+        var switcherChapter by remember { mutableStateOf<UnifiedChapter?>(null) }
 
         LaunchedEffect(successState.manga, viewModel.source) {
             if (isHttpSource) {
@@ -113,8 +127,17 @@ class MangaScreen(
             chapterSwipeStartAction = viewModel.chapterSwipeStartAction,
             chapterSwipeEndAction = viewModel.chapterSwipeEndAction,
             navigateUp = navigator::pop,
-            onChapterClicked = { openChapter(context, it) },
-            onDownloadChapter = viewModel::runChapterDownloadActions.takeIf { !successState.source.isLocalOrStub() },
+            onChapterClicked = { chapter ->
+                val unified = successState.unifiedChaptersByChapterId[chapter.id]
+                if (unified != null) {
+                    viewModel.openUnifiedChapter(context, unified)
+                } else {
+                    openChapter(context, chapter)
+                }
+            },
+            onDownloadChapter = viewModel::runChapterDownloadActions.takeIf {
+                !successState.source.isLocalOrStub() || successState.isMultiSourceMode
+            },
             downloadProgressProvider = viewModel::getDownloadProgress,
             onAddToLibraryClicked = {
                 if (successState.manga.favorite) {
@@ -148,11 +171,23 @@ class MangaScreen(
             onTagSearch = { scope.launch { performGenreSearch(navigator, it, viewModel.source!!) } },
             onFilterButtonClicked = viewModel::showSettingsDialog,
             onRefresh = viewModel::fetchAllFromSource,
-            onContinueReading = { continueReading(context, viewModel.getNextUnreadChapter()) },
+            onContinueReading = {
+                val nextUnread = viewModel.getNextUnreadChapter()
+                if (nextUnread != null) {
+                    val unified = successState.unifiedChaptersByChapterId[nextUnread.id]
+                    if (unified != null) {
+                        viewModel.openUnifiedChapter(context, unified)
+                    } else {
+                        openChapter(context, nextUnread)
+                    }
+                }
+            },
             onSearch = { query, global -> scope.launch { performSearch(navigator, query, global) } },
             onCoverClicked = viewModel::showCoverDialog,
             onShareClicked = { shareManga(context, viewModel.manga, viewModel.source) }.takeIf { isHttpSource },
-            onDownloadActionClicked = viewModel::runDownloadAction.takeIf { !successState.source.isLocalOrStub() },
+            onDownloadActionClicked = viewModel::runDownloadAction.takeIf {
+                !successState.source.isLocalOrStub() || successState.isMultiSourceMode
+            },
             onEditCategoryClicked = viewModel::showChangeCategoryDialog.takeIf { successState.manga.favorite },
             onEditFetchIntervalClicked = viewModel::showSetFetchIntervalDialog.takeIf {
                 successState.manga.favorite
@@ -169,6 +204,8 @@ class MangaScreen(
             onChapterSelected = viewModel::toggleSelection,
             onAllChapterSelected = viewModel::toggleAllSelection,
             onInvertSelection = viewModel::invertSelection,
+            onManageSourcesClicked = { showManageSourcesSheet = true },
+            onChapterSourceBadgeClicked = { switcherChapter = it },
         )
 
         var showScanlatorsDialog by remember { mutableStateOf(false) }
@@ -297,10 +334,47 @@ class MangaScreen(
                 onConfirm = viewModel::setExcludedScanlators,
             )
         }
-    }
 
-    private fun continueReading(context: Context, unreadChapter: Chapter?) {
-        if (unreadChapter != null) openChapter(context, unreadChapter)
+        if (showManageSourcesSheet) {
+            MeowmiManageSourcesSheet(
+                mangaTitle = successState.manga.title,
+                linkedSources = successState.linkedSources,
+                downloadMode = successState.downloadMode,
+                checkAllSources = successState.checkAllSources,
+                linkSearchState = linkSearchState,
+                onDismissRequest = { showManageSourcesSheet = false },
+                onMoveSource = viewModel::moveLinkedSource,
+                onUnlinkSource = viewModel::unlinkLinkedSource,
+                onDownloadModeChanged = viewModel::setDownloadMode,
+                onCheckAllSourcesChanged = viewModel::setCheckAllSources,
+                onSearchSources = viewModel::searchSourcesToLink,
+                onLinkCandidate = { candidate ->
+                    viewModel.linkCandidateSource(candidate.sourceId, candidate.sManga)
+                },
+            )
+        }
+
+        switcherChapter?.let { targetUnified ->
+            val healthMap = remember(successState.linkedSources) {
+                successState.linkedSources.mapNotNull { item ->
+                    item.health?.let { item.sourceId to it }
+                }.toMap()
+            }
+            MeowmiChapterSourceSwitcherSheet(
+                unifiedChapter = targetUnified,
+                sourceNamesById = successState.sourceNamesById,
+                healthBySourceId = healthMap,
+                onDismissRequest = { switcherChapter = null },
+                onOpenVariant = { variant ->
+                    switcherChapter = null
+                    viewModel.openUnifiedChapter(context, targetUnified, preferredVariant = variant)
+                },
+                onDownloadVariant = { variant ->
+                    viewModel.downloadUnifiedVariant(variant)
+                    switcherChapter = null
+                },
+            )
+        }
     }
 
     private fun openChapter(context: Context, chapter: Chapter) {

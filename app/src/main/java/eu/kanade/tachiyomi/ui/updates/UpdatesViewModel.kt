@@ -8,6 +8,12 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.util.fastFilter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiUpdateStateStore
+import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.UpdateRunFailure
+import app.tachimeowmi.data.UpdateRunState
+import app.tachimeowmi.data.UpdateScope
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -17,12 +23,14 @@ import eu.kanade.core.preference.asState
 import eu.kanade.core.util.addOrRemove
 import eu.kanade.core.util.insertSeparators
 import eu.kanade.domain.chapter.interactor.SetReadStatus
+import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.updates.UpdatesUiModel
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
+import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.lang.toLocalDate
 import eu.kanade.tachiyomi.util.system.workManager
 import kotlinx.coroutines.CoroutineScope
@@ -48,10 +56,12 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.minus
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
+import mihon.domain.source.interactor.UpdateMangaFromRemote
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.util.lang.SubscriberGate
 import tachiyomi.core.common.util.lang.pausedWhileUnsubscribed
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.chapter.interactor.GetChapter
 import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.ChapterUpdate
@@ -79,8 +89,13 @@ class UpdatesViewModel(
     private val getUpdates: GetUpdates,
     private val getManga: GetManga,
     private val getChapter: GetChapter,
+    private val getCategories: GetCategories,
+    private val updateMangaFromRemote: UpdateMangaFromRemote,
     private val libraryPreferences: LibraryPreferences,
     private val updatesPreferences: UpdatesPreferences,
+    private val meowmiUpdateStateStore: MeowmiUpdateStateStore,
+    private val meowmiVaultController: MeowmiVaultController,
+    private val meowmiShelfRepository: MeowmiShelfRepository,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -160,19 +175,60 @@ class UpdatesViewModel(
         }
         .distinctUntilChanged()
 
+    private val effectiveHiddenCategoryIds: Flow<Set<Long>> = combine(
+        meowmiVaultController.isUnlocked,
+        meowmiShelfRepository.hiddenCategoryIdsFlow,
+    ) { isUnlocked, hiddenIds ->
+        if (isUnlocked) emptySet() else hiddenIds
+    }.distinctUntilChanged()
+
+    private val selectedScopeFlow: Flow<UpdateScope> = libraryPreferences.updateDefaultScope.changes()
+        .map { raw -> UpdateScope.entries.firstOrNull { it.name == raw } ?: UpdateScope.READING }
+        .distinctUntilChanged()
+
+    private val visibleUpdateRunState: Flow<UpdateRunState> = combine(
+        meowmiUpdateStateStore.state,
+        effectiveHiddenCategoryIds,
+    ) { runState, hiddenIds ->
+        if (hiddenIds.isEmpty() || runState.failures.isEmpty()) {
+            runState
+        } else {
+            val visibleFailures = runState.failures.filter { failure ->
+                getCategories.await(failure.mangaId).none { it.id in hiddenIds }
+            }
+            runState.copy(failures = visibleFailures)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private val controlState: Flow<ControlState> = combine(
+        selectedScopeFlow,
+        visibleUpdateRunState,
+        libraryPreferences.lastUpdatedTimestamp.changes(),
+    ) { scope, runState, prefLastUpdated ->
+        ControlState(
+            selectedScope = scope,
+            updateRunState = runState,
+            lastUpdatedAt = maxOf(prefLastUpdated, runState.lastCompletedAt),
+        )
+    }
+
     private val updateItems = combine(
-        // needed for SQL filters (unread, started, bookmarked, etc)
-        getUpdatesItemPreferenceFlow()
+        // needed for SQL filters (unread, started, bookmarked, etc) and locked vault exclusion
+        combine(
+            getUpdatesItemPreferenceFlow(),
+            effectiveHiddenCategoryIds,
+        ) { prefs, hiddenIds -> prefs to hiddenIds }
             .distinctUntilChanged()
-            .flatMapLatest {
+            .flatMapLatest { (prefs, hiddenIds) ->
+                val excluded = (prefs.filterExcludedCategories + hiddenIds).distinct()
                 getUpdates.subscribe(
                     Clock.System.now().minus(3, DateTimeUnit.MONTH, TimeZone.currentSystemDefault()),
-                    unread = it.filterUnread.toBooleanOrNull(),
-                    started = it.filterStarted.toBooleanOrNull(),
-                    bookmarked = it.filterBookmarked.toBooleanOrNull(),
-                    hideExcludedScanlators = it.filterExcludedScanlators,
-                    includedCategories = it.filterIncludedCategories,
-                    excludedCategories = it.filterExcludedCategories,
+                    unread = prefs.filterUnread.toBooleanOrNull(),
+                    started = prefs.filterStarted.toBooleanOrNull(),
+                    bookmarked = prefs.filterBookmarked.toBooleanOrNull(),
+                    hideExcludedScanlators = prefs.filterExcludedScanlators,
+                    includedCategories = prefs.filterIncludedCategories,
+                    excludedCategories = excluded,
                 ).distinctUntilChanged()
             },
         downloadCache.changes.pausedWhileUnsubscribed(),
@@ -189,14 +245,13 @@ class UpdatesViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope + subscriberGate, SharingStarted.Eagerly, null)
 
-    val state: StateFlow<State> = combine(
+    private val listState = combine(
         updateItems,
         selectedChapterIds,
         queuedDownloadStates.pausedWhileUnsubscribed(),
-        dialog,
         hasActiveFilters,
-    ) { items, selectedIds, downloads, dialog, hasActiveFilters ->
-        State(
+    ) { items, selectedIds, downloads, hasActiveFilters ->
+        ListState(
             isLoading = items == null,
             hasActiveFilters = hasActiveFilters,
             items = items.orEmpty().map { item ->
@@ -210,7 +265,22 @@ class UpdatesViewModel(
                     },
                 )
             },
+        )
+    }
+
+    val state: StateFlow<State> = combine(
+        listState,
+        dialog,
+        controlState,
+    ) { list, dialog, control ->
+        State(
+            isLoading = list.isLoading,
+            hasActiveFilters = list.hasActiveFilters,
+            items = list.items,
             dialog = dialog,
+            selectedScope = control.selectedScope,
+            updateRunState = control.updateRunState,
+            lastUpdatedAt = control.lastUpdatedAt,
         )
     }
         .flowOn(Dispatchers.Default)
@@ -257,10 +327,81 @@ class UpdatesViewModel(
             }
     }
 
-    suspend fun updateLibrary(): Boolean {
-        val started = LibraryUpdateWorker.startNow(context.workManager)
+    fun setScope(scope: UpdateScope) {
+        libraryPreferences.updateDefaultScope.set(scope.name)
+    }
+
+    suspend fun updateLibrary(
+        scope: UpdateScope = state.value.selectedScope,
+        forceAll: Boolean = scope == UpdateScope.EVERYTHING,
+    ): Boolean {
+        val started = LibraryUpdateWorker.startNow(
+            workManager = context.workManager,
+            scope = scope,
+            forceAll = forceAll,
+        )
         _events.send(Event.LibraryUpdateTriggered(started))
         return started
+    }
+
+    fun clearFailures() {
+        meowmiUpdateStateStore.clearFailures()
+    }
+
+    fun retryFailedManga(failure: UpdateRunFailure) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!meowmiVaultController.isUnlocked.value) {
+                val hiddenIds = meowmiShelfRepository.hiddenCategoryIds()
+                if (hiddenIds.isNotEmpty() && getCategories.await(failure.mangaId).any { it.id in hiddenIds }) {
+                    return@launch
+                }
+            }
+
+            val manga = getManga.await(failure.mangaId)
+            if (manga == null) {
+                _events.send(Event.InternalError)
+                return@launch
+            }
+
+            if (failure.isCloudflare) {
+                val source = sourceManager.get(failure.sourceId) as? HttpSource
+                val url = try {
+                    source?.getMangaUrl(manga.toSManga())
+                } catch (e: Exception) {
+                    logcat(LogPriority.ERROR, e) { "Failed to resolve manga URL for WebView retry" }
+                    null
+                }
+                if (!url.isNullOrBlank()) {
+                    _events.send(
+                        Event.OpenWebView(
+                            url = url,
+                            sourceId = failure.sourceId,
+                            title = failure.mangaTitle,
+                        ),
+                    )
+                } else {
+                    _events.send(Event.OpenManga(failure.mangaId))
+                }
+                return@launch
+            }
+
+            updateMangaFromRemote(
+                manga = manga,
+                fetchDetails = false,
+                fetchChapters = true,
+                manualFetch = true,
+            ).onSuccess { result ->
+                _events.send(
+                    Event.SingleRefreshComplete(
+                        mangaTitle = failure.mangaTitle,
+                        newChaptersCount = result.newChapters.size,
+                    ),
+                )
+            }.onFailure { error ->
+                logcat(LogPriority.ERROR, error) { "Failed single-manga refresh for ${failure.mangaTitle}" }
+                _events.send(Event.SingleRefreshFailed(failure.mangaTitle))
+            }
+        }
     }
 
     fun downloadChapters(items: List<UpdatesItem>, action: ChapterDownloadAction) {
@@ -496,11 +637,28 @@ class UpdatesViewModel(
     )
 
     @Immutable
+    private data class ListState(
+        val isLoading: Boolean,
+        val hasActiveFilters: Boolean,
+        val items: List<UpdatesItem>,
+    )
+
+    @Immutable
+    private data class ControlState(
+        val selectedScope: UpdateScope,
+        val updateRunState: UpdateRunState,
+        val lastUpdatedAt: Long,
+    )
+
+    @Immutable
     data class State(
         val isLoading: Boolean = true,
         val hasActiveFilters: Boolean = false,
         val items: List<UpdatesItem> = listOf(),
         val dialog: Dialog? = null,
+        val selectedScope: UpdateScope = UpdateScope.READING,
+        val updateRunState: UpdateRunState = UpdateRunState(),
+        val lastUpdatedAt: Long = 0L,
     ) {
         val selected = items.filter { it.selected }
         val selectionMode = selected.isNotEmpty()
@@ -528,6 +686,10 @@ class UpdatesViewModel(
     sealed interface Event {
         data object InternalError : Event
         data class LibraryUpdateTriggered(val started: Boolean) : Event
+        data class OpenWebView(val url: String, val sourceId: Long, val title: String) : Event
+        data class OpenManga(val mangaId: Long) : Event
+        data class SingleRefreshComplete(val mangaTitle: String, val newChaptersCount: Int) : Event
+        data class SingleRefreshFailed(val mangaTitle: String) : Event
     }
 }
 

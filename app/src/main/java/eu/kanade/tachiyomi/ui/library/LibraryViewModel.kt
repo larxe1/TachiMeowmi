@@ -6,6 +6,14 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.ShelfCategoryMeta
+import app.tachimeowmi.data.ShelfKind
+import app.tachimeowmi.ui.home.ContinueReadingItem
+import app.tachimeowmi.ui.home.ShelfFilterItem
+import app.tachimeowmi.ui.home.VaultCategoryItem
+import app.tachimeowmi.ui.home.VaultMangaItem
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -60,7 +68,9 @@ import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.chapter.interactor.GetBookmarkedChaptersByMangaId
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.history.interactor.GetHistory
 import tachiyomi.domain.history.interactor.GetNextChapters
+import tachiyomi.domain.history.model.HistoryWithRelations
 import tachiyomi.domain.library.model.LibraryDisplayMode
 import tachiyomi.domain.library.model.LibraryManga
 import tachiyomi.domain.library.model.LibrarySort
@@ -68,6 +78,7 @@ import tachiyomi.domain.library.model.sort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.manga.model.MangaCover
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.model.applyFilter
 import tachiyomi.domain.source.service.SourceManager
@@ -85,6 +96,7 @@ class LibraryViewModel(
     private val getLibraryManga: GetLibraryManga,
     private val getCategories: GetCategories,
     private val getTracksPerManga: GetTracksPerManga,
+    private val getHistory: GetHistory,
     private val getNextChapters: GetNextChapters,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val getBookmarkedChaptersByMangaId: GetBookmarkedChaptersByMangaId,
@@ -98,7 +110,15 @@ class LibraryViewModel(
     private val downloadManager: DownloadManager,
     private val downloadCache: DownloadCache,
     private val trackerManager: TrackerManager,
+    private val meowmiShelfRepository: MeowmiShelfRepository,
+    private val meowmiVaultController: MeowmiVaultController,
 ) : ViewModel() {
+
+    init {
+        viewModelScope.launch {
+            meowmiShelfRepository.ensureDefaultShelvesExist()
+        }
+    }
 
     private val subscriberGate = SubscriberGate()
 
@@ -143,17 +163,44 @@ class LibraryViewModel(
         .distinctUntilChanged()
         .flatMapLatest { needsTracks -> if (needsTracks) getTracksPerManga.subscribe() else flowOf(emptyMap()) }
 
+    private val auxInputs = combine(
+        combine(tracks, getTrackingFiltersFlow(), ::Pair),
+        getLibraryItemPreferencesFlow(),
+        meowmiShelfRepository.shelfMetaFlow,
+        meowmiVaultController.isUnlocked,
+        getHistory.subscribe(""),
+        ::LibraryAuxInputs,
+    )
+
     // Shared separately so search, selection and dialog changes still reach [state] before the
     // first query result
     private val library = combine(
         searchQuery.debounce(0.25.seconds),
         getCategories.subscribe(),
         getFavoritesFlow(),
-        combine(tracks, getTrackingFiltersFlow(), ::Pair),
-        getLibraryItemPreferencesFlow(),
-    ) { searchQuery, categories, favorites, (tracksMap, trackingFilters), itemPreferences ->
-        val showSystemCategory = favorites.any { it.libraryManga.categories.contains(0) }
-        val filteredFavorites = favorites
+        auxInputs,
+    ) { searchQuery, categories, favorites, aux ->
+        val (tracksMap, trackingFilters) = aux.tracksAndFilters
+        val itemPreferences = aux.itemPreferences
+        val allHiddenCategoryIds = aux.shelfMeta.values
+            .filter { it.isHiddenVault }
+            .mapTo(mutableSetOf()) { it.categoryId }
+
+        val visibleFavorites = if (allHiddenCategoryIds.isEmpty()) {
+            favorites
+        } else {
+            favorites.filterNot { item ->
+                item.libraryManga.categories.any { it in allHiddenCategoryIds }
+            }
+        }
+        val visibleCategories = if (allHiddenCategoryIds.isEmpty()) {
+            categories
+        } else {
+            categories.filterNot { it.id in allHiddenCategoryIds }
+        }
+
+        val showSystemCategory = visibleFavorites.any { it.libraryManga.categories.contains(0) }
+        val filteredFavorites = visibleFavorites
             .applyFilters(tracksMap, trackingFilters, itemPreferences)
             .let { libraryItems ->
                 if (searchQuery.isNullOrEmpty()) {
@@ -164,13 +211,98 @@ class LibraryViewModel(
                 }
             }
 
+        val visibleFavoritesById = visibleFavorites.associateBy { it.id }
+        val seenHistoryMangaIds = mutableSetOf<Long>()
+        val continueReading = buildList {
+            for (entry in aux.history) {
+                if (size >= MAX_CONTINUE_READING_ITEMS) break
+                if (!seenHistoryMangaIds.add(entry.mangaId)) continue
+                val item = visibleFavoritesById[entry.mangaId] ?: continue
+                val libManga = item.libraryManga
+                val progressPercent = if (libManga.totalChapters > 0) {
+                    ((libManga.readCount.toFloat() / libManga.totalChapters) * 100f)
+                        .toInt()
+                        .coerceIn(0, 100)
+                } else {
+                    0
+                }
+                add(
+                    ContinueReadingItem(
+                        mangaId = entry.mangaId,
+                        chapterId = entry.chapterId,
+                        title = entry.title,
+                        chapterNumber = entry.chapterNumber,
+                        progressPercent = progressPercent,
+                        isDownloaded = item.downloadCount > 0 || item.isLocal,
+                        coverData = entry.coverData,
+                    ),
+                )
+            }
+        }
+
+        val allCategoryCounts = mutableMapOf<Long, Int>()
+        favorites.forEach { item ->
+            item.libraryManga.categories.forEach { catId ->
+                allCategoryCounts[catId] = (allCategoryCounts[catId] ?: 0) + 1
+            }
+        }
+
+        val visibleCategoryCounts = mutableMapOf<Long, Int>()
+        visibleFavorites.forEach { item ->
+            item.libraryManga.categories.forEach { catId ->
+                visibleCategoryCounts[catId] = (visibleCategoryCounts[catId] ?: 0) + 1
+            }
+        }
+
+        val vaultItems = if (aux.isVaultUnlocked && allHiddenCategoryIds.isNotEmpty()) {
+            favorites
+                .filter { item -> item.libraryManga.categories.any { it in allHiddenCategoryIds } }
+                .map { item ->
+                    val manga = item.libraryManga.manga
+                    VaultMangaItem(
+                        mangaId = manga.id,
+                        title = manga.title,
+                        coverData = MangaCover(
+                            mangaId = manga.id,
+                            sourceId = manga.source,
+                            isMangaFavorite = manga.favorite,
+                            url = manga.thumbnailUrl,
+                            lastModified = manga.coverLastModified,
+                        ),
+                    )
+                }
+        } else {
+            emptyList()
+        }
+
+        val vaultCategories = if (aux.isVaultUnlocked) {
+            categories
+                .filterNot { it.isSystemCategory }
+                .map { cat ->
+                    VaultCategoryItem(
+                        categoryId = cat.id,
+                        name = cat.name,
+                        isHiddenVault = cat.id in allHiddenCategoryIds,
+                        count = allCategoryCounts[cat.id] ?: 0,
+                    )
+                }
+        } else {
+            emptyList()
+        }
+
         LibraryData(
             isInitialized = true,
             showSystemCategory = showSystemCategory,
-            categories = categories,
+            categories = visibleCategories,
             favorites = filteredFavorites,
             tracksMap = tracksMap,
             loggedInTrackerIds = trackingFilters.keys,
+            shelfMeta = aux.shelfMeta,
+            visibleCategoryCounts = visibleCategoryCounts,
+            continueReading = continueReading,
+            isVaultUnlocked = aux.isVaultUnlocked,
+            vaultItems = vaultItems,
+            vaultCategories = vaultCategories,
         )
     }
         .distinctUntilChanged()
@@ -205,6 +337,14 @@ class LibraryViewModel(
         )
     }
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State())
+
+    private data class LibraryAuxInputs(
+        val tracksAndFilters: Pair<Map<Long, List<Track>>, Map<Long, TriState>>,
+        val itemPreferences: ItemPreferences,
+        val shelfMeta: Map<Long, ShelfCategoryMeta>,
+        val isVaultUnlocked: Boolean,
+        val history: List<HistoryWithRelations>,
+    )
 
     private data class DisplayPreferences(
         val showCategoryTabs: Boolean,
@@ -748,6 +888,24 @@ class LibraryViewModel(
         dialog.update { null }
     }
 
+    fun toggleCategoryHiddenVault(categoryId: Long, hidden: Boolean) {
+        viewModelScope.launch {
+            meowmiShelfRepository.setCategoryHiddenVault(categoryId, hidden)
+        }
+    }
+
+    fun unlockVault() {
+        meowmiVaultController.unlock()
+    }
+
+    fun lockVault() {
+        meowmiVaultController.lock()
+    }
+
+    fun setViewingVaultSurface(active: Boolean) {
+        meowmiVaultController.setViewingVaultSurface(active)
+    }
+
     sealed interface Dialog {
         data object SettingsSheet : Dialog
         data class ChangeCategory(
@@ -783,6 +941,12 @@ class LibraryViewModel(
         val favorites: List<LibraryItem> = emptyList(),
         val tracksMap: Map</* Manga */ Long, List<Track>> = emptyMap(),
         val loggedInTrackerIds: Set<Long> = emptySet(),
+        val shelfMeta: Map<Long, ShelfCategoryMeta> = emptyMap(),
+        val visibleCategoryCounts: Map<Long, Int> = emptyMap(),
+        val continueReading: List<ContinueReadingItem> = emptyList(),
+        val isVaultUnlocked: Boolean = false,
+        val vaultItems: List<VaultMangaItem> = emptyList(),
+        val vaultCategories: List<VaultCategoryItem> = emptyList(),
     ) {
         val favoritesById by lazy { favorites.associateBy { it.id } }
     }
@@ -817,6 +981,59 @@ class LibraryViewModel(
 
         val selectedManga by lazy { selection.mapNotNull { libraryData.favoritesById[it]?.libraryManga?.manga } }
 
+        val continueReading: List<ContinueReadingItem> = libraryData.continueReading
+
+        val isVaultUnlocked: Boolean = libraryData.isVaultUnlocked
+
+        val vaultItems: List<VaultMangaItem> = libraryData.vaultItems
+
+        val vaultCategories: List<VaultCategoryItem> = libraryData.vaultCategories
+
+        val statusShelves: List<ShelfFilterItem> by lazy {
+            val pageIndexById = displayedCategories.withIndex().associate { (index, cat) -> cat.id to index }
+            displayedCategories
+                .filterNot { it.isSystemCategory }
+                .mapNotNull { cat ->
+                    val kind = libraryData.shelfMeta[cat.id]?.shelfKind
+                        ?: MeowmiShelfRepository.defaultShelfKindForName(cat.name)
+                    if (kind == ShelfKind.COLLECTION) {
+                        null
+                    } else {
+                        ShelfFilterItem(
+                            categoryId = cat.id,
+                            name = cat.name,
+                            shelfKind = kind,
+                            count = libraryData.visibleCategoryCounts[cat.id] ?: 0,
+                            pageIndex = pageIndexById[cat.id] ?: -1,
+                        )
+                    }
+                }
+                .sortedBy { STATUS_SHELF_ORDER.indexOf(it.shelfKind) }
+        }
+
+        fun getCustomCollections(defaultCategoryTitle: String): List<ShelfFilterItem> {
+            val pageIndexById = displayedCategories.withIndex().associate { (index, cat) -> cat.id to index }
+            return displayedCategories.mapNotNull { cat ->
+                val kind = if (cat.isSystemCategory) {
+                    ShelfKind.COLLECTION
+                } else {
+                    libraryData.shelfMeta[cat.id]?.shelfKind
+                        ?: MeowmiShelfRepository.defaultShelfKindForName(cat.name)
+                }
+                if (kind != ShelfKind.COLLECTION) {
+                    null
+                } else {
+                    ShelfFilterItem(
+                        categoryId = cat.id,
+                        name = if (cat.isSystemCategory) defaultCategoryTitle else cat.name,
+                        shelfKind = ShelfKind.COLLECTION,
+                        count = libraryData.visibleCategoryCounts[cat.id] ?: 0,
+                        pageIndex = pageIndexById[cat.id] ?: -1,
+                    )
+                }
+            }
+        }
+
         fun getItemsForCategoryId(categoryId: Long?): List<LibraryItem> {
             if (categoryId == null) return emptyList()
             val category = displayedCategories.find { it.id == categoryId } ?: return emptyList()
@@ -849,5 +1066,15 @@ class LibraryViewModel(
             }
             return LibraryToolbarTitle(title, count)
         }
+    }
+
+    companion object {
+        private const val MAX_CONTINUE_READING_ITEMS = 8
+        private val STATUS_SHELF_ORDER = listOf(
+            ShelfKind.READING,
+            ShelfKind.PLAN_TO_READ,
+            ShelfKind.COMPLETED,
+            ShelfKind.ON_HOLD,
+        )
     }
 }

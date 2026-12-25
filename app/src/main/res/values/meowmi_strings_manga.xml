@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Ranked sources strip -->
+    <string name="meowmi_manga_sources">Sources</string>
+    <string name="meowmi_manga_manage_sources">Sources</string>
+    <string name="meowmi_manga_backup_count">+%1$d</string>
+    <string name="meowmi_manga_primary_badge">#1 Primary</string>
+    <string name="meowmi_manga_rank_badge">#%1$d</string>
+    <string name="meowmi_manga_rank_backup">#%1$d Backup</string>
+
+    <!-- Health badges -->
+    <string name="meowmi_manga_health_healthy">Healthy</string>
+    <string name="meowmi_manga_health_cloudflare">Cloudflare</string>
+    <string name="meowmi_manga_health_slow">Slow</string>
+    <string name="meowmi_manga_health_dead">Likely Dead</string>
+    <string name="meowmi_manga_health_unchecked">Unchecked</string>
+    <string name="meowmi_manga_speed_kbps">%1$d KB/s</string>
+
+    <!-- Counts and metadata -->
+    <string name="meowmi_manga_chapters_count">%1$d ch</string>
+    <string name="meowmi_manga_downloaded_count">%1$d DL</string>
+
+    <!-- Download mode and update toggle -->
+    <string name="meowmi_manga_download_mode">Download mode</string>
+    <string name="meowmi_manga_download_mode_priority">Priority + Failover</string>
+    <string name="meowmi_manga_download_mode_spread">Spread</string>
+    <string name="meowmi_manga_check_all_sources">Check all linked sources</string>
+
+    <!-- Linked source management -->
+    <string name="meowmi_manga_move_up">Move up</string>
+    <string name="meowmi_manga_move_down">Move down</string>
+    <string name="meowmi_manga_unlink">Unlink</string>
+    <string name="meowmi_manga_link">Link</string>
+    <string name="meowmi_manga_linking">Linking…</string>
+    <string name="meowmi_manga_link_extension">Add / Link Extension</string>
+    <string name="meowmi_manga_search_placeholder">Search installed sources</string>
+    <string name="meowmi_manga_search">Search</string>
+    <string name="meowmi_manga_searching">Searching…</string>
+    <string name="meowmi_manga_no_candidates">No matches found</string>
+    <string name="meowmi_manga_search_failed">Search failed</string>
+    <string name="meowmi_manga_link_failed">Failed to link source</string>
+    <string name="meowmi_manga_link_success">Linked %1$s</string>
+    <string name="meowmi_manga_unlink_success">Unlinked %1$s</string>
+    <string name="meowmi_manga_promoted_primary">Promoted %1$s to #1</string>
+    <string name="meowmi_manga_source_sheet_close">Close</string>
+
+    <!-- Per-chapter source switcher -->
+    <string name="meowmi_manga_choose_source">Choose source</string>
+    <string name="meowmi_manga_open_chapter">Open</string>
+    <string name="meowmi_manga_download_chapter">Download</string>
+    <string name="meowmi_manga_downloaded_tag">Downloaded</string>
+    <string name="meowmi_manga_chapter_variants_summary">%1$d sources</string>
+</resources>

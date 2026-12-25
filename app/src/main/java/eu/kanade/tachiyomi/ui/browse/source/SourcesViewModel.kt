@@ -3,6 +3,9 @@ package eu.kanade.tachiyomi.ui.browse.source
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiSourceHealthTracker
+import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.SourceHealthStatus
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -39,6 +42,7 @@ class SourcesViewModel(
     private val getEnabledSources: GetEnabledSources,
     private val toggleSource: ToggleSource,
     private val toggleSourcePin: ToggleSourcePin,
+    private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
 ) : ViewModel() {
 
     private val _events = Channel<Event>(Int.MAX_VALUE)
@@ -56,8 +60,18 @@ class SourcesViewModel(
     val state: StateFlow<State> = combine(
         enabledSources,
         dialog,
-    ) { items, dialog ->
-        State(dialog = dialog, isLoading = false, items = items)
+        meowmiSourceHealthTracker.healthFlow,
+    ) { items, dialog, healthMap ->
+        val failingIds = healthMap.values
+            .filter { it.status != SourceHealthStatus.HEALTHY }
+            .mapTo(HashSet()) { it.sourceId }
+        State(
+            dialog = dialog,
+            isLoading = false,
+            items = items,
+            sourceHealthMap = healthMap,
+            failingSourceIds = failingIds,
+        )
     }
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), State())
@@ -120,6 +134,8 @@ class SourcesViewModel(
         val dialog: Dialog? = null,
         val isLoading: Boolean = true,
         val items: List<SourceUiModel> = listOf(),
+        val sourceHealthMap: Map<Long, SourceHealthRecord> = emptyMap(),
+        val failingSourceIds: Set<Long> = emptySet(),
     ) {
         val isEmpty = items.isEmpty()
     }

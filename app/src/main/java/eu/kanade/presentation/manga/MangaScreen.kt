@@ -45,6 +45,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastMap
+import app.tachimeowmi.data.UnifiedChapter
+import app.tachimeowmi.ui.manga.MeowmiRankedSourcesStrip
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterHeader
@@ -126,6 +128,10 @@ fun MangaScreen(
     onChapterSelected: (ChapterList.Item, Boolean, Boolean) -> Unit,
     onAllChapterSelected: (Boolean) -> Unit,
     onInvertSelection: () -> Unit,
+
+    // Multi-source
+    onManageSourcesClicked: (() -> Unit)? = null,
+    onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val onCopyTagToClipboard: (tag: String) -> Unit = {
@@ -170,6 +176,8 @@ fun MangaScreen(
             onChapterSelected = onChapterSelected,
             onAllChapterSelected = onAllChapterSelected,
             onInvertSelection = onInvertSelection,
+            onManageSourcesClicked = onManageSourcesClicked,
+            onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
         )
     } else {
         MangaScreenLargeImpl(
@@ -207,6 +215,8 @@ fun MangaScreen(
             onChapterSelected = onChapterSelected,
             onAllChapterSelected = onAllChapterSelected,
             onInvertSelection = onInvertSelection,
+            onManageSourcesClicked = onManageSourcesClicked,
+            onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
         )
     }
 }
@@ -260,6 +270,10 @@ private fun MangaScreenSmallImpl(
     onChapterSelected: (ChapterList.Item, Boolean, Boolean) -> Unit,
     onAllChapterSelected: (Boolean) -> Unit,
     onInvertSelection: () -> Unit,
+
+    // Multi-source
+    onManageSourcesClicked: (() -> Unit)? = null,
+    onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
 ) {
     val chapterListState = rememberLazyListState()
 
@@ -380,6 +394,18 @@ private fun MangaScreenSmallImpl(
                         )
                     }
 
+                    if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
+                        item(
+                            key = "meowmi-ranked-sources",
+                            contentType = "meowmi-ranked-sources",
+                        ) {
+                            MeowmiRankedSourcesStrip(
+                                linkedSources = state.linkedSources,
+                                onManageClick = onManageSourcesClicked,
+                            )
+                        }
+                    }
+
                     item(
                         key = MangaScreenItem.ACTION_ROW,
                         contentType = MangaScreenItem.ACTION_ROW,
@@ -436,6 +462,10 @@ private fun MangaScreenSmallImpl(
                         downloadProgressProvider = downloadProgressProvider,
                         onChapterSelected = onChapterSelected,
                         onChapterSwipe = onChapterSwipe,
+                        isMultiSourceMode = state.isMultiSourceMode,
+                        sourceNamesById = state.sourceNamesById,
+                        unifiedChaptersByChapterId = state.unifiedChaptersByChapterId,
+                        onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
                     )
                 }
             }
@@ -492,6 +522,10 @@ fun MangaScreenLargeImpl(
     onChapterSelected: (ChapterList.Item, Boolean, Boolean) -> Unit,
     onAllChapterSelected: (Boolean) -> Unit,
     onInvertSelection: () -> Unit,
+
+    // Multi-source
+    onManageSourcesClicked: (() -> Unit)? = null,
+    onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
 ) {
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
@@ -602,6 +636,12 @@ fun MangaScreenLargeImpl(
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
                         )
+                        if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
+                            MeowmiRankedSourcesStrip(
+                                linkedSources = state.linkedSources,
+                                onManageClick = onManageSourcesClicked,
+                            )
+                        }
                         MangaActionRow(
                             favorite = state.manga.favorite,
                             trackingCount = state.trackingCount,
@@ -661,6 +701,10 @@ fun MangaScreenLargeImpl(
                                 downloadProgressProvider = downloadProgressProvider,
                                 onChapterSelected = onChapterSelected,
                                 onChapterSwipe = onChapterSwipe,
+                                isMultiSourceMode = state.isMultiSourceMode,
+                                sourceNamesById = state.sourceNamesById,
+                                unifiedChaptersByChapterId = state.unifiedChaptersByChapterId,
+                                onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
                             )
                         }
                     }
@@ -723,6 +767,10 @@ private fun LazyListScope.sharedChapterItems(
     downloadProgressProvider: (chapterId: Long) -> Int,
     onChapterSelected: (ChapterList.Item, Boolean, Boolean) -> Unit,
     onChapterSwipe: (ChapterList.Item, LibraryPreferences.ChapterSwipeAction) -> Unit,
+    isMultiSourceMode: Boolean = false,
+    sourceNamesById: Map<Long, String> = emptyMap(),
+    unifiedChaptersByChapterId: Map<Long, UnifiedChapter> = emptyMap(),
+    onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
 ) {
     items(
         items = chapters,
@@ -741,6 +789,26 @@ private fun LazyListScope.sharedChapterItems(
                 MissingChapterCountListItem(count = item.count)
             }
             is ChapterList.Item -> {
+                val unified = if (isMultiSourceMode) unifiedChaptersByChapterId[item.id] else null
+                val sourceBadge = if (unified != null) {
+                    val baseName = sourceNamesById[unified.activeSourceId]
+                    when {
+                        baseName == null -> null
+                        unified.variants.size > 1 -> "$baseName · +${unified.variants.size - 1}"
+                        else -> baseName
+                    }
+                } else {
+                    null
+                }
+                val onSourceBadgeClick = if (
+                    unified != null &&
+                    unified.variants.size > 1 &&
+                    onChapterSourceBadgeClicked != null
+                ) {
+                    { onChapterSourceBadgeClicked(unified) }
+                } else {
+                    null
+                }
                 MangaChapterListItem(
                     title = if (manga.displayMode == Manga.CHAPTER_DISPLAY_NUMBER) {
                         stringResource(
@@ -763,7 +831,7 @@ private fun LazyListScope.sharedChapterItems(
                     read = item.chapter.read,
                     bookmark = item.chapter.bookmark,
                     selected = item.selected,
-                    downloadIndicatorEnabled = !isAnyChapterSelected && !manga.isLocal(),
+                    downloadIndicatorEnabled = !isAnyChapterSelected && (isMultiSourceMode || !manga.isLocal()),
                     downloadStateProvider = { item.downloadState },
                     downloadProgressProvider = { downloadProgressProvider(item.id) },
                     chapterSwipeStartAction = chapterSwipeStartAction,
@@ -788,6 +856,8 @@ private fun LazyListScope.sharedChapterItems(
                     onChapterSwipe = {
                         onChapterSwipe(item, it)
                     },
+                    sourceBadge = sourceBadge,
+                    onSourceBadgeClick = onSourceBadgeClick,
                 )
             }
         }
