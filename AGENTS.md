@@ -23,11 +23,18 @@ Run before every commit, review handoff, or release — output MUST be empty:
 git diff --name-only v0.21.3..HEAD -- source-api core/common/src/main/kotlin/eu/kanade/tachiyomi/network app/src/main/java/eu/kanade/tachiyomi/extension app/src/main/java/mihon/app/di/injekt app/proguard-rules.pro
 ```
 
-## D:\DevTools Workspace & Secret Hygiene
+## Build & D:\DevTools Workspace Hygiene
 
+- **Verified JDK 21 Toolchain (Required for Gradle):** `dev.zacsweers.metro:gradle-plugin:1.4.5` requires JVM 21+ to run Gradle (even though Kotlin/Java bytecode compilation targets remain Java 17). Set `JAVA_HOME` to the portable Eclipse Temurin JDK 21 on `D:\DevTools\` before invoking `.\gradlew.bat`:
+  ```powershell
+  $env:JAVA_HOME="D:\DevTools\jdk-21\jdk-21.0.13.1+2"
+  $env:Path="$env:JAVA_HOME\bin;$env:Path"
+  ```
 - Keep all Android SDK, NDK, Gradle caches, and temporary build files on `D:\DevTools\`:
   - `ANDROID_HOME=D:\DevTools\android-sdk`
-  - `GRADLE_USER_HOME=D:\DevTools\gradle-home`
+  - `ANDROID_SDK_ROOT=D:\DevTools\android-sdk`
+  - `ANDROID_USER_HOME=D:\DevTools\android-user`
+  - `GRADLE_USER_HOME=D:\DevTools\gradle`
   - `TEMP=D:\DevTools\temp` and `TMP=D:\DevTools\temp`
 - `local.properties` (`sdk.dir=D\:\\DevTools\\android-sdk`) and `keystore.properties` stay gitignored and local.
 - Release keystore lives off-repo at `D:\DevTools\keystores\tachimeowmi-release.jks` (backed up in `D:\DevTools\keystores\backup\`). Never commit `*.jks`, `*.keystore`, `keystore.properties`, `local.properties`, or `.env*` files, and never paste keystore passwords into tracked files, logs, or commits.
@@ -45,6 +52,6 @@ git diff --name-only v0.21.3..HEAD -- source-api core/common/src/main/kotlin/eu/
 
 ## Verification
 
-- Verify builds with Gradle (`assembleDebug`, `assembleRelease`, and `./gradlew check` / Spotless as applicable) with caches pointed at `D:\DevTools\`.
+- Verify builds with Gradle (`.\gradlew.bat clean testDebugUnitTest assembleDebug assembleRelease --no-daemon`) using JDK 21 (`D:\DevTools\jdk-21\jdk-21.0.13.1+2`) and caches pointed at `D:\DevTools\`.
 - Run the Contract Guard command and confirm `git status` contains zero secrets or forbidden-path edits.
 - For UI or behavior changes, validate on a real Android device or emulator against `docs/SMOKE.md`.
