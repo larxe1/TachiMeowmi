@@ -30,6 +30,7 @@ import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.getBitmapOrNull
 import eu.kanade.tachiyomi.util.system.notificationBuilder
 import eu.kanade.tachiyomi.util.system.notify
+import mihon.app.di.appGraph
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.pluralStringResource
 import tachiyomi.core.common.i18n.stringResource
@@ -181,6 +182,23 @@ class LibraryUpdateNotifier(
      * @param updates a list of manga with new updates.
      */
     suspend fun showUpdateNotifications(updates: List<Pair<Manga, Array<Chapter>>>) {
+        val hiddenCategoryIds = context.appGraph.meowmiShelfRepository.hiddenCategoryIds()
+        val multiSourceRepo = context.appGraph.meowmiMultiSourceRepository
+        val getCategories = context.appGraph.getCategories
+        val hiddenByMangaId = buildMap(updates.size) {
+            for ((manga, _) in updates) {
+                val isHidden = if (hiddenCategoryIds.isEmpty()) {
+                    false
+                } else {
+                    val categoryMangaId = multiSourceRepo.getWorkForManga(manga.id)?.primaryMangaId ?: manga.id
+                    val categoryIds = getCategories.await(categoryMangaId).map { it.id }.ifEmpty { listOf(0L) }
+                    categoryIds.any { it in hiddenCategoryIds }
+                }
+                put(manga.id, isHidden)
+            }
+        }
+        val containsHidden = hiddenByMangaId.values.any { it }
+
         // Parent group notification
         context.notify(
             Notifications.ID_NEW_CHAPTERS,
@@ -188,7 +206,13 @@ class LibraryUpdateNotifier(
         ) {
             setContentTitle(context.stringResource(MR.strings.notification_new_chapters))
             if (updates.size == 1 && !securityPreferences.hideNotificationContent.get()) {
-                setContentText(updates.first().first.title.chop(NOTIF_TITLE_MAX_LEN))
+                val singleManga = updates.first().first
+                val title = if (hiddenByMangaId[singleManga.id] == true) {
+                    MASKED_NOTIFICATION_TEXT
+                } else {
+                    singleManga.title.chop(NOTIF_TITLE_MAX_LEN)
+                }
+                setContentText(title)
             } else {
                 setContentText(
                     context.pluralStringResource(
@@ -201,8 +225,12 @@ class LibraryUpdateNotifier(
                 if (!securityPreferences.hideNotificationContent.get()) {
                     setStyle(
                         NotificationCompat.BigTextStyle().bigText(
-                            updates.joinToString("\n") {
-                                it.first.title.chop(NOTIF_TITLE_MAX_LEN)
+                            updates.joinToString("\n") { (manga, _) ->
+                                if (hiddenByMangaId[manga.id] == true) {
+                                    MASKED_NOTIFICATION_TEXT
+                                } else {
+                                    manga.title.chop(NOTIF_TITLE_MAX_LEN)
+                                }
                             },
                         ),
                     )
@@ -211,6 +239,10 @@ class LibraryUpdateNotifier(
 
             setSmallIcon(R.drawable.ic_mihon)
             setLargeIcon(notificationBitmap)
+
+            if (containsHidden) {
+                setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            }
 
             setGroup(Notifications.GROUP_NEW_CHAPTERS)
             setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -225,13 +257,32 @@ class LibraryUpdateNotifier(
         if (!securityPreferences.hideNotificationContent.get()) {
             context.notify(
                 updates.map { (manga, chapters) ->
+                    val notification = if (hiddenByMangaId[manga.id] == true) {
+                        createMaskedNewChaptersNotification()
+                    } else {
+                        createNewChaptersNotification(manga, chapters)
+                    }
                     NotificationManagerCompat.NotificationWithIdAndTag(
                         manga.id.hashCode(),
-                        createNewChaptersNotification(manga, chapters),
+                        notification,
                     )
                 },
             )
         }
+    }
+
+    private fun createMaskedNewChaptersNotification(): Notification {
+        return context.notificationBuilder(Notifications.CHANNEL_NEW_CHAPTERS) {
+            setContentTitle(MASKED_NOTIFICATION_TEXT)
+            setContentText(MASKED_NOTIFICATION_TEXT)
+            setSmallIcon(R.drawable.ic_mihon)
+            setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            setGroup(Notifications.GROUP_NEW_CHAPTERS)
+            setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+            priority = NotificationCompat.PRIORITY_HIGH
+            setContentIntent(getNotificationIntent())
+            setAutoCancel(true)
+        }.build()
     }
 
     private suspend fun createNewChaptersNotification(manga: Manga, chapters: Array<Chapter>): Notification {
@@ -400,3 +451,4 @@ private const val NOTIF_TITLE_MAX_LEN = 45
 private const val NOTIF_ICON_SIZE = 192
 private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
 private const val NOTIF_PROGRESS_INTERVAL_MS = 500L
+private const val MASKED_NOTIFICATION_TEXT = "New chapter available"

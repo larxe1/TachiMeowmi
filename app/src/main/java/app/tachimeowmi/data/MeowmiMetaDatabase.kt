@@ -1,0 +1,811 @@
+package app.tachimeowmi.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+data class PanelBookmarkRecord(
+    val bookmarkId: Long,
+    val mangaId: Long,
+    val chapterId: Long,
+    val pageIndex: Int,
+    val note: String?,
+    val createdAt: Long,
+)
+
+internal interface MeowmiMetaStore {
+    fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta>
+    fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta)
+    fun deleteShelfCategoryMeta(categoryId: Long)
+
+    fun getAllWorks(): Map<Long, UnifiedWork>
+    fun getWorkById(workId: Long): UnifiedWork?
+    fun getWorkByMangaId(mangaId: Long): UnifiedWork?
+    fun createWork(
+        primaryMangaId: Long,
+        primarySourceId: Long,
+        downloadMode: DownloadMode,
+        checkAllSources: Boolean,
+        now: Long,
+    ): UnifiedWork
+    fun upsertWorkSourceLink(link: WorkSourceLink)
+    fun deleteWorkSourceLink(workId: Long, mangaId: Long)
+    fun deleteWork(workId: Long)
+    fun updateWorkPrimaryAndPriorities(
+        workId: Long,
+        primaryMangaId: Long,
+        orderedMangaIds: List<Long>,
+        now: Long,
+    )
+    fun updateWorkDownloadMode(workId: Long, mode: DownloadMode, now: Long)
+    fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long)
+
+    fun getAllSourceHealth(): Map<Long, SourceHealthRecord>
+    fun upsertSourceHealth(record: SourceHealthRecord)
+
+    fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord>
+    fun insertPanelBookmark(
+        mangaId: Long,
+        chapterId: Long,
+        pageIndex: Int,
+        note: String?,
+        createdAt: Long,
+    ): Long
+    fun deletePanelBookmark(bookmarkId: Long)
+}
+
+/**
+ * Standalone side-table metadata store backed by `meowmi_meta.db` (SQLite WAL mode) with zero
+ * modifications to Mihon's `tachiyomi.db` or SQLDelight schemas.
+ */
+class MeowmiMetaDatabase internal constructor(
+    private val store: MeowmiMetaStore,
+) {
+    constructor(context: Context) : this(SqliteMeowmiMetaStore(context.applicationContext))
+
+    private val lock = Any()
+
+    fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta> = synchronized(lock) {
+        store.getAllShelfCategoryMeta()
+    }
+
+    fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta) = synchronized(lock) {
+        store.upsertShelfCategoryMeta(meta)
+    }
+
+    fun deleteShelfCategoryMeta(categoryId: Long) = synchronized(lock) {
+        store.deleteShelfCategoryMeta(categoryId)
+    }
+
+    fun getAllWorks(): Map<Long, UnifiedWork> = synchronized(lock) {
+        store.getAllWorks()
+    }
+
+    fun getWorkById(workId: Long): UnifiedWork? = synchronized(lock) {
+        store.getWorkById(workId)
+    }
+
+    fun getWorkByMangaId(mangaId: Long): UnifiedWork? = synchronized(lock) {
+        store.getWorkByMangaId(mangaId)
+    }
+
+    fun createWork(
+        primaryMangaId: Long,
+        primarySourceId: Long,
+        downloadMode: DownloadMode = DownloadMode.WATERFALL_FAILOVER,
+        checkAllSources: Boolean = false,
+        now: Long = System.currentTimeMillis(),
+    ): UnifiedWork = synchronized(lock) {
+        store.createWork(
+            primaryMangaId = primaryMangaId,
+            primarySourceId = primarySourceId,
+            downloadMode = downloadMode,
+            checkAllSources = checkAllSources,
+            now = now,
+        )
+    }
+
+    fun upsertWorkSourceLink(link: WorkSourceLink) = synchronized(lock) {
+        store.upsertWorkSourceLink(link)
+    }
+
+    fun deleteWorkSourceLink(workId: Long, mangaId: Long) = synchronized(lock) {
+        store.deleteWorkSourceLink(workId, mangaId)
+    }
+
+    fun deleteWork(workId: Long) = synchronized(lock) {
+        store.deleteWork(workId)
+    }
+
+    fun updateWorkPrimaryAndPriorities(
+        workId: Long,
+        primaryMangaId: Long,
+        orderedMangaIds: List<Long>,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        store.updateWorkPrimaryAndPriorities(workId, primaryMangaId, orderedMangaIds, now)
+    }
+
+    fun updateWorkDownloadMode(
+        workId: Long,
+        mode: DownloadMode,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        store.updateWorkDownloadMode(workId, mode, now)
+    }
+
+    fun updateWorkCheckAllSources(
+        workId: Long,
+        enabled: Boolean,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        store.updateWorkCheckAllSources(workId, enabled, now)
+    }
+
+    fun getAllSourceHealth(): Map<Long, SourceHealthRecord> = synchronized(lock) {
+        store.getAllSourceHealth()
+    }
+
+    fun upsertSourceHealth(record: SourceHealthRecord) = synchronized(lock) {
+        store.upsertSourceHealth(record)
+    }
+
+    fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord> = synchronized(lock) {
+        store.getPanelBookmarks(mangaId)
+    }
+
+    fun insertPanelBookmark(
+        mangaId: Long,
+        chapterId: Long,
+        pageIndex: Int,
+        note: String? = null,
+        createdAt: Long = System.currentTimeMillis(),
+    ): Long = synchronized(lock) {
+        store.insertPanelBookmark(mangaId, chapterId, pageIndex, note, createdAt)
+    }
+
+    fun deletePanelBookmark(bookmarkId: Long) = synchronized(lock) {
+        store.deletePanelBookmark(bookmarkId)
+    }
+
+    companion object {
+        const val DATABASE_NAME = "meowmi_meta.db"
+        const val DATABASE_VERSION = 1
+
+        internal fun createInMemory(): MeowmiMetaDatabase = MeowmiMetaDatabase(InMemoryMeowmiMetaStore())
+    }
+}
+
+private class SqliteMeowmiMetaStore(
+    context: Context,
+) : SQLiteOpenHelper(
+    context,
+    MeowmiMetaDatabase.DATABASE_NAME,
+    null,
+    MeowmiMetaDatabase.DATABASE_VERSION,
+),
+    MeowmiMetaStore {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_shelf_category (
+                category_id INTEGER PRIMARY KEY NOT NULL,
+                shelf_kind TEXT NOT NULL,
+                is_hidden_vault INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_work (
+                work_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                primary_manga_id INTEGER NOT NULL UNIQUE,
+                download_mode TEXT NOT NULL DEFAULT 'WATERFALL_FAILOVER',
+                check_all_sources INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_work_source (
+                work_id INTEGER NOT NULL,
+                manga_id INTEGER NOT NULL UNIQUE,
+                source_id INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                PRIMARY KEY (work_id, manga_id),
+                FOREIGN KEY (work_id) REFERENCES meowmi_work(work_id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_meowmi_work_source_work_priority
+            ON meowmi_work_source(work_id, priority)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_source_health (
+                source_id INTEGER PRIMARY KEY NOT NULL,
+                status TEXT NOT NULL,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                avg_speed_kbps INTEGER NOT NULL DEFAULT 0,
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                last_success_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_panel_bookmark (
+                bookmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                manga_id INTEGER NOT NULL,
+                chapter_id INTEGER NOT NULL,
+                page_index INTEGER NOT NULL,
+                note TEXT,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_meowmi_panel_bookmark_manga
+            ON meowmi_panel_bookmark(manga_id, created_at)
+            """.trimIndent(),
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Schema version 1; future upgrades will run additive migrations here.
+    }
+
+    override fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta> {
+        val result = LinkedHashMap<Long, ShelfCategoryMeta>()
+        readableDatabase.rawQuery(
+            "SELECT category_id, shelf_kind, is_hidden_vault FROM meowmi_shelf_category",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val categoryId = cursor.getLong(0)
+                val shelfKind = parseShelfKind(cursor.getString(1))
+                val isHidden = cursor.getInt(2) != 0
+                result[categoryId] = ShelfCategoryMeta(
+                    categoryId = categoryId,
+                    shelfKind = shelfKind,
+                    isHiddenVault = isHidden,
+                )
+            }
+        }
+        return result
+    }
+
+    override fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta) {
+        val values = ContentValues().apply {
+            put("category_id", meta.categoryId)
+            put("shelf_kind", meta.shelfKind.name)
+            put("is_hidden_vault", if (meta.isHiddenVault) 1 else 0)
+        }
+        writableDatabase.insertWithOnConflict(
+            "meowmi_shelf_category",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun deleteShelfCategoryMeta(categoryId: Long) {
+        writableDatabase.delete(
+            "meowmi_shelf_category",
+            "category_id = ?",
+            arrayOf(categoryId.toString()),
+        )
+    }
+
+    override fun getAllWorks(): Map<Long, UnifiedWork> {
+        val db = readableDatabase
+        val linksByWorkId = LinkedHashMap<Long, MutableList<WorkSourceLink>>()
+        db.rawQuery(
+            "SELECT work_id, manga_id, source_id, priority FROM meowmi_work_source ORDER BY work_id ASC, priority ASC",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val link = WorkSourceLink(
+                    workId = cursor.getLong(0),
+                    mangaId = cursor.getLong(1),
+                    sourceId = cursor.getLong(2),
+                    priority = cursor.getInt(3),
+                )
+                linksByWorkId.getOrPut(link.workId) { mutableListOf() }.add(link)
+            }
+        }
+
+        val works = LinkedHashMap<Long, UnifiedWork>()
+        db.rawQuery(
+            "SELECT work_id, primary_manga_id, download_mode, check_all_sources FROM meowmi_work",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val workId = cursor.getLong(0)
+                works[workId] = UnifiedWork(
+                    workId = workId,
+                    primaryMangaId = cursor.getLong(1),
+                    downloadMode = parseDownloadMode(cursor.getString(2)),
+                    checkAllSources = cursor.getInt(3) != 0,
+                    sources = linksByWorkId[workId].orEmpty(),
+                )
+            }
+        }
+        return works
+    }
+
+    override fun getWorkById(workId: Long): UnifiedWork? {
+        val db = readableDatabase
+        var primaryMangaId: Long? = null
+        var downloadMode = DownloadMode.WATERFALL_FAILOVER
+        var checkAllSources = false
+
+        db.rawQuery(
+            "SELECT primary_manga_id, download_mode, check_all_sources FROM meowmi_work WHERE work_id = ?",
+            arrayOf(workId.toString()),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                primaryMangaId = cursor.getLong(0)
+                downloadMode = parseDownloadMode(cursor.getString(1))
+                checkAllSources = cursor.getInt(2) != 0
+            }
+        }
+
+        val resolvedPrimary = primaryMangaId ?: return null
+        val sources = mutableListOf<WorkSourceLink>()
+        db.rawQuery(
+            "SELECT manga_id, source_id, priority FROM meowmi_work_source WHERE work_id = ? ORDER BY priority ASC",
+            arrayOf(workId.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                sources.add(
+                    WorkSourceLink(
+                        workId = workId,
+                        mangaId = cursor.getLong(0),
+                        sourceId = cursor.getLong(1),
+                        priority = cursor.getInt(2),
+                    ),
+                )
+            }
+        }
+
+        return UnifiedWork(
+            workId = workId,
+            primaryMangaId = resolvedPrimary,
+            downloadMode = downloadMode,
+            checkAllSources = checkAllSources,
+            sources = sources,
+        )
+    }
+
+    override fun getWorkByMangaId(mangaId: Long): UnifiedWork? {
+        var workId: Long? = null
+        readableDatabase.rawQuery(
+            "SELECT work_id FROM meowmi_work_source WHERE manga_id = ? LIMIT 1",
+            arrayOf(mangaId.toString()),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                workId = cursor.getLong(0)
+            }
+        }
+        val resolvedWorkId = workId ?: run {
+            readableDatabase.rawQuery(
+                "SELECT work_id FROM meowmi_work WHERE primary_manga_id = ? LIMIT 1",
+                arrayOf(mangaId.toString()),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    workId = cursor.getLong(0)
+                }
+            }
+            workId
+        } ?: return null
+
+        return getWorkById(resolvedWorkId)
+    }
+
+    override fun createWork(
+        primaryMangaId: Long,
+        primarySourceId: Long,
+        downloadMode: DownloadMode,
+        checkAllSources: Boolean,
+        now: Long,
+    ): UnifiedWork {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val workValues = ContentValues().apply {
+                put("primary_manga_id", primaryMangaId)
+                put("download_mode", downloadMode.name)
+                put("check_all_sources", if (checkAllSources) 1 else 0)
+                put("created_at", now)
+                put("updated_at", now)
+            }
+            val workId = db.insertOrThrow("meowmi_work", null, workValues)
+
+            val linkValues = ContentValues().apply {
+                put("work_id", workId)
+                put("manga_id", primaryMangaId)
+                put("source_id", primarySourceId)
+                put("priority", 0)
+            }
+            db.insertWithOnConflict(
+                "meowmi_work_source",
+                null,
+                linkValues,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+
+            db.setTransactionSuccessful()
+            return UnifiedWork(
+                workId = workId,
+                primaryMangaId = primaryMangaId,
+                downloadMode = downloadMode,
+                checkAllSources = checkAllSources,
+                sources = listOf(
+                    WorkSourceLink(
+                        workId = workId,
+                        mangaId = primaryMangaId,
+                        sourceId = primarySourceId,
+                        priority = 0,
+                    ),
+                ),
+            )
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun upsertWorkSourceLink(link: WorkSourceLink) {
+        val values = ContentValues().apply {
+            put("work_id", link.workId)
+            put("manga_id", link.mangaId)
+            put("source_id", link.sourceId)
+            put("priority", link.priority)
+        }
+        writableDatabase.insertWithOnConflict(
+            "meowmi_work_source",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun deleteWorkSourceLink(workId: Long, mangaId: Long) {
+        writableDatabase.delete(
+            "meowmi_work_source",
+            "work_id = ? AND manga_id = ?",
+            arrayOf(workId.toString(), mangaId.toString()),
+        )
+    }
+
+    override fun deleteWork(workId: Long) {
+        writableDatabase.delete(
+            "meowmi_work",
+            "work_id = ?",
+            arrayOf(workId.toString()),
+        )
+    }
+
+    override fun updateWorkPrimaryAndPriorities(
+        workId: Long,
+        primaryMangaId: Long,
+        orderedMangaIds: List<Long>,
+        now: Long,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val workValues = ContentValues().apply {
+                put("primary_manga_id", primaryMangaId)
+                put("updated_at", now)
+            }
+            db.update(
+                "meowmi_work",
+                workValues,
+                "work_id = ?",
+                arrayOf(workId.toString()),
+            )
+            orderedMangaIds.forEachIndexed { index, mangaId ->
+                val linkValues = ContentValues().apply {
+                    put("priority", index)
+                }
+                db.update(
+                    "meowmi_work_source",
+                    linkValues,
+                    "work_id = ? AND manga_id = ?",
+                    arrayOf(workId.toString(), mangaId.toString()),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun updateWorkDownloadMode(workId: Long, mode: DownloadMode, now: Long) {
+        val values = ContentValues().apply {
+            put("download_mode", mode.name)
+            put("updated_at", now)
+        }
+        writableDatabase.update(
+            "meowmi_work",
+            values,
+            "work_id = ?",
+            arrayOf(workId.toString()),
+        )
+    }
+
+    override fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long) {
+        val values = ContentValues().apply {
+            put("check_all_sources", if (enabled) 1 else 0)
+            put("updated_at", now)
+        }
+        writableDatabase.update(
+            "meowmi_work",
+            values,
+            "work_id = ?",
+            arrayOf(workId.toString()),
+        )
+    }
+
+    override fun getAllSourceHealth(): Map<Long, SourceHealthRecord> {
+        val result = LinkedHashMap<Long, SourceHealthRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT source_id, status, consecutive_failures, last_error,
+                   avg_speed_kbps, last_checked_at, last_success_at
+            FROM meowmi_source_health
+            """.trimIndent(),
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val sourceId = cursor.getLong(0)
+                result[sourceId] = SourceHealthRecord(
+                    sourceId = sourceId,
+                    status = parseSourceHealthStatus(cursor.getString(1)),
+                    consecutiveFailures = cursor.getInt(2),
+                    lastError = if (cursor.isNull(3)) null else cursor.getString(3),
+                    avgSpeedKbps = cursor.getInt(4),
+                    lastCheckedAt = cursor.getLong(5),
+                    lastSuccessAt = cursor.getLong(6),
+                )
+            }
+        }
+        return result
+    }
+
+    override fun upsertSourceHealth(record: SourceHealthRecord) {
+        val values = ContentValues().apply {
+            put("source_id", record.sourceId)
+            put("status", record.status.name)
+            put("consecutive_failures", record.consecutiveFailures)
+            put("last_error", record.lastError)
+            put("avg_speed_kbps", record.avgSpeedKbps)
+            put("last_checked_at", record.lastCheckedAt)
+            put("last_success_at", record.lastSuccessAt)
+        }
+        writableDatabase.insertWithOnConflict(
+            "meowmi_source_health",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord> {
+        val result = mutableListOf<PanelBookmarkRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT bookmark_id, manga_id, chapter_id, page_index, note, created_at
+            FROM meowmi_panel_bookmark
+            WHERE manga_id = ?
+            ORDER BY created_at DESC
+            """.trimIndent(),
+            arrayOf(mangaId.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    PanelBookmarkRecord(
+                        bookmarkId = cursor.getLong(0),
+                        mangaId = cursor.getLong(1),
+                        chapterId = cursor.getLong(2),
+                        pageIndex = cursor.getInt(3),
+                        note = if (cursor.isNull(4)) null else cursor.getString(4),
+                        createdAt = cursor.getLong(5),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    override fun insertPanelBookmark(
+        mangaId: Long,
+        chapterId: Long,
+        pageIndex: Int,
+        note: String?,
+        createdAt: Long,
+    ): Long {
+        val values = ContentValues().apply {
+            put("manga_id", mangaId)
+            put("chapter_id", chapterId)
+            put("page_index", pageIndex)
+            put("note", note)
+            put("created_at", createdAt)
+        }
+        return writableDatabase.insertOrThrow("meowmi_panel_bookmark", null, values)
+    }
+
+    override fun deletePanelBookmark(bookmarkId: Long) {
+        writableDatabase.delete(
+            "meowmi_panel_bookmark",
+            "bookmark_id = ?",
+            arrayOf(bookmarkId.toString()),
+        )
+    }
+
+    private fun parseShelfKind(raw: String): ShelfKind {
+        return ShelfKind.entries.firstOrNull { it.name == raw } ?: ShelfKind.COLLECTION
+    }
+
+    private fun parseDownloadMode(raw: String): DownloadMode {
+        return DownloadMode.entries.firstOrNull { it.name == raw } ?: DownloadMode.WATERFALL_FAILOVER
+    }
+
+    private fun parseSourceHealthStatus(raw: String): SourceHealthStatus {
+        return SourceHealthStatus.entries.firstOrNull { it.name == raw } ?: SourceHealthStatus.HEALTHY
+    }
+}
+
+private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
+    private val shelfMeta = LinkedHashMap<Long, ShelfCategoryMeta>()
+    private val works = LinkedHashMap<Long, UnifiedWork>()
+    private val sourceHealth = LinkedHashMap<Long, SourceHealthRecord>()
+    private val panelBookmarks = LinkedHashMap<Long, PanelBookmarkRecord>()
+    private var nextWorkId = 1L
+    private var nextBookmarkId = 1L
+
+    override fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta> = LinkedHashMap(shelfMeta)
+
+    override fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta) {
+        shelfMeta[meta.categoryId] = meta
+    }
+
+    override fun deleteShelfCategoryMeta(categoryId: Long) {
+        shelfMeta.remove(categoryId)
+    }
+
+    override fun getAllWorks(): Map<Long, UnifiedWork> = LinkedHashMap(works)
+
+    override fun getWorkById(workId: Long): UnifiedWork? = works[workId]
+
+    override fun getWorkByMangaId(mangaId: Long): UnifiedWork? {
+        return works.values.firstOrNull { work ->
+            work.primaryMangaId == mangaId || work.sources.any { it.mangaId == mangaId }
+        }
+    }
+
+    override fun createWork(
+        primaryMangaId: Long,
+        primarySourceId: Long,
+        downloadMode: DownloadMode,
+        checkAllSources: Boolean,
+        now: Long,
+    ): UnifiedWork {
+        val workId = nextWorkId++
+        val work = UnifiedWork(
+            workId = workId,
+            primaryMangaId = primaryMangaId,
+            downloadMode = downloadMode,
+            checkAllSources = checkAllSources,
+            sources = listOf(
+                WorkSourceLink(
+                    workId = workId,
+                    mangaId = primaryMangaId,
+                    sourceId = primarySourceId,
+                    priority = 0,
+                ),
+            ),
+        )
+        works[workId] = work
+        return work
+    }
+
+    override fun upsertWorkSourceLink(link: WorkSourceLink) {
+        val existing = works[link.workId] ?: return
+        val updatedSources = (existing.sources.filterNot { it.mangaId == link.mangaId } + link)
+            .sortedBy { it.priority }
+        works[link.workId] = existing.copy(sources = updatedSources)
+    }
+
+    override fun deleteWorkSourceLink(workId: Long, mangaId: Long) {
+        val existing = works[workId] ?: return
+        works[workId] = existing.copy(
+            sources = existing.sources.filterNot { it.mangaId == mangaId },
+        )
+    }
+
+    override fun deleteWork(workId: Long) {
+        works.remove(workId)
+    }
+
+    override fun updateWorkPrimaryAndPriorities(
+        workId: Long,
+        primaryMangaId: Long,
+        orderedMangaIds: List<Long>,
+        now: Long,
+    ) {
+        val existing = works[workId] ?: return
+        val priorityByMangaId = orderedMangaIds.withIndex().associate { (idx, id) -> id to idx }
+        val updatedSources = existing.sources
+            .map { link ->
+                val newPriority = priorityByMangaId[link.mangaId] ?: link.priority
+                link.copy(priority = newPriority)
+            }
+            .sortedBy { it.priority }
+        works[workId] = existing.copy(
+            primaryMangaId = primaryMangaId,
+            sources = updatedSources,
+        )
+    }
+
+    override fun updateWorkDownloadMode(workId: Long, mode: DownloadMode, now: Long) {
+        val existing = works[workId] ?: return
+        works[workId] = existing.copy(downloadMode = mode)
+    }
+
+    override fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long) {
+        val existing = works[workId] ?: return
+        works[workId] = existing.copy(checkAllSources = enabled)
+    }
+
+    override fun getAllSourceHealth(): Map<Long, SourceHealthRecord> = LinkedHashMap(sourceHealth)
+
+    override fun upsertSourceHealth(record: SourceHealthRecord) {
+        sourceHealth[record.sourceId] = record
+    }
+
+    override fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord> {
+        return panelBookmarks.values
+            .filter { it.mangaId == mangaId }
+            .sortedByDescending { it.createdAt }
+    }
+
+    override fun insertPanelBookmark(
+        mangaId: Long,
+        chapterId: Long,
+        pageIndex: Int,
+        note: String?,
+        createdAt: Long,
+    ): Long {
+        val id = nextBookmarkId++
+        panelBookmarks[id] = PanelBookmarkRecord(
+            bookmarkId = id,
+            mangaId = mangaId,
+            chapterId = chapterId,
+            pageIndex = pageIndex,
+            note = note,
+            createdAt = createdAt,
+        )
+        return id
+    }
+
+    override fun deletePanelBookmark(bookmarkId: Long) {
+        panelBookmarks.remove(bookmarkId)
+    }
+}

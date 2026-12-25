@@ -19,9 +19,13 @@ import androidx.work.WorkManager
 import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import app.tachimeowmi.data.UpdateRunFailure
+import app.tachimeowmi.data.UpdateScope
+import app.tachimeowmi.data.WorkSourceLink
 import dev.zacsweers.metro.Inject
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import eu.kanade.tachiyomi.util.storage.getUriCompat
@@ -52,6 +56,7 @@ import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.getAndSet
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.model.Category
+import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.library.model.LibraryManga
@@ -96,6 +101,8 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
 
     @Inject private lateinit var getManga: GetManga
 
+    @Inject private lateinit var getChaptersByMangaId: GetChaptersByMangaId
+
     @Inject private lateinit var fetchInterval: FetchInterval
 
     @Inject private lateinit var filterChaptersForDownload: FilterChaptersForDownload
@@ -105,11 +112,13 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
     @Inject private lateinit var notifier: LibraryUpdateNotifier
 
     private var mangaToUpdate: List<LibraryManga> = mutableListOf()
+    private var hiddenMangaIds: Set<Long> = emptySet()
 
     override suspend fun doWork(): Result {
         graph.inject(this)
 
-        if (tags.contains(WORK_NAME_AUTO)) {
+        val isAutoRun = tags.contains(WORK_NAME_AUTO)
+        if (isAutoRun) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                 val restrictions = libraryPreferences.autoUpdateDeviceRestrictions.get()
                 if ((DEVICE_ONLY_ON_WIFI in restrictions) && !context.isConnectedToWifi()) {
@@ -128,7 +137,22 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         libraryPreferences.lastUpdatedTimestamp.set(Clock.System.now().toEpochMilliseconds())
 
         val categoryId = inputData.getLong(KEY_CATEGORY, -1L)
-        addMangaToQueue(categoryId)
+        val forceAll = inputData.getBoolean(KEY_FORCE_ALL, false)
+        val rawScope = inputData.getString(KEY_SCOPE) ?: libraryPreferences.updateDefaultScope.get()
+        val resolvedScope = UpdateScope.entries.firstOrNull { it.name == rawScope } ?: UpdateScope.READING
+
+        val skippedCount = addMangaToQueue(
+            categoryId = categoryId,
+            scope = resolvedScope,
+            forceAll = forceAll,
+            isAutoRun = isAutoRun,
+        )
+
+        val updateStateStore = graph.meowmiUpdateStateStore
+        updateStateStore.startRun(resolvedScope, mangaToUpdate.size)
+        if (skippedCount > 0) {
+            updateStateStore.recordProgress(completed = 0, newChaptersDelta = 0, skippedDelta = skippedCount)
+        }
 
         return withContext(Dispatchers.IO) {
             try {
@@ -143,6 +167,7 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                     Result.failure()
                 }
             } finally {
+                updateStateStore.finishRun()
                 notifier.cancelProgressNotification()
             }
         }
@@ -164,23 +189,69 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
      * Adds list of manga to be updated.
      *
      * @param categoryId the ID of the category to update, or -1 if no category specified.
+     * @param scope the resolved [UpdateScope] when updating across shelves.
+     * @param forceAll whether to bypass manga update restrictions.
+     * @param isAutoRun whether this is a scheduled background update.
+     * @return the number of skipped manga entries.
      */
-    private suspend fun addMangaToQueue(categoryId: Long) {
+    private suspend fun addMangaToQueue(
+        categoryId: Long,
+        scope: UpdateScope,
+        forceAll: Boolean,
+        isAutoRun: Boolean,
+    ): Int {
         val libraryManga = getLibraryManga.await()
+        val shelfRepo = graph.meowmiShelfRepository
+        val hiddenCategoryIds = shelfRepo.hiddenCategoryIds()
+
+        fun isHidden(item: LibraryManga): Boolean {
+            return hiddenCategoryIds.isNotEmpty() && item.categories.any { it in hiddenCategoryIds }
+        }
+
+        val nonHiddenLibrary = libraryManga.filterNot(::isHidden)
+        val excludedCategories = libraryPreferences.updateCategoriesExclude.get().mapNotNull { it.toLongOrNull() }
+            .toSet()
 
         val listToUpdate = if (categoryId != -1L) {
-            libraryManga.filter { categoryId in it.categories }
+            val base = if (isAutoRun) nonHiddenLibrary else libraryManga
+            base.filter { categoryId in it.categories }
         } else {
-            val includedCategories = libraryPreferences.updateCategories.get().map { it.toLong() }
-            val excludedCategories = libraryPreferences.updateCategoriesExclude.get().map { it.toLong() }
+            when (scope) {
+                UpdateScope.READING -> {
+                    val readingIds = shelfRepo.readingShelfCategoryIds()
+                    val readingManga = if (readingIds.isNotEmpty()) {
+                        nonHiddenLibrary.filter { it.categories.any { id -> id in readingIds } }
+                    } else {
+                        emptyList()
+                    }
+                    readingManga.ifEmpty { nonHiddenLibrary }
+                }
 
-            libraryManga.filter {
-                val included = includedCategories.isEmpty() || it.categories.intersect(includedCategories).isNotEmpty()
-                val excluded = it.categories.intersect(excludedCategories).isNotEmpty()
-                included && !excluded
+                UpdateScope.ALL_ACTIVE -> {
+                    val activeIds = shelfRepo.activeShelfCategoryIds()
+                    val activeManga = if (activeIds.isNotEmpty()) {
+                        nonHiddenLibrary.filter { it.categories.any { id -> id in activeIds } }
+                    } else {
+                        emptyList()
+                    }
+                    activeManga.ifEmpty {
+                        nonHiddenLibrary.filter { it.manga.status.toInt() != SManga.COMPLETED }
+                    }
+                }
+
+                UpdateScope.EVERYTHING -> {
+                    if (isAutoRun) nonHiddenLibrary else libraryManga
+                }
+            }.filter { item ->
+                if (forceAll || scope == UpdateScope.EVERYTHING) {
+                    true
+                } else {
+                    item.categories.none { it in excludedCategories }
+                }
             }
         }
 
+        val bypassRestrictions = forceAll || scope == UpdateScope.EVERYTHING
         val restrictions = libraryPreferences.autoUpdateMangaRestrictions.get()
         val skippedUpdates = mutableListOf<Pair<Manga, String?>>()
         val timeZone = TimeZone.currentSystemDefault()
@@ -192,29 +263,35 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         mangaToUpdate = listToUpdate
             .filter {
                 when {
-                    it.manga.updateStrategy == UpdateStrategy.ONLY_FETCH_ONCE && it.totalChapters > 0L -> {
+                    !forceAll && it.manga.updateStrategy == UpdateStrategy.ONLY_FETCH_ONCE && it.totalChapters > 0L -> {
                         skippedUpdates.add(
                             it.manga to context.stringResource(MR.strings.skipped_reason_not_always_update),
                         )
                         false
                     }
 
-                    MANGA_NON_COMPLETED in restrictions && it.manga.status.toInt() == SManga.COMPLETED -> {
+                    !bypassRestrictions &&
+                        MANGA_NON_COMPLETED in restrictions &&
+                        it.manga.status.toInt() == SManga.COMPLETED -> {
                         skippedUpdates.add(it.manga to context.stringResource(MR.strings.skipped_reason_completed))
                         false
                     }
 
-                    MANGA_HAS_UNREAD in restrictions && it.unreadCount != 0L -> {
+                    !bypassRestrictions && MANGA_HAS_UNREAD in restrictions && it.unreadCount != 0L -> {
                         skippedUpdates.add(it.manga to context.stringResource(MR.strings.skipped_reason_not_caught_up))
                         false
                     }
 
-                    MANGA_NON_READ in restrictions && it.totalChapters > 0L && !it.hasStarted -> {
+                    !bypassRestrictions &&
+                        MANGA_NON_READ in restrictions &&
+                        it.totalChapters > 0L &&
+                        !it.hasStarted -> {
                         skippedUpdates.add(it.manga to context.stringResource(MR.strings.skipped_reason_not_started))
                         false
                     }
 
-                    MANGA_OUTSIDE_RELEASE_PERIOD in restrictions &&
+                    !bypassRestrictions &&
+                        MANGA_OUTSIDE_RELEASE_PERIOD in restrictions &&
                         it.manga.nextUpdate.let { next -> next != null && next > fetchWindowUpperBound } -> {
                         skippedUpdates.add(
                             it.manga to context.stringResource(MR.strings.skipped_reason_not_in_release_period),
@@ -227,10 +304,13 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
             }
             .sortedBy { it.manga.title }
 
+        hiddenMangaIds = mangaToUpdate
+            .filter(::isHidden)
+            .mapTo(HashSet()) { it.manga.id }
+
         notifier.showQueueSizeWarningNotificationIfNeeded(mangaToUpdate)
 
         if (skippedUpdates.isNotEmpty()) {
-            // TODO: surface skipped reasons to user?
             logcat {
                 skippedUpdates
                     .groupBy { it.second }
@@ -238,6 +318,8 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                     .joinToString()
             }
         }
+
+        return skippedUpdates.size
     }
 
     /**
@@ -245,8 +327,6 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
      * to do heavy operations or network calls here.
      * For each manga it calls [updateManga] and updates the notification showing the current
      * progress.
-     *
-     * @return an observable delivering the progress of each update.
      */
     private suspend fun updateChapterList() {
         val semaphore = Semaphore(5)
@@ -257,6 +337,9 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         val hasDownloads = AtomicBoolean(false)
         val timeZone = TimeZone.currentSystemDefault()
         val fetchWindow = fetchInterval.getWindow(Clock.System.now().toLocalDateTime(timeZone).date, timeZone)
+        val healthTracker = graph.meowmiSourceHealthTracker
+        val multiSourceRepo = graph.meowmiMultiSourceRepository
+        val updateStateStore = graph.meowmiUpdateStateStore
 
         coroutineScope {
             mangaToUpdate.groupBy { it.manga.source }.values
@@ -278,39 +361,112 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                                     progressCount,
                                     manga,
                                 ) {
+                                    var newChaptersDelta = 0
+                                    val work = multiSourceRepo.getWorkForManga(manga.id)
+                                    val backupLinks = work?.sources
+                                        ?.filter { it.mangaId != manga.id }
+                                        ?.sortedBy { it.priority }
+                                        .orEmpty()
+
                                     try {
                                         val newChapters = updateManga(manga, fetchWindow)
                                             .sortedByDescending { it.sourceOrder }
+                                        healthTracker.recordSuccess(manga.source)
 
                                         if (newChapters.isNotEmpty()) {
-                                            val chaptersToDownload = filterChaptersForDownload.await(manga, newChapters)
+                                            recordNewChapters(
+                                                manga = manga,
+                                                newChapters = newChapters,
+                                                newUpdates = newUpdates,
+                                                hasDownloads = hasDownloads,
+                                            )
+                                            newChaptersDelta += newChapters.size
+                                        }
 
-                                            if (chaptersToDownload.isNotEmpty()) {
-                                                downloadChapters(manga, chaptersToDownload)
-                                                hasDownloads.store(true)
+                                        if (work?.checkAllSources == true && backupLinks.isNotEmpty()) {
+                                            val primaryChapters = getChaptersByMangaId.await(manga.id)
+                                            backupLinks.forEach { link ->
+                                                val backupResult = syncBackupSource(
+                                                    link = link,
+                                                    primaryManga = manga,
+                                                    primaryChapters = primaryChapters,
+                                                    fetchWindow = fetchWindow,
+                                                )
+                                                if (backupResult != null && backupResult.second.isNotEmpty()) {
+                                                    recordNewChapters(
+                                                        manga = backupResult.first,
+                                                        newChapters = backupResult.second,
+                                                        newUpdates = newUpdates,
+                                                        hasDownloads = hasDownloads,
+                                                    )
+                                                    newChaptersDelta += backupResult.second.size
+                                                }
                                             }
-
-                                            // Sources update concurrently, and getAndSet is a separate read and write
-                                            synchronized(libraryPreferences.newUpdatesCount) {
-                                                libraryPreferences.newUpdatesCount.getAndSet { it + newChapters.size }
-                                            }
-
-                                            // Convert to the manga that contains new chapters
-                                            newUpdates.add(manga to newChapters.toTypedArray())
                                         }
                                     } catch (e: Throwable) {
-                                        val errorMessage = when (e) {
-                                            is NoChaptersException -> context.stringResource(
-                                                MR.strings.no_chapters_error,
-                                            )
-                                            // failedUpdates will already have the source, don't need to copy it into the message
-                                            is SourceNotInstalledException -> context.stringResource(
-                                                MR.strings.loader_not_implemented_error,
-                                            )
-                                            else -> e.message
+                                        if (e is CancellationException) throw e
+                                        healthTracker.recordFailure(manga.source, e)
+
+                                        var rescuedByBackup = false
+                                        if (backupLinks.isNotEmpty()) {
+                                            val primaryChapters = getChaptersByMangaId.await(manga.id)
+                                            for (link in backupLinks) {
+                                                val backupResult = syncBackupSource(
+                                                    link = link,
+                                                    primaryManga = manga,
+                                                    primaryChapters = primaryChapters,
+                                                    fetchWindow = fetchWindow,
+                                                )
+                                                if (backupResult != null) {
+                                                    rescuedByBackup = true
+                                                    if (backupResult.second.isNotEmpty()) {
+                                                        recordNewChapters(
+                                                            manga = backupResult.first,
+                                                            newChapters = backupResult.second,
+                                                            newUpdates = newUpdates,
+                                                            hasDownloads = hasDownloads,
+                                                        )
+                                                        newChaptersDelta += backupResult.second.size
+                                                    }
+                                                    if (work?.checkAllSources != true) {
+                                                        break
+                                                    }
+                                                }
+                                            }
                                         }
-                                        failedUpdates.add(manga to errorMessage)
+
+                                        if (!rescuedByBackup) {
+                                            val errorMessage = when (e) {
+                                                is NoChaptersException -> context.stringResource(
+                                                    MR.strings.no_chapters_error,
+                                                )
+                                                // failedUpdates will already have the source
+                                                is SourceNotInstalledException -> context.stringResource(
+                                                    MR.strings.loader_not_implemented_error,
+                                                )
+                                                else -> e.message
+                                            }
+                                            val maskedTitle = if (manga.id in hiddenMangaIds) {
+                                                HIDDEN_MANGA_PLACEHOLDER
+                                            } else {
+                                                manga.title
+                                            }
+                                            failedUpdates.add(manga.copy(title = maskedTitle) to errorMessage)
+                                            val source = sourceManager.getOrStub(manga.source)
+                                            updateStateStore.recordFailure(
+                                                UpdateRunFailure(
+                                                    mangaId = manga.id,
+                                                    mangaTitle = maskedTitle,
+                                                    sourceId = manga.source,
+                                                    sourceName = source.name,
+                                                    reason = errorMessage ?: e.javaClass.simpleName,
+                                                    isCloudflare = isCloudflareError(e),
+                                                ),
+                                            )
+                                        }
                                     }
+
+                                    newChaptersDelta
                                 }
                             }
                         }
@@ -335,6 +491,94 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                 errorFile.getUriCompat(context),
             )
         }
+    }
+
+    private suspend fun recordNewChapters(
+        manga: Manga,
+        newChapters: List<Chapter>,
+        newUpdates: CopyOnWriteArrayList<Pair<Manga, Array<Chapter>>>,
+        hasDownloads: AtomicBoolean,
+    ) {
+        val chaptersToDownload = filterChaptersForDownload.await(manga, newChapters)
+        if (chaptersToDownload.isNotEmpty()) {
+            downloadChapters(manga, chaptersToDownload)
+            hasDownloads.store(true)
+        }
+
+        // Sources update concurrently, and getAndSet is a separate read and write
+        synchronized(libraryPreferences.newUpdatesCount) {
+            libraryPreferences.newUpdatesCount.getAndSet { it + newChapters.size }
+        }
+
+        newUpdates.add(manga to newChapters.toTypedArray())
+    }
+
+    private suspend fun syncBackupSource(
+        link: WorkSourceLink,
+        primaryManga: Manga,
+        primaryChapters: List<Chapter>,
+        fetchWindow: ClosedRange<Instant>,
+    ): Pair<Manga, List<Chapter>>? {
+        val backupManga = getManga.await(link.mangaId) ?: return null
+        val backupSource = sourceManager.getOrStub(link.sourceId)
+        val healthTracker = graph.meowmiSourceHealthTracker
+        val multiSourceRepo = graph.meowmiMultiSourceRepository
+
+        return try {
+            val update = updateMangaFromRemote(
+                source = backupSource,
+                manga = backupManga,
+                fetchDetails = false,
+                fetchChapters = true,
+                fetchWindow = fetchWindow,
+            ).getOrThrow()
+            healthTracker.recordSuccess(link.sourceId)
+
+            val newChapterNumbers = update.newChapters
+                .filter { it.isRecognizedNumber }
+                .mapTo(HashSet()) { it.chapterNumber }
+
+            if (newChapterNumbers.isNotEmpty()) {
+                primaryChapters
+                    .filter {
+                        it.isRecognizedNumber &&
+                            it.chapterNumber in newChapterNumbers &&
+                            (it.read || it.lastPageRead > 0 || it.bookmark)
+                    }
+                    .forEach { chapter ->
+                        multiSourceRepo.syncReadProgressAcrossWork(
+                            sourceMangaId = primaryManga.id,
+                            chapterNumber = chapter.chapterNumber,
+                            read = chapter.read,
+                            lastPageRead = chapter.lastPageRead.toLong(),
+                            bookmark = chapter.bookmark,
+                        )
+                    }
+            }
+
+            update.manga to update.newChapters.sortedByDescending { it.sourceOrder }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            healthTracker.recordFailure(link.sourceId, e)
+            null
+        }
+    }
+
+    private fun isCloudflareError(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            val simpleName = current.javaClass.simpleName
+            val message = current.message.orEmpty()
+            if (
+                simpleName.contains("Cloudflare", ignoreCase = true) ||
+                message.contains("cloudflare", ignoreCase = true) ||
+                (current is HttpException && (current.code == 403 || current.code == 503))
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     private suspend fun downloadChapters(manga: Manga, chapters: List<Chapter>) {
@@ -368,26 +612,36 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         updatingManga: CopyOnWriteArrayList<Manga>,
         completed: AtomicInt,
         manga: Manga,
-        block: suspend () -> Unit,
+        block: suspend () -> Int,
     ) = coroutineScope {
         ensureActive()
 
-        updatingManga.add(manga)
+        val displayManga = if (manga.id in hiddenMangaIds) {
+            manga.copy(title = HIDDEN_MANGA_PLACEHOLDER)
+        } else {
+            manga
+        }
+        updatingManga.add(displayManga)
         notifier.showProgressNotification(
             updatingManga,
             completed.load(),
             mangaToUpdate.size,
         )
 
-        block()
+        val newChaptersDelta = block()
 
         ensureActive()
 
-        updatingManga.remove(manga)
-        completed.incrementAndFetch()
+        updatingManga.remove(displayManga)
+        val completedNow = completed.incrementAndFetch()
+        graph.meowmiUpdateStateStore.recordProgress(
+            completed = completedNow,
+            newChaptersDelta = newChaptersDelta,
+            skippedDelta = 0,
+        )
         notifier.showProgressNotification(
             updatingManga,
-            completed.load(),
+            completedNow,
             mangaToUpdate.size,
         )
     }
@@ -430,11 +684,22 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         private const val ERROR_LOG_HELP_URL = "https://mihon.app/docs/guides/troubleshooting/"
 
         private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
+        private const val HIDDEN_MANGA_PLACEHOLDER = "Hidden item"
 
         /**
          * Key for category to update.
          */
         private const val KEY_CATEGORY = "category"
+
+        /**
+         * Key for Meowmi update scope (`READING`, `ALL_ACTIVE`, `EVERYTHING`).
+         */
+        const val KEY_SCOPE = "meowmi_scope"
+
+        /**
+         * Key to bypass manga update restrictions for this run.
+         */
+        const val KEY_FORCE_ALL = "meowmi_force_all"
 
         fun setupTask(
             context: Context,
@@ -491,6 +756,8 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
         suspend fun startNow(
             workManager: WorkManager,
             category: Category? = null,
+            scope: UpdateScope? = null,
+            forceAll: Boolean = false,
         ): Boolean {
             if (workManager.isRunning(TAG)) {
                 // Already running either as a scheduled or manual job
@@ -499,6 +766,8 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
 
             val inputData = workDataOf(
                 KEY_CATEGORY to category?.id,
+                KEY_SCOPE to scope?.name,
+                KEY_FORCE_ALL to forceAll,
             )
             val request = OneTimeWorkRequestBuilder<LibraryUpdateWorker>()
                 .addTag(TAG)

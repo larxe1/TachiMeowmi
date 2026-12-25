@@ -48,6 +48,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
+import mihon.app.di.appGraph
 import mihon.core.archive.ZipWriter
 import mihon.core.metro.AppCoroutineScope
 import nl.adaptivity.xmlutil.serialization.XML
@@ -67,6 +68,7 @@ import tachiyomi.i18n.MR
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -328,8 +330,13 @@ class Downloader(
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e)
-            notifier.onError(e.message)
-            stopIfCurrent(owner)
+            context.appGraph.meowmiSourceHealthTracker.recordFailure(download.source.id, e)
+            val failedOver = context.appGraph.meowmiDownloadOrchestrator.tryEnqueueFailover(download)
+            download.status = Download.State.ERROR
+            if (!failedOver) {
+                notifier.onError(e.message)
+                stopIfCurrent(owner)
+            }
         } finally {
             // Also when the chapter fails before its pages, so the source moves on to the next one
             pagesStarted.complete(Unit)
@@ -444,6 +451,8 @@ class Downloader(
         }
 
         val tmpDir = mangaDir.createDirectory(chapterDirname + TMP_DIR_SUFFIX)!!
+        val bytesDownloaded = AtomicLong(0L)
+        val startNanos = System.nanoTime()
 
         try {
             // If the page list already exists, start from the file
@@ -478,7 +487,7 @@ class Downloader(
                             }
                         }
 
-                        getOrDownloadImage(page, download, tmpDir)
+                        getOrDownloadImage(page, download, tmpDir, bytesDownloaded)
                         notifier.onProgressChange(download)
                     }.invokeOnCompletion { slots.release() }
                 }
@@ -488,6 +497,13 @@ class Downloader(
             // Do after download completes
 
             if (!isDownloadSuccessful(download, tmpDir)) {
+                val totalPages = download.pages?.size ?: 0
+                val firstPageError = download.pages
+                    ?.mapNotNull { (it.status as? Page.State.Error)?.error }
+                    ?.firstOrNull()
+                    ?: IllegalStateException("Download incomplete (${download.downloadedImages}/$totalPages pages)")
+                context.appGraph.meowmiSourceHealthTracker.recordFailure(download.source.id, firstPageError)
+                context.appGraph.meowmiDownloadOrchestrator.tryEnqueueFailover(download)
                 download.status = Download.State.ERROR
                 return
             }
@@ -510,12 +526,33 @@ class Downloader(
             DiskUtil.createNoMediaFile(tmpDir, context)
 
             download.status = Download.State.DOWNLOADED
+
+            val elapsedMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            val totalBytes = bytesDownloaded.get()
+            val speedKbps = if (totalBytes > 0L) {
+                ((totalBytes * 1000L) / (1024L * elapsedMs)).toInt().coerceAtLeast(1)
+            } else {
+                0
+            }
+            val healthTracker = context.appGraph.meowmiSourceHealthTracker
+            healthTracker.recordSuccess(download.source.id, speedKbps)
+            if (speedKbps in 1..49) {
+                healthTracker.recordSlowDownload(download.source.id, speedKbps)
+            }
+            context.appGraph.meowmiDownloadOrchestrator.markDownloadSucceeded(
+                download.manga.id,
+                download.chapter.chapterNumber,
+            )
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             // If the page list threw, it will resume here
             logcat(LogPriority.ERROR, error)
+            context.appGraph.meowmiSourceHealthTracker.recordFailure(download.source.id, error)
+            val failedOver = context.appGraph.meowmiDownloadOrchestrator.tryEnqueueFailover(download)
             download.status = Download.State.ERROR
-            notifier.onError(error.message, download.chapter.name, download.manga.title, download.manga.id)
+            if (!failedOver) {
+                notifier.onError(error.message, download.chapter.name, download.manga.title, download.manga.id)
+            }
         }
     }
 
@@ -525,8 +562,14 @@ class Downloader(
      * @param page the page to download.
      * @param download the download of the page.
      * @param tmpDir the temporary directory of the download.
+     * @param bytesDownloaded accumulator for bytes fetched from network during this chapter download.
      */
-    private suspend fun getOrDownloadImage(page: Page, download: Download, tmpDir: UniFile) {
+    private suspend fun getOrDownloadImage(
+        page: Page,
+        download: Download,
+        tmpDir: UniFile,
+        bytesDownloaded: AtomicLong,
+    ) {
         // If the image URL is empty, do nothing
         if (page.imageUrl == null) {
             return
@@ -547,7 +590,7 @@ class Downloader(
                 chapterCache.isImageInCache(
                     page.imageUrl!!,
                 ) -> copyImageFromCache(chapterCache.getImageFile(page.imageUrl!!), tmpDir, filename)
-                else -> downloadImage(page, download.source, tmpDir, filename)
+                else -> downloadImage(page, download.source, tmpDir, filename, bytesDownloaded)
             }
 
             // When the page is ready, set page path, progress (just in case) and status
@@ -570,8 +613,15 @@ class Downloader(
      * @param source the source of the page.
      * @param tmpDir the temporary directory of the download.
      * @param filename the filename of the image.
+     * @param bytesDownloaded accumulator for bytes fetched from network.
      */
-    private suspend fun downloadImage(page: Page, source: HttpSource, tmpDir: UniFile, filename: String): UniFile {
+    private suspend fun downloadImage(
+        page: Page,
+        source: HttpSource,
+        tmpDir: UniFile,
+        filename: String,
+        bytesDownloaded: AtomicLong,
+    ): UniFile {
         page.status = Page.State.DownloadImage
         page.progress = 0
         return flow {
@@ -579,13 +629,17 @@ class Downloader(
                 ?: tmpDir.createFile("$filename.tmp")!!
 
             try {
-                source.getImage(page, file.length()).use {
+                val sizeBefore = file.length().coerceAtLeast(0L)
+                source.getImage(page, sizeBefore).use {
                     it.body.source().saveTo(
                         // If the server supports partial downloads (HTTP 206),
                         // append to the existing file.
                         // Otherwise, start from scratch and overwrite the file.
                         stream = file.openOutputStream(it.code == 206),
                     )
+                    val sizeAfter = file.length().coerceAtLeast(0L)
+                    val delta = if (it.code == 206) (sizeAfter - sizeBefore).coerceAtLeast(0L) else sizeAfter
+                    bytesDownloaded.addAndGet(delta)
                     val extension = getImageExtension(it, file)
                     file.renameTo("$filename.$extension")
                 }

@@ -8,6 +8,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import app.tachimeowmi.data.MeowmiVaultController
 import dev.zacsweers.metro.Inject
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
@@ -82,6 +83,8 @@ class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObser
 
     @Inject private lateinit var securityPreferences: SecurityPreferences
 
+    @Inject private lateinit var meowmiVaultController: MeowmiVaultController
+
     override fun registerSecureActivity(activity: AppCompatActivity) {
         this.activity = activity
         Injekt.get<Context>().appGraph.inject(this)
@@ -99,9 +102,14 @@ class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObser
     private fun setSecureScreen() {
         val secureScreenFlow = securityPreferences.secureScreen.changes()
         val incognitoModeFlow = preferences.incognitoMode.changes()
-        combine(secureScreenFlow, incognitoModeFlow) { secureScreen, incognitoMode ->
-            secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
+        combine(
+            secureScreenFlow,
+            incognitoModeFlow,
+            meowmiVaultController.requireSecureScreen,
+        ) { secureScreen, incognitoMode, vaultRequireSecure ->
+            val globalSecure = secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
                 (secureScreen == SecurityPreferences.SecureScreenMode.INCOGNITO && incognitoMode)
+            globalSecure || vaultRequireSecure
         }
             .onEach(activity.window::setSecureScreen)
             .launchIn(activity.lifecycleScope)

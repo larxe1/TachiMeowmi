@@ -1,6 +1,12 @@
 package mihon.app.di
 
 import android.content.Context
+import app.tachimeowmi.data.MeowmiDownloadOrchestrator
+import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiSourceHealthTracker
+import app.tachimeowmi.data.MeowmiUpdateStateStore
+import app.tachimeowmi.data.MeowmiVaultController
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.DependencyGraph
 import dev.zacsweers.metro.Provides
@@ -124,6 +130,13 @@ interface AppGraph : ViewModelGraph {
     val upsertTrack: UpsertTrack
 
     val getExtensionStoreCountAsFlow: GetExtensionStoreCountAsFlow
+
+    val meowmiShelfRepository: MeowmiShelfRepository
+    val meowmiVaultController: MeowmiVaultController
+    val meowmiMultiSourceRepository: MeowmiMultiSourceRepository
+    val meowmiSourceHealthTracker: MeowmiSourceHealthTracker
+    val meowmiUpdateStateStore: MeowmiUpdateStateStore
+    val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator
 
     @DependencyGraph.Factory
     fun interface Factory {

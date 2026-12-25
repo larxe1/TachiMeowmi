@@ -9,6 +9,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
+import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiVaultController
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
@@ -80,6 +83,7 @@ import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.Chapter
@@ -129,6 +133,10 @@ class ReaderViewModel(
     private val coverCache: CoverCache,
     private val chapterCache: ChapterCache,
     private val downloadCache: DownloadCache,
+    private val getCategories: GetCategories,
+    private val meowmiMultiSourceRepository: MeowmiMultiSourceRepository,
+    private val meowmiShelfRepository: MeowmiShelfRepository,
+    private val meowmiVaultController: MeowmiVaultController,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -297,6 +305,7 @@ class ReaderViewModel(
     }
 
     private var incognitoMode: Boolean = false
+    private var isVaultManga: Boolean = false
     private val downloadAheadAmount = downloadPreferences.autoDownloadWhileReading.get()
 
     init {
@@ -321,6 +330,9 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        if (isVaultManga) {
+            meowmiVaultController.setViewingVaultSurface(false)
+        }
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
             currentChapters.unref()
@@ -351,6 +363,16 @@ class ReaderViewModel(
                 val source = sourceManager.getOrStub(manga.source)
                 incognitoMode = getIncognitoState.await(manga.source)
                 mutableState.update { it.copy(manga = manga, source = source) }
+                val work = meowmiMultiSourceRepository.getWorkForManga(manga.id)
+                val categoryMangaId = work?.primaryMangaId ?: manga.id
+                val hiddenCategoryIds = meowmiShelfRepository.hiddenCategoryIds()
+                if (
+                    hiddenCategoryIds.isNotEmpty() &&
+                    getCategories.await(categoryMangaId).any { it.id in hiddenCategoryIds }
+                ) {
+                    isVaultManga = true
+                    meowmiVaultController.setViewingVaultSurface(true)
+                }
                 if (chapterId == -1L) chapterId = initialChapterId
 
                 loader = ChapterLoader(
@@ -702,6 +724,15 @@ class ReaderViewModel(
                         lastPageRead = chapter.lastPageRead
                     },
                 )
+                if (chapter.isRecognizedNumber) {
+                    meowmiMultiSourceRepository.syncReadProgressAcrossWork(
+                        sourceMangaId = chapter.mangaId,
+                        chapterNumber = chapter.chapterNumber,
+                        read = chapter.read,
+                        lastPageRead = chapter.lastPageRead.toLong(),
+                        bookmark = chapter.bookmark,
+                    )
+                }
             }
         }
     }
@@ -755,6 +786,20 @@ class ReaderViewModel(
             chapterReadStartTime = null
 
             upsertHistory.await(HistoryUpdate(chapterId, endTime, sessionReadDuration))
+
+            val chapter = readerChapter.chapter
+            if (chapter.isRecognizedNumber) {
+                val work = meowmiMultiSourceRepository.getWorkForManga(chapter.mangaId)
+                if (work != null && work.primaryMangaId != chapter.mangaId) {
+                    val primaryChapter = getChaptersByMangaId.await(work.primaryMangaId)
+                        .firstOrNull {
+                            it.isRecognizedNumber && it.chapterNumber == chapter.chapterNumber
+                        }
+                    if (primaryChapter != null) {
+                        upsertHistory.await(HistoryUpdate(primaryChapter.id, endTime, sessionReadDuration))
+                    }
+                }
+            }
         }
     }
 
@@ -805,11 +850,21 @@ class ReaderViewModel(
 
         // On Main so quick toggles are saved in order
         viewModelScope.launch {
+            val chapter = readerChapter.chapter
             updateChapter.await(
-                ChapterUpdate(readerChapter.chapter.id) {
+                ChapterUpdate(chapter.id) {
                     bookmark = bookmarked
                 },
             )
+            if (chapter.isRecognizedNumber) {
+                meowmiMultiSourceRepository.syncReadProgressAcrossWork(
+                    sourceMangaId = chapter.mangaId,
+                    chapterNumber = chapter.chapterNumber,
+                    read = chapter.read,
+                    lastPageRead = chapter.lastPageRead.toLong(),
+                    bookmark = bookmarked,
+                )
+            }
         }
 
         mutableState.update {
@@ -1076,7 +1131,11 @@ class ReaderViewModel(
 
         // Reading the last page and leaving right away is common, so it outlives the reader
         appScope.launch {
-            trackChapter.await(context, manga.id, readerChapter.chapter.chapterNumber)
+            val targetMangaId = meowmiMultiSourceRepository
+                .getWorkForManga(manga.id)
+                ?.primaryMangaId
+                ?: manga.id
+            trackChapter.await(context, targetMangaId, readerChapter.chapter.chapterNumber)
         }
     }
 

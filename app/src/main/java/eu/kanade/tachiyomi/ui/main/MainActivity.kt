@@ -60,9 +60,16 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.util.Consumer
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.interpolator.view.animation.LinearOutSlowInInterpolator
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiUpdateStateStore
+import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.UpdateScope
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.NavigatorDisposeBehavior
@@ -82,6 +89,7 @@ import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.DefaultNavigatorScreenTransition
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
+import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
@@ -97,6 +105,7 @@ import eu.kanade.tachiyomi.util.system.dpToPx
 import eu.kanade.tachiyomi.util.system.isBenchmarkBuildType
 import eu.kanade.tachiyomi.util.system.isNavigationBarNeedsScrim
 import eu.kanade.tachiyomi.util.system.updaterEnabled
+import eu.kanade.tachiyomi.util.system.workManager
 import eu.kanade.tachiyomi.util.view.setComposeContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +119,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.app.di.appGraph
@@ -157,10 +167,24 @@ class MainActivity : BaseActivity() {
 
     @Inject private lateinit var extensionManager: ExtensionManager
 
+    @Inject private lateinit var meowmiShelfRepository: MeowmiShelfRepository
+
+    @Inject private lateinit var meowmiVaultController: MeowmiVaultController
+
+    @Inject private lateinit var meowmiUpdateStateStore: MeowmiUpdateStateStore
+
     // To be checked by splash screen. If true then splash screen will be removed.
     var ready = false
 
     private var navigator: Navigator? = null
+
+    private val processVaultLockObserver = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) {
+            if (::meowmiVaultController.isInitialized) {
+                meowmiVaultController.lock()
+            }
+        }
+    }
 
     init {
         registerSecureActivity(this)
@@ -187,6 +211,37 @@ class MainActivity : BaseActivity() {
         if (!isTaskRoot) {
             finish()
             return
+        }
+
+        ProcessLifecycleOwner.get().lifecycle.addObserver(processVaultLockObserver)
+
+        if (!isBenchmarkBuildType) {
+            lifecycleScope.launch {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            databaseRepository.awaitOpen()
+                            meowmiShelfRepository.ensureDefaultShelvesExist()
+                            val lastUpdated = libraryPreferences.lastUpdatedTimestamp.get()
+                            val elapsed = System.currentTimeMillis() - lastUpdated
+                            if (
+                                libraryPreferences.autoUpdateOnOpenReading.get() &&
+                                !meowmiUpdateStateStore.state.value.isRunning &&
+                                (lastUpdated <= 0L || elapsed > AUTO_UPDATE_ON_OPEN_STALE_THRESHOLD.inWholeMilliseconds)
+                            ) {
+                                LibraryUpdateWorker.startNow(
+                                    workManager = workManager,
+                                    scope = UpdateScope.READING,
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logcat(LogPriority.ERROR, e)
+                        }
+                    }
+                }
+            }
         }
 
         setComposeContent {
@@ -329,6 +384,18 @@ class MainActivity : BaseActivity() {
                 chapterCache.clear()
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && isFinishing && ::meowmiVaultController.isInitialized) {
+            meowmiVaultController.lock()
+        }
+    }
+
+    override fun onDestroy() {
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(processVaultLockObserver)
+        super.onDestroy()
     }
 
     override fun onProvideAssistContent(outContent: AssistContent) {
@@ -685,3 +752,4 @@ private const val SPLASH_EXIT_ANIM_DURATION = 400L // ms
 
 private val MIGRATING_SCREEN_MIN_DURATION = 1.seconds
 private val APP_UPDATE_CHECK_INTERVAL = 6.hours
+private val AUTO_UPDATE_ON_OPEN_STALE_THRESHOLD = 4.hours
