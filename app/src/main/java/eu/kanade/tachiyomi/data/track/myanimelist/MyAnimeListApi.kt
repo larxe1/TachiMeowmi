@@ -47,6 +47,7 @@ class MyAnimeListApi(
                 .add("client_id", CLIENT_ID)
                 .add("code", authCode)
                 .add("code_verifier", codeVerifier)
+                .add("redirect_uri", REDIRECT_URI)
                 .add("grant_type", "authorization_code")
                 .build()
             with(json) {
@@ -268,7 +269,10 @@ class MyAnimeListApi(
     }
 
     companion object {
+        // Custom TachiMeowmi OAuth Client ID (callback: tachimeowmi://myanimelist-auth)
+        // will be registered in Stage 5a.
         private const val CLIENT_ID = "c46c9e24640a64dad5be5ca7a1a53a0f"
+        const val REDIRECT_URI = "tachimeowmi://myanimelist-auth"
 
         private const val BASE_OAUTH_URL = "https://myanimelist.net/v1/oauth2"
         private const val BASE_API_URL = "https://api.myanimelist.net/v2"
@@ -283,6 +287,7 @@ class MyAnimeListApi(
         fun authUrl(): Uri = "$BASE_OAUTH_URL/authorize".toUri().buildUpon()
             .appendQueryParameter("client_id", CLIENT_ID)
             .appendQueryParameter("code_challenge", getPkceChallengeCode())
+            .appendQueryParameter("redirect_uri", REDIRECT_URI)
             .appendQueryParameter("response_type", "code")
             .build()
 

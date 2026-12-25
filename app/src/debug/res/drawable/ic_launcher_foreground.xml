@@ -1,9 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TachiMeowmi debug cat-ear open manga book foreground -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="432"
-    android:viewportHeight="432">
-  <path
-      android:pathData="M182.03,188.7L181.33,172.69C183.42,173.09 185.91,173.19 191.57,173.19C198.44,173.19 207.49,172.79 212.16,172.19C214.15,171.99 214.95,171.7 216.24,171L226.98,180.15C225.98,181.54 225.68,182.14 224.59,184.92C223.7,187.11 219.62,199.74 218.03,205.11C225.39,206.6 229.46,207.7 235.03,209.98C235.73,205.11 235.83,202.52 235.83,193.67C235.83,191.39 235.73,190.09 235.43,188.01L252.74,188.6C252.24,190.99 252.14,191.98 252.04,195.86C251.64,205.21 251.24,209.68 250.25,216.45C257.11,219.93 257.11,219.93 260.59,221.82C262.38,222.81 262.78,223.01 263.97,223.41L258.2,242.01C255.42,239.52 251.54,236.83 245.87,233.65C240.9,245.49 232.65,254.14 220.12,261C215.94,255.43 212.76,252.05 207.68,248.07C215.04,244.59 218.43,242.4 222.3,238.72C226.08,235.04 228.57,231.46 230.96,226.09C224.59,223.21 220.51,221.92 213.45,220.43C209.38,232.56 206.09,240.32 203.21,244.99C199.33,251.25 194.06,254.54 187.99,254.54C183.32,254.54 178.55,252.45 175.07,248.87C171.09,244.79 169,239.12 169,232.56C169,222.81 173.67,214.36 181.83,209.09C187.1,205.71 192.67,204.21 201.52,203.72C203.31,197.85 204.8,192.78 206.19,187.11C201.82,187.51 196.35,187.81 189.68,188.1C186.1,188.2 184.91,188.3 182.03,188.7ZM197.14,218.93C192.47,219.73 189.68,221.22 187.2,224.4C185.31,226.59 184.41,229.18 184.41,231.96C184.41,235.04 185.91,237.33 187.8,237.33C190.08,237.33 192.67,232.16 197.14,218.93Z"
-      android:fillColor="#031019"/>
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:name="cat_book_emblem">
+        <!-- Swallowtail bookmark ribbon emerging from center spine -->
+        <path
+            android:name="bookmark_ribbon"
+            android:fillColor="#7FB5E6"
+            android:pathData="M 51.39,63.88 L 56.61,63.88 L 56.61,75.04 L 54.00,72.16 L 51.39,75.04 Z" />
+
+        <!-- Left open manga page with subtle pointed cat ear -->
+        <path
+            android:name="page_left"
+            android:fillColor="#F5F0E6"
+            android:pathData="M 52.47,43.90 C 48.96,41.20 44.37,39.85 39.96,39.49 L 36.63,34.00 C 35.64,32.38 33.75,32.92 33.66,34.90 L 33.66,59.74 C 33.66,61.36 34.83,62.53 36.45,62.71 C 43.02,63.43 48.15,64.78 52.47,67.12 Z" />
+
+        <!-- Right open manga page with subtle pointed cat ear -->
+        <path
+            android:name="page_right"
+            android:fillColor="#F5F0E6"
+            android:pathData="M 55.53,43.90 C 59.04,41.20 63.63,39.85 68.04,39.49 L 71.37,34.00 C 72.36,32.38 74.25,32.92 74.34,34.90 L 74.34,59.74 C 74.34,61.36 73.17,62.53 71.55,62.71 C 64.98,63.43 59.85,64.78 55.53,67.12 Z" />
+
+        <!-- Delicate inner-ear accents -->
+        <path
+            android:name="ear_accent_left"
+            android:fillColor="#7FB5E6"
+            android:pathData="M 35.64,37.06 L 38.52,40.93 C 37.17,40.84 36.27,40.93 35.64,41.29 Z" />
+        <path
+            android:name="ear_accent_right"
+            android:fillColor="#7FB5E6"
+            android:pathData="M 72.36,37.06 L 69.48,40.93 C 70.83,40.84 71.73,40.93 72.36,41.29 Z" />
+
+        <!-- Hardcover cradle framing bottom spread -->
+        <path
+            android:name="cradle_left"
+            android:fillColor="#00000000"
+            android:strokeColor="#F5F0E6"
+            android:strokeWidth="2.40"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M 30.24,43.72 L 30.24,63.88 C 30.24,65.50 31.41,66.49 33.03,66.67 C 39.24,67.30 44.91,68.38 48.87,70.09" />
+        <path
+            android:name="cradle_right"
+            android:fillColor="#00000000"
+            android:strokeColor="#F5F0E6"
+            android:strokeWidth="2.40"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M 77.76,43.72 L 77.76,63.88 C 77.76,65.50 76.59,66.49 74.97,66.67 C 68.76,67.30 63.09,68.38 59.13,70.09" />
+    </group>
 </vector>

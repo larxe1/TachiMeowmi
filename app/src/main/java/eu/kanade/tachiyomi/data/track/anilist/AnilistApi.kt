@@ -200,7 +200,9 @@ class AnilistApi(
     }
 
     companion object {
+        // Custom TachiMeowmi OAuth Client ID (callback: tachimeowmi://anilist-auth) will be registered in Stage 5a.
         private const val CLIENT_ID = "16329"
+        const val REDIRECT_URI = "tachimeowmi://anilist-auth"
 
         fun authUrl(): Uri = "https://anilist.co/api/v2/oauth/authorize".toUri().buildUpon()
             .appendQueryParameter("client_id", CLIENT_ID)

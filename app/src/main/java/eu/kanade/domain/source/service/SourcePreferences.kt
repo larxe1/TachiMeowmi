@@ -43,9 +43,10 @@ class SourcePreferences(
         -1,
     )
 
+    // Safe-by-default: hide Mixed/18+ extensions until the user opts in under Browse settings.
     val enabledContentWarnings: Preference<Set<ContentWarning>> = preferenceStore.getEnumSet(
         "enabled_content_warnings",
-        setOf(ContentWarning.SAFE, ContentWarning.MIXED, ContentWarning.NSFW),
+        setOf(ContentWarning.SAFE),
     )
 
     val applyContentWarningsToInstalled: Preference<Boolean> = preferenceStore.getBoolean(

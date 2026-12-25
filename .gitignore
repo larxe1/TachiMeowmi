@@ -12,6 +12,11 @@ build
 # Configuration files
 keystore.properties
 local.properties
+*.jks
+*.keystore
+.env
+.env.*
+*.env
 
 # macOS specific files
 .DS_Store

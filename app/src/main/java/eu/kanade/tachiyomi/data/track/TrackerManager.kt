@@ -49,6 +49,16 @@ class TrackerManager {
         comick,
     )
 
+    // Keep all tracker IDs registered above for .tachibk backup compatibility,
+    // while surfacing only TachiMeowmi's supported trackers in UI pickers.
+    val visibleTrackers: List<Tracker> = listOf(
+        aniList,
+        myAnimeList,
+        mangaUpdates,
+    )
+
+    fun isVisible(tracker: Tracker): Boolean = tracker in visibleTrackers || tracker.isLoggedIn
+
     fun loggedInTrackers() = trackers.filter { it.isLoggedIn }
 
     fun loggedInTrackersFlow() = combine(trackers.map { it.isLoggedInFlow }) {

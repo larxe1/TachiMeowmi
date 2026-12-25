@@ -45,7 +45,7 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:preserveLegacyExternalStorage="true"
         android:requestLegacyExternalStorage="true"
-        android:roundIcon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Tachiyomi">
 
@@ -189,12 +189,22 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
 
-                <data android:scheme="mihon" />
+                <data android:scheme="tachimeowmi" />
 
                 <data android:host="anilist-auth" />
+                <data android:host="myanimelist-auth" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:scheme="tachimeowmi" />
+
                 <data android:host="bangumi-auth" />
                 <data android:host="mangabaka-auth" />
-                <data android:host="myanimelist-auth" />
                 <data android:host="shikimori-auth" />
                 <data android:host="hikka-auth" />
             </intent-filter>
@@ -206,7 +216,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
 
                 <!-- Comick requires native reverse-domain schemes  -->
-                <data android:scheme="app.mihon" />
+                <data android:scheme="app.tachimeowmi" />
                 <data android:host="comick-auth" />
             </intent-filter>
         </activity>
