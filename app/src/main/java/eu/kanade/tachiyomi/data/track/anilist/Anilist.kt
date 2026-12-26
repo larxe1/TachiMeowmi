@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.data.track.anilist
 
+import android.content.Context
+import android.widget.Toast
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.domain.track.model.toDbTrack
 import eu.kanade.tachiyomi.R
@@ -8,7 +10,13 @@ import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
 import eu.kanade.tachiyomi.data.track.anilist.dto.ALOAuth
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
+import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import logcat.LogPriority
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import tachiyomi.domain.track.model.Track as DomainTrack
 
@@ -30,6 +38,8 @@ class Anilist(id: Long) : BaseTracker(id, "AniList"), DeletableTracker {
 
         private const val SEARCH_ID_PREFIX = "id:"
     }
+
+    private val context: Context by lazy { appGraph.context }
 
     private val json: Json by lazy { appGraph.json }
 
@@ -230,7 +240,16 @@ class Anilist(id: Long) : BaseTracker(id, "AniList"), DeletableTracker {
             scorePreference.set(currentUser.scoreFormat)
             saveDisplayUsername(currentUser.name)
             saveCredentials(currentUser.id.toString(), oauth.accessToken)
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e) { "AniList: OAuth login failed" }
+            val message = e.message?.takeIf { it.isNotBlank() }
+                ?.let { context.getString(R.string.meowmi_tracking_login_failed, name, it) }
+                ?: context.getString(R.string.meowmi_tracking_login_failed_generic, name)
+            withContext(Dispatchers.Main) {
+                context.toast(message, Toast.LENGTH_LONG)
+            }
             logout()
         }
     }

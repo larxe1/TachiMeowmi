@@ -9,7 +9,7 @@ TachiMeowmi is an Android-first personal manga reader built on Mihon `v0.21.3` a
 1. **Engine Donor & Compatibility:** Forked from Mihon `v0.21.3` (`feadad5e1`). All extension-host internals (`source-api`, `network`, `extension`, `injekt`, `proguard-rules.pro`, and extension-ABI dependencies) are frozen under `docs/CONTRACT.md`.
 2. **App Identity & Hygiene:**
    - `applicationId = "app.tachimeowmi"` (`app.tachimeowmi.dev` for debug), `namespace = "eu.kanade.tachiyomi"`.
-   - `versionCode = 1`, `versionName = "0.1.0"`.
+   - `versionCode = 3`, `versionName = "0.3.0"` (Stage 5).
    - Mihon telemetry, Crashlytics mapping upload, and Mihon's GitHub update checker are hard-disabled in `gradle/build-logic/src/main/kotlin/mihon/gradle/BuildConfig.kt`.
    - Third-party tracker User-Agents identify as `TachiMeowmi`.
    - Release signing uses an off-repo PKCS12 keystore at `D:\DevTools\keystores\tachimeowmi-release.jks` configured via gitignored `keystore.properties`.
@@ -73,7 +73,7 @@ TachiMeowmi is an Android-first personal manga reader built on Mihon `v0.21.3` a
   - **Stage 3a:** Foundational side-table engine (`meowmi_work`, `meowmi_work_source`, `meowmi_download_policy`, `meowmi_hidden_category`, `meowmi_source_health`) powering Unified Multi-Source Manga (Waterfall + Auto-Failover & Spread/Anti-Throttle downloads), leak-proof Hidden/Vault Categories, Reliable Whole-Library Auto-Updates, Dead Extension Detection, Stock Mihon Import Wizard, and Lossless Source/Batch Dead-Source Migration.
   - **Stage 3b:** All 5 planned Reader Experience upgrades (HUD/progress bar, chapter transitions/preloading, paged/webtoon ergonomics, quick settings sheet, double-page/Panel Bookmarks/zoom polish).
 - **Stage 4 — Updates + History & Browse Polish:** Unify Updates (with transparent progress bar, last-checked timestamp, and Failed/Cloudflare retry chips) and History cleanly, refine Browse/Extensions/Health UX, and polish More/Settings organization.
-- **Stage 5 — Trackers & Google Drive Cloud Sync:**
-  - **Stage 5a:** Register and wire custom TachiMeowmi OAuth Client IDs for AniList (`tachimeowmi://anilist-auth`) and MyAnimeList (`tachimeowmi://myanimelist-auth`), verify MangaUpdates login, and polish tracking sheets.
-  - **Stage 5b:** Ship Google Sign-In + Google Drive `appDataFolder` sync (ETag `If-Match` compressed merge for library, progress/history, Shelves, Collections, Multi-Source links/priorities, Vault flags, and Panel Bookmarks) and Windows Suwayomi GraphQL <-> Drive Sync Bridge.
+- **Stage 5 — Trackers & Google Drive Cloud Sync (`v0.3.0` / `build 3`):**
+  - **Stage 5a:** User-configurable TachiMeowmi OAuth Client IDs for AniList (`tachimeowmi://anilist-auth`) and MyAnimeList (`tachimeowmi://myanimelist-auth`) via Settings -> Tracking or gitignored `oauth.properties`, MangaUpdates login, and editorial tracking/import polish.
+  - **Stage 5b:** Google Sign-In + Google Drive `appDataFolder` sync (ETag `If-Match` compressed JSON merge for library, progress/history, Shelves, Collections, Multi-Source links/priorities, Vault flags, and Panel Bookmarks) and zero-dependency Python 3.12 Windows Suwayomi GraphQL <-> Drive Sync Bridge (`tools/windows-sync-bridge/`). See `docs/CLOUD_SYNC_SETUP.md` for setup instructions.
 - **Stage 6 — Release Hardening & v1.0 Packaging:** Full real-device `docs/SMOKE.md` sign-off, R8 release profiling, signed APK verification, and v1.0 release prep (followed by v2 custom Windows front end + friend distribution pack).

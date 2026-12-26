@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
+import app.tachimeowmi.sync.MeowmiSyncWorker
 import app.tachimeowmi.updater.AppUpdateManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -137,6 +138,9 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         Injekt = InjektScope(MetroInjektRegistrar(application = this, graphProvider = this))
         graph.inject(this)
 
+        // Ensure runtime/BuildConfig tracker OAuth client IDs are mirrored before any tracker call.
+        graph.meowmiTrackerOAuthConfig
+
         TelemetryConfig.init(applicationContext)
 
         GlobalExceptionHandler.initialize(applicationContext, CrashActivity::class.java)
@@ -213,6 +217,15 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         }
 
         initializeMigrator()
+
+        val syncState = graph.meowmiCloudSyncManager.state.value
+        if (syncState.isSignedIn && syncState.autoSyncEnabled) {
+            MeowmiSyncWorker.setupTask(
+                context = this,
+                enabled = true,
+                intervalHours = syncState.autoSyncIntervalHours,
+            )
+        }
     }
 
     private fun initializeMigrator() {

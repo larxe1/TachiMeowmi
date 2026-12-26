@@ -30,6 +30,23 @@ if (Config.includeTelemetry) {
 }
 
 val keystorePropertiesFile = layout.settingsDirectory.file("keystore.properties").asFile
+val oauthPropertiesFile = layout.settingsDirectory.file("oauth.properties").asFile
+
+fun escapeForBuildConfig(value: String): String {
+    return value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\r", "")
+        .replace("\n", "")
+}
+
+val oauthProperties = Properties().apply {
+    if (oauthPropertiesFile.exists()) {
+        FileInputStream(oauthPropertiesFile).use { load(it) }
+    }
+}
+val anilistClientId = oauthProperties.getProperty("anilistClientId", "").trim()
+val malClientId = oauthProperties.getProperty("malClientId", "").trim()
 
 android {
     namespace = "eu.kanade.tachiyomi"
@@ -42,11 +59,13 @@ android {
         val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
             .orNull?.takeIf { it.isNotBlank() }
 
-        versionCode = testVersionCodeOverride ?: 2
-        versionName = testVersionNameOverride ?: "0.2.0"
+        versionCode = testVersionCodeOverride ?: 3
+        versionName = testVersionNameOverride ?: "0.3.0"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
+        buildConfigField("String", "ANILIST_CLIENT_ID", "\"${escapeForBuildConfig(anilistClientId)}\"")
+        buildConfigField("String", "MAL_CLIENT_ID", "\"${escapeForBuildConfig(malClientId)}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -262,6 +281,9 @@ dependencies {
 
     // Job scheduling
     implementation(libs.androidx.work)
+
+    // Google Sign-In / Drive AppData authorization
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
 
     // RxJava
     implementation(libs.rxJava)

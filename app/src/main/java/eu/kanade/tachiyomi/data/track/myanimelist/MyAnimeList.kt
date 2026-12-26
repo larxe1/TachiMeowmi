@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.data.track.myanimelist
 
+import android.content.Context
+import android.widget.Toast
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
@@ -7,7 +9,13 @@ import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.myanimelist.dto.MALOAuth
+import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import logcat.LogPriority
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.injectLazy
 import tachiyomi.domain.track.model.Track as DomainTrack
@@ -28,6 +36,8 @@ class MyAnimeList(id: Long) : BaseTracker(id, "MyAnimeList"), DeletableTracker {
         private val SCORE_LIST = IntRange(0, 10)
             .map(Int::toString)
     }
+
+    private val context: Context by lazy { appGraph.context }
 
     private val json: Json by injectLazy()
 
@@ -134,12 +144,22 @@ class MyAnimeList(id: Long) : BaseTracker(id, "MyAnimeList"), DeletableTracker {
 
     suspend fun login(authCode: String) {
         try {
-            val oauth = api.getAccessToken(authCode)
+            val clientId = appGraph.meowmiTrackerOAuthConfig.resolveMyAnimeListClientId()
+            val oauth = api.getAccessToken(authCode, clientId = clientId)
             interceptor.setAuth(oauth)
             val username = api.getCurrentUser()
             saveDisplayUsername(username)
             saveCredentials(username, oauth.accessToken)
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e) { "MyAnimeList: OAuth login failed" }
+            val message = e.message?.takeIf { it.isNotBlank() }
+                ?.let { context.getString(R.string.meowmi_tracking_login_failed, name, it) }
+                ?: context.getString(R.string.meowmi_tracking_login_failed_generic, name)
+            withContext(Dispatchers.Main) {
+                context.toast(message, Toast.LENGTH_LONG)
+            }
             logout()
         }
     }

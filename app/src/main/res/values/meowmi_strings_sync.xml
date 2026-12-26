@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_sync_title">Cloud Sync</string>
+    <string name="meowmi_sync_subtitle_drive">Google Drive (appDataFolder)</string>
+    <string name="meowmi_sync_status_signed_out">Signed Out</string>
+    <string name="meowmi_sync_status_synced">Synced</string>
+    <string name="meowmi_sync_status_ready">Ready</string>
+    <string name="meowmi_sync_status_authorizing">Authorizing&#8230;</string>
+    <string name="meowmi_sync_status_syncing">Syncing&#8230;</string>
+    <string name="meowmi_sync_status_needs_reauth">Reconnect Needed</string>
+    <string name="meowmi_sync_status_error">Error</string>
+    <string name="meowmi_sync_more_off">Off</string>
+    <string name="meowmi_sync_more_reconnect">Reconnect</string>
+    <string name="meowmi_sync_settings_signed_out">Sign in with Google Drive</string>
+    <string name="meowmi_sync_settings_reconnect">Reconnect Google Drive</string>
+
+    <string name="meowmi_sync_default_account">Google account</string>
+    <string name="meowmi_sync_signed_out_body">Keep your library, progress, shelves, links, and panel bookmarks synced privately through your Google Drive hidden app folder.</string>
+    <string name="meowmi_sync_last_synced">Last synced: %1$s</string>
+    <string name="meowmi_sync_counts_summary">%1$d manga &#183; %2$d chapters &#183; %3$d shelves &#183; %4$d bookmarks</string>
+
+    <string name="meowmi_sync_action_sign_in">Sign in with Google</string>
+    <string name="meowmi_sync_action_sync_now">Sync now</string>
+    <string name="meowmi_sync_action_sign_out">Sign out</string>
+    <string name="meowmi_sync_action_reconnect">Reconnect Google Drive</string>
+    <string name="meowmi_sync_action_retry">Retry</string>
+    <string name="meowmi_sync_action_cancel">Cancel</string>
+    <string name="meowmi_sync_action_copy_sha1">Copy SHA-1</string>
+    <string name="meowmi_sync_sha1_copied">SHA-1 copied</string>
+
+    <string name="meowmi_sync_error_needs_reauth">Google Drive authorization expired or was revoked. Reconnect to resume syncing.</string>
+    <string name="meowmi_sync_error_generic">Cloud sync could not complete. Check your connection and try again.</string>
+
+    <string name="meowmi_sync_sign_out_title">Sign out of Cloud Sync?</string>
+    <string name="meowmi_sync_sign_out_message">Automatic syncing will stop on this device. Your local library, chapters, shelves, and bookmarks stay untouched.</string>
+
+    <string name="meowmi_sync_section_schedule">Schedule &amp; Automation</string>
+    <string name="meowmi_sync_pref_auto_background">Auto-sync in background</string>
+    <string name="meowmi_sync_pref_interval_label">Sync interval</string>
+    <string name="meowmi_sync_interval_hours">%1$dh</string>
+    <string name="meowmi_sync_pref_on_open">Sync when opening app</string>
+
+    <string name="meowmi_sync_section_scope">What Gets Synced</string>
+    <string name="meowmi_sync_scope_library">Library, read progress &amp; history</string>
+    <string name="meowmi_sync_scope_shelves">Status shelves, collections &amp; Hidden Vault</string>
+    <string name="meowmi_sync_scope_links">Multi-source links &amp; priorities</string>
+    <string name="meowmi_sync_scope_bookmarks">Panel bookmarks &amp; snapshots</string>
+
+    <string name="meowmi_sync_setup_title">Google Cloud &amp; Windows PC Sync</string>
+    <string name="meowmi_sync_setup_body">Sync data lives privately inside your own Google Drive hidden app folder (drive.appdata), never on a third-party server. Use the package name and signing SHA-1 below when registering an Android OAuth client in Google Cloud Console or pairing with the Windows Suwayomi Sync Bridge.</string>
+    <string name="meowmi_sync_setup_package_label">Package name</string>
+    <string name="meowmi_sync_setup_sha1_label">Signing SHA-1</string>
+    <string name="meowmi_sync_setup_sha1_unavailable">Unavailable</string>
+
+    <string name="meowmi_data_help_title">Data, Backup &amp; Sync</string>
+    <string name="meowmi_data_help_body">Pick a storage folder for downloaded chapters and local .tachibk backups. Use Cloud Sync to keep your library, reading progress, shelves, links, and panel bookmarks synced privately across devices using your Google Drive hidden app folder.</string>
+    <string name="meowmi_data_help_close">Close</string>
+</resources>

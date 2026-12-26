@@ -1,6 +1,8 @@
 package app.tachimeowmi.ui.importwizard
 
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -8,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -26,17 +30,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiSampleDataManager
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metro.AppScope
@@ -52,18 +63,24 @@ import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.extension.model.Extension
 import eu.kanade.tachiyomi.extension.model.InstallStep
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -75,10 +92,12 @@ import mihon.icons.materialsymbols.rounded.Folder
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Sync
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.manga.interactor.GetFavorites
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
+import java.util.concurrent.atomic.AtomicBoolean
 
 object MeowmiImportWizardScreen : Screen() {
 
@@ -86,8 +105,21 @@ object MeowmiImportWizardScreen : Screen() {
     override fun Content() {
         val navigator = LocalNavigator.currentOrThrow
         val context = LocalContext.current
+        val lifecycleOwner = LocalLifecycleOwner.current
         val viewModel = metroViewModel<MeowmiImportWizardViewModel>()
         val state by viewModel.state.collectAsStateWithLifecycle()
+
+        DisposableEffect(lifecycleOwner, viewModel) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    viewModel.refreshProgress()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
 
         val chooseBackup = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenDocument(),
@@ -131,8 +163,21 @@ object MeowmiImportWizardScreen : Screen() {
                     WizardStepCard(
                         stepNumber = 1,
                         title = stringResource(R.string.meowmi_browse_import_step_1_title),
-                        completed = false,
+                        completed = state.backupRestored,
                     ) {
+                        Text(
+                            text = if (state.backupRestored) {
+                                stringResource(R.string.meowmi_import_step_1_completed, state.restoredLibraryCount)
+                            } else {
+                                stringResource(R.string.meowmi_import_step_1_pending)
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = if (state.backupRestored) {
+                                MeowmiHealthColors.healthy()
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
                         Button(
                             onClick = { chooseBackup.launch(arrayOf("*/*")) },
                         ) {
@@ -297,16 +342,23 @@ object MeowmiImportWizardScreen : Screen() {
                         completed = state.hasReindexed && !state.isReindexing,
                     ) {
                         Text(
-                            text = if (state.isReindexing) {
-                                stringResource(R.string.meowmi_browse_import_step_3_indexing)
-                            } else {
-                                stringResource(
+                            text = when {
+                                state.isReindexing -> stringResource(R.string.meowmi_browse_import_step_3_indexing)
+                                state.hasReindexed -> stringResource(
+                                    R.string.meowmi_import_step_3_completed,
+                                    state.downloadCount,
+                                )
+                                else -> stringResource(
                                     R.string.meowmi_browse_import_step_3_count,
                                     state.downloadCount,
                                 )
                             },
                             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (state.hasReindexed && !state.isReindexing) {
+                                MeowmiHealthColors.healthy()
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                         )
                         FilledTonalButton(
                             onClick = viewModel::reindexDownloads,
@@ -335,16 +387,43 @@ object MeowmiImportWizardScreen : Screen() {
 
                 // Step 4: Sign In to Trackers
                 item(key = "wizard-step-4") {
+                    val connectedCount = state.trackerStatuses.count { it.isConnected }
                     WizardStepCard(
                         stepNumber = 4,
                         title = stringResource(R.string.meowmi_browse_import_step_4_title),
-                        completed = false,
+                        completed = connectedCount > 0,
                     ) {
                         Text(
-                            text = stringResource(R.string.meowmi_browse_import_step_4_services),
+                            text = stringResource(R.string.meowmi_import_step_4_note),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+
+                        if (state.trackerStatuses.isNotEmpty()) {
+                            Text(
+                                text = stringResource(
+                                    R.string.meowmi_import_step_4_summary,
+                                    connectedCount,
+                                    state.trackerStatuses.size,
+                                ),
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = if (connectedCount > 0) {
+                                    MeowmiHealthColors.healthy()
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                state.trackerStatuses.forEach { trackerStatus ->
+                                    TrackerConnectionChip(status = trackerStatus)
+                                }
+                            }
+                        }
+
                         FilledTonalButton(
                             onClick = { navigator.push(SettingsScreen(SettingsScreen.Destination.Tracking)) },
                         ) {
@@ -353,6 +432,67 @@ object MeowmiImportWizardScreen : Screen() {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TrackerConnectionChip(status: TrackerStatusItem) {
+    val dotColor = if (status.isConnected) {
+        MeowmiHealthColors.healthy()
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val containerColor = if (status.isConnected) {
+        MeowmiHealthColors.healthy().copy(alpha = 0.14f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val borderColor = if (status.isConnected) {
+        MeowmiHealthColors.healthy().copy(alpha = 0.35f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(dotColor, CircleShape),
+            )
+            Text(
+                text = status.name,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+            Text(
+                text = if (status.isConnected) {
+                    status.displayUsername.ifBlank {
+                        stringResource(R.string.meowmi_import_step_4_connected)
+                    }
+                } else {
+                    stringResource(R.string.meowmi_import_step_4_not_connected)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (status.isConnected) {
+                    MeowmiHealthColors.healthy()
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -425,23 +565,54 @@ private fun WizardStepCard(
     }
 }
 
+@Immutable
+data class TrackerStatusItem(
+    val id: Long,
+    val name: String,
+    val isConnected: Boolean,
+    val displayUsername: String,
+)
+
+private sealed interface ReindexSignal {
+    data class Initializing(val active: Boolean) : ReindexSignal
+    data object Changed : ReindexSignal
+}
+
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 class MeowmiImportWizardViewModel(
+    context: Context,
     private val sourceManager: SourceManager,
     private val extensionManager: ExtensionManager,
     private val downloadCache: DownloadCache,
     private val downloadManager: DownloadManager,
     private val basePreferences: BasePreferences,
+    private val getFavorites: GetFavorites,
+    private val trackerManager: TrackerManager,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(State())
+    private val prefs: SharedPreferences = (context.applicationContext ?: context)
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val reindexInFlight = AtomicBoolean(false)
+
+    private val _state = MutableStateFlow(
+        State(
+            backupRestored = prefs.getLong(KEY_BACKUP_RESTORED_AT, 0L) > 0L,
+            backupRestoredAt = prefs.getLong(KEY_BACKUP_RESTORED_AT, 0L),
+            hasReindexed = prefs.getLong(KEY_LAST_REINDEX_AT, 0L) > 0L,
+            lastReindexedAt = prefs.getLong(KEY_LAST_REINDEX_AT, 0L),
+            downloadCount = prefs.getInt(KEY_LAST_REINDEX_COUNT, 0),
+            trackerStatuses = buildTrackerStatuses(trackerManager.loggedInTrackers().map { it.id }.toSet()),
+        ),
+    )
     val state: StateFlow<State> = _state.asStateFlow()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             refreshMissingExtensions()
+            refreshLibraryRestoreStatus()
         }
         viewModelScope.launch(Dispatchers.IO) {
             combine(
@@ -459,13 +630,64 @@ class MeowmiImportWizardViewModel(
             ) { _, isInitializing ->
                 downloadManager.getDownloadCount() to isInitializing
             }.collect { (count, isInitializing) ->
-                _state.update {
-                    it.copy(
+                _state.update { current ->
+                    current.copy(
                         downloadCount = count,
-                        isReindexing = isInitializing,
+                        isReindexing = reindexInFlight.get() || isInitializing,
                     )
                 }
             }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            trackerManager.loggedInTrackersFlow().collect { loggedIn ->
+                val loggedInIds = loggedIn.map { it.id }.toSet()
+                _state.update { current ->
+                    current.copy(trackerStatuses = buildTrackerStatuses(loggedInIds))
+                }
+            }
+        }
+    }
+
+    fun refreshProgress() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshLibraryRestoreStatus()
+            refreshMissingExtensions()
+            val loggedInIds = trackerManager.loggedInTrackers().map { it.id }.toSet()
+            _state.update { current ->
+                current.copy(trackerStatuses = buildTrackerStatuses(loggedInIds))
+            }
+        }
+    }
+
+    private suspend fun refreshLibraryRestoreStatus() {
+        val nonSampleCount = getFavorites.await().count { !MeowmiSampleDataManager.isSampleManga(it) }
+        val existingTimestamp = prefs.getLong(KEY_BACKUP_RESTORED_AT, 0L)
+        val restoredAt = when {
+            nonSampleCount > 0 && existingTimestamp == 0L -> {
+                val now = System.currentTimeMillis()
+                prefs.edit { putLong(KEY_BACKUP_RESTORED_AT, now) }
+                now
+            }
+            else -> existingTimestamp
+        }
+        _state.update { current ->
+            current.copy(
+                backupRestored = restoredAt > 0L || nonSampleCount > 0,
+                backupRestoredAt = restoredAt,
+                restoredLibraryCount = nonSampleCount,
+            )
+        }
+    }
+
+    private fun buildTrackerStatuses(loggedInIds: Set<Long>): List<TrackerStatusItem> {
+        return trackerManager.visibleTrackers.map { tracker ->
+            val connected = tracker.id in loggedInIds
+            TrackerStatusItem(
+                id = tracker.id,
+                name = tracker.name,
+                isConnected = connected,
+                displayUsername = if (connected) tracker.getDisplayUsername() else "",
+            )
         }
     }
 
@@ -569,18 +791,77 @@ class MeowmiImportWizardViewModel(
     }
 
     fun reindexDownloads() {
-        if (_state.value.isReindexing) return
+        if (!reindexInFlight.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(hasReindexed = true, isReindexing = true) }
-            downloadCache.invalidateCache()
-            val updatedCount = downloadManager.getDownloadCount()
-            _state.update { it.copy(downloadCount = updatedCount) }
+            _state.update { it.copy(isReindexing = true) }
+            try {
+                val sawInitializingTrue = AtomicBoolean(downloadCache.isInitializing.value)
+                val waitForCompletion = async(start = CoroutineStart.UNDISPATCHED) {
+                    withTimeoutOrNull(REINDEX_TIMEOUT_MS) {
+                        var changesAfterStart = 0
+                        merge(
+                            downloadCache.isInitializing.map { ReindexSignal.Initializing(it) },
+                            downloadCache.changes.drop(1).map { ReindexSignal.Changed },
+                        ).first { signal ->
+                            when (signal) {
+                                is ReindexSignal.Initializing -> {
+                                    if (signal.active) {
+                                        sawInitializingTrue.set(true)
+                                        false
+                                    } else {
+                                        sawInitializingTrue.get()
+                                    }
+                                }
+                                ReindexSignal.Changed -> {
+                                    changesAfterStart++
+                                    // 1st emission signals renew start; 2nd signals job completion for fast scans
+                                    changesAfterStart >= 2 && !sawInitializingTrue.get()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                downloadCache.invalidateCache()
+                waitForCompletion.await()
+
+                if (downloadCache.isInitializing.value) {
+                    withTimeoutOrNull(REINDEX_TIMEOUT_MS) {
+                        downloadCache.isInitializing.first { !it }
+                    }
+                }
+
+                val updatedCount = downloadManager.getDownloadCount()
+                val completedAt = System.currentTimeMillis()
+                prefs.edit {
+                    putLong(KEY_LAST_REINDEX_AT, completedAt)
+                    putInt(KEY_LAST_REINDEX_COUNT, updatedCount)
+                }
+                _state.update {
+                    it.copy(
+                        downloadCount = updatedCount,
+                        hasReindexed = true,
+                        lastReindexedAt = completedAt,
+                        isReindexing = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                reindexInFlight.set(false)
+                _state.update { current ->
+                    current.copy(isReindexing = downloadCache.isInitializing.value)
+                }
+            }
         }
     }
 
     @Immutable
     data class State(
         val isLoading: Boolean = true,
+        val backupRestored: Boolean = false,
+        val backupRestoredAt: Long = 0L,
+        val restoredLibraryCount: Int = 0,
         val missingExtensions: List<Extension.Available> = emptyList(),
         val unmatchedStubCount: Int = 0,
         val isRefreshingIndex: Boolean = false,
@@ -591,8 +872,18 @@ class MeowmiImportWizardViewModel(
         val downloadCount: Int = 0,
         val isReindexing: Boolean = false,
         val hasReindexed: Boolean = false,
+        val lastReindexedAt: Long = 0L,
+        val trackerStatuses: List<TrackerStatusItem> = emptyList(),
     )
+
+    companion object {
+        private const val PREFS_NAME = "meowmi_import_wizard"
+        private const val KEY_BACKUP_RESTORED_AT = "backup_restored_at"
+        private const val KEY_LAST_REINDEX_AT = "last_reindex_at"
+        private const val KEY_LAST_REINDEX_COUNT = "last_reindex_count"
+    }
 }
 
 private const val MAX_VISIBLE_MISSING = 6
 private const val INSTALL_TIMEOUT_MS = 90_000L
+private const val REINDEX_TIMEOUT_MS = 60_000L

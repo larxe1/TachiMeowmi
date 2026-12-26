@@ -1,0 +1,9 @@
+{
+  "googleClientId": "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+  "googleClientSecret": "",
+  "suwayomiUrl": "http://127.0.0.1:4567",
+  "suwayomiAuthMode": "NONE",
+  "suwayomiUsername": "",
+  "suwayomiPassword": "",
+  "syncIntervalMinutes": 15
+}

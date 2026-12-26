@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.track.myanimelist
 
 import android.net.Uri
 import androidx.core.net.toUri
+import app.tachimeowmi.data.MeowmiTrackerOAuthConfig
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.myanimelist.dto.MALListItem
@@ -41,10 +42,14 @@ class MyAnimeListApi(
 
     private val authClient = client.newBuilder().addInterceptor(interceptor).build()
 
-    suspend fun getAccessToken(authCode: String): MALOAuth {
+    suspend fun getAccessToken(
+        authCode: String,
+        clientId: String? = MeowmiTrackerOAuthConfig.currentMyAnimeListClientId(),
+    ): MALOAuth {
+        val resolvedClientId = requireClientId(clientId)
         return withContext(Dispatchers.IO) {
             val formBody: RequestBody = FormBody.Builder()
-                .add("client_id", CLIENT_ID)
+                .add("client_id", resolvedClientId)
                 .add("code", authCode)
                 .add("code_verifier", codeVerifier)
                 .add("redirect_uri", REDIRECT_URI)
@@ -269,9 +274,6 @@ class MyAnimeListApi(
     }
 
     companion object {
-        // Custom TachiMeowmi OAuth Client ID (callback: tachimeowmi://myanimelist-auth)
-        // will be registered in Stage 5a.
-        private const val CLIENT_ID = "c46c9e24640a64dad5be5ca7a1a53a0f"
         const val REDIRECT_URI = "tachimeowmi://myanimelist-auth"
 
         private const val BASE_OAUTH_URL = "https://myanimelist.net/v1/oauth2"
@@ -284,21 +286,35 @@ class MyAnimeListApi(
 
         private var codeVerifier: String = ""
 
-        fun authUrl(): Uri = "$BASE_OAUTH_URL/authorize".toUri().buildUpon()
-            .appendQueryParameter("client_id", CLIENT_ID)
-            .appendQueryParameter("code_challenge", getPkceChallengeCode())
-            .appendQueryParameter("redirect_uri", REDIRECT_URI)
-            .appendQueryParameter("response_type", "code")
-            .build()
+        private fun requireClientId(clientId: String?): String {
+            return clientId?.trim()?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("MyAnimeList OAuth Client ID not configured")
+        }
+
+        fun authUrl(
+            clientId: String? = MeowmiTrackerOAuthConfig.currentMyAnimeListClientId(),
+        ): Uri {
+            val resolvedClientId = requireClientId(clientId)
+            return "$BASE_OAUTH_URL/authorize".toUri().buildUpon()
+                .appendQueryParameter("client_id", resolvedClientId)
+                .appendQueryParameter("code_challenge", getPkceChallengeCode())
+                .appendQueryParameter("redirect_uri", REDIRECT_URI)
+                .appendQueryParameter("response_type", "code")
+                .build()
+        }
 
         fun mangaUrl(id: Long): Uri = "$BASE_API_URL/manga".toUri().buildUpon()
             .appendPath(id.toString())
             .appendPath("my_list_status")
             .build()
 
-        fun refreshTokenRequest(oauth: MALOAuth): Request {
+        fun refreshTokenRequest(
+            oauth: MALOAuth,
+            clientId: String? = MeowmiTrackerOAuthConfig.currentMyAnimeListClientId(),
+        ): Request {
+            val resolvedClientId = requireClientId(clientId)
             val formBody: RequestBody = FormBody.Builder()
-                .add("client_id", CLIENT_ID)
+                .add("client_id", resolvedClientId)
                 .add("refresh_token", oauth.refreshToken)
                 .add("grant_type", "refresh_token")
                 .build()

@@ -240,6 +240,7 @@ class MainActivity : BaseActivity() {
                                     scope = UpdateScope.READING,
                                 )
                             }
+                            graph.meowmiCloudSyncManager.triggerStaleSyncIfNeeded()
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {

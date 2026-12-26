@@ -1,0 +1,153 @@
+package app.tachimeowmi.sync
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Task
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.security.MessageDigest
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+sealed interface DriveAuthResult {
+    data class Authorized(val accessToken: String) : DriveAuthResult
+    data class NeedsResolution(val pendingIntent: PendingIntent) : DriveAuthResult
+    data class Unavailable(val message: String) : DriveAuthResult
+    data class Failed(val message: String, val cause: Throwable? = null) : DriveAuthResult
+}
+
+@Inject
+@SingleIn(AppScope::class)
+class MeowmiDriveAuthManager(
+    private val context: Context,
+) {
+    private val appContext = context.applicationContext
+
+    suspend fun authorizeDriveAppData(): DriveAuthResult {
+        val playServicesStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
+        if (playServicesStatus != ConnectionResult.SUCCESS) {
+            return DriveAuthResult.Unavailable(
+                "Google Play Services is unavailable on this device (status $playServicesStatus).",
+            )
+        }
+
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(DRIVE_APPDATA_SCOPE)))
+            .build()
+
+        return try {
+            val result = Identity.getAuthorizationClient(appContext)
+                .authorize(request)
+                .awaitResult()
+            mapAuthorizationResult(result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            DriveAuthResult.Failed(formatApiExceptionMessage(e), e)
+        } catch (e: Exception) {
+            DriveAuthResult.Failed(
+                e.message?.takeIf { it.isNotBlank() } ?: "Google Drive authorization failed.",
+                e,
+            )
+        }
+    }
+
+    fun extractFromActivityResult(data: Intent?): DriveAuthResult {
+        if (data == null) {
+            return DriveAuthResult.Failed("Google Drive sign-in was cancelled.")
+        }
+        return try {
+            val result = Identity.getAuthorizationClient(appContext)
+                .getAuthorizationResultFromIntent(data)
+            mapAuthorizationResult(result)
+        } catch (e: ApiException) {
+            DriveAuthResult.Failed(formatApiExceptionMessage(e), e)
+        } catch (e: Exception) {
+            DriveAuthResult.Failed(
+                e.message?.takeIf { it.isNotBlank() } ?: "Could not read Google Drive authorization result.",
+                e,
+            )
+        }
+    }
+
+    private fun mapAuthorizationResult(result: AuthorizationResult): DriveAuthResult {
+        if (result.hasResolution()) {
+            val pendingIntent = result.pendingIntent
+            if (pendingIntent != null) {
+                return DriveAuthResult.NeedsResolution(pendingIntent)
+            }
+        }
+        val token = result.accessToken
+        if (!token.isNullOrBlank()) {
+            return DriveAuthResult.Authorized(token)
+        }
+        return DriveAuthResult.Failed("Google Drive did not grant an access token.")
+    }
+
+    private fun formatApiExceptionMessage(e: ApiException): String {
+        return when (e.statusCode) {
+            CommonStatusCodes.DEVELOPER_ERROR -> {
+                val sha1 = getAppSigningSha1(appContext)
+                val shaSuffix = if (sha1.isNotBlank()) " (SHA-1: $sha1)" else ""
+                "Google Cloud OAuth Android client is not configured for ${appContext.packageName}$shaSuffix."
+            }
+            CommonStatusCodes.CANCELED -> "Google Drive sign-in was cancelled."
+            CommonStatusCodes.NETWORK_ERROR -> "Network error while contacting Google Play Services."
+            CommonStatusCodes.SIGN_IN_REQUIRED -> "Sign in with a Google account on this device to enable sync."
+            else -> e.statusMessage?.takeIf { it.isNotBlank() }
+                ?: "Google Drive authorization failed (code ${e.statusCode})."
+        }
+    }
+
+    private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { value ->
+            if (cont.isActive) cont.resume(value)
+        }
+        addOnFailureListener { exception ->
+            if (cont.isActive) cont.resumeWithException(exception)
+        }
+        addOnCanceledListener {
+            if (cont.isActive) cont.cancel()
+        }
+    }
+
+    companion object {
+        const val DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
+
+        fun getAppSigningSha1(context: Context): String {
+            return runCatching {
+                val pm = context.packageManager
+                val packageName = context.packageName
+                val signatureBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                    val signingInfo = info.signingInfo
+                    val signer = signingInfo?.apkContentsSigners?.firstOrNull()
+                        ?: signingInfo?.signingCertificateHistory?.firstOrNull()
+                    signer?.toByteArray()
+                } else {
+                    @Suppress("DEPRECATION")
+                    val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                    @Suppress("DEPRECATION")
+                    info.signatures?.firstOrNull()?.toByteArray()
+                } ?: return@runCatching ""
+
+                val digest = MessageDigest.getInstance("SHA-1").digest(signatureBytes)
+                digest.joinToString(separator = ":") { "%02X".format(it) }
+            }.getOrDefault("")
+        }
+    }
+}

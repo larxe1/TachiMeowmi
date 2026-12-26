@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MultiChoiceSegmentedButtonRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -35,8 +37,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.sync.MeowmiCloudSyncManager
+import app.tachimeowmi.sync.SyncPhase
+import app.tachimeowmi.ui.sync.MeowmiCloudSyncScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import com.hippo.unifile.UniFile
@@ -47,6 +53,7 @@ import eu.kanade.presentation.more.settings.screen.data.StorageInfo
 import eu.kanade.presentation.more.settings.widget.BasePreferenceWidget
 import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
 import eu.kanade.presentation.util.relativeTimeSpanString
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.backup.create.BackupCreateWorker
 import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreWorker
 import eu.kanade.tachiyomi.data.export.LibraryExporter
@@ -72,11 +79,12 @@ import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.TextButton
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 object SettingsDataScreen : SearchableSettings {
 
     val restorePreferenceKeyString = MR.strings.label_backup
-    const val HELP_URL = "https://mihon.app/docs/faq/storage"
+    const val HELP_URL = "https://github.com/larxe1/TachiMeowmi/blob/main/docs/CLOUD_SYNC_SETUP.md"
 
     @ReadOnlyComposable
     @Composable
@@ -84,11 +92,35 @@ object SettingsDataScreen : SearchableSettings {
 
     @Composable
     override fun RowScope.AppBarAction() {
-        val uriHandler = LocalUriHandler.current
-        IconButton(onClick = { uriHandler.openUri(HELP_URL) }) {
+        var showHelpDialog by remember { mutableStateOf(false) }
+
+        IconButton(onClick = { showHelpDialog = true }) {
             Icon(
                 imageVector = MaterialSymbols.AutoMirroredRounded.Help,
-                contentDescription = stringResource(MR.strings.tracking_guide),
+                contentDescription = androidStringResource(R.string.meowmi_data_help_title),
+            )
+        }
+
+        if (showHelpDialog) {
+            AlertDialog(
+                onDismissRequest = { showHelpDialog = false },
+                shape = RoundedCornerShape(20.dp),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                title = {
+                    Text(text = androidStringResource(R.string.meowmi_data_help_title))
+                },
+                text = {
+                    Text(
+                        text = androidStringResource(R.string.meowmi_data_help_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { showHelpDialog = false }) {
+                        Text(text = androidStringResource(R.string.meowmi_data_help_close))
+                    }
+                },
             )
         }
     }
@@ -98,14 +130,44 @@ object SettingsDataScreen : SearchableSettings {
         val context = LocalContext.current
         val backupPreferences = remember { context.appGraph.backupPreferences }
         val storagePreferences = remember { context.appGraph.storagePreferences }
+        val cloudSyncManager = remember { context.appGraph.meowmiCloudSyncManager }
 
         return listOf(
             getStorageLocationPref(storagePreferences = storagePreferences),
             Preference.PreferenceItem.InfoPreference(stringResource(MR.strings.pref_storage_location_info)),
 
+            getCloudSyncGroup(cloudSyncManager = cloudSyncManager),
             getBackupAndRestoreGroup(backupPreferences = backupPreferences),
             getDataGroup(),
             getExportGroup(),
+        )
+    }
+
+    @Composable
+    private fun getCloudSyncGroup(cloudSyncManager: MeowmiCloudSyncManager): Preference.PreferenceGroup {
+        val navigator = LocalNavigator.currentOrThrow
+        val syncState by cloudSyncManager.state.collectAsStateWithLifecycle()
+
+        val email = syncState.accountEmail?.takeIf { it.isNotBlank() }
+        val subtitle = when {
+            syncState.phase == SyncPhase.SYNCING -> androidStringResource(R.string.meowmi_sync_status_syncing)
+            syncState.phase == SyncPhase.AUTHORIZING -> androidStringResource(R.string.meowmi_sync_status_authorizing)
+            syncState.phase == SyncPhase.NEEDS_REAUTH -> androidStringResource(R.string.meowmi_sync_settings_reconnect)
+            syncState.phase == SyncPhase.ERROR -> androidStringResource(R.string.meowmi_sync_status_error)
+            syncState.isSignedIn && email != null -> email
+            syncState.isSignedIn -> androidStringResource(R.string.meowmi_sync_status_synced)
+            else -> androidStringResource(R.string.meowmi_sync_settings_signed_out)
+        }
+
+        return Preference.PreferenceGroup(
+            title = androidStringResource(R.string.meowmi_sync_title),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.TextPreference(
+                    title = androidStringResource(R.string.meowmi_sync_title),
+                    subtitle = subtitle,
+                    onClick = { navigator.push(MeowmiCloudSyncScreen) },
+                ),
+            ),
         )
     }
 
@@ -376,7 +438,7 @@ object SettingsDataScreen : SearchableSettings {
                 options = exportOptions,
                 onConfirm = { options ->
                     exportOptions = options
-                    saveFileLauncher.launch("mihon_library.csv")
+                    saveFileLauncher.launch("tachimeowmi_library.csv")
                 },
                 onDismissRequest = { showDialog = false },
             )

@@ -33,6 +33,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.more.DownloadQueueState
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.Label
+import mihon.icons.materialsymbols.rounded.Autorenew
 import mihon.icons.materialsymbols.rounded.CloudOff
 import mihon.icons.materialsymbols.rounded.CollectionsBookmark
 import mihon.icons.materialsymbols.rounded.Download
@@ -61,11 +62,14 @@ fun MoreScreen(
     onClickDownloadQueue: () -> Unit,
     onClickCategories: () -> Unit,
     onClickPanelBookmarks: () -> Unit,
+    onClickCloudSync: () -> Unit = {},
     onClickImportWizard: () -> Unit,
     onClickStats: () -> Unit,
     onClickDataAndStorage: () -> Unit,
     onClickSettings: () -> Unit,
     onClickAbout: () -> Unit,
+    cloudSyncStatusText: String? = null,
+    cloudSyncStatusColor: Color? = null,
 ) {
     Scaffold { contentPadding ->
         ScrollbarLazyColumn(
@@ -153,6 +157,14 @@ fun MoreScreen(
                         title = androidStringResource(R.string.meowmi_bookmarks_title),
                         icon = MaterialSymbols.Rounded.CollectionsBookmark,
                         onClick = onClickPanelBookmarks,
+                    )
+                    MoreRowDivider()
+                    MoreActionRow(
+                        title = androidStringResource(R.string.meowmi_sync_title),
+                        icon = MaterialSymbols.Rounded.Autorenew,
+                        trailingText = cloudSyncStatusText,
+                        trailingTextColor = cloudSyncStatusColor ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = onClickCloudSync,
                     )
                     MoreRowDivider()
                     MoreActionRow(

@@ -12,11 +12,29 @@ build
 # Configuration files
 keystore.properties
 local.properties
+oauth.properties
+config.js
+config.local.js
+*.local
 *.jks
 *.keystore
+*.pem
+*.key
+*.cert
+credentials.json
+service-account*.json
+client_secret*.json
+secrets.json
+*.secret
+*_oauth.json
+*.token
 .env
 .env.*
 *.env
 
 # macOS specific files
 .DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -2,14 +2,19 @@ package eu.kanade.tachiyomi.ui.more
 
 import androidx.compose.animation.graphics.res.animatedVectorResource
 import androidx.compose.animation.graphics.vector.AnimatedImageVector
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.sync.CloudSyncUiState
+import app.tachimeowmi.sync.MeowmiCloudSyncManager
+import app.tachimeowmi.sync.SyncPhase
 import app.tachimeowmi.ui.bookmarks.MeowmiPanelBookmarksScreen
 import app.tachimeowmi.ui.importwizard.MeowmiImportWizardScreen
+import app.tachimeowmi.ui.sync.MeowmiCloudSyncScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -39,6 +44,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
+import tachiyomi.presentation.core.theme.MeowmiHealthColors
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 data object MoreTab : Tab {
 
@@ -64,6 +71,23 @@ data object MoreTab : Tab {
         val navigator = LocalNavigator.currentOrThrow
         val viewModel = metroViewModel<MoreViewModel>()
         val downloadQueueState by viewModel.downloadQueueState.collectAsState()
+        val cloudSyncState by viewModel.cloudSyncState.collectAsState()
+        val cloudSyncStatusText = when {
+            cloudSyncState.phase == SyncPhase.SYNCING -> androidStringResource(R.string.meowmi_sync_status_syncing)
+            cloudSyncState.phase == SyncPhase.AUTHORIZING -> androidStringResource(R.string.meowmi_sync_status_syncing)
+            cloudSyncState.phase == SyncPhase.NEEDS_REAUTH -> androidStringResource(R.string.meowmi_sync_more_reconnect)
+            cloudSyncState.phase == SyncPhase.ERROR -> androidStringResource(R.string.meowmi_sync_status_error)
+            cloudSyncState.isSignedIn -> androidStringResource(R.string.meowmi_sync_status_synced)
+            else -> androidStringResource(R.string.meowmi_sync_more_off)
+        }
+        val cloudSyncStatusColor = when {
+            cloudSyncState.phase == SyncPhase.SYNCING ||
+                cloudSyncState.phase == SyncPhase.AUTHORIZING -> MaterialTheme.colorScheme.primary
+            cloudSyncState.phase == SyncPhase.NEEDS_REAUTH -> MeowmiHealthColors.warning()
+            cloudSyncState.phase == SyncPhase.ERROR -> MeowmiHealthColors.dead()
+            cloudSyncState.isSignedIn -> MeowmiHealthColors.healthy()
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
         MoreScreen(
             downloadQueueStateProvider = { downloadQueueState },
             downloadedOnly = viewModel.downloadedOnly,
@@ -73,11 +97,14 @@ data object MoreTab : Tab {
             onClickDownloadQueue = { navigator.push(DownloadQueueScreen) },
             onClickCategories = { navigator.push(CategoryScreen()) },
             onClickPanelBookmarks = { navigator.push(MeowmiPanelBookmarksScreen) },
+            onClickCloudSync = { navigator.push(MeowmiCloudSyncScreen) },
             onClickImportWizard = { navigator.push(MeowmiImportWizardScreen) },
             onClickStats = { navigator.push(StatsScreen()) },
             onClickDataAndStorage = { navigator.push(SettingsScreen(SettingsScreen.Destination.DataAndStorage)) },
             onClickSettings = { navigator.push(SettingsScreen()) },
             onClickAbout = { navigator.push(SettingsScreen(SettingsScreen.Destination.About)) },
+            cloudSyncStatusText = cloudSyncStatusText,
+            cloudSyncStatusColor = cloudSyncStatusColor,
         )
     }
 }
@@ -88,10 +115,13 @@ data object MoreTab : Tab {
 class MoreViewModel(
     private val downloadManager: DownloadManager,
     preferences: BasePreferences,
+    meowmiCloudSyncManager: MeowmiCloudSyncManager,
 ) : ViewModel() {
 
     var downloadedOnly by preferences.downloadedOnly.asState(viewModelScope)
     var incognitoMode by preferences.incognitoMode.asState(viewModelScope)
+
+    val cloudSyncState: StateFlow<CloudSyncUiState> = meowmiCloudSyncManager.state
 
     private var _downloadQueueState: MutableStateFlow<DownloadQueueState> = MutableStateFlow(DownloadQueueState.Stopped)
     val downloadQueueState: StateFlow<DownloadQueueState> = _downloadQueueState.asStateFlow()

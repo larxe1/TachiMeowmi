@@ -1,37 +1,41 @@
 package eu.kanade.presentation.track
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -40,8 +44,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.PreviewLightDark
@@ -51,10 +55,10 @@ import dev.icerock.moko.resources.StringResource
 import eu.kanade.presentation.components.DropdownMenu
 import eu.kanade.presentation.theme.TachiyomiPreviewTheme
 import eu.kanade.presentation.track.components.TrackLogoIcon
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.track.Tracker
 import eu.kanade.tachiyomi.ui.manga.track.TrackItem
 import eu.kanade.tachiyomi.util.lang.toJavaLocalDate
-import eu.kanade.tachiyomi.util.lang.toLocalDate
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.datetime.toJavaLocalDate
 import mihon.icons.materialsymbols.MaterialSymbols
@@ -63,6 +67,10 @@ import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import java.time.format.DateTimeFormatter
+import androidx.compose.ui.res.stringResource as androidStringResource
+
+private val TrackCardShape = RoundedCornerShape(16.dp)
+private val TrackMetricsShape = RoundedCornerShape(12.dp)
 
 @Composable
 fun TrackInfoDialogHome(
@@ -84,9 +92,9 @@ fun TrackInfoDialogHome(
             .animateContentSize()
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
             .windowInsetsPadding(WindowInsets.systemBars),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         trackItems.forEach { item ->
             if (item.track != null) {
@@ -101,7 +109,6 @@ fun TrackInfoDialogHome(
                     chapters = "${item.track.lastChapterRead.toInt()}".let {
                         val totalChapters = item.track.totalChapters
                         if (totalChapters > 0) {
-                            // Add known total chapter count
                             "$it / $totalChapters"
                         } else {
                             it
@@ -116,7 +123,7 @@ fun TrackInfoDialogHome(
                         item.track.startDate?.let { dateFormat.format(it.toJavaLocalDate()) }
                     }
                         ?.takeIf { supportsReadingDates },
-                    onStartDateClick = { onStartDateEdit(item) } // TODO
+                    onStartDateClick = { onStartDateEdit(item) }
                         .takeIf { supportsReadingDates },
                     endDate = item.track.finishDate?.let { dateFormat.format(it.toJavaLocalDate()) }
                         ?.takeIf { supportsReadingDates },
@@ -162,112 +169,157 @@ private fun TrackInfoItem(
     onTogglePrivate: (() -> Unit)?,
 ) {
     val context = LocalContext.current
-    Column {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
+    val unsetLabel = androidStringResource(R.string.meowmi_track_unset_value)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = TrackCardShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            BadgedBox(
-                badge = {
-                    if (private) {
-                        Badge(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.absoluteOffset(x = (-5).dp),
-                        ) {
-                            Icon(
-                                imageVector = MaterialSymbols.RoundedFilled.VisibilityOff,
-                                contentDescription = stringResource(MR.strings.tracked_privately),
-                                modifier = Modifier.size(14.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                BadgedBox(
+                    badge = {
+                        if (private) {
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.absoluteOffset(x = (-4).dp),
+                            ) {
+                                Icon(
+                                    imageVector = MaterialSymbols.RoundedFilled.VisibilityOff,
+                                    contentDescription = stringResource(MR.strings.tracked_privately),
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    TrackLogoIcon(
+                        tracker = tracker,
+                        onClick = onOpenInBrowser,
+                        onLongClick = onCopyLink,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .combinedClickable(
+                            onClick = onNewSearch,
+                            onLongClick = { context.copyToClipboard(title, title) },
+                        ),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = tracker.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                TrackInfoItemMenu(
+                    onOpenInBrowser = onOpenInBrowser,
+                    onRemoved = onRemoved,
+                    onCopyLink = onCopyLink,
+                    private = private,
+                    onTogglePrivate = onTogglePrivate,
+                )
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = TrackMetricsShape,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.height(IntrinsicSize.Min)) {
+                        TrackDetailsItem(
+                            modifier = Modifier.weight(1f),
+                            label = androidStringResource(R.string.meowmi_track_label_status),
+                            text = status?.let { stringResource(it) },
+                            placeholder = unsetLabel,
+                            tabularNums = false,
+                            onClick = onStatusClick,
+                        )
+                        VerticalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                        )
+                        TrackDetailsItem(
+                            modifier = Modifier.weight(1f),
+                            label = androidStringResource(R.string.meowmi_track_label_chapters),
+                            text = chapters,
+                            placeholder = unsetLabel,
+                            tabularNums = true,
+                            onClick = onChaptersClick,
+                        )
+                        if (onScoreClick != null) {
+                            VerticalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                            )
+                            TrackDetailsItem(
+                                modifier = Modifier.weight(1f),
+                                label = androidStringResource(R.string.meowmi_track_label_score),
+                                text = score,
+                                placeholder = unsetLabel,
+                                tabularNums = true,
+                                onClick = onScoreClick,
                             )
                         }
                     }
-                },
-            ) {
-                TrackLogoIcon(
-                    tracker = tracker,
-                    onClick = onOpenInBrowser,
-                    onLongClick = onCopyLink,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .height(48.dp)
-                    .weight(1f)
-                    .combinedClickable(
-                        onClick = onNewSearch,
-                        onLongClick = {
-                            context.copyToClipboard(title, title)
-                        },
-                    )
-                    .padding(start = 16.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(
-                    text = title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            VerticalDivider()
-            TrackInfoItemMenu(
-                onOpenInBrowser = onOpenInBrowser,
-                onRemoved = onRemoved,
-                onCopyLink = onCopyLink,
-                private = private,
-                onTogglePrivate = onTogglePrivate,
-            )
-        }
 
-        Box(
-            modifier = Modifier
-                .padding(top = 12.dp)
-                .clip(MaterialTheme.shapes.medium)
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(8.dp)
-                .clip(RoundedCornerShape(6.dp)),
-        ) {
-            Column {
-                Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-                    TrackDetailsItem(
-                        modifier = Modifier.weight(1f),
-                        text = status?.let { stringResource(it) } ?: "",
-                        onClick = onStatusClick,
-                    )
-                    VerticalDivider()
-                    TrackDetailsItem(
-                        modifier = Modifier.weight(1f),
-                        text = chapters,
-                        onClick = onChaptersClick,
-                    )
-                    if (onScoreClick != null) {
-                        VerticalDivider()
-                        TrackDetailsItem(
-                            modifier = Modifier.weight(1f),
-                            text = score,
-                            placeholder = stringResource(MR.strings.score),
-                            onClick = onScoreClick,
+                    if (onStartDateClick != null && onEndDateClick != null) {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                         )
-                    }
-                }
-
-                if (onStartDateClick != null && onEndDateClick != null) {
-                    HorizontalDivider()
-                    Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-                        TrackDetailsItem(
-                            modifier = Modifier.weight(1F),
-                            text = startDate,
-                            placeholder = stringResource(MR.strings.track_started_reading_date),
-                            onClick = onStartDateClick,
-                        )
-                        VerticalDivider()
-                        TrackDetailsItem(
-                            modifier = Modifier.weight(1F),
-                            text = endDate,
-                            placeholder = stringResource(MR.strings.track_finished_reading_date),
-                            onClick = onEndDateClick,
-                        )
+                        Row(modifier = Modifier.height(IntrinsicSize.Min)) {
+                            TrackDetailsItem(
+                                modifier = Modifier.weight(1f),
+                                label = androidStringResource(R.string.meowmi_track_label_started),
+                                text = startDate,
+                                placeholder = unsetLabel,
+                                tabularNums = true,
+                                onClick = onStartDateClick,
+                            )
+                            VerticalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                            )
+                            TrackDetailsItem(
+                                modifier = Modifier.weight(1f),
+                                label = androidStringResource(R.string.meowmi_track_label_finished),
+                                text = endDate,
+                                placeholder = unsetLabel,
+                                tabularNums = true,
+                                onClick = onEndDateClick,
+                            )
+                        }
                     }
                 }
             }
@@ -275,29 +327,54 @@ private fun TrackInfoItem(
     }
 }
 
-private const val UNSET_TEXT_ALPHA = 0.5F
-
 @Composable
 private fun TrackDetailsItem(
+    label: String,
     text: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = "",
+    tabularNums: Boolean = false,
 ) {
-    Box(
+    val isUnset = text.isNullOrBlank()
+    val valueStyle = if (tabularNums) {
+        MaterialTheme.typography.bodyMedium.copy(
+            fontWeight = if (isUnset) FontWeight.Normal else FontWeight.Medium,
+            fontFeatureSettings = "tnum",
+        )
+    } else {
+        MaterialTheme.typography.bodyMedium.copy(
+            fontWeight = if (isUnset) FontWeight.Normal else FontWeight.Medium,
+        )
+    }
+
+    Column(
         modifier = modifier
             .clickable(onClick = onClick)
             .fillMaxHeight()
-            .padding(12.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = text ?: placeholder,
+            text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = if (isUnset) placeholder else text,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodyMedium,
+            style = valueStyle,
             textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (text == null) UNSET_TEXT_ALPHA else 1f),
+            color = if (isUnset) {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
         )
     }
 }
@@ -307,17 +384,58 @@ private fun TrackInfoItemEmpty(
     tracker: Tracker,
     onNewSearch: () -> Unit,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = TrackCardShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+        ),
     ) {
-        TrackLogoIcon(tracker)
-        TextButton(
-            onClick = onNewSearch,
+        Row(
             modifier = Modifier
-                .padding(start = 16.dp)
-                .weight(1f),
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(text = stringResource(MR.strings.add_tracking))
+            TrackLogoIcon(tracker)
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = tracker.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = androidStringResource(R.string.meowmi_track_not_linked),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FilledTonalButton(
+                onClick = onNewSearch,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+            ) {
+                Text(
+                    text = stringResource(MR.strings.add_tracking),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -336,6 +454,7 @@ private fun TrackInfoItemMenu(
             Icon(
                 imageVector = MaterialSymbols.Rounded.MoreVert,
                 contentDescription = stringResource(MR.strings.label_more),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         DropdownMenu(
@@ -376,7 +495,12 @@ private fun TrackInfoItemMenu(
                 )
             }
             DropdownMenuItem(
-                text = { Text(stringResource(MR.strings.action_remove)) },
+                text = {
+                    Text(
+                        text = stringResource(MR.strings.action_remove),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                },
                 onClick = {
                     onRemoved()
                     expanded = false

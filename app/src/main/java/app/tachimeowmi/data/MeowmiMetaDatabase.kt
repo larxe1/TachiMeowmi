@@ -17,6 +17,25 @@ data class PanelBookmarkRecord(
     val chapterTitle: String? = null,
 )
 
+enum class SyncEntityType {
+    MANGA,
+    CATEGORY,
+    UNIFIED_WORK,
+    PANEL_BOOKMARK,
+}
+
+data class SyncTombstoneRecord(
+    val entityType: SyncEntityType,
+    val entityKey: String,
+    val deletedAt: Long,
+)
+
+data class SyncSnapshotRecord(
+    val entityType: SyncEntityType,
+    val entityKey: String,
+    val updatedAt: Long,
+)
+
 internal interface MeowmiMetaStore {
     fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta>
     fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta)
@@ -60,6 +79,17 @@ internal interface MeowmiMetaStore {
         chapterTitle: String? = null,
     ): Long
     fun deletePanelBookmark(bookmarkId: Long)
+
+    fun getWorkUpdatedAtMap(): Map<Long, Long>
+    fun getSyncTombstones(entityType: SyncEntityType? = null): List<SyncTombstoneRecord>
+    fun upsertSyncTombstone(record: SyncTombstoneRecord)
+    fun upsertSyncTombstones(records: List<SyncTombstoneRecord>)
+    fun deleteSyncTombstone(entityType: SyncEntityType, entityKey: String)
+    fun replaceSyncTombstones(records: List<SyncTombstoneRecord>)
+    fun getSyncSnapshots(entityType: SyncEntityType? = null): List<SyncSnapshotRecord>
+    fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>)
+    fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>)
+    fun clearSyncMetadata()
 }
 
 /**
@@ -192,9 +222,49 @@ class MeowmiMetaDatabase internal constructor(
         store.deletePanelBookmark(bookmarkId)
     }
 
+    fun getWorkUpdatedAtMap(): Map<Long, Long> = synchronized(lock) {
+        store.getWorkUpdatedAtMap()
+    }
+
+    fun getSyncTombstones(entityType: SyncEntityType? = null): List<SyncTombstoneRecord> = synchronized(lock) {
+        store.getSyncTombstones(entityType)
+    }
+
+    fun upsertSyncTombstone(record: SyncTombstoneRecord) = synchronized(lock) {
+        store.upsertSyncTombstone(record)
+    }
+
+    fun upsertSyncTombstones(records: List<SyncTombstoneRecord>) = synchronized(lock) {
+        store.upsertSyncTombstones(records)
+    }
+
+    fun deleteSyncTombstone(entityType: SyncEntityType, entityKey: String) = synchronized(lock) {
+        store.deleteSyncTombstone(entityType, entityKey)
+    }
+
+    fun replaceSyncTombstones(records: List<SyncTombstoneRecord>) = synchronized(lock) {
+        store.replaceSyncTombstones(records)
+    }
+
+    fun getSyncSnapshots(entityType: SyncEntityType? = null): List<SyncSnapshotRecord> = synchronized(lock) {
+        store.getSyncSnapshots(entityType)
+    }
+
+    fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>) = synchronized(lock) {
+        store.upsertSyncSnapshots(records)
+    }
+
+    fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>) = synchronized(lock) {
+        store.replaceSyncSnapshots(entityType, records)
+    }
+
+    fun clearSyncMetadata() = synchronized(lock) {
+        store.clearSyncMetadata()
+    }
+
     companion object {
         const val DATABASE_NAME = "meowmi_meta.db"
-        const val DATABASE_VERSION = 2
+        const val DATABASE_VERSION = 3
 
         internal fun createInMemory(): MeowmiMetaDatabase = MeowmiMetaDatabase(InMemoryMeowmiMetaStore())
     }
@@ -290,6 +360,7 @@ private class SqliteMeowmiMetaStore(
             ON meowmi_panel_bookmark(manga_id, created_at)
             """.trimIndent(),
         )
+        createSyncTablesV3(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -298,6 +369,32 @@ private class SqliteMeowmiMetaStore(
             addColumnIfMissing(db, "meowmi_panel_bookmark", "manga_title", "TEXT")
             addColumnIfMissing(db, "meowmi_panel_bookmark", "chapter_title", "TEXT")
         }
+        if (oldVersion < 3) {
+            createSyncTablesV3(db)
+        }
+    }
+
+    private fun createSyncTablesV3(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_sync_tombstone (
+                entity_type TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_key)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS meowmi_sync_snapshot (
+                entity_type TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_key)
+            )
+            """.trimIndent(),
+        )
     }
 
     private fun addColumnIfMissing(
@@ -739,6 +836,203 @@ private class SqliteMeowmiMetaStore(
         )
     }
 
+    override fun getWorkUpdatedAtMap(): Map<Long, Long> {
+        val result = LinkedHashMap<Long, Long>()
+        readableDatabase.rawQuery(
+            "SELECT work_id, updated_at FROM meowmi_work",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result[cursor.getLong(0)] = cursor.getLong(1)
+            }
+        }
+        return result
+    }
+
+    override fun getSyncTombstones(entityType: SyncEntityType?): List<SyncTombstoneRecord> {
+        val result = mutableListOf<SyncTombstoneRecord>()
+        val sql = if (entityType == null) {
+            "SELECT entity_type, entity_key, deleted_at FROM meowmi_sync_tombstone"
+        } else {
+            "SELECT entity_type, entity_key, deleted_at FROM meowmi_sync_tombstone WHERE entity_type = ?"
+        }
+        val args = entityType?.let { arrayOf(it.name) }
+        readableDatabase.rawQuery(sql, args).use { cursor ->
+            while (cursor.moveToNext()) {
+                val parsedType = parseSyncEntityType(cursor.getString(0)) ?: continue
+                result.add(
+                    SyncTombstoneRecord(
+                        entityType = parsedType,
+                        entityKey = cursor.getString(1),
+                        deletedAt = cursor.getLong(2),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    override fun upsertSyncTombstone(record: SyncTombstoneRecord) {
+        val values = ContentValues().apply {
+            put("entity_type", record.entityType.name)
+            put("entity_key", record.entityKey)
+            put("deleted_at", record.deletedAt)
+        }
+        writableDatabase.insertWithOnConflict(
+            "meowmi_sync_tombstone",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun upsertSyncTombstones(records: List<SyncTombstoneRecord>) {
+        if (records.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (record in records) {
+                val values = ContentValues().apply {
+                    put("entity_type", record.entityType.name)
+                    put("entity_key", record.entityKey)
+                    put("deleted_at", record.deletedAt)
+                }
+                db.insertWithOnConflict(
+                    "meowmi_sync_tombstone",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteSyncTombstone(entityType: SyncEntityType, entityKey: String) {
+        writableDatabase.delete(
+            "meowmi_sync_tombstone",
+            "entity_type = ? AND entity_key = ?",
+            arrayOf(entityType.name, entityKey),
+        )
+    }
+
+    override fun replaceSyncTombstones(records: List<SyncTombstoneRecord>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("meowmi_sync_tombstone", null, null)
+            for (record in records) {
+                val values = ContentValues().apply {
+                    put("entity_type", record.entityType.name)
+                    put("entity_key", record.entityKey)
+                    put("deleted_at", record.deletedAt)
+                }
+                db.insertWithOnConflict(
+                    "meowmi_sync_tombstone",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun getSyncSnapshots(entityType: SyncEntityType?): List<SyncSnapshotRecord> {
+        val result = mutableListOf<SyncSnapshotRecord>()
+        val sql = if (entityType == null) {
+            "SELECT entity_type, entity_key, updated_at FROM meowmi_sync_snapshot"
+        } else {
+            "SELECT entity_type, entity_key, updated_at FROM meowmi_sync_snapshot WHERE entity_type = ?"
+        }
+        val args = entityType?.let { arrayOf(it.name) }
+        readableDatabase.rawQuery(sql, args).use { cursor ->
+            while (cursor.moveToNext()) {
+                val parsedType = parseSyncEntityType(cursor.getString(0)) ?: continue
+                result.add(
+                    SyncSnapshotRecord(
+                        entityType = parsedType,
+                        entityKey = cursor.getString(1),
+                        updatedAt = cursor.getLong(2),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    override fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>) {
+        if (records.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (record in records) {
+                val values = ContentValues().apply {
+                    put("entity_type", record.entityType.name)
+                    put("entity_key", record.entityKey)
+                    put("updated_at", record.updatedAt)
+                }
+                db.insertWithOnConflict(
+                    "meowmi_sync_snapshot",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                "meowmi_sync_snapshot",
+                "entity_type = ?",
+                arrayOf(entityType.name),
+            )
+            for (record in records) {
+                val values = ContentValues().apply {
+                    put("entity_type", entityType.name)
+                    put("entity_key", record.entityKey)
+                    put("updated_at", record.updatedAt)
+                }
+                db.insertWithOnConflict(
+                    "meowmi_sync_snapshot",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun clearSyncMetadata() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("meowmi_sync_tombstone", null, null)
+            db.delete("meowmi_sync_snapshot", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun parseSyncEntityType(raw: String): SyncEntityType? {
+        return SyncEntityType.entries.firstOrNull { it.name == raw }
+    }
+
     private fun parseShelfKind(raw: String): ShelfKind {
         return ShelfKind.entries.firstOrNull { it.name == raw } ?: ShelfKind.COLLECTION
     }
@@ -755,8 +1049,11 @@ private class SqliteMeowmiMetaStore(
 private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     private val shelfMeta = LinkedHashMap<Long, ShelfCategoryMeta>()
     private val works = LinkedHashMap<Long, UnifiedWork>()
+    private val workUpdatedAt = LinkedHashMap<Long, Long>()
     private val sourceHealth = LinkedHashMap<Long, SourceHealthRecord>()
     private val panelBookmarks = LinkedHashMap<Long, PanelBookmarkRecord>()
+    private val syncTombstones = LinkedHashMap<Pair<SyncEntityType, String>, SyncTombstoneRecord>()
+    private val syncSnapshots = LinkedHashMap<Pair<SyncEntityType, String>, SyncSnapshotRecord>()
     private var nextWorkId = 1L
     private var nextBookmarkId = 1L
 
@@ -803,6 +1100,7 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
             ),
         )
         works[workId] = work
+        workUpdatedAt[workId] = now
         return work
     }
 
@@ -822,6 +1120,7 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
 
     override fun deleteWork(workId: Long) {
         works.remove(workId)
+        workUpdatedAt.remove(workId)
     }
 
     override fun updateWorkPrimaryAndPriorities(
@@ -842,16 +1141,19 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
             primaryMangaId = primaryMangaId,
             sources = updatedSources,
         )
+        workUpdatedAt[workId] = now
     }
 
     override fun updateWorkDownloadMode(workId: Long, mode: DownloadMode, now: Long) {
         val existing = works[workId] ?: return
         works[workId] = existing.copy(downloadMode = mode)
+        workUpdatedAt[workId] = now
     }
 
     override fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long) {
         val existing = works[workId] ?: return
         works[workId] = existing.copy(checkAllSources = enabled)
+        workUpdatedAt[workId] = now
     }
 
     override fun getAllSourceHealth(): Map<Long, SourceHealthRecord> = LinkedHashMap(sourceHealth)
@@ -898,5 +1200,60 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
 
     override fun deletePanelBookmark(bookmarkId: Long) {
         panelBookmarks.remove(bookmarkId)
+    }
+
+    override fun getWorkUpdatedAtMap(): Map<Long, Long> = LinkedHashMap(workUpdatedAt)
+
+    override fun getSyncTombstones(entityType: SyncEntityType?): List<SyncTombstoneRecord> {
+        return if (entityType == null) {
+            syncTombstones.values.toList()
+        } else {
+            syncTombstones.values.filter { it.entityType == entityType }
+        }
+    }
+
+    override fun upsertSyncTombstone(record: SyncTombstoneRecord) {
+        syncTombstones[record.entityType to record.entityKey] = record
+    }
+
+    override fun upsertSyncTombstones(records: List<SyncTombstoneRecord>) {
+        for (record in records) {
+            syncTombstones[record.entityType to record.entityKey] = record
+        }
+    }
+
+    override fun deleteSyncTombstone(entityType: SyncEntityType, entityKey: String) {
+        syncTombstones.remove(entityType to entityKey)
+    }
+
+    override fun replaceSyncTombstones(records: List<SyncTombstoneRecord>) {
+        syncTombstones.clear()
+        upsertSyncTombstones(records)
+    }
+
+    override fun getSyncSnapshots(entityType: SyncEntityType?): List<SyncSnapshotRecord> {
+        return if (entityType == null) {
+            syncSnapshots.values.toList()
+        } else {
+            syncSnapshots.values.filter { it.entityType == entityType }
+        }
+    }
+
+    override fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>) {
+        for (record in records) {
+            syncSnapshots[record.entityType to record.entityKey] = record
+        }
+    }
+
+    override fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>) {
+        syncSnapshots.entries.removeAll { it.key.first == entityType }
+        for (record in records) {
+            syncSnapshots[entityType to record.entityKey] = record.copy(entityType = entityType)
+        }
+    }
+
+    override fun clearSyncMetadata() {
+        syncTombstones.clear()
+        syncSnapshots.clear()
     }
 }

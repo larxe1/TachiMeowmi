@@ -1,5 +1,6 @@
 {
-  "version": "0.2.0",
-  "build": 2,
-  "releaseNotes": "Stage 4 editorial reader HUD, hands-free webtoon auto-scroll, chapter drawer, panel bookmarks, and Drive mirror fallback."
+  "version": "0.3.0",
+  "build": 3,
+  "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
+  "releaseNotes": "Stage 5: AniList and MyAnimeList OAuth setup with editorial tracking sheet, Import Wizard status tracking, Google Drive appDataFolder cloud sync, and Windows Suwayomi Sync Bridge."
 }

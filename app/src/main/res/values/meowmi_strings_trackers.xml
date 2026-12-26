@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tracking Settings Help Dialog -->
+    <string name="meowmi_tracking_help_title">Tracking setup</string>
+    <string name="meowmi_tracking_help_body">Connect AniList, MyAnimeList, or MangaUpdates to keep chapter progress, scores, and reading dates synced. AniList and MyAnimeList use your own free OAuth Client ID; MangaUpdates uses your username and password directly.</string>
+    <string name="meowmi_tracking_help_close">Close</string>
+
+    <!-- OAuth Client IDs Settings Group -->
+    <string name="meowmi_tracking_oauth_section">OAuth Client IDs</string>
+    <string name="meowmi_tracking_oauth_anilist_title">AniList Client ID</string>
+    <string name="meowmi_tracking_oauth_mal_title">MyAnimeList Client ID</string>
+    <string name="meowmi_tracking_oauth_configured">Configured</string>
+    <string name="meowmi_tracking_oauth_configured_masked">Configured (%1$s)</string>
+    <string name="meowmi_tracking_oauth_not_configured">Not configured - tap to set up</string>
+    <string name="meowmi_tracking_oauth_info">AniList and MyAnimeList require a free OAuth Client ID registered with the redirect URL shown in setup. MangaUpdates needs no OAuth - username and password login is ready.</string>
+
+    <!-- OAuth Client ID Setup Dialog -->
+    <string name="meowmi_tracking_oauth_dialog_title">Set up %1$s OAuth</string>
+    <string name="meowmi_tracking_oauth_dialog_edit_title">%1$s OAuth Client ID</string>
+    <string name="meowmi_tracking_oauth_dialog_step_1">1. Open %1$s developer settings and create a free app with this redirect URL:</string>
+    <string name="meowmi_tracking_oauth_dialog_step_2">2. Paste the Client ID below and continue.</string>
+    <string name="meowmi_tracking_oauth_redirect_label">Redirect URL</string>
+    <string name="meowmi_tracking_oauth_copy_redirect">Copy redirect URL</string>
+    <string name="meowmi_tracking_oauth_redirect_copied">Redirect URL copied</string>
+    <string name="meowmi_tracking_oauth_open_dev_page">Open developer page</string>
+    <string name="meowmi_tracking_oauth_client_id_label">Client ID</string>
+    <string name="meowmi_tracking_oauth_client_id_hint">Paste your Client ID</string>
+    <string name="meowmi_tracking_oauth_save_and_sign_in">Save &amp; sign in</string>
+    <string name="meowmi_tracking_oauth_save">Save</string>
+    <string name="meowmi_tracking_oauth_clear">Clear</string>
+    <string name="meowmi_tracking_oauth_cleared">%1$s Client ID cleared</string>
+    <string name="meowmi_tracking_oauth_saved">%1$s Client ID saved</string>
+    <string name="meowmi_tracking_oauth_missing_error">%1$s OAuth Client ID is not configured</string>
+
+    <!-- OAuth Login Errors -->
+    <string name="meowmi_tracking_login_failed">%1$s sign-in failed: %2$s</string>
+    <string name="meowmi_tracking_login_failed_generic">%1$s sign-in failed. Please try again.</string>
+
+    <!-- Editorial Tracking Sheet -->
+    <string name="meowmi_track_label_status">Status</string>
+    <string name="meowmi_track_label_chapters">Chapters</string>
+    <string name="meowmi_track_label_score">Score</string>
+    <string name="meowmi_track_label_started">Started</string>
+    <string name="meowmi_track_label_finished">Finished</string>
+    <string name="meowmi_track_not_linked">Not linked yet</string>
+    <string name="meowmi_track_unset_value">Not set</string>
+
+    <!-- Import Wizard Updates -->
+    <string name="meowmi_import_step_1_completed">Library restored (%1$d titles)</string>
+    <string name="meowmi_import_step_1_pending">Restore your .tachibk backup to bring over library entries, chapters, categories, and track links.</string>
+    <string name="meowmi_import_step_3_completed">Reindexed %1$d downloaded chapters</string>
+    <string name="meowmi_import_step_4_note">Your .tachibk backup restores manga track links and chapter progress automatically. Sign in again on this device to refresh login tokens.</string>
+    <string name="meowmi_import_step_4_connected">Connected</string>
+    <string name="meowmi_import_step_4_not_connected">Not signed in</string>
+    <string name="meowmi_import_step_4_summary">%1$d of %2$d trackers connected</string>
+</resources>
