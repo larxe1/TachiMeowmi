@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Settings Main Screen Section Headers -->
+    <string name="meowmi_settings_section_display">Reading &amp; Display</string>
+    <string name="meowmi_settings_section_content">Sources &amp; Data</string>
+    <string name="meowmi_settings_section_system">System</string>
+</resources>

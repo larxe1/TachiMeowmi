@@ -25,4 +25,7 @@
     <string name="meowmi_home_empty_title">Empty shelf</string>
     <string name="meowmi_home_empty_browse">Browse Sources</string>
     <string name="meowmi_home_empty_import">Import from Mihon</string>
+    <string name="meowmi_home_empty_load_samples">Load 2 samples</string>
+    <string name="meowmi_home_sample_banner">Sample preview</string>
+    <string name="meowmi_home_sample_clear">Clear</string>
 </resources>

@@ -1,11 +1,21 @@
 package eu.kanade.presentation.more.settings
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
@@ -15,6 +25,7 @@ import eu.kanade.presentation.more.settings.screen.SearchableSettings
 import eu.kanade.presentation.more.settings.widget.PreferenceGroupHeader
 import kotlinx.coroutines.delay
 import tachiyomi.presentation.core.components.ScrollbarLazyColumn
+import tachiyomi.presentation.core.util.plus
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -29,10 +40,11 @@ fun PreferenceScreen(
     contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val state = rememberLazyListState()
+    val sections = items.toSections()
     val highlightKey = SearchableSettings.highlightKey
     if (highlightKey != null) {
         LaunchedEffect(Unit) {
-            val i = items.findHighlightedIndex(highlightKey)
+            val i = sections.findHighlightedIndex(highlightKey)
             if (i >= 0) {
                 delay(0.5.seconds)
                 state.animateScrollToItem(i)
@@ -44,39 +56,37 @@ fun PreferenceScreen(
     ScrollbarLazyColumn(
         modifier = modifier,
         state = state,
-        contentPadding = contentPadding,
+        contentPadding = contentPadding + PaddingValues(bottom = 24.dp),
     ) {
-        items.fastForEachIndexed { i, preference ->
-            when (preference) {
-                // Create Preference Group
-                is Preference.PreferenceGroup -> {
-                    if (!preference.visible) return@fastForEachIndexed
-
-                    item {
-                        Column {
-                            PreferenceGroupHeader(
-                                title = preference.title,
-                                highlighted = preference.title == highlightKey,
-                            )
-                        }
-                    }
-                    items(preference.preferenceItems) { item ->
-                        PreferenceItem(
-                            item = item,
+        itemsIndexed(
+            items = sections,
+            key = { index, section ->
+                when (section) {
+                    is PreferenceSection.Group -> "group-$index-${section.title}"
+                    is PreferenceSection.Standalone -> "standalone-$index"
+                }
+            },
+        ) { index, section ->
+            when (section) {
+                is PreferenceSection.Group -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        PreferenceGroupHeader(
+                            title = section.title,
+                            highlighted = section.title == highlightKey,
+                        )
+                        PreferenceSectionCard(
+                            items = section.items,
                             highlightKey = highlightKey,
                         )
                     }
-                    item {
-                        if (i < items.lastIndex) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                        }
-                    }
                 }
 
-                // Create Preference Item
-                is Preference.PreferenceItem<*, *> -> item {
-                    PreferenceItem(
-                        item = preference,
+                is PreferenceSection.Standalone -> {
+                    PreferenceSectionCard(
+                        modifier = Modifier.padding(top = 12.dp),
+                        items = section.items,
                         highlightKey = highlightKey,
                     )
                 }
@@ -85,16 +95,101 @@ fun PreferenceScreen(
     }
 }
 
-private fun List<Preference>.findHighlightedIndex(highlightKey: String): Int {
-    return flatMap {
-        if (it is Preference.PreferenceGroup) {
-            buildList<String?> {
-                add(it.title) // Header
-                addAll(it.preferenceItems.map { groupItem -> groupItem.title })
-                add(null) // Spacer
+@Composable
+private fun PreferenceSectionCard(
+    items: List<Preference.PreferenceItem<*, *>>,
+    highlightKey: String?,
+    modifier: Modifier = Modifier,
+) {
+    val firstVisibleIndex = items.indexOfFirst { it.visible }
+    if (firstVisibleIndex == -1) return
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            items.fastForEachIndexed { index, item ->
+                AnimatedVisibility(
+                    visible = item.visible && index > firstVisibleIndex,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                    )
+                }
+                PreferenceItem(
+                    item = item,
+                    highlightKey = highlightKey,
+                )
             }
-        } else {
-            listOf(it.title)
         }
-    }.indexOfFirst { it == highlightKey }
+    }
+}
+
+private sealed interface PreferenceSection {
+    data class Group(
+        val title: String,
+        val items: List<Preference.PreferenceItem<*, *>>,
+    ) : PreferenceSection
+
+    data class Standalone(
+        val items: List<Preference.PreferenceItem<*, *>>,
+    ) : PreferenceSection
+}
+
+private fun List<Preference>.toSections(): List<PreferenceSection> {
+    val result = mutableListOf<PreferenceSection>()
+    val pendingStandalone = mutableListOf<Preference.PreferenceItem<*, *>>()
+
+    fun flushStandalone() {
+        if (pendingStandalone.isNotEmpty()) {
+            result += PreferenceSection.Standalone(pendingStandalone.toList())
+            pendingStandalone.clear()
+        }
+    }
+
+    for (preference in this) {
+        when (preference) {
+            is Preference.PreferenceGroup -> {
+                flushStandalone()
+                if (preference.visible) {
+                    result += PreferenceSection.Group(
+                        title = preference.title,
+                        items = preference.preferenceItems,
+                    )
+                }
+            }
+            is Preference.PreferenceItem<*, *> -> {
+                pendingStandalone += preference
+            }
+        }
+    }
+    flushStandalone()
+    return result
+}
+
+private fun List<PreferenceSection>.findHighlightedIndex(highlightKey: String): Int {
+    return indexOfFirst { section ->
+        when (section) {
+            is PreferenceSection.Group -> {
+                section.title == highlightKey || section.items.any { it.visible && it.title == highlightKey }
+            }
+            is PreferenceSection.Standalone -> {
+                section.items.any { it.visible && it.title == highlightKey }
+            }
+        }
+    }
 }

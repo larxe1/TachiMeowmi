@@ -22,9 +22,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.theme.TachiyomiPreviewTheme
-import mihon.icons.custommaterialsymbols.CustomMaterialSymbols
-import mihon.icons.custommaterialsymbols.rounded.DownloadArrow
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Folder
 
 private val DarkBadgeScrim = Color(0xD1111318)
@@ -56,7 +55,7 @@ internal fun DownloadsBadge(count: Int) {
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = CustomMaterialSymbols.Rounded.DownloadArrow,
+                imageVector = MaterialSymbols.Rounded.Check,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.tertiary,
                 modifier = Modifier.size(13.dp),

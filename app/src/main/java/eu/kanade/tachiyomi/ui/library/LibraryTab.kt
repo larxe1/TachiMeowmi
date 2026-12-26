@@ -107,7 +107,12 @@ data object LibraryTab : Tab {
         }
         val showSmartHeader = !state.selectionMode &&
             state.searchQuery.isNullOrEmpty() &&
-            (state.continueReading.isNotEmpty() || state.statusShelves.isNotEmpty() || customCollections.isNotEmpty())
+            (
+                state.hasSampleManga ||
+                    state.continueReading.isNotEmpty() ||
+                    state.statusShelves.isNotEmpty() ||
+                    customCollections.isNotEmpty()
+                )
 
         val onClickRefresh: suspend (Category?) -> Boolean = { category ->
             val started = LibraryUpdateWorker.startNow(context.workManager, category)
@@ -190,7 +195,7 @@ data object LibraryTab : Tab {
                             .padding(contentPadding)
                             .verticalScroll(rememberScrollState()),
                     ) {
-                        if (state.statusShelves.isNotEmpty() || customCollections.isNotEmpty()) {
+                        if (state.hasSampleManga || state.statusShelves.isNotEmpty() || customCollections.isNotEmpty()) {
                             MeowmiSmartHomeHeader(
                                 continueReading = state.continueReading,
                                 statusShelves = state.statusShelves,
@@ -203,6 +208,8 @@ data object LibraryTab : Tab {
                                     )
                                 },
                                 onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
+                                hasSampleManga = state.hasSampleManga,
+                                onClearSamples = viewModel::clearSampleManga,
                             )
                         }
                         MeowmiEmptyLibraryContent(
@@ -212,6 +219,7 @@ data object LibraryTab : Tab {
                             onImportFromMihon = {
                                 navigator.push(MeowmiImportWizardScreen)
                             },
+                            onLoadSamples = viewModel::loadSampleManga,
                         )
                     }
                 }
@@ -267,6 +275,8 @@ data object LibraryTab : Tab {
                                         )
                                     },
                                     onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
+                                    hasSampleManga = state.hasSampleManga,
+                                    onClearSamples = viewModel::clearSampleManga,
                                 )
                             }
                         } else {

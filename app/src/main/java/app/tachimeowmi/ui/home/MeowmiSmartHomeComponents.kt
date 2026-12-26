@@ -137,6 +137,8 @@ fun MeowmiSmartHomeHeader(
     onClickContinueManga: (Long) -> Unit,
     onClickResumeChapter: (ContinueReadingItem) -> Unit,
     onSelectCategoryPage: (Int) -> Unit,
+    hasSampleManga: Boolean = false,
+    onClearSamples: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -145,6 +147,13 @@ fun MeowmiSmartHomeHeader(
             .padding(bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (hasSampleManga) {
+            MeowmiSamplePreviewBanner(
+                onClearSamples = onClearSamples,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
+
         if (continueReading.isNotEmpty()) {
             MeowmiContinueReadingStrip(
                 items = continueReading,
@@ -174,9 +183,63 @@ fun MeowmiSmartHomeHeader(
 }
 
 @Composable
+private fun MeowmiSamplePreviewBanner(
+    onClearSamples: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                )
+                Text(
+                    text = stringResource(R.string.meowmi_home_sample_banner),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.meowmi_home_sample_clear),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onClearSamples)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
 fun MeowmiEmptyLibraryContent(
     onBrowseSources: () -> Unit,
     onImportFromMihon: () -> Unit,
+    onLoadSamples: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -241,6 +304,21 @@ fun MeowmiEmptyLibraryContent(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            if (onLoadSamples != null) {
+                TextButton(
+                    onClick = onLoadSamples,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.meowmi_home_empty_load_samples),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

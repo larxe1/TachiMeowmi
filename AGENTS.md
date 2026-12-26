@@ -55,3 +55,14 @@ git diff --name-only v0.21.3..HEAD -- source-api core/common/src/main/kotlin/eu/
 - Verify builds with Gradle (`.\gradlew.bat clean testDebugUnitTest assembleDebug assembleRelease --no-daemon`) using JDK 21 (`D:\DevTools\jdk-21\jdk-21.0.13.1+2`) and caches pointed at `D:\DevTools\`.
 - Run the Contract Guard command and confirm `git status` contains zero secrets or forbidden-path edits.
 - For UI or behavior changes, validate on a real Android device or emulator against `docs/SMOKE.md`.
+
+## Google Drive APK Distribution
+
+- Target Drive folder: `Games` (`1PKKE3oKSo7HeqIEW-r1VS0cbW_N9fNhI`)
+- Existing persistent APK file ID: `1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ`
+- Required Drive filename: `TachiMeowmi-arm64-v8a-release.apk` (always include the app name in the Drive filename, never generic `app-arm64-v8a-release.apk` or `app-debug.apk`).
+- After verifying a signed release APK with `apksigner` (`CN=TachiMeowmi`), update the existing Drive file in place to keep the link stable:
+  ```powershell
+  gdrive mutate update 1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ app\build\outputs\apk\release\app-arm64-v8a-release.apk
+  ```
+- Ensure the Drive file is named `TachiMeowmi-arm64-v8a-release.apk` (use `gdrive mutate rename` if it is still generically named). Never run public sharing (`--type anyone`) or destructive Drive commands without explicit instruction.

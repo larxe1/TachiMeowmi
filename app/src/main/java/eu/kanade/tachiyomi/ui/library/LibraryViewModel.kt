@@ -6,6 +6,7 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.ShelfCategoryMeta
@@ -112,11 +113,13 @@ class LibraryViewModel(
     private val trackerManager: TrackerManager,
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
+    private val sampleDataManager: MeowmiSampleDataManager,
 ) : ViewModel() {
 
     init {
         viewModelScope.launch {
             meowmiShelfRepository.ensureDefaultShelvesExist()
+            sampleDataManager.seedIfEmptyAndNotDismissed()
         }
     }
 
@@ -290,6 +293,8 @@ class LibraryViewModel(
             emptyList()
         }
 
+        val hasSampleManga = favorites.any { MeowmiSampleDataManager.isSampleManga(it.libraryManga.manga) }
+
         LibraryData(
             isInitialized = true,
             showSystemCategory = showSystemCategory,
@@ -303,6 +308,7 @@ class LibraryViewModel(
             isVaultUnlocked = aux.isVaultUnlocked,
             vaultItems = vaultItems,
             vaultCategories = vaultCategories,
+            hasSampleManga = hasSampleManga,
         )
     }
         .distinctUntilChanged()
@@ -906,6 +912,18 @@ class LibraryViewModel(
         meowmiVaultController.setViewingVaultSurface(active)
     }
 
+    fun loadSampleManga() {
+        appScope.launch {
+            sampleDataManager.seedSampleManga()
+        }
+    }
+
+    fun clearSampleManga() {
+        appScope.launch {
+            sampleDataManager.clearSampleManga()
+        }
+    }
+
     sealed interface Dialog {
         data object SettingsSheet : Dialog
         data class ChangeCategory(
@@ -947,6 +965,7 @@ class LibraryViewModel(
         val isVaultUnlocked: Boolean = false,
         val vaultItems: List<VaultMangaItem> = emptyList(),
         val vaultCategories: List<VaultCategoryItem> = emptyList(),
+        val hasSampleManga: Boolean = false,
     ) {
         val favoritesById by lazy { favorites.associateBy { it.id } }
     }
@@ -988,6 +1007,8 @@ class LibraryViewModel(
         val vaultItems: List<VaultMangaItem> = libraryData.vaultItems
 
         val vaultCategories: List<VaultCategoryItem> = libraryData.vaultCategories
+
+        val hasSampleManga: Boolean = libraryData.hasSampleManga
 
         val statusShelves: List<ShelfFilterItem> by lazy {
             val pageIndexById = displayedCategories.withIndex().associate { (index, cat) -> cat.id to index }
