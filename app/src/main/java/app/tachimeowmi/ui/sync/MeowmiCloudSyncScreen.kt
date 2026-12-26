@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -100,11 +101,12 @@ data object MeowmiCloudSyncScreen : Screen() {
         var showSignOutDialog by remember { mutableStateOf(false) }
         var setupExpanded by remember { mutableStateOf(false) }
 
+        val activity = remember(context) { context.findActivity() }
         val authLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.StartIntentSenderForResult(),
         ) { result ->
             scope.launch {
-                syncManager.onAuthorizationActivityResult(result.resultCode, result.data)
+                syncManager.onAuthorizationActivityResult(result.resultCode, result.data, activity)
             }
         }
 
@@ -115,11 +117,8 @@ data object MeowmiCloudSyncScreen : Screen() {
                     val request = IntentSenderRequest.Builder(pendingResolution.intentSender).build()
                     authLauncher.launch(request)
                     syncManager.clearPendingResolution()
-                } catch (_: Exception) {
-                    syncManager.clearPendingResolution()
-                    scope.launch {
-                        syncManager.onAuthorizationActivityResult(Activity.RESULT_CANCELED, null)
-                    }
+                } catch (e: Exception) {
+                    syncManager.onAuthorizationLaunchFailed(e)
                 }
             }
         }
@@ -149,7 +148,7 @@ data object MeowmiCloudSyncScreen : Screen() {
                 item(key = "sync-hero") {
                     HeroAccountCard(
                         state = state,
-                        onSignInClick = { scope.launch { syncManager.beginSignIn() } },
+                        onSignInClick = { scope.launch { syncManager.beginSignIn(activity) } },
                         onSyncNowClick = { scope.launch { syncManager.syncNow("manual") } },
                         onSignOutClick = { showSignOutDialog = true },
                     )
@@ -159,7 +158,7 @@ data object MeowmiCloudSyncScreen : Screen() {
                     item(key = "sync-banner") {
                         StatusBannerCard(
                             state = state,
-                            onReconnectClick = { scope.launch { syncManager.beginSignIn() } },
+                            onReconnectClick = { scope.launch { syncManager.beginSignIn(activity) } },
                             onRetryClick = { scope.launch { syncManager.syncNow("manual_retry") } },
                         )
                     }
@@ -896,6 +895,12 @@ private fun SetupInfoCard(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 private fun copyToClipboard(context: Context, label: String, text: String) {

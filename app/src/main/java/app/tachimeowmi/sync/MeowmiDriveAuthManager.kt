@@ -1,5 +1,6 @@
 package app.tachimeowmi.sync
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -37,7 +38,7 @@ class MeowmiDriveAuthManager(
 ) {
     private val appContext = context.applicationContext
 
-    suspend fun authorizeDriveAppData(): DriveAuthResult {
+    suspend fun authorizeDriveAppData(activity: Activity? = null): DriveAuthResult {
         val playServicesStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
         if (playServicesStatus != ConnectionResult.SUCCESS) {
             return DriveAuthResult.Unavailable(
@@ -49,8 +50,14 @@ class MeowmiDriveAuthManager(
             .setRequestedScopes(listOf(Scope(DRIVE_APPDATA_SCOPE)))
             .build()
 
+        val client = if (activity != null) {
+            Identity.getAuthorizationClient(activity)
+        } else {
+            Identity.getAuthorizationClient(appContext)
+        }
+
         return try {
-            val result = Identity.getAuthorizationClient(appContext)
+            val result = client
                 .authorize(request)
                 .awaitResult()
             mapAuthorizationResult(result)
@@ -66,22 +73,42 @@ class MeowmiDriveAuthManager(
         }
     }
 
-    fun extractFromActivityResult(data: Intent?): DriveAuthResult {
-        if (data == null) {
-            return DriveAuthResult.Failed("Google Drive sign-in was cancelled.")
+    fun extractFromActivityResult(
+        resultCode: Int,
+        data: Intent?,
+        activity: Activity? = null,
+    ): DriveAuthResult {
+        val client = if (activity != null) {
+            Identity.getAuthorizationClient(activity)
+        } else {
+            Identity.getAuthorizationClient(appContext)
         }
-        return try {
-            val result = Identity.getAuthorizationClient(appContext)
-                .getAuthorizationResultFromIntent(data)
-            mapAuthorizationResult(result)
-        } catch (e: ApiException) {
-            DriveAuthResult.Failed(formatApiExceptionMessage(e), e)
-        } catch (e: Exception) {
-            DriveAuthResult.Failed(
-                e.message?.takeIf { it.isNotBlank() } ?: "Could not read Google Drive authorization result.",
-                e,
-            )
+
+        if (data != null) {
+            try {
+                val result = client.getAuthorizationResultFromIntent(data)
+                if (resultCode == Activity.RESULT_OK) {
+                    return mapAuthorizationResult(result)
+                }
+                val token = result.accessToken
+                if (!token.isNullOrBlank()) {
+                    return DriveAuthResult.Authorized(token)
+                }
+            } catch (e: ApiException) {
+                return DriveAuthResult.Failed(formatApiExceptionMessage(e), e)
+            } catch (e: Exception) {
+                return DriveAuthResult.Failed(
+                    e.message?.takeIf { it.isNotBlank() } ?: "Could not read Google Drive authorization result.",
+                    e,
+                )
+            }
         }
+
+        if (resultCode != Activity.RESULT_OK) {
+            return DriveAuthResult.Failed(formatCancelledDiagnosticMessage(resultCode, data))
+        }
+
+        return DriveAuthResult.Failed("Google Drive returned an empty authorization result.")
     }
 
     private fun mapAuthorizationResult(result: AuthorizationResult): DriveAuthResult {
@@ -99,18 +126,66 @@ class MeowmiDriveAuthManager(
     }
 
     private fun formatApiExceptionMessage(e: ApiException): String {
-        return when (e.statusCode) {
+        val code = e.statusCode
+        val detail = e.statusMessage?.takeIf { it.isNotBlank() }
+        val codeLabel = if (detail != null) "code $code: $detail" else "code $code"
+        return when (code) {
             CommonStatusCodes.DEVELOPER_ERROR -> {
                 val sha1 = getAppSigningSha1(appContext)
                 val shaSuffix = if (sha1.isNotBlank()) " (SHA-1: $sha1)" else ""
-                "Google Cloud OAuth Android client is not configured for ${appContext.packageName}$shaSuffix."
+                "Google Cloud OAuth Android client mismatch for ${appContext.packageName}$shaSuffix " +
+                    "[$codeLabel]. Wait 5-10 minutes if you just created the client."
             }
-            CommonStatusCodes.CANCELED -> "Google Drive sign-in was cancelled."
-            CommonStatusCodes.NETWORK_ERROR -> "Network error while contacting Google Play Services."
-            CommonStatusCodes.SIGN_IN_REQUIRED -> "Sign in with a Google account on this device to enable sync."
-            else -> e.statusMessage?.takeIf { it.isNotBlank() }
-                ?: "Google Drive authorization failed (code ${e.statusCode})."
+            CommonStatusCodes.CANCELED -> {
+                val sha1 = getAppSigningSha1(appContext)
+                val shaSuffix = if (sha1.isNotBlank()) " | SHA-1: $sha1" else ""
+                "Google Drive sign-in was cancelled [$codeLabel]. " +
+                    "Verify the Android OAuth client for ${appContext.packageName}$shaSuffix " +
+                    "and wait 5-10 minutes if newly created."
+            }
+            CommonStatusCodes.NETWORK_ERROR -> "Network error while contacting Google Play Services [$codeLabel]."
+            CommonStatusCodes.SIGN_IN_REQUIRED ->
+                "Sign in with a Google account on this device to enable sync [$codeLabel]."
+            else -> "Google Drive authorization failed [$codeLabel]."
         }
+    }
+
+    private fun formatCancelledDiagnosticMessage(resultCode: Int, data: Intent?): String {
+        val sha1 = getAppSigningSha1(appContext)
+        val safeExtras = extractSafeDiagnosticExtras(data)
+        val parts = mutableListOf(
+            "resultCode=$resultCode",
+            "pkg=${appContext.packageName}",
+        )
+        if (sha1.isNotBlank()) {
+            parts.add("SHA-1=$sha1")
+        }
+        if (safeExtras.isNotBlank()) {
+            parts.add("extras={$safeExtras}")
+        }
+        return "Google Drive sign-in did not complete (${parts.joinToString(", ")}). " +
+            "Verify your Android OAuth client in Google Cloud Console and wait 5-10 minutes if newly created."
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSafeDiagnosticExtras(data: Intent?): String {
+        val bundle = data?.extras ?: return ""
+        val blockedFragments = listOf("token", "secret", "auth", "password", "credential", "email", "cookie")
+        val allowedKeyFragments = listOf("status", "error", "code", "message", "reason")
+        val entries = mutableListOf<String>()
+        for (key in bundle.keySet()) {
+            val lower = key.lowercase()
+            if (blockedFragments.any { lower.contains(it) }) continue
+            if (allowedKeyFragments.none { lower.contains(it) }) continue
+            val value = bundle.get(key) ?: continue
+            val formatted = when (value) {
+                is Number, is Boolean -> value.toString()
+                is String -> value.take(120)
+                else -> value::class.java.simpleName
+            }
+            entries.add("$key=$formatted")
+        }
+        return entries.joinToString("; ")
     }
 
     private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->

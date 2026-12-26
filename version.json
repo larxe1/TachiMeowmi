@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "build": 3,
+  "version": "0.3.1",
+  "build": 4,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
-  "releaseNotes": "Stage 5: AniList and MyAnimeList OAuth setup with editorial tracking sheet, Import Wizard status tracking, Google Drive appDataFolder cloud sync, and Windows Suwayomi Sync Bridge."
+  "releaseNotes": "Fix Google Drive sign-in Activity handoff, surface detailed Google authorization status codes and diagnostics, and add PRIVACY.md for Google Auth production publishing."
 }

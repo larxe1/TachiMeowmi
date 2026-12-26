@@ -131,7 +131,7 @@ class MeowmiCloudSyncManager(
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<CloudSyncUiState> = _state.asStateFlow()
 
-    suspend fun beginSignIn(): Result<Unit> {
+    suspend fun beginSignIn(activity: Activity? = null): Result<Unit> {
         _state.update {
             it.copy(
                 phase = SyncPhase.AUTHORIZING,
@@ -141,7 +141,7 @@ class MeowmiCloudSyncManager(
             )
         }
 
-        return when (val authResult = authManager.authorizeDriveAppData()) {
+        return when (val authResult = authManager.authorizeDriveAppData(activity)) {
             is DriveAuthResult.Authorized -> completeSignInWithToken(authResult.accessToken)
             is DriveAuthResult.NeedsResolution -> {
                 _state.update {
@@ -164,15 +164,14 @@ class MeowmiCloudSyncManager(
         }
     }
 
-    suspend fun onAuthorizationActivityResult(resultCode: Int, data: Intent?): Result<Unit> {
+    suspend fun onAuthorizationActivityResult(
+        resultCode: Int,
+        data: Intent?,
+        activity: Activity? = null,
+    ): Result<Unit> {
         clearPendingResolution()
-        if (resultCode != Activity.RESULT_OK) {
-            val message = "Google Drive sign-in was cancelled."
-            setAuthFailure(message)
-            return Result.failure(IllegalStateException(message))
-        }
 
-        return when (val authResult = authManager.extractFromActivityResult(data)) {
+        return when (val authResult = authManager.extractFromActivityResult(resultCode, data, activity)) {
             is DriveAuthResult.Authorized -> completeSignInWithToken(authResult.accessToken)
             is DriveAuthResult.NeedsResolution -> {
                 _state.update {
@@ -193,6 +192,12 @@ class MeowmiCloudSyncManager(
                 Result.failure(authResult.cause ?: IllegalStateException(authResult.message))
             }
         }
+    }
+
+    fun onAuthorizationLaunchFailed(error: Throwable) {
+        clearPendingResolution()
+        val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+        setAuthFailure("Could not open Google sign-in dialog: $detail")
     }
 
     fun clearPendingResolution() {
