@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -27,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tachimeowmi.data.SourceHealthRecord
@@ -84,7 +86,7 @@ fun SourcesScreen(
         )
         else -> {
             ScrollbarLazyColumn(
-                contentPadding = contentPadding + topSmallPaddingValues,
+                contentPadding = contentPadding + topSmallPaddingValues + PaddingValues(bottom = 12.dp),
             ) {
                 if (deadEnabledSourceIds.isNotEmpty()) {
                     item(key = "meowmi-dead-sources-banner", contentType = "banner") {
@@ -149,9 +151,9 @@ private fun DeadSourcesBanner(
     val deadColor = MeowmiHealthColors.dead()
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, deadColor.copy(alpha = 0.4f)),
     ) {
         Row(
             modifier = Modifier
@@ -194,7 +196,7 @@ private fun SourceHeader(
     Text(
         text = LocaleHelper.getSourceDisplayName(language, context),
         modifier = modifier
-            .padding(horizontal = MaterialTheme.padding.medium, vertical = MaterialTheme.padding.small),
+            .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
         style = MaterialTheme.typography.header,
     )
 }
@@ -208,62 +210,71 @@ private fun SourceItem(
     onClickPin: (Source) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BaseSourceItem(
-        modifier = modifier,
-        source = source,
-        onClickItem = { onClickItem(source, Listing.Popular) },
-        onLongClickItem = { onLongClickItem(source) },
-        content = { itemSource, sourceLangString ->
-            Column(
-                modifier = Modifier
-                    .padding(horizontal = MaterialTheme.padding.medium)
-                    .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = itemSource.name,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+    ) {
+        BaseSourceItem(
+            source = source,
+            onClickItem = { onClickItem(source, Listing.Popular) },
+            onLongClickItem = { onLongClickItem(source) },
+            content = { itemSource, sourceLangString ->
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = MaterialTheme.padding.medium)
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    if (sourceLangString != null) {
+                    Text(
+                        text = itemSource.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (sourceLangString != null) {
+                            Text(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .secondaryItemAlpha(),
+                                text = sourceLangString,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (health != null) {
+                            SourceHealthDotPill(status = health.status)
+                        }
+                    }
+                }
+            },
+            action = {
+                if (source.supportsLatest) {
+                    TextButton(onClick = { onClickItem(source, Listing.Latest) }) {
                         Text(
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .secondaryItemAlpha(),
-                            text = sourceLangString,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
+                            text = stringResource(MR.strings.latest),
+                            style = LocalTextStyle.current.copy(
+                                color = MaterialTheme.colorScheme.primary,
+                            ),
                         )
                     }
-                    if (health != null) {
-                        SourceHealthDotPill(status = health.status)
-                    }
                 }
-            }
-        },
-        action = {
-            if (source.supportsLatest) {
-                TextButton(onClick = { onClickItem(source, Listing.Latest) }) {
-                    Text(
-                        text = stringResource(MR.strings.latest),
-                        style = LocalTextStyle.current.copy(
-                            color = MaterialTheme.colorScheme.primary,
-                        ),
-                    )
-                }
-            }
-            SourcePinButton(
-                isPinned = Pin.Pinned in source.pin,
-                onClick = { onClickPin(source) },
-            )
-        },
-    )
+                SourcePinButton(
+                    isPinned = Pin.Pinned in source.pin,
+                    onClick = { onClickPin(source) },
+                )
+            },
+        )
+    }
 }
 
 @Composable

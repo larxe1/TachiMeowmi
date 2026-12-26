@@ -12,10 +12,20 @@ data class RemoteReleaseInfo(
     val sha256: String?,
 )
 
+sealed interface UpdateCheckResult {
+    data class UpdateAvailable(val release: RemoteReleaseInfo) : UpdateCheckResult
+    data object UpToDate : UpdateCheckResult
+    data object NoPublishedRelease : UpdateCheckResult
+}
+
 sealed interface AppUpdateState {
     data object Idle : AppUpdateState
     data object Checking : AppUpdateState
-    data class UpToDate(val currentVersion: String, val currentBuild: Long) : AppUpdateState
+    data class UpToDate(
+        val currentVersion: String,
+        val currentBuild: Long,
+        val noPublishedRelease: Boolean = false,
+    ) : AppUpdateState
     data class Available(val release: RemoteReleaseInfo) : AppUpdateState
     data class Downloading(
         val release: RemoteReleaseInfo,

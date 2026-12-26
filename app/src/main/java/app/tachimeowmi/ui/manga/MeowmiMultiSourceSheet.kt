@@ -30,13 +30,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +66,6 @@ import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import mihon.icons.materialsymbols.rounded.Search
-import mihon.icons.materialsymbols.rounded.SwapCalls
 import mihon.icons.materialsymbols.roundedfilled.CheckCircle
 import app.tachimeowmi.data.ChapterVariant
 import app.tachimeowmi.data.DownloadMode
@@ -114,12 +110,21 @@ fun MeowmiRankedSourcesStrip(
 ) {
     val primary = linkedSources.firstOrNull() ?: return
     val backupCount = (linkedSources.size - 1).coerceAtLeast(0)
+    val speedKbps = primary.health?.avgSpeedKbps ?: 0
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val dotColor = when (primary.health?.status) {
+        SourceHealthStatus.HEALTHY -> MeowmiHealthColors.healthy(isDark)
+        SourceHealthStatus.CLOUDFLARE -> MeowmiHealthColors.warning(isDark)
+        SourceHealthStatus.THROTTLED -> MeowmiHealthColors.throttled(isDark)
+        SourceHealthStatus.DEAD -> MeowmiHealthColors.dead(isDark)
+        null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+    }
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(10.dp),
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         onClick = onManageClick,
@@ -127,65 +132,86 @@ fun MeowmiRankedSourcesStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = stringResource(R.string.meowmi_manga_rank_badge, 1),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFeatureSettings = "tnum",
-                ),
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_manga_rank_badge, 1),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                )
+            }
 
             Text(
                 text = primary.sourceName,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
 
-            MeowmiHealthBadge(
-                status = primary.health?.status,
-                compact = true,
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
             )
+
+            if (speedKbps > 0) {
+                Text(
+                    text = stringResource(R.string.meowmi_manga_speed_kbps, speedKbps),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
 
             if (backupCount > 0) {
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
+                    shape = CircleShape,
                     color = MaterialTheme.colorScheme.secondaryContainer,
                 ) {
                     Text(
-                        text = stringResource(R.string.meowmi_manga_backup_count, backupCount),
+                        text = pluralStringResource(
+                            R.plurals.meowmi_manga_backups_count,
+                            backupCount,
+                            backupCount,
+                        ),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFeatureSettings = "tnum",
                         ),
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                Icon(
-                    imageVector = MaterialSymbols.Rounded.SwapCalls,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp),
-                )
                 Text(
-                    text = stringResource(R.string.meowmi_manga_manage_sources),
+                    text = stringResource(R.string.meowmi_manga_manage),
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }
@@ -211,6 +237,7 @@ fun MeowmiManageSourcesSheet(
         mutableStateOf(linkSearchState.query.ifBlank { mangaTitle })
     }
     val hasMultiSource = linkedSources.size > 1
+    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 
     LaunchedEffect(Unit) {
         if (!linkSearchState.hasSearched && !linkSearchState.isSearching && searchQuery.isNotBlank()) {
@@ -223,12 +250,22 @@ fun MeowmiManageSourcesSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 640.dp)
+                .clip(sheetShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 2.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
+                    .align(Alignment.CenterHorizontally),
+            )
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
+                    .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -253,7 +290,7 @@ fun MeowmiManageSourcesSheet(
                     .fillMaxWidth()
                     .weight(1f, fill = false),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 itemsIndexed(
                     items = linkedSources,
@@ -273,7 +310,7 @@ fun MeowmiManageSourcesSheet(
 
                 if (hasMultiSource) {
                     item(key = "download-mode-section") {
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
@@ -286,24 +323,50 @@ fun MeowmiManageSourcesSheet(
                             DownloadMode.WATERFALL_FAILOVER to R.string.meowmi_manga_download_mode_priority,
                             DownloadMode.SPREAD_ANTI_THROTTLE to R.string.meowmi_manga_download_mode_spread,
                         )
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            options.forEachIndexed { idx, (mode, labelRes) ->
-                                SegmentedButton(
-                                    selected = downloadMode == mode,
-                                    onClick = { onDownloadModeChanged(mode) },
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = idx,
-                                        count = options.size,
-                                    ),
-                                    label = {
-                                        Text(
-                                            text = stringResource(labelRes),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                options.forEach { (mode, labelRes) ->
+                                    val selected = downloadMode == mode
+                                    Surface(
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainer
+                                        },
+                                        onClick = { onDownloadModeChanged(mode) },
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = stringResource(labelRes),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -332,7 +395,7 @@ fun MeowmiManageSourcesSheet(
                 }
 
                 item(key = "link-extension-header") {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
@@ -361,13 +424,13 @@ fun MeowmiManageSourcesSheet(
                             keyboardActions = KeyboardActions(
                                 onSearch = { onSearchSources(searchQuery) },
                             ),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
                         )
                         Button(
                             onClick = { onSearchSources(searchQuery) },
                             enabled = searchQuery.isNotBlank() && !linkSearchState.isSearching,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                         ) {
                             Icon(
@@ -455,14 +518,14 @@ private fun LinkedSourceRow(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 10.dp),
+                .padding(start = 12.dp, top = 12.dp, end = 4.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
@@ -489,9 +552,10 @@ private fun LinkedSourceRow(
                             },
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFeatureSettings = "tnum",
+                                fontWeight = FontWeight.SemiBold,
                             ),
                             color = if (rank == 1) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
+                                MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSecondaryContainer
                             },
@@ -609,25 +673,24 @@ private fun LinkCandidateRow(
     val context = LocalContext.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             MangaCover.Book(
-                modifier = Modifier
-                    .width(38.dp)
-                    .clip(RoundedCornerShape(6.dp)),
+                modifier = Modifier.width(40.dp),
                 data = ImageRequest.Builder(context)
                     .data(candidate.sManga.thumbnail_url)
                     .crossfade(true)
                     .build(),
+                shape = RoundedCornerShape(8.dp),
                 contentDescription = candidate.sManga.title,
             )
 
@@ -695,17 +758,28 @@ fun MeowmiChapterSourceSwitcherSheet(
     onOpenVariant: (ChapterVariant) -> Unit,
     onDownloadVariant: (ChapterVariant) -> Unit,
 ) {
+    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     AdaptiveSheet(onDismissRequest = onDismissRequest) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(sheetShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 .padding(bottom = 16.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 2.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
+                    .align(Alignment.CenterHorizontally),
+            )
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+                    .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -739,7 +813,7 @@ fun MeowmiChapterSourceSwitcherSheet(
                     .fillMaxWidth()
                     .heightIn(max = 420.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(
                     items = unifiedChapter.variants,
@@ -749,7 +823,7 @@ fun MeowmiChapterSourceSwitcherSheet(
                     val health = healthBySourceId[variant.sourceId]
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         onClick = { onOpenVariant(variant) },
@@ -757,7 +831,7 @@ fun MeowmiChapterSourceSwitcherSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -839,10 +913,17 @@ fun MeowmiChapterSourceSwitcherSheet(
                                 }
                             }
 
-                            TextButton(onClick = { onOpenVariant(variant) }) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                onClick = { onOpenVariant(variant) },
+                            ) {
                                 Text(
                                     text = stringResource(R.string.meowmi_manga_open_chapter),
-                                    style = MaterialTheme.typography.labelLarge,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }
                         }

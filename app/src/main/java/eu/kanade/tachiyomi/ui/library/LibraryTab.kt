@@ -2,10 +2,11 @@ package eu.kanade.tachiyomi.ui.library
 
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.ReportDrawnWhen
-import androidx.compose.animation.graphics.res.animatedVectorResource
-import androidx.compose.animation.graphics.res.rememberAnimatedVectorPainter
-import androidx.compose.animation.graphics.vector.AnimatedImageVector
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -17,20 +18,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource as androidStringResource
 import androidx.compose.ui.util.fastAll
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
 import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
 import app.tachimeowmi.ui.home.MeowmiVaultNavigator
 import app.tachimeowmi.ui.home.MeowmiVaultSheet
+import app.tachimeowmi.ui.importwizard.MeowmiImportWizardScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
-import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
 import dev.zacsweers.metrox.viewmodel.metroViewModel
 import eu.kanade.presentation.category.components.ChangeCategoryDialog
@@ -39,7 +41,6 @@ import eu.kanade.presentation.library.LibrarySettingsDialog
 import eu.kanade.presentation.library.components.LibraryContent
 import eu.kanade.presentation.library.components.LibraryToolbar
 import eu.kanade.presentation.manga.components.LibraryBottomActionMenu
-import eu.kanade.presentation.more.onboarding.GETTING_STARTED_URL
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
@@ -56,7 +57,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import mihon.feature.migration.config.MigrationConfigScreen
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.automirroredrounded.Help
+import mihon.icons.materialsymbols.rounded.CollectionsBookmark
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.model.LibraryManga
@@ -64,8 +65,6 @@ import tachiyomi.domain.manga.model.Manga
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
-import tachiyomi.presentation.core.screens.EmptyScreen
-import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.source.local.isLocal
 
@@ -73,15 +72,11 @@ data object LibraryTab : Tab {
 
     override val options: TabOptions
         @Composable
-        get() {
-            val isSelected = LocalTabNavigator.current.current.key == key
-            val image = AnimatedImageVector.animatedVectorResource(R.drawable.animated_library)
-            return TabOptions(
-                index = 0u,
-                title = androidStringResource(R.string.meowmi_home_tab),
-                icon = rememberAnimatedVectorPainter(image, isSelected),
-            )
-        }
+        get() = TabOptions(
+            index = 0u,
+            title = androidStringResource(R.string.meowmi_home_tab),
+            icon = rememberVectorPainter(MaterialSymbols.Rounded.CollectionsBookmark),
+        )
 
     override suspend fun onReselect(navigator: Navigator) {
         requestOpenSettingsSheet()
@@ -159,7 +154,9 @@ data object LibraryTab : Tab {
                     searchQuery = state.searchQuery,
                     onSearchQueryChange = viewModel::search,
                     // For scroll overlay when no tab
-                    scrollBehavior = scrollBehavior.takeIf { !state.showCategoryTabs && !showSmartHeader },
+                    scrollBehavior = scrollBehavior.takeIf {
+                        !state.showCategoryTabs && !showSmartHeader && !state.isLibraryEmpty
+                    },
                     isVaultUnlocked = state.isVaultUnlocked,
                     onClickVault = { showVaultSheet = true },
                 )
@@ -187,18 +184,36 @@ data object LibraryTab : Tab {
                     LoadingScreen(Modifier.padding(contentPadding))
                 }
                 state.searchQuery.isNullOrEmpty() && !state.hasActiveFilters && state.isLibraryEmpty -> {
-                    val handler = LocalUriHandler.current
-                    EmptyScreen(
-                        stringRes = MR.strings.information_empty_library,
-                        modifier = Modifier.padding(contentPadding),
-                        actions = listOf(
-                            EmptyScreenAction(
-                                stringRes = MR.strings.getting_started_guide,
-                                icon = MaterialSymbols.AutoMirroredRounded.Help,
-                                onClick = { handler.openUri(GETTING_STARTED_URL) },
-                            ),
-                        ),
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(contentPadding)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        if (state.statusShelves.isNotEmpty() || customCollections.isNotEmpty()) {
+                            MeowmiSmartHomeHeader(
+                                continueReading = state.continueReading,
+                                statusShelves = state.statusShelves,
+                                customCollections = customCollections,
+                                activeCategoryId = state.activeCategory?.id,
+                                onClickContinueManga = { navigator.push(MangaScreen(it)) },
+                                onClickResumeChapter = { item ->
+                                    context.startActivity(
+                                        ReaderActivity.newIntent(context, item.mangaId, item.chapterId),
+                                    )
+                                },
+                                onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
+                            )
+                        }
+                        MeowmiEmptyLibraryContent(
+                            onBrowseSources = {
+                                scope.launch { HomeScreen.openTab(HomeScreen.Tab.Browse()) }
+                            },
+                            onImportFromMihon = {
+                                navigator.push(MeowmiImportWizardScreen)
+                            },
+                        )
+                    }
                 }
                 else -> {
                     LibraryContent(

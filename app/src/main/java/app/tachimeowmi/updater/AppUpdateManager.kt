@@ -122,14 +122,28 @@ class AppUpdateManager private constructor(private val appContext: Context) {
                 currentBuild = currentBuild,
                 versionJsonUrlOverride = debugManifestUrlOverride,
             )
-                .onSuccess { remote ->
-                    if (remote != null) {
-                        _state.value = AppUpdateState.Available(remote)
-                        if (autoStartDownload) {
-                            startUpdate(remote)
+                .onSuccess { result ->
+                    when (result) {
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            _state.value = AppUpdateState.Available(result.release)
+                            if (autoStartDownload) {
+                                startUpdate(result.release)
+                            }
                         }
-                    } else {
-                        _state.value = AppUpdateState.UpToDate(currentVersion, currentBuild)
+                        UpdateCheckResult.UpToDate -> {
+                            _state.value = AppUpdateState.UpToDate(
+                                currentVersion = currentVersion,
+                                currentBuild = currentBuild,
+                                noPublishedRelease = false,
+                            )
+                        }
+                        UpdateCheckResult.NoPublishedRelease -> {
+                            _state.value = AppUpdateState.UpToDate(
+                                currentVersion = currentVersion,
+                                currentBuild = currentBuild,
+                                noPublishedRelease = true,
+                            )
+                        }
                     }
                 }
                 .onFailure { err ->

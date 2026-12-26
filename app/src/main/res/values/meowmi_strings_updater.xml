@@ -1,19 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="meowmi_updater_title">App updates</string>
-    <string name="meowmi_updater_version_format">v%1$s (%2$d)</string>
-    <string name="meowmi_updater_action_check">Check for updates</string>
-    <string name="meowmi_updater_action_update">Update to v%1$s</string>
+    <string name="meowmi_updater_title">App Updates</string>
+    <string name="meowmi_updater_version_chip">v%1$s</string>
+    <string name="meowmi_updater_action_check">Check</string>
+    <string name="meowmi_updater_action_update">Update</string>
     <string name="meowmi_updater_action_cancel">Cancel</string>
-    <string name="meowmi_updater_action_allow_installs">Allow installs</string>
-    <string name="meowmi_updater_action_tap_to_install">Tap to install</string>
+    <string name="meowmi_updater_action_allow_installs">Allow</string>
+    <string name="meowmi_updater_action_tap_to_install">Install</string>
     <string name="meowmi_updater_action_open_installer">Open installer</string>
     <string name="meowmi_updater_action_retry">Retry</string>
     <string name="meowmi_updater_action_notes_show">Release notes</string>
     <string name="meowmi_updater_action_notes_hide">Hide notes</string>
     <string name="meowmi_updater_state_checking">Checking</string>
     <string name="meowmi_updater_state_up_to_date">Up to date</string>
-    <string name="meowmi_updater_state_available">Update ready</string>
+    <string name="meowmi_updater_state_up_to_date_no_release">Up to date · No GitHub release yet</string>
+    <string name="meowmi_updater_state_available">Update ready · v%1$s</string>
     <string name="meowmi_updater_state_downloading">Downloading %1$d%%</string>
     <string name="meowmi_updater_state_downloading_indeterminate">Downloading</string>
     <string name="meowmi_updater_state_verifying">Verifying</string>

@@ -58,7 +58,9 @@
     <string name="meowmi_browse_import_step_label">Step %1$d</string>
 
     <!-- More Tab -->
-    <string name="meowmi_browse_more_vault">Hidden vault</string>
     <string name="meowmi_browse_more_import">Import from Mihon</string>
     <string name="meowmi_browse_brand_name">TachiMeowmi</string>
+    <string name="meowmi_more_section_reading">Reading</string>
+    <string name="meowmi_more_section_library">Library</string>
+    <string name="meowmi_more_section_app">App</string>
 </resources>

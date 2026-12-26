@@ -22,4 +22,7 @@
     <string name="meowmi_home_vault_open_desc">Open Hidden Vault</string>
     <string name="meowmi_home_vault_unlocked_desc">Hidden Vault unlocked</string>
     <string name="meowmi_home_downloaded_desc">Downloaded</string>
+    <string name="meowmi_home_empty_title">Empty shelf</string>
+    <string name="meowmi_home_empty_browse">Browse Sources</string>
+    <string name="meowmi_home_empty_import">Import from Mihon</string>
 </resources>

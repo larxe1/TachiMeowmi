@@ -21,13 +21,16 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallExtendedFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.animateFloatingActionButton
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -349,6 +352,9 @@ private fun MangaScreenSmallImpl(
                 icon = { Icon(imageVector = MaterialSymbols.RoundedFilled.PlayArrow, contentDescription = null) },
                 onClick = onContinueReading,
                 expanded = chapterListState.shouldExpandFAB(),
+                shape = RoundedCornerShape(14.dp),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.animateFloatingActionButton(
                     visible = isFABVisible,
                     alignment = Alignment.BottomEnd,
@@ -376,7 +382,7 @@ private fun MangaScreenSmallImpl(
                     contentPadding = PaddingValues(
                         start = contentPadding.calculateStartPadding(layoutDirection),
                         end = contentPadding.calculateEndPadding(layoutDirection),
-                        bottom = contentPadding.calculateBottomPadding(),
+                        bottom = contentPadding.calculateBottomPadding() + 80.dp,
                     ),
                 ) {
                     item(
@@ -392,18 +398,6 @@ private fun MangaScreenSmallImpl(
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
                         )
-                    }
-
-                    if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
-                        item(
-                            key = "meowmi-ranked-sources",
-                            contentType = "meowmi-ranked-sources",
-                        ) {
-                            MeowmiRankedSourcesStrip(
-                                linkedSources = state.linkedSources,
-                                onManageClick = onManageSourcesClicked,
-                            )
-                        }
                     }
 
                     item(
@@ -422,6 +416,18 @@ private fun MangaScreenSmallImpl(
                             onEditIntervalClicked = onEditIntervalClicked,
                             onEditCategory = onEditCategoryClicked,
                         )
+                    }
+
+                    if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
+                        item(
+                            key = "meowmi-ranked-sources",
+                            contentType = "meowmi-ranked-sources",
+                        ) {
+                            MeowmiRankedSourcesStrip(
+                                linkedSources = state.linkedSources,
+                                onManageClick = onManageSourcesClicked,
+                            )
+                        }
                     }
 
                     item(
@@ -599,6 +605,9 @@ fun MangaScreenLargeImpl(
                 icon = { Icon(imageVector = MaterialSymbols.RoundedFilled.PlayArrow, contentDescription = null) },
                 onClick = onContinueReading,
                 expanded = chapterListState.shouldExpandFAB(),
+                shape = RoundedCornerShape(14.dp),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.animateFloatingActionButton(
                     visible = isFABVisible,
                     alignment = Alignment.BottomEnd,
@@ -636,12 +645,6 @@ fun MangaScreenLargeImpl(
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
                         )
-                        if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
-                            MeowmiRankedSourcesStrip(
-                                linkedSources = state.linkedSources,
-                                onManageClick = onManageSourcesClicked,
-                            )
-                        }
                         MangaActionRow(
                             favorite = state.manga.favorite,
                             trackingCount = state.trackingCount,
@@ -654,6 +657,12 @@ fun MangaScreenLargeImpl(
                             onEditIntervalClicked = onEditIntervalClicked,
                             onEditCategory = onEditCategoryClicked,
                         )
+                        if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
+                            MeowmiRankedSourcesStrip(
+                                linkedSources = state.linkedSources,
+                                onManageClick = onManageSourcesClicked,
+                            )
+                        }
                         ExpandableMangaDescription(
                             defaultExpandState = true,
                             description = state.manga.description,

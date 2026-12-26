@@ -3,7 +3,12 @@
     <!-- Ranked sources strip -->
     <string name="meowmi_manga_sources">Sources</string>
     <string name="meowmi_manga_manage_sources">Sources</string>
+    <string name="meowmi_manga_manage">Manage</string>
     <string name="meowmi_manga_backup_count">+%1$d</string>
+    <plurals name="meowmi_manga_backups_count">
+        <item quantity="one">+%1$d backup</item>
+        <item quantity="other">+%1$d backups</item>
+    </plurals>
     <string name="meowmi_manga_primary_badge">#1 Primary</string>
     <string name="meowmi_manga_rank_badge">#%1$d</string>
     <string name="meowmi_manga_rank_backup">#%1$d Backup</string>

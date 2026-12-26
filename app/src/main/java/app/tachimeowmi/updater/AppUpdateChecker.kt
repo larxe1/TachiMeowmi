@@ -35,10 +35,10 @@ class AppUpdateChecker(
         currentVersion: String,
         currentBuild: Long,
         versionJsonUrlOverride: String? = null,
-    ): Result<RemoteReleaseInfo?> = withContext(Dispatchers.IO) {
+    ): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
         try {
             val supportedAbis = supportedAbisProvider()
-            val remote = if (!versionJsonUrlOverride.isNullOrBlank()) {
+            val outcome = if (!versionJsonUrlOverride.isNullOrBlank()) {
                 val allowedOverride = versionJsonUrlOverride.startsWith("https://", ignoreCase = true) ||
                     (allowDebugCleartext && isAllowedLocalDebugUrl(versionJsonUrlOverride))
                 if (!allowedOverride) {
@@ -46,26 +46,49 @@ class AppUpdateChecker(
                         SecurityException("Refused insecure update manifest URL."),
                     )
                 }
-                fetchVersionJson(
-                    url = versionJsonUrlOverride,
-                    supportedAbis = supportedAbis,
-                    allowCleartextDownloadUrl = allowDebugCleartext,
-                )
+                when (
+                    val overrideOutcome = fetchVersionJson(
+                        url = versionJsonUrlOverride,
+                        supportedAbis = supportedAbis,
+                        allowCleartextDownloadUrl = allowDebugCleartext,
+                    )
+                ) {
+                    FetchOutcome.NotFound -> FetchOutcome.HttpError(404, "update manifest")
+                    else -> overrideOutcome
+                }
             } else {
                 val cdnUrl =
                     "https://github.com/$owner/$repo/releases/latest/download/version.json?t=" +
                         System.currentTimeMillis()
-                fetchVersionJson(
-                    url = cdnUrl,
-                    supportedAbis = supportedAbis,
-                    allowCleartextDownloadUrl = false,
-                ) ?: fetchLatestReleaseApi(supportedAbis)
-            } ?: return@withContext Result.failure(
-                IllegalStateException("Could not read release metadata from GitHub."),
-            )
+                when (
+                    val cdnOutcome = fetchVersionJson(
+                        url = cdnUrl,
+                        supportedAbis = supportedAbis,
+                        allowCleartextDownloadUrl = false,
+                    )
+                ) {
+                    FetchOutcome.NotFound -> fetchLatestReleaseApi(supportedAbis)
+                    else -> cdnOutcome
+                }
+            }
 
-            val isNewer = isNewerRelease(remote, currentVersion, currentBuild)
-            Result.success(if (isNewer) remote else null)
+            when (outcome) {
+                is FetchOutcome.Found -> {
+                    val isNewer = isNewerRelease(outcome.release, currentVersion, currentBuild)
+                    Result.success(
+                        if (isNewer) {
+                            UpdateCheckResult.UpdateAvailable(outcome.release)
+                        } else {
+                            UpdateCheckResult.UpToDate
+                        },
+                    )
+                }
+                FetchOutcome.NotFound -> Result.success(UpdateCheckResult.NoPublishedRelease)
+                is FetchOutcome.HttpError -> Result.failure(httpErrorException(outcome.code, outcome.source))
+                is FetchOutcome.InvalidPayload -> Result.failure(
+                    IllegalStateException("Invalid release metadata from ${outcome.source}."),
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -73,11 +96,21 @@ class AppUpdateChecker(
         }
     }
 
+    private fun httpErrorException(code: Int, source: String): IllegalStateException {
+        val message = when (code) {
+            403 -> "GitHub rate limit exceeded (HTTP 403)."
+            404 -> "Could not find $source (HTTP 404)."
+            in 500..599 -> "Server error checking updates (HTTP $code)."
+            else -> "Update check failed (HTTP $code)."
+        }
+        return IllegalStateException(message)
+    }
+
     private fun fetchVersionJson(
         url: String,
         supportedAbis: Array<String>,
         allowCleartextDownloadUrl: Boolean,
-    ): RemoteReleaseInfo? {
+    ): FetchOutcome {
         val request = Request.Builder()
             .url(url)
             .cacheControl(CacheControl.FORCE_NETWORK)
@@ -86,21 +119,29 @@ class AppUpdateChecker(
             .build()
 
         httpClient.newCall(request).execute().use { response ->
+            if (response.code == 404) {
+                return FetchOutcome.NotFound
+            }
             if (!response.isSuccessful) {
-                return null
+                return FetchOutcome.HttpError(response.code, "version.json")
             }
             val body = response.body.string()
-            return parseVersionJson(
+            val parsed = parseVersionJson(
                 body = body,
                 owner = owner,
                 repo = repo,
                 supportedAbis = supportedAbis,
                 allowCleartextDownloadUrl = allowCleartextDownloadUrl,
             )
+            return if (parsed != null) {
+                FetchOutcome.Found(parsed)
+            } else {
+                FetchOutcome.InvalidPayload("version.json")
+            }
         }
     }
 
-    private fun fetchLatestReleaseApi(supportedAbis: Array<String>): RemoteReleaseInfo? {
+    private fun fetchLatestReleaseApi(supportedAbis: Array<String>): FetchOutcome {
         val url = "https://api.github.com/repos/$owner/$repo/releases/latest"
         val request = Request.Builder()
             .url(url)
@@ -109,15 +150,32 @@ class AppUpdateChecker(
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
+            if (response.code == 404) {
+                return FetchOutcome.NotFound
+            }
+            if (!response.isSuccessful) {
+                return FetchOutcome.HttpError(response.code, "GitHub API")
+            }
             val body = response.body.string()
-            return parseLatestReleaseApi(
+            val parsed = parseLatestReleaseApi(
                 body = body,
                 owner = owner,
                 repo = repo,
                 supportedAbis = supportedAbis,
             )
+            return if (parsed != null) {
+                FetchOutcome.Found(parsed)
+            } else {
+                FetchOutcome.InvalidPayload("GitHub API")
+            }
         }
+    }
+
+    private sealed interface FetchOutcome {
+        data class Found(val release: RemoteReleaseInfo) : FetchOutcome
+        data object NotFound : FetchOutcome
+        data class HttpError(val code: Int, val source: String) : FetchOutcome
+        data class InvalidPayload(val source: String) : FetchOutcome
     }
 
     suspend fun downloadAndVerifyApk(

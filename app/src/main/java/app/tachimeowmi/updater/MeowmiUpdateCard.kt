@@ -6,16 +6,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +47,10 @@ import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 
+private val CardShape = RoundedCornerShape(14.dp)
+private val ActionShape = RoundedCornerShape(10.dp)
+private val ActionPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+
 @Composable
 fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -51,10 +58,9 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
     val state by manager.state.collectAsState()
     var notesExpanded by remember { mutableStateOf(false) }
 
-    val versionLabel = stringResource(
-        R.string.meowmi_updater_version_format,
-        BuildConfig.VERSION_NAME,
-        BuildConfig.VERSION_CODE,
+    val versionChip = stringResource(
+        R.string.meowmi_updater_version_chip,
+        BuildConfig.VERSION_NAME.removePrefix("v"),
     )
 
     val releaseForNotes = when (val current = state) {
@@ -68,23 +74,34 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
     }
 
     val statusText: String?
-    val statusColor: Color
+    val statusDotColor: Color
+    val statusTextColor: Color
     when (val current = state) {
         AppUpdateState.Idle -> {
             statusText = null
-            statusColor = MaterialTheme.colorScheme.onSurfaceVariant
+            statusDotColor = Color.Transparent
+            statusTextColor = MaterialTheme.colorScheme.onSurfaceVariant
         }
         AppUpdateState.Checking -> {
             statusText = stringResource(R.string.meowmi_updater_state_checking)
-            statusColor = MaterialTheme.colorScheme.onSurfaceVariant
+            statusDotColor = MaterialTheme.colorScheme.primary
+            statusTextColor = MaterialTheme.colorScheme.onSurfaceVariant
         }
         is AppUpdateState.UpToDate -> {
-            statusText = stringResource(R.string.meowmi_updater_state_up_to_date)
-            statusColor = MeowmiHealthColors.healthy()
+            if (current.noPublishedRelease) {
+                statusText = stringResource(R.string.meowmi_updater_state_up_to_date_no_release)
+                statusDotColor = MeowmiHealthColors.healthy()
+                statusTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                statusText = stringResource(R.string.meowmi_updater_state_up_to_date)
+                statusDotColor = MeowmiHealthColors.healthy()
+                statusTextColor = MeowmiHealthColors.healthy()
+            }
         }
         is AppUpdateState.Available -> {
-            statusText = stringResource(R.string.meowmi_updater_state_available)
-            statusColor = MaterialTheme.colorScheme.primary
+            statusText = stringResource(R.string.meowmi_updater_state_available, current.release.version)
+            statusDotColor = MaterialTheme.colorScheme.primary
+            statusTextColor = MaterialTheme.colorScheme.primary
         }
         is AppUpdateState.Downloading -> {
             statusText = if (current.totalBytes > 0L) {
@@ -93,86 +110,112 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
             } else {
                 stringResource(R.string.meowmi_updater_state_downloading_indeterminate)
             }
-            statusColor = MaterialTheme.colorScheme.primary
+            statusDotColor = MaterialTheme.colorScheme.primary
+            statusTextColor = MaterialTheme.colorScheme.primary
         }
         is AppUpdateState.Verifying -> {
             statusText = stringResource(R.string.meowmi_updater_state_verifying)
-            statusColor = MaterialTheme.colorScheme.primary
+            statusDotColor = MaterialTheme.colorScheme.primary
+            statusTextColor = MaterialTheme.colorScheme.primary
         }
         is AppUpdateState.PermissionRequired -> {
             statusText = stringResource(R.string.meowmi_updater_state_permission)
-            statusColor = MeowmiHealthColors.warning()
+            statusDotColor = MeowmiHealthColors.warning()
+            statusTextColor = MeowmiHealthColors.warning()
         }
         is AppUpdateState.Installing -> {
             statusText = stringResource(R.string.meowmi_updater_state_installing)
-            statusColor = MaterialTheme.colorScheme.primary
+            statusDotColor = MaterialTheme.colorScheme.primary
+            statusTextColor = MaterialTheme.colorScheme.primary
         }
         is AppUpdateState.UserConfirmationRequired -> {
             statusText = stringResource(R.string.meowmi_updater_state_confirm)
-            statusColor = MeowmiHealthColors.warning()
+            statusDotColor = MeowmiHealthColors.warning()
+            statusTextColor = MeowmiHealthColors.warning()
         }
         is AppUpdateState.Error -> {
-            statusText = null
-            statusColor = MeowmiHealthColors.dead()
+            statusText = current.message
+            statusDotColor = MeowmiHealthColors.dead()
+            statusTextColor = MeowmiHealthColors.dead()
         }
     }
 
+    val isErrorState = state is AppUpdateState.Error
+
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = CardShape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.meowmi_updater_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = versionLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                if (statusText != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(statusColor),
-                        )
                         Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = statusColor,
+                            text = stringResource(R.string.meowmi_updater_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Text(
+                                text = versionChip,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    if (statusText != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(statusDotColor),
+                            )
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = statusTextColor,
+                                maxLines = if (isErrorState) 3 else 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
+
+                UpdateActionButton(
+                    state = state,
+                    manager = manager,
+                )
             }
 
             when (val current = state) {
@@ -183,7 +226,10 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp)),
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                     )
                 }
                 is AppUpdateState.Downloading -> {
@@ -194,24 +240,34 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                             progress = { progress },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(4.dp)),
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         )
                     } else {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(4.dp)),
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         )
                     }
                 }
-                is AppUpdateState.Error -> {
-                    Text(
-                        text = current.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MeowmiHealthColors.dead(),
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                is AppUpdateState.UserConfirmationRequired -> {
+                    TextButton(
+                        onClick = { manager.openFileProviderFallback() },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.meowmi_updater_action_open_installer),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 else -> Unit
             }
@@ -221,6 +277,7 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = { notesExpanded = !notesExpanded },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
                         modifier = Modifier.align(Alignment.Start),
                     ) {
                         Text(
@@ -253,117 +310,152 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                     }
                 }
             }
+        }
+    }
+}
 
-            when (val current = state) {
-                AppUpdateState.Idle,
-                is AppUpdateState.UpToDate,
-                -> {
-                    Button(
-                        onClick = { manager.checkForUpdate() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.meowmi_updater_action_check),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                AppUpdateState.Checking,
-                is AppUpdateState.Verifying,
-                is AppUpdateState.Installing,
-                -> {
-                    Button(
-                        onClick = {},
-                        enabled = false,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    }
-                }
-                is AppUpdateState.Available -> {
-                    Button(
-                        onClick = { manager.startUpdate(current.release) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.meowmi_updater_action_update, current.release.version),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                is AppUpdateState.Downloading -> {
-                    Button(
-                        onClick = { manager.cancelDownload() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.meowmi_updater_action_cancel),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                is AppUpdateState.PermissionRequired -> {
-                    Button(
-                        onClick = { manager.retryCachedInstall() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.meowmi_updater_action_allow_installs),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                is AppUpdateState.UserConfirmationRequired -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = { manager.confirmPendingInstall() },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.meowmi_updater_action_tap_to_install),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+@Composable
+private fun UpdateActionButton(
+    state: AppUpdateState,
+    manager: AppUpdateManager,
+) {
+    val amberTonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.primary,
+    )
+
+    when (val current = state) {
+        AppUpdateState.Idle,
+        is AppUpdateState.UpToDate,
+        -> {
+            FilledTonalButton(
+                onClick = { manager.checkForUpdate() },
+                shape = ActionShape,
+                colors = amberTonalColors,
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_updater_action_check),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        AppUpdateState.Checking,
+        is AppUpdateState.Verifying,
+        is AppUpdateState.Installing,
+        -> {
+            FilledTonalButton(
+                onClick = {},
+                enabled = false,
+                shape = ActionShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        is AppUpdateState.Available -> {
+            Button(
+                onClick = { manager.startUpdate(current.release) },
+                shape = ActionShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_updater_action_update),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        is AppUpdateState.Downloading -> {
+            FilledTonalButton(
+                onClick = { manager.cancelDownload() },
+                shape = ActionShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ),
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_updater_action_cancel),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        is AppUpdateState.PermissionRequired -> {
+            FilledTonalButton(
+                onClick = { manager.retryCachedInstall() },
+                shape = ActionShape,
+                colors = amberTonalColors,
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_updater_action_allow_installs),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        is AppUpdateState.UserConfirmationRequired -> {
+            FilledTonalButton(
+                onClick = { manager.confirmPendingInstall() },
+                shape = ActionShape,
+                colors = amberTonalColors,
+                contentPadding = ActionPadding,
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_updater_action_tap_to_install),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+        is AppUpdateState.Error -> {
+            if (current.retryable || current.apkPath != null) {
+                FilledTonalButton(
+                    onClick = {
+                        if (!current.uninstallRequired && current.apkPath != null) {
+                            manager.retryCachedInstall()
+                        } else {
+                            manager.checkForUpdate()
                         }
-                        TextButton(onClick = { manager.openFileProviderFallback() }) {
-                            Text(
-                                text = stringResource(R.string.meowmi_updater_action_open_installer),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-                is AppUpdateState.Error -> {
-                    if (current.retryable || current.apkPath != null) {
-                        Button(
-                            onClick = {
-                                if (!current.uninstallRequired && current.apkPath != null) {
-                                    manager.retryCachedInstall()
-                                } else {
-                                    manager.checkForUpdate()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.meowmi_updater_action_retry),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    },
+                    shape = ActionShape,
+                    colors = amberTonalColors,
+                    contentPadding = ActionPadding,
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.meowmi_updater_action_retry),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
                 }
             }
         }

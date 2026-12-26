@@ -31,6 +31,8 @@ import eu.kanade.tachiyomi.R
 @Composable
 fun LogoHeader(
     iconPadding: PaddingValues = PaddingValues(),
+    showDivider: Boolean = true,
+    versionText: String? = null,
 ) {
     val inkColor = MaterialTheme.colorScheme.onSurface
     val accentColor = MaterialTheme.colorScheme.primary
@@ -51,9 +53,9 @@ fun LogoHeader(
                 imageVector = mark,
                 contentDescription = null,
                 tint = Color.Unspecified,
-                modifier = Modifier.size(64.dp),
+                modifier = Modifier.size(48.dp),
             )
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = stringResource(R.string.meowmi_browse_brand_name),
                 style = MaterialTheme.typography.titleLarge.copy(
@@ -62,9 +64,23 @@ fun LogoHeader(
                 ),
                 color = inkColor,
             )
+            if (!versionText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = versionText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
-        HorizontalDivider()
+        if (showDivider) {
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            )
+        }
     }
 }
 

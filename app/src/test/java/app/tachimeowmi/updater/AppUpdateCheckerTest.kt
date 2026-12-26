@@ -3,12 +3,21 @@ package app.tachimeowmi.updater
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.types.shouldBeInstanceOf
+import kotlinx.coroutines.test.runTest
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import java.io.File
+import java.io.IOException
 import java.nio.file.Path
 
 @Execution(ExecutionMode.CONCURRENT)
@@ -207,5 +216,157 @@ class AppUpdateCheckerTest {
         AppUpdateChecker.verifySha256(file, "0".repeat(64)) shouldBe false
         AppUpdateChecker.verifySha256(file, null) shouldBe true
         AppUpdateChecker.verifySha256(file, "   ") shouldBe true
+    }
+
+    @Test
+    fun `checkForUpdate returns NoPublishedRelease when CDN and API both return 404`() = runTest {
+        val client = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
+                url.contains("api.github.com/repos/") -> 404 to """{"message":"Not Found"}"""
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        result.isSuccess shouldBe true
+        result.getOrNull() shouldBe UpdateCheckResult.NoPublishedRelease
+    }
+
+    @Test
+    fun `checkForUpdate falls back to GitHub API when version json returns 404`() = runTest {
+        val apiJson = """
+            {
+              "tag_name": "v0.2.0",
+              "body": "Fallback release",
+              "assets": [
+                { "name": "TachiMeowmi-arm64-v8a.apk", "size": 5000 }
+              ]
+            }
+        """.trimIndent()
+        val client = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
+                url.contains("api.github.com/repos/") -> 200 to apiJson
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        val update = result.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+        update.release.version shouldBe "0.2.0"
+        update.release.apkAssetName shouldBe AppUpdateChecker.ARM64_ASSET_NAME
+    }
+
+    @Test
+    fun `checkForUpdate returns failure on HTTP 500`() = runTest {
+        val client = stubHttpClient { 500 to "Internal Server Error" }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        result.isFailure shouldBe true
+        result.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("500")
+    }
+
+    @Test
+    fun `checkForUpdate returns failure on HTTP 403 rate limit from API`() = runTest {
+        val client = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
+                url.contains("api.github.com/repos/") -> 403 to """{"message":"API rate limit exceeded"}"""
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        result.isFailure shouldBe true
+        result.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("403")
+    }
+
+    @Test
+    fun `checkForUpdate returns failure on malformed JSON response`() = runTest {
+        val client = stubHttpClient { 200 to "{invalid json" }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        result.isFailure shouldBe true
+        result.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("Invalid release metadata")
+    }
+
+    @Test
+    fun `checkForUpdate returns failure on IOException`() = runTest {
+        val client = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("DNS lookup failed") }
+            .build()
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+
+        result.isFailure shouldBe true
+        result.exceptionOrNull().shouldBeInstanceOf<IOException>()
+    }
+
+    @Test
+    fun `checkForUpdate honors debug manifest override and fails on override 404`() = runTest {
+        val manifestJson = """
+            {
+              "version": "0.2.0",
+              "build": 2,
+              "apkAssetName": "next.apk",
+              "apkDownloadUrl": "http://10.0.2.2:18080/next.apk"
+            }
+        """.trimIndent()
+        val okClient = stubHttpClient { 200 to manifestJson }
+        val okChecker = AppUpdateChecker(
+            httpClient = okClient,
+            supportedAbisProvider = { arrayOf("x86_64") },
+            allowDebugCleartext = true,
+        )
+        val okResult = okChecker.checkForUpdate(
+            currentVersion = "0.1.0",
+            currentBuild = 1L,
+            versionJsonUrlOverride = "http://10.0.2.2:18080/version.json",
+        )
+        val update = okResult.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+        update.release.apkDownloadUrl shouldBe "http://10.0.2.2:18080/next.apk"
+
+        val missingClient = stubHttpClient { 404 to "Not Found" }
+        val missingChecker = AppUpdateChecker(
+            httpClient = missingClient,
+            supportedAbisProvider = { arrayOf("x86_64") },
+            allowDebugCleartext = true,
+        )
+        val missingResult = missingChecker.checkForUpdate(
+            currentVersion = "0.1.0",
+            currentBuild = 1L,
+            versionJsonUrlOverride = "http://10.0.2.2:18080/version.json",
+        )
+        missingResult.isFailure shouldBe true
+        missingResult.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("404")
+    }
+
+    private fun stubHttpClient(handler: (String) -> Pair<Int, String>): OkHttpClient {
+        val jsonType = "application/json".toMediaType()
+        return OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val (code, body) = handler(request.url.toString())
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code in 200..299) "OK" else "Error $code")
+                    .body(body.toResponseBody(jsonType))
+                    .build()
+            }
+            .build()
     }
 }

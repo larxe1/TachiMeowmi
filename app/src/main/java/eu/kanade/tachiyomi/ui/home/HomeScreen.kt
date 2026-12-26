@@ -4,7 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Badge
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ShortNavigationBarItemDefaults
@@ -18,13 +21,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -44,6 +53,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.CollectionsBookmark
+import mihon.icons.materialsymbols.rounded.Explore
+import mihon.icons.materialsymbols.rounded.MoreVert
+import mihon.icons.materialsymbols.rounded.Schedule
 import soup.compose.material.motion.animation.materialFadeThroughIn
 import soup.compose.material.motion.animation.materialFadeThroughOut
 import tachiyomi.i18n.MR
@@ -84,12 +98,18 @@ object HomeScreen : Screen() {
                     NavigationSuiteType.NavigationBar
                 }
                 val navigationSuiteState = rememberNavigationSuiteScaffoldState()
+                var isBottomNavVisible by remember { mutableStateOf(true) }
                 LaunchedEffect(navigationSuiteState, tabletUi) {
-                    if (tabletUi) navigationSuiteState.show()
+                    if (tabletUi) {
+                        isBottomNavVisible = true
+                        navigationSuiteState.show()
+                    }
                     showBottomNavEvent.receiveAsFlow().collectLatest { show ->
                         if (tabletUi || show) {
+                            isBottomNavVisible = true
                             navigationSuiteState.show()
                         } else {
+                            isBottomNavVisible = false
                             navigationSuiteState.hide()
                         }
                     }
@@ -111,18 +131,28 @@ object HomeScreen : Screen() {
                         TABS.fastForEach { NavigationSuiteItem(it, navigationSuiteType) }
                     },
                 ) {
-                    AnimatedContent(
-                        targetState = tabNavigator.current,
-                        transitionSpec = {
-                            materialFadeThroughIn(
-                                initialScale = 1f,
-                                durationMillis = TabFadeDuration,
-                            ) togetherWith materialFadeThroughOut(durationMillis = TabFadeDuration)
-                        },
-                        label = "tabContent",
-                    ) {
-                        tabNavigator.saveableState(key = "currentTab", it) {
-                            it.Content()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AnimatedContent(
+                            targetState = tabNavigator.current,
+                            transitionSpec = {
+                                materialFadeThroughIn(
+                                    initialScale = 1f,
+                                    durationMillis = TabFadeDuration,
+                                ) togetherWith materialFadeThroughOut(durationMillis = TabFadeDuration)
+                            },
+                            label = "tabContent",
+                        ) {
+                            tabNavigator.saveableState(key = "currentTab", it) {
+                                it.Content()
+                            }
+                        }
+
+                        if (!tabletUi && isBottomNavVisible) {
+                            HorizontalDivider(
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                                thickness = 1.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
                         }
                     }
                 }
@@ -192,10 +222,29 @@ object HomeScreen : Screen() {
                 }
             },
             icon = {
-                Icon(
-                    painter = tab.options.icon!!,
-                    contentDescription = tab.options.title,
-                )
+                when (tab) {
+                    LibraryTab -> Icon(
+                        imageVector = MaterialSymbols.Rounded.CollectionsBookmark,
+                        contentDescription = tab.options.title,
+                    )
+                    UpdatesTab -> Icon(
+                        imageVector = MaterialSymbols.Rounded.Schedule,
+                        contentDescription = tab.options.title,
+                    )
+                    BrowseTab -> Icon(
+                        imageVector = MaterialSymbols.Rounded.Explore,
+                        contentDescription = tab.options.title,
+                    )
+                    MoreTab -> Icon(
+                        imageVector = MaterialSymbols.Rounded.MoreVert,
+                        contentDescription = tab.options.title,
+                        modifier = Modifier.graphicsLayer { rotationZ = 90f },
+                    )
+                    else -> Icon(
+                        painter = tab.options.icon!!,
+                        contentDescription = tab.options.title,
+                    )
+                }
             },
             label = {
                 Text(
@@ -207,10 +256,10 @@ object HomeScreen : Screen() {
             },
             badge = tabBadge(tab),
             colors = ShortNavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onPrimary,
-                selectedTextColorTopIconPosition = MaterialTheme.colorScheme.onSurface,
-                selectedTextColorStartIconPosition = MaterialTheme.colorScheme.onSurface,
-                selectedIndicatorColor = MaterialTheme.colorScheme.primary,
+                selectedIconColor = MaterialTheme.colorScheme.primary,
+                selectedTextColorTopIconPosition = MaterialTheme.colorScheme.primary,
+                selectedTextColorStartIconPosition = MaterialTheme.colorScheme.primary,
+                selectedIndicatorColor = MaterialTheme.colorScheme.primaryContainer,
                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
             ),
@@ -243,7 +292,10 @@ object HomeScreen : Screen() {
         }
         if (count <= 0) return null
         return {
-            Badge {
+            Badge(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
                 val desc = when (tab) {
                     is UpdatesTab -> pluralStringResource(
                         MR.plurals.notification_chapters_generic,
@@ -261,6 +313,9 @@ object HomeScreen : Screen() {
                 }
                 Text(
                     text = count.toString(),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
                     modifier = Modifier.semantics {
                         if (desc != null) contentDescription = desc
                     },
