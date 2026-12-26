@@ -8,7 +8,20 @@ No `pip install` is required. All tokens, configuration, and local snapshots are
 %LOCALAPPDATA%\TachiMeowmi\sync-bridge\
 ```
 
-## Quick Start
+## One-Click Setup (PC & Laptop)
+
+Double-click `Start-TachiMeowmi-Windows.bat` (or run `Setup-Suwayomi-And-Bridge.ps1`).
+
+On first run, it automatically:
+
+1. Downloads Suwayomi-Server `v2.4.2373` into `D:\DevTools\suwayomi` (or `%LOCALAPPDATA%\TachiMeowmi\suwayomi` if drive `D:` does not exist).
+2. Downloads portable Python 3.12 embeddable into `.\python-embed` if Python 3.12+ is not installed on `PATH`.
+3. Creates `%LOCALAPPDATA%\TachiMeowmi\sync-bridge\config.json` and prompts once for your Google Cloud **Desktop App** OAuth Client ID and Client Secret (never stored inside the repo or zip pack).
+4. Starts Suwayomi-Server if it is not already listening on `http://127.0.0.1:4567`, opens your browser for Google sign-in if needed, and runs the 15-minute sync daemon.
+
+See `START-HERE.txt` for the portable zip quick-start sheet.
+
+## Manual CLI Quick Start
 
 1. Follow `docs/CLOUD_SYNC_SETUP.md` to create a Google Desktop App OAuth Client ID in the same Google Cloud project as the Android app.
 2. Initialize the local config template:

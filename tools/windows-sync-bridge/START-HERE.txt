@@ -1,0 +1,44 @@
+TachiMeowmi Windows Sync Pack - Quick Start
+============================================
+
+This folder lets you read manga on your Windows PC or laptop using
+Suwayomi-Server and keep your library synced with TachiMeowmi on Android
+through your own private Google Drive appDataFolder.
+
+No paid server, Tailscale, or pip install is required.
+
+3-Step Setup
+------------
+
+1. Extract this zip anywhere convenient (for example, Desktop\TachiMeowmi-Windows
+   or D:\DevTools\TachiMeowmi-Windows).
+
+2. Double-click:
+       Start-TachiMeowmi-Windows.bat
+
+   On the first run it will automatically:
+   - Download Suwayomi-Server v2.4.2373 to D:\DevTools\suwayomi
+     (or %LOCALAPPDATA%\TachiMeowmi\suwayomi if there is no D: drive).
+   - Download portable Python 3.12 into .\python-embed if Python 3.12+
+     is not already installed on your PC.
+   - Ask you once for your Google Cloud Desktop App OAuth Client ID
+     and Client Secret (from the same Google Cloud project you used
+     for TachiMeowmi Android Cloud Sync).
+
+3. Approve Google Drive access in your browser when prompted.
+   Suwayomi-Server opens at http://127.0.0.1:4567
+
+   Inside Suwayomi Settings -> Browse -> Extension Repos, add:
+       https://github.com/keiyoushi/extensions/raw/repo/index.pb
+
+   Keep this window open while reading so changes sync every 15 minutes
+   (press Ctrl+C to stop).
+
+Security Reminder
+-----------------
+
+Your Google OAuth settings and login tokens are saved locally ONLY at:
+    %LOCALAPPDATA%\TachiMeowmi\sync-bridge\config.json
+    %LOCALAPPDATA%\TachiMeowmi\sync-bridge\tokens.json
+
+Never share those two files, put them inside this zip, or commit them to git.
