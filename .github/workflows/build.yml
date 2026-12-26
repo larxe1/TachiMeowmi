@@ -35,7 +35,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CHANGED=$(git diff --name-only v0.21.3..HEAD -- \
+          BASE_REF="feadad5e1e2bf638be6e2ca317d11657b09d4596"
+          if git rev-parse --verify -q "refs/tags/v0.21.3" >/dev/null; then
+            BASE_REF="v0.21.3"
+          fi
+          CHANGED=$(git diff --name-only "$BASE_REF"..HEAD -- \
             source-api \
             core/common/src/main/kotlin/eu/kanade/tachiyomi/network \
             app/src/main/java/eu/kanade/tachiyomi/extension \
@@ -46,7 +50,7 @@ jobs:
             echo "$CHANGED"
             exit 1
           fi
-          echo "Extension Host Contract Guard: clean"
+          echo "Extension Host Contract Guard: clean (base=$BASE_REF)"
 
       - name: Test Windows Sync Bridge
         run: python3 -m unittest discover -s tools/windows-sync-bridge/tests -v
