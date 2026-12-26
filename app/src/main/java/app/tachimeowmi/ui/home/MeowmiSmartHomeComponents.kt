@@ -81,8 +81,8 @@ import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.roundedfilled.CheckBox
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
-import tachiyomi.domain.manga.model.MangaCover as MangaCoverModel
 import java.text.DecimalFormat
+import tachiyomi.domain.manga.model.MangaCover as MangaCoverModel
 
 object MeowmiVaultNavigator {
     val openVaultRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

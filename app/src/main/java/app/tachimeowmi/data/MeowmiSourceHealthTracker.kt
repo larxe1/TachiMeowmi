@@ -86,8 +86,10 @@ class MeowmiSourceHealthTracker(
                 sourceId = sourceId,
                 status = status,
                 consecutiveFailures = prev?.consecutiveFailures ?: 0,
-                lastError = if (status == SourceHealthStatus.THROTTLED && speedKbps in 1..SLOW_SPEED_THRESHOLD_MAX_KBPS) {
-                    "Slow download (${speedKbps} KB/s)"
+                lastError = if (status == SourceHealthStatus.THROTTLED &&
+                    speedKbps in 1..SLOW_SPEED_THRESHOLD_MAX_KBPS
+                ) {
+                    "Slow download ($speedKbps KB/s)"
                 } else {
                     prev?.lastError
                 },
@@ -178,7 +180,11 @@ class MeowmiSourceHealthTracker(
                 combinedText.contains("just a moment") ||
                 combinedText.contains("http error 403") ||
                 combinedText.contains("403 forbidden") ||
-                (combinedText.contains("403") && (combinedText.contains("http") || combinedText.contains("challenge"))) ||
+                (
+                    combinedText.contains(
+                        "403",
+                    ) && (combinedText.contains("http") || combinedText.contains("challenge"))
+                    ) ||
                 (
                     combinedText.contains("503") &&
                         (

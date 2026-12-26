@@ -59,8 +59,8 @@ android {
         val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
             .orNull?.takeIf { it.isNotBlank() }
 
-        versionCode = testVersionCodeOverride ?: 4
-        versionName = testVersionNameOverride ?: "0.3.1"
+        versionCode = testVersionCodeOverride ?: 5
+        versionName = testVersionNameOverride ?: "1.0.0"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")

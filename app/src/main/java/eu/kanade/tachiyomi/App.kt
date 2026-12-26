@@ -10,12 +10,12 @@ import android.content.IntentFilter
 import android.os.Build
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
-import app.tachimeowmi.sync.MeowmiSyncWorker
-import app.tachimeowmi.updater.AppUpdateManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.preference.PreferenceManager
+import app.tachimeowmi.sync.MeowmiSyncWorker
+import app.tachimeowmi.updater.AppUpdateManager
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.memory.MemoryCache

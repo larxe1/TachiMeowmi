@@ -495,9 +495,11 @@ class AppUpdateChecker(
 
             require(!assetName.contains(' ')) { "APK asset filename must not contain spaces: $assetName" }
 
-            val sizeBytes = (selectedAbiObj?.longValue("apkSizeBytes")
-                ?: selectedAbiObj?.longValue("sizeBytes")
-                ?: root.longValue("apkSizeBytes"))
+            val sizeBytes = (
+                selectedAbiObj?.longValue("apkSizeBytes")
+                    ?: selectedAbiObj?.longValue("sizeBytes")
+                    ?: root.longValue("apkSizeBytes")
+                )
                 ?.takeIf { it > 0L }
 
             val sha256 = (selectedAbiObj?.stringValue("sha256") ?: root.stringValue("sha256"))

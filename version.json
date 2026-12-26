@@ -1,6 +1,6 @@
 {
-  "version": "0.3.1",
-  "build": 4,
+  "version": "1.0.0",
+  "build": 5,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
-  "releaseNotes": "Fix Google Drive sign-in Activity handoff, surface detailed Google authorization status codes and diagnostics, and add PRIVACY.md for Google Auth production publishing."
+  "releaseNotes": "TachiMeowmi v1.0.0: release hardening, GitHub Actions CI spotless formatting and Contract Guard fix, updated README, friend install guide, expanded smoke checklist, and full Stage 1-6 feature parity."
 }

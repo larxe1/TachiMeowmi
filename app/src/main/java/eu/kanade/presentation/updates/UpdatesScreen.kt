@@ -65,7 +65,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource as androidStringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastAll
@@ -113,6 +112,7 @@ import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 import tachiyomi.presentation.core.theme.active
 import kotlin.time.Duration.Companion.seconds
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 private const val PREFS_UPDATES_UI = "meowmi_updates_ui"
 private const val KEY_BATTERY_PROMPT_DISMISSED = "battery_prompt_dismissed"

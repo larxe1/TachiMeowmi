@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.stringResource as androidStringResource
 import androidx.compose.ui.util.fastAll
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
@@ -67,6 +66,7 @@ import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.source.local.isLocal
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 data object LibraryTab : Tab {
 
@@ -195,7 +195,9 @@ data object LibraryTab : Tab {
                             .padding(contentPadding)
                             .verticalScroll(rememberScrollState()),
                     ) {
-                        if (state.hasSampleManga || state.statusShelves.isNotEmpty() || customCollections.isNotEmpty()) {
+                        if (state.hasSampleManga || state.statusShelves.isNotEmpty() ||
+                            customCollections.isNotEmpty()
+                        ) {
                             MeowmiSmartHomeHeader(
                                 continueReading = state.continueReading,
                                 statusShelves = state.statusShelves,

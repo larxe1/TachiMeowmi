@@ -52,6 +52,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.tachimeowmi.data.ChapterVariant
+import app.tachimeowmi.data.DownloadMode
+import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.SourceHealthStatus
+import app.tachimeowmi.data.UnifiedChapter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import eu.kanade.presentation.components.AdaptiveSheet
@@ -67,11 +72,6 @@ import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.roundedfilled.CheckCircle
-import app.tachimeowmi.data.ChapterVariant
-import app.tachimeowmi.data.DownloadMode
-import app.tachimeowmi.data.SourceHealthRecord
-import app.tachimeowmi.data.SourceHealthStatus
-import app.tachimeowmi.data.UnifiedChapter
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 
 @Immutable

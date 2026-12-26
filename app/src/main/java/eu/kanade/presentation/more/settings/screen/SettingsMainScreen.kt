@@ -207,7 +207,8 @@ object SettingsMainScreen : Screen() {
                 ) {
                     items.fastForEachIndexed { index, item ->
                         val selected = twoPane && selectedScreenClass == item.screen::class
-                        val previousSelected = index > 0 && twoPane && selectedScreenClass == items[index - 1].screen::class
+                        val previousSelected =
+                            index > 0 && twoPane && selectedScreenClass == items[index - 1].screen::class
                         if (index > 0 && !selected && !previousSelected) {
                             HorizontalDivider(
                                 modifier = Modifier.padding(start = 64.dp, end = 16.dp),

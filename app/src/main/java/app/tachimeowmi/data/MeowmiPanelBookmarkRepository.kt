@@ -118,7 +118,7 @@ class MeowmiPanelBookmarkRepository(
         createdAt: Long,
         rawBytes: ByteArray,
     ): File {
-        val baseName = "panel_${mangaId}_${chapterId}_${pageIndex}_${createdAt}"
+        val baseName = "panel_${mangaId}_${chapterId}_${pageIndex}_$createdAt"
         val decoded = decodeSampledBitmap(rawBytes)
         if (decoded != null) {
             val targetFile = File(snapshotDir, "$baseName.jpg")

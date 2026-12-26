@@ -1522,7 +1522,7 @@ class MeowmiCloudSyncManager(
         return runCatching {
             val dir = File(appContext.filesDir, MeowmiPanelBookmarkRepository.SNAPSHOT_DIR_NAME)
             if (!dir.exists()) dir.mkdirs()
-            val file = File(dir, "panel_${mangaId}_${chapterId}_${pageIndex}_${createdAt}.jpg")
+            val file = File(dir, "panel_${mangaId}_${chapterId}_${pageIndex}_$createdAt.jpg")
             FileOutputStream(file).use { out ->
                 out.write(bytes)
                 out.flush()

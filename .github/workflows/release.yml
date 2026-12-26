@@ -127,30 +127,30 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-assets/TachiMeowmi-arm64-v8a.apk
-          cp app/build/outputs/apk/release/app-universal-release.apk release-assets/TachiMeowmi-universal.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-assets/TachiMeowmi-arm64-v8a-release.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk release-assets/TachiMeowmi-universal-release.apk
 
-          ARM64_SIZE=$(stat -c%s release-assets/TachiMeowmi-arm64-v8a.apk)
-          ARM64_SHA=$(sha256sum release-assets/TachiMeowmi-arm64-v8a.apk | awk '{print tolower($1)}')
-          UNIV_SIZE=$(stat -c%s release-assets/TachiMeowmi-universal.apk)
-          UNIV_SHA=$(sha256sum release-assets/TachiMeowmi-universal.apk | awk '{print tolower($1)}')
+          ARM64_SIZE=$(stat -c%s release-assets/TachiMeowmi-arm64-v8a-release.apk)
+          ARM64_SHA=$(sha256sum release-assets/TachiMeowmi-arm64-v8a-release.apk | awk '{print tolower($1)}')
+          UNIV_SIZE=$(stat -c%s release-assets/TachiMeowmi-universal-release.apk)
+          UNIV_SHA=$(sha256sum release-assets/TachiMeowmi-universal-release.apk | awk '{print tolower($1)}')
 
           ARM64_SIZE="$ARM64_SIZE" ARM64_SHA="$ARM64_SHA" \
           UNIV_SIZE="$UNIV_SIZE" UNIV_SHA="$UNIV_SHA" \
           node -e '
             const fs = require("fs");
             const meta = JSON.parse(fs.readFileSync("version.json", "utf8"));
-            meta.apkAssetName = "TachiMeowmi-arm64-v8a.apk";
+            meta.apkAssetName = "TachiMeowmi-arm64-v8a-release.apk";
             meta.apkSizeBytes = Number(process.env.ARM64_SIZE);
             meta.sha256 = process.env.ARM64_SHA.toLowerCase();
             meta.abiAssets = {
               "arm64-v8a": {
-                apkAssetName: "TachiMeowmi-arm64-v8a.apk",
+                apkAssetName: "TachiMeowmi-arm64-v8a-release.apk",
                 apkSizeBytes: Number(process.env.ARM64_SIZE),
                 sha256: process.env.ARM64_SHA.toLowerCase()
               },
               "universal": {
-                apkAssetName: "TachiMeowmi-universal.apk",
+                apkAssetName: "TachiMeowmi-universal-release.apk",
                 apkSizeBytes: Number(process.env.UNIV_SIZE),
                 sha256: process.env.UNIV_SHA.toLowerCase()
               }
@@ -166,6 +166,6 @@ jobs:
           name: TachiMeowmi ${{ env.TAG_NAME }}
           body_path: release-assets/notes.txt
           files: |
-            release-assets/TachiMeowmi-arm64-v8a.apk
-            release-assets/TachiMeowmi-universal.apk
+            release-assets/TachiMeowmi-arm64-v8a-release.apk
+            release-assets/TachiMeowmi-universal-release.apk
             release-assets/version.json

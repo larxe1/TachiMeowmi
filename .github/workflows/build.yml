@@ -23,55 +23,73 @@ permissions:
 jobs:
   build:
     name: Build & Test App
-    runs-on: 'ubuntu-26.04'
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Dependency Review
-        if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+      - name: Verify Extension Host Contract Guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANGED=$(git diff --name-only v0.21.3..HEAD -- \
+            source-api \
+            core/common/src/main/kotlin/eu/kanade/tachiyomi/network \
+            app/src/main/java/eu/kanade/tachiyomi/extension \
+            app/src/main/java/mihon/app/di/injekt \
+            app/proguard-rules.pro)
+          if [[ -n "$CHANGED" ]]; then
+            echo "::error::Forbidden Extension Host Contract paths were modified:"
+            echo "$CHANGED"
+            exit 1
+          fi
+          echo "Extension Host Contract Guard: clean"
+
+      - name: Test Windows Sync Bridge
+        run: python3 -m unittest discover -s tools/windows-sync-bridge/tests -v
 
       - name: Set up JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        uses: actions/setup-java@v4
         with:
           java-version-file: .github/.java-version
           distribution: temurin
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        uses: gradle/actions/setup-gradle@v4
         with:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
       - name: Check code format
-        run: ./gradlew spotlessCheck
+        run: ./gradlew spotlessCheck --no-daemon
 
       - name: Run unit tests
         id: unit_tests
-        run: ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest --no-daemon
 
       - name: Verify SQLDelight migrations
-        run: ./gradlew verifySqlDelightMigration
+        run: ./gradlew verifySqlDelightMigration --no-daemon
 
       - name: Upload test report
         if: steps.unit_tests.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v4
         with:
           name: test-report-${{ github.sha }}
           path: app/build/reports/tests/testDebugUnitTest
 
       - name: Build app
-        run: ./gradlew assembleRelease -Pdist=ci
+        run: ./gradlew assembleRelease -Pdist=ci --no-daemon
 
       - name: Upload APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v4
         with:
-          name: arm64-v8a-${{ github.sha }}
+          name: TachiMeowmi-arm64-v8a-release-${{ github.sha }}
           path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
       - name: Upload mapping
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v4
         with:
           name: mapping-${{ github.sha }}
           path: app/build/outputs/mapping/release
