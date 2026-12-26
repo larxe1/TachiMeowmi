@@ -1,18 +1,35 @@
 package eu.kanade.presentation.reader.appbars
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource as androidStringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import mihon.icons.custommaterialsymbols.CustomMaterialSymbols
 import mihon.icons.custommaterialsymbols.rounded.CropOff
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.ArrowDownward
+import mihon.icons.materialsymbols.rounded.Bookmark
 import mihon.icons.materialsymbols.rounded.Crop
 import mihon.icons.materialsymbols.rounded.Settings
 import tachiyomi.i18n.MR
@@ -28,38 +45,148 @@ fun ReaderBottomBar(
     onClickCropBorder: () -> Unit,
     onClickSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    panelCount: Int = 0,
+    isAutoScrollActive: Boolean = false,
+    onClickToggleAutoScroll: (() -> Unit)? = null,
+    onClickOpenPanels: (() -> Unit)? = null,
+    onClickOpenQuickControls: (() -> Unit)? = null,
 ) {
+    val useEditorialPills = onClickToggleAutoScroll != null ||
+        onClickOpenPanels != null ||
+        onClickOpenQuickControls != null
+
+    if (!useEditorialPills) {
+        Row(
+            modifier = modifier
+                .pointerInput(Unit) {},
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClickReadingMode) {
+                Icon(
+                    imageVector = readingMode.icon,
+                    contentDescription = stringResource(MR.strings.viewer),
+                )
+            }
+
+            IconButton(onClick = onClickOrientation) {
+                Icon(
+                    imageVector = orientation.icon,
+                    contentDescription = stringResource(MR.strings.rotation_type),
+                )
+            }
+
+            IconButton(onClick = onClickCropBorder) {
+                Icon(
+                    imageVector = if (cropEnabled) {
+                        MaterialSymbols.Rounded.Crop
+                    } else {
+                        CustomMaterialSymbols.Rounded.CropOff
+                    },
+                    contentDescription = stringResource(MR.strings.pref_crop_borders),
+                )
+            }
+
+            IconButton(onClick = onClickSettings) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Settings,
+                    contentDescription = stringResource(MR.strings.action_settings),
+                )
+            }
+        }
+        return
+    }
+
     Row(
         modifier = modifier
+            .fillMaxWidth()
             .pointerInput(Unit) {},
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onClickReadingMode) {
-            Icon(
-                imageVector = readingMode.icon,
-                contentDescription = stringResource(MR.strings.viewer),
+        if (onClickToggleAutoScroll != null) {
+            ReaderActionPill(
+                label = androidStringResource(R.string.meowmi_reader_auto_scroll),
+                icon = MaterialSymbols.Rounded.ArrowDownward,
+                active = isAutoScrollActive,
+                onClick = onClickToggleAutoScroll,
+                modifier = Modifier.weight(1f),
             )
         }
-
-        IconButton(onClick = onClickOrientation) {
-            Icon(
-                imageVector = orientation.icon,
-                contentDescription = stringResource(MR.strings.rotation_type),
+        if (onClickOpenPanels != null) {
+            ReaderActionPill(
+                label = androidStringResource(R.string.meowmi_reader_panels_count, panelCount),
+                icon = MaterialSymbols.Rounded.Bookmark,
+                active = false,
+                onClick = onClickOpenPanels,
+                modifier = Modifier.weight(1f),
             )
         }
-
-        IconButton(onClick = onClickCropBorder) {
-            Icon(
-                imageVector = if (cropEnabled) MaterialSymbols.Rounded.Crop else CustomMaterialSymbols.Rounded.CropOff,
-                contentDescription = stringResource(MR.strings.pref_crop_borders),
+        if (onClickOpenQuickControls != null) {
+            ReaderActionPill(
+                label = androidStringResource(R.string.meowmi_reader_controls),
+                icon = MaterialSymbols.Rounded.Settings,
+                active = false,
+                onClick = onClickOpenQuickControls,
+                modifier = Modifier.weight(1f),
             )
         }
+    }
+}
 
-        IconButton(onClick = onClickSettings) {
+@Composable
+private fun ReaderActionPill(
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val containerColor = if (active) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = if (active) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val border = if (active) {
+        null
+    } else {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+
+    Surface(
+        modifier = modifier.height(38.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = border,
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(
-                imageVector = MaterialSymbols.Rounded.Settings,
-                contentDescription = stringResource(MR.strings.action_settings),
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

@@ -61,6 +61,7 @@ class WebtoonRecyclerView @JvmOverloads constructor(
 
     var tapListener: ((MotionEvent) -> Unit)? = null
     var longTapListener: ((MotionEvent) -> Boolean)? = null
+    var onUserTouchListener: (() -> Unit)? = null
 
     private var isManuallyScrolling = false
     private var tapDuringManualScroll = false
@@ -79,6 +80,7 @@ class WebtoonRecyclerView @JvmOverloads constructor(
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             tapDuringManualScroll = isManuallyScrolling
+            onUserTouchListener?.invoke()
         }
 
         detector.onTouchEvent(e)
@@ -101,7 +103,9 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         atLastPosition = visibleItemCount > 0 && lastVisibleItemPosition == totalItemCount - 1
         atFirstPosition = firstVisibleItemPosition == 0
 
-        if (state == SCROLL_STATE_IDLE) {
+        if (state == SCROLL_STATE_DRAGGING) {
+            onUserTouchListener?.invoke()
+        } else if (state == SCROLL_STATE_IDLE) {
             isManuallyScrolling = false
         }
     }

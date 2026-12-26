@@ -12,6 +12,9 @@ data class PanelBookmarkRecord(
     val pageIndex: Int,
     val note: String?,
     val createdAt: Long,
+    val snapshotPath: String? = null,
+    val mangaTitle: String? = null,
+    val chapterTitle: String? = null,
 )
 
 internal interface MeowmiMetaStore {
@@ -45,12 +48,16 @@ internal interface MeowmiMetaStore {
     fun upsertSourceHealth(record: SourceHealthRecord)
 
     fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord>
+    fun getAllPanelBookmarks(): List<PanelBookmarkRecord>
     fun insertPanelBookmark(
         mangaId: Long,
         chapterId: Long,
         pageIndex: Int,
         note: String?,
         createdAt: Long,
+        snapshotPath: String? = null,
+        mangaTitle: String? = null,
+        chapterTitle: String? = null,
     ): Long
     fun deletePanelBookmark(bookmarkId: Long)
 }
@@ -155,14 +162,30 @@ class MeowmiMetaDatabase internal constructor(
         store.getPanelBookmarks(mangaId)
     }
 
+    fun getAllPanelBookmarks(): List<PanelBookmarkRecord> = synchronized(lock) {
+        store.getAllPanelBookmarks()
+    }
+
     fun insertPanelBookmark(
         mangaId: Long,
         chapterId: Long,
         pageIndex: Int,
         note: String? = null,
         createdAt: Long = System.currentTimeMillis(),
+        snapshotPath: String? = null,
+        mangaTitle: String? = null,
+        chapterTitle: String? = null,
     ): Long = synchronized(lock) {
-        store.insertPanelBookmark(mangaId, chapterId, pageIndex, note, createdAt)
+        store.insertPanelBookmark(
+            mangaId = mangaId,
+            chapterId = chapterId,
+            pageIndex = pageIndex,
+            note = note,
+            createdAt = createdAt,
+            snapshotPath = snapshotPath,
+            mangaTitle = mangaTitle,
+            chapterTitle = chapterTitle,
+        )
     }
 
     fun deletePanelBookmark(bookmarkId: Long) = synchronized(lock) {
@@ -171,7 +194,7 @@ class MeowmiMetaDatabase internal constructor(
 
     companion object {
         const val DATABASE_NAME = "meowmi_meta.db"
-        const val DATABASE_VERSION = 1
+        const val DATABASE_VERSION = 2
 
         internal fun createInMemory(): MeowmiMetaDatabase = MeowmiMetaDatabase(InMemoryMeowmiMetaStore())
     }
@@ -254,7 +277,10 @@ private class SqliteMeowmiMetaStore(
                 chapter_id INTEGER NOT NULL,
                 page_index INTEGER NOT NULL,
                 note TEXT,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                snapshot_path TEXT,
+                manga_title TEXT,
+                chapter_title TEXT
             )
             """.trimIndent(),
         )
@@ -267,7 +293,31 @@ private class SqliteMeowmiMetaStore(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Schema version 1; future upgrades will run additive migrations here.
+        if (oldVersion < 2) {
+            addColumnIfMissing(db, "meowmi_panel_bookmark", "snapshot_path", "TEXT")
+            addColumnIfMissing(db, "meowmi_panel_bookmark", "manga_title", "TEXT")
+            addColumnIfMissing(db, "meowmi_panel_bookmark", "chapter_title", "TEXT")
+        }
+    }
+
+    private fun addColumnIfMissing(
+        db: SQLiteDatabase,
+        table: String,
+        column: String,
+        columnType: String,
+    ) {
+        val existingColumns = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIndex = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIndex >= 0) {
+                    existingColumns.add(cursor.getString(nameIndex))
+                }
+            }
+        }
+        if (column !in existingColumns) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $columnType")
+        }
     }
 
     override fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta> {
@@ -611,27 +661,51 @@ private class SqliteMeowmiMetaStore(
         val result = mutableListOf<PanelBookmarkRecord>()
         readableDatabase.rawQuery(
             """
-            SELECT bookmark_id, manga_id, chapter_id, page_index, note, created_at
+            SELECT bookmark_id, manga_id, chapter_id, page_index, note, created_at,
+                   snapshot_path, manga_title, chapter_title
             FROM meowmi_panel_bookmark
             WHERE manga_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, bookmark_id DESC
             """.trimIndent(),
             arrayOf(mangaId.toString()),
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                result.add(
-                    PanelBookmarkRecord(
-                        bookmarkId = cursor.getLong(0),
-                        mangaId = cursor.getLong(1),
-                        chapterId = cursor.getLong(2),
-                        pageIndex = cursor.getInt(3),
-                        note = if (cursor.isNull(4)) null else cursor.getString(4),
-                        createdAt = cursor.getLong(5),
-                    ),
-                )
+                result.add(readPanelBookmark(cursor))
             }
         }
         return result
+    }
+
+    override fun getAllPanelBookmarks(): List<PanelBookmarkRecord> {
+        val result = mutableListOf<PanelBookmarkRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT bookmark_id, manga_id, chapter_id, page_index, note, created_at,
+                   snapshot_path, manga_title, chapter_title
+            FROM meowmi_panel_bookmark
+            ORDER BY created_at DESC, bookmark_id DESC
+            """.trimIndent(),
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(readPanelBookmark(cursor))
+            }
+        }
+        return result
+    }
+
+    private fun readPanelBookmark(cursor: android.database.Cursor): PanelBookmarkRecord {
+        return PanelBookmarkRecord(
+            bookmarkId = cursor.getLong(0),
+            mangaId = cursor.getLong(1),
+            chapterId = cursor.getLong(2),
+            pageIndex = cursor.getInt(3),
+            note = if (cursor.isNull(4)) null else cursor.getString(4),
+            createdAt = cursor.getLong(5),
+            snapshotPath = if (cursor.isNull(6)) null else cursor.getString(6),
+            mangaTitle = if (cursor.isNull(7)) null else cursor.getString(7),
+            chapterTitle = if (cursor.isNull(8)) null else cursor.getString(8),
+        )
     }
 
     override fun insertPanelBookmark(
@@ -640,6 +714,9 @@ private class SqliteMeowmiMetaStore(
         pageIndex: Int,
         note: String?,
         createdAt: Long,
+        snapshotPath: String?,
+        mangaTitle: String?,
+        chapterTitle: String?,
     ): Long {
         val values = ContentValues().apply {
             put("manga_id", mangaId)
@@ -647,6 +724,9 @@ private class SqliteMeowmiMetaStore(
             put("page_index", pageIndex)
             put("note", note)
             put("created_at", createdAt)
+            put("snapshot_path", snapshotPath)
+            put("manga_title", mangaTitle)
+            put("chapter_title", chapterTitle)
         }
         return writableDatabase.insertOrThrow("meowmi_panel_bookmark", null, values)
     }
@@ -783,7 +863,12 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     override fun getPanelBookmarks(mangaId: Long): List<PanelBookmarkRecord> {
         return panelBookmarks.values
             .filter { it.mangaId == mangaId }
-            .sortedByDescending { it.createdAt }
+            .sortedWith(compareByDescending<PanelBookmarkRecord> { it.createdAt }.thenByDescending { it.bookmarkId })
+    }
+
+    override fun getAllPanelBookmarks(): List<PanelBookmarkRecord> {
+        return panelBookmarks.values
+            .sortedWith(compareByDescending<PanelBookmarkRecord> { it.createdAt }.thenByDescending { it.bookmarkId })
     }
 
     override fun insertPanelBookmark(
@@ -792,6 +877,9 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
         pageIndex: Int,
         note: String?,
         createdAt: Long,
+        snapshotPath: String?,
+        mangaTitle: String?,
+        chapterTitle: String?,
     ): Long {
         val id = nextBookmarkId++
         panelBookmarks[id] = PanelBookmarkRecord(
@@ -801,6 +889,9 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
             pageIndex = pageIndex,
             note = note,
             createdAt = createdAt,
+            snapshotPath = snapshotPath,
+            mangaTitle = mangaTitle,
+            chapterTitle = chapterTitle,
         )
         return id
     }

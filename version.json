@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
-  "build": 1,
-  "releaseNotes": "TachiMeowmi Stage 3 initial editorial build."
+  "version": "0.2.0",
+  "build": 2,
+  "releaseNotes": "Stage 4 editorial reader HUD, hands-free webtoon auto-scroll, chapter drawer, panel bookmarks, and Drive mirror fallback."
 }

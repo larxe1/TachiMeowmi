@@ -20,20 +20,29 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.getSystemService
 import androidx.core.graphics.Insets
@@ -43,6 +52,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import app.tachimeowmi.ui.reader.MeowmiAutoScrollBar
+import app.tachimeowmi.ui.reader.MeowmiChapterDrawer
+import app.tachimeowmi.ui.reader.MeowmiPanelBookmarksSheet
+import app.tachimeowmi.ui.reader.MeowmiQuickControlsSheet
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.google.android.material.transition.platform.MaterialContainerTransform
 import com.hippo.unifile.UniFile
@@ -77,13 +90,16 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.R2LPagerViewer
+import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
+import eu.kanade.tachiyomi.util.system.hasDisplayCutout
 import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.readerBackgroundColor
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.view.setComposeContent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -243,6 +259,9 @@ class ReaderActivity : BaseActivity() {
                     is ReaderViewModel.Event.SetCoverResult -> {
                         onSetAsCoverResult(event.result)
                     }
+                    is ReaderViewModel.Event.PanelBookmark -> {
+                        onPanelBookmarkResult(event.result)
+                    }
                 }
             }
             .launchIn(lifecycleScope)
@@ -251,6 +270,22 @@ class ReaderActivity : BaseActivity() {
     private fun ReaderActivityBinding.setComposeOverlay(): Unit = composeOverlay.setComposeContent {
         val state by viewModel.state.collectAsState()
         val showPageNumber by readerPreferences.showPageNumber.collectAsState()
+        val customBrightnessEnabled by readerPreferences.customBrightness.collectAsState()
+        val customBrightnessValue by readerPreferences.customBrightnessValue.collectAsState()
+        val dualPageSplitPaged by readerPreferences.dualPageSplitPaged.collectAsState()
+        val dualPageSplitWebtoon by readerPreferences.dualPageSplitWebtoon.collectAsState()
+        val navigationModePager by readerPreferences.navigationModePager.collectAsState()
+        val navigationModeWebtoon by readerPreferences.navigationModeWebtoon.collectAsState()
+        val fullscreen by readerPreferences.fullscreen.collectAsState()
+        val drawUnderCutout by readerPreferences.drawUnderCutout.collectAsState()
+        val density = LocalDensity.current
+
+        val isPagerMode = ReadingMode.isPagerType(viewModel.getMangaReadingMode())
+        val effectiveBrightness = if (customBrightnessEnabled) customBrightnessValue else 0
+        val dualPageSplit = if (isPagerMode) dualPageSplitPaged else dualPageSplitWebtoon
+        val navigationMode = if (isPagerMode) navigationModePager else navigationModeWebtoon
+        val showCutoutToggle = remember(fullscreen) { hasDisplayCutout() && fullscreen }
+
         val settingsviewModel = remember {
             ReaderSettingsViewModel(
                 readerState = viewModel.state,
@@ -260,8 +295,64 @@ class ReaderActivity : BaseActivity() {
             )
         }
 
+        val anyOverlayOpen = state.menuVisible ||
+            state.drawerVisible ||
+            state.quickControlsVisible ||
+            state.bookmarksSheetVisible ||
+            state.dialog != null
+
+        LaunchedEffect(
+            state.isAutoScrollActive,
+            state.isAutoScrollPaused,
+            state.autoScrollSpeed,
+            state.viewer,
+            anyOverlayOpen,
+        ) {
+            if (!state.isAutoScrollActive || state.isAutoScrollPaused || anyOverlayOpen) {
+                return@LaunchedEffect
+            }
+            val webtoonViewer = state.viewer as? WebtoonViewer ?: run {
+                viewModel.closeAutoScroll()
+                return@LaunchedEffect
+            }
+            val basePxPerSecond = with(density) { 90.dp.toPx() }
+            var lastFrameNanos = 0L
+            var fractionalPx = 0f
+            while (true) {
+                val frameNanos = withFrameNanos { it }
+                if (lastFrameNanos == 0L) {
+                    lastFrameNanos = frameNanos
+                    continue
+                }
+                val deltaSec = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastFrameNanos = frameNanos
+                fractionalPx += basePxPerSecond * state.autoScrollSpeed * deltaSec
+                val wholePx = fractionalPx.toInt()
+                if (wholePx <= 0) {
+                    continue
+                }
+                fractionalPx -= wholePx
+                val moved = webtoonViewer.scrollByAutoScroll(wholePx)
+                if (!moved) {
+                    viewModel.setAutoScrollPaused(true)
+                    break
+                }
+            }
+        }
+
+        val shutterAlpha = remember { Animatable(0f) }
+        LaunchedEffect(state.snapshotFlashSeq) {
+            if (state.snapshotFlashSeq > 0) {
+                shutterAlpha.snapTo(0.72f)
+                shutterAlpha.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 280),
+                )
+            }
+        }
+
         Box(modifier = Modifier.fillMaxSize()) {
-            if (!state.menuVisible && showPageNumber) {
+            if (!state.menuVisible && !state.isAutoScrollActive && showPageNumber) {
                 ReaderPageIndicator(
                     currentPage = state.currentPage,
                     totalPages = state.totalPages,
@@ -274,10 +365,101 @@ class ReaderActivity : BaseActivity() {
             ContentOverlay(state = state)
 
             AppBars(state = state)
+
+            if (state.isAutoScrollActive) {
+                MeowmiAutoScrollBar(
+                    isPaused = state.isAutoScrollPaused,
+                    speedMultiplier = state.autoScrollSpeed,
+                    onTogglePause = {
+                        val willResume = state.isAutoScrollPaused
+                        viewModel.setAutoScrollPaused(!state.isAutoScrollPaused)
+                        if (willResume && state.menuVisible) {
+                            setMenuVisibility(false)
+                        }
+                    },
+                    onSpeedChange = viewModel::setAutoScrollSpeed,
+                    onClose = viewModel::closeAutoScroll,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = if (state.menuVisible) 136.dp else 26.dp),
+                )
+            }
+
+            if (shutterAlpha.value > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.White.copy(alpha = shutterAlpha.value)),
+                )
+            }
+        }
+
+        MeowmiChapterDrawer(
+            visible = state.drawerVisible,
+            chapters = state.drawerChapters,
+            currentChapterId = state.currentChapter?.chapter?.id,
+            onSelectChapter = { chapterId ->
+                viewModel.loadChapterById(chapterId)
+            },
+            onDismiss = { viewModel.setDrawerVisible(false) },
+        )
+
+        if (state.quickControlsVisible) {
+            MeowmiQuickControlsSheet(
+                brightnessValue = effectiveBrightness,
+                onBrightnessChange = { value ->
+                    val coerced = value.coerceIn(-75, 100)
+                    readerPreferences.customBrightness.set(coerced != 0)
+                    readerPreferences.customBrightnessValue.set(coerced)
+                },
+                nightPaperTint = state.nightPaperTint,
+                onNightPaperTintChange = viewModel::setNightPaperTint,
+                readingMode = ReadingMode.fromPreference(viewModel.getMangaReadingMode()),
+                onSelectReadingMode = viewModel::setMangaReadingMode,
+                dualPageSplit = dualPageSplit,
+                onDualPageSplitChange = { enabled ->
+                    if (isPagerMode) {
+                        readerPreferences.dualPageSplitPaged.set(enabled)
+                    } else {
+                        readerPreferences.dualPageSplitWebtoon.set(enabled)
+                    }
+                },
+                drawUnderCutout = drawUnderCutout,
+                showCutoutToggle = showCutoutToggle,
+                onDrawUnderCutoutChange = { enabled ->
+                    readerPreferences.drawUnderCutout.set(enabled)
+                },
+                navigationMode = navigationMode,
+                onNavigationModeChange = { mode ->
+                    if (isPagerMode) {
+                        readerPreferences.navigationModePager.set(mode)
+                    } else {
+                        readerPreferences.navigationModeWebtoon.set(mode)
+                    }
+                },
+                onOpenAdvancedSettings = {
+                    viewModel.setQuickControlsVisible(false)
+                    viewModel.openSettingsDialog()
+                },
+                onDismiss = { viewModel.setQuickControlsVisible(false) },
+            )
+        }
+
+        if (state.bookmarksSheetVisible) {
+            MeowmiPanelBookmarksSheet(
+                bookmarks = state.panelBookmarks,
+                onSaveCurrent = { viewModel.savePanelBookmark() },
+                onSelectBookmark = { bookmark ->
+                    viewModel.loadChapterById(bookmark.chapterId, bookmark.pageIndex)
+                },
+                onDeleteBookmark = viewModel::deletePanelBookmark,
+                onDismiss = { viewModel.setBookmarksSheetVisible(false) },
+            )
         }
 
         val onDismissRequest = viewModel::closeDialog
-        when (state.dialog) {
+        when (val dialog = state.dialog) {
             is ReaderViewModel.Dialog.Loading -> {
                 AlertDialog(
                     onDismissRequest = {},
@@ -329,6 +511,7 @@ class ReaderActivity : BaseActivity() {
                     onSetAsCover = viewModel::setAsCover,
                     onShare = viewModel::shareImage,
                     onSave = viewModel::saveImage,
+                    onBookmarkPanel = { viewModel.savePanelBookmark(dialog.page) },
                 )
             }
             null -> {}
@@ -347,6 +530,7 @@ class ReaderActivity : BaseActivity() {
     }
 
     override fun onPause() {
+        viewModel.setAutoScrollPaused(true)
         viewModel.saveHistory()
         super.onPause()
     }
@@ -435,10 +619,29 @@ class ReaderActivity : BaseActivity() {
             ReaderPreferences.ColorFilterMode.getOrNull(colorOverlayMode)?.second
         }
 
+        val effectiveColor = when {
+            colorOverlayEnabled -> colorOverlay
+            state.nightPaperTint > 0 -> {
+                val t = state.nightPaperTint.coerceIn(0, 55) / 100f
+                android.graphics.Color.argb(
+                    255,
+                    (255 - (255 - 0xE0) * t).toInt().coerceIn(0, 255),
+                    (255 - (255 - 0x91) * t).toInt().coerceIn(0, 255),
+                    (255 - (255 - 0x38) * t).toInt().coerceIn(0, 255),
+                )
+            }
+            else -> null
+        }
+        val effectiveBlendMode = when {
+            colorOverlayEnabled -> colorOverlayBlendMode
+            state.nightPaperTint > 0 -> BlendMode.Modulate
+            else -> colorOverlayBlendMode
+        }
+
         ReaderContentOverlay(
             brightness = state.brightnessOverlayValue,
-            color = colorOverlay.takeIf { colorOverlayEnabled },
-            colorBlendMode = colorOverlayBlendMode,
+            color = effectiveColor,
+            colorBlendMode = effectiveBlendMode,
         )
 
         if (flashOnPageChange) {
@@ -518,6 +721,24 @@ class ReaderActivity : BaseActivity() {
                 menuToggleToast = toast(if (enabled) MR.strings.on else MR.strings.off)
             },
             onClickSettings = viewModel::openSettingsDialog,
+            sourceName = state.source?.name.orEmpty(),
+            panelCount = state.panelBookmarks.size,
+            isAutoScrollActive = state.isAutoScrollActive,
+            onClickSnapshotPanel = { viewModel.savePanelBookmark() },
+            onClickOpenChapterDrawer = { viewModel.setDrawerVisible(true) },
+            onClickToggleAutoScroll = {
+                if (!state.isAutoScrollActive && state.viewer !is WebtoonViewer) {
+                    toast("Auto-scroll is available in Webtoon mode")
+                } else {
+                    val turningOn = !state.isAutoScrollActive
+                    viewModel.toggleAutoScroll()
+                    if (turningOn) {
+                        setMenuVisibility(false)
+                    }
+                }
+            },
+            onClickOpenPanels = { viewModel.setBookmarksSheetVisible(true) },
+            onClickOpenQuickControls = { viewModel.setQuickControlsVisible(true) },
         )
     }
 
@@ -551,8 +772,16 @@ class ReaderActivity : BaseActivity() {
 
         // Destroy previous viewer if there was one
         if (prevViewer != null) {
+            if (prevViewer is WebtoonViewer) {
+                prevViewer.onAutoScrollUserTouch = null
+            }
             prevViewer.destroy()
             binding.viewerContainer.removeAllViews()
+        }
+        if (newViewer is WebtoonViewer) {
+            newViewer.onAutoScrollUserTouch = {
+                viewModel.setAutoScrollPaused(true)
+            }
         }
         viewModel.onViewerLoaded(newViewer)
         updateViewerInset(readerPreferences.fullscreen.get(), readerPreferences.drawUnderCutout.get())
@@ -785,6 +1014,14 @@ class ReaderActivity : BaseActivity() {
         )
     }
 
+    private fun onPanelBookmarkResult(result: ReaderViewModel.PanelBookmarkResult) {
+        when (result) {
+            ReaderViewModel.PanelBookmarkResult.Saved -> toast("Panel bookmarked")
+            ReaderViewModel.PanelBookmarkResult.PageNotReady -> toast("Page is still loading")
+            ReaderViewModel.PanelBookmarkResult.Error -> toast("Could not save panel bookmark")
+        }
+    }
+
     /**
      * Forces the user preferred [orientation] on the activity.
      */
@@ -924,12 +1161,17 @@ class ReaderActivity : BaseActivity() {
             }
         }
 
+        private var customBrightnessJob: Job? = null
+
         /**
          * Sets the custom brightness overlay according to [enabled].
          */
         private fun setCustomBrightness(enabled: Boolean) {
+            customBrightnessJob?.cancel()
+            customBrightnessJob = null
             if (enabled) {
-                readerPreferences.customBrightnessValue.changes()
+                setCustomBrightnessValue(readerPreferences.customBrightnessValue.get())
+                customBrightnessJob = readerPreferences.customBrightnessValue.changes()
                     .sample(0.1.seconds)
                     .onEach(::setCustomBrightnessValue)
                     .launchIn(lifecycleScope)

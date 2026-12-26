@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_bookmarks_title">Panel bookmarks</string>
+    <string name="meowmi_bookmarks_empty">No saved panels yet. Tap the camera icon while reading to save a favorite panel locally.</string>
+    <string name="meowmi_bookmarks_page_meta">%1$s · p. %2$d</string>
+    <string name="meowmi_bookmarks_page_only">p. %1$d</string>
+    <string name="meowmi_bookmarks_delete_cd">Delete panel bookmark</string>
+    <string name="meowmi_bookmarks_delete_title">Delete saved panel?</string>
+    <string name="meowmi_bookmarks_delete_message">This removes the saved panel image from this device.</string>
+    <string name="meowmi_bookmarks_delete_confirm">Delete</string>
+    <string name="meowmi_bookmarks_cancel">Cancel</string>
+    <string name="meowmi_bookmarks_untitled">Untitled</string>
+    <string name="meowmi_bookmarks_image_cd">Saved panel from %1$s</string>
+    <string name="meowmi_bookmarks_missing_image">Snapshot unavailable</string>
+</resources>

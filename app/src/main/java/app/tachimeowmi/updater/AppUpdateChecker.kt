@@ -17,6 +17,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -30,6 +31,8 @@ class AppUpdateChecker(
         runCatching { Build.SUPPORTED_ABIS }.getOrNull() ?: emptyArray()
     },
     private val allowDebugCleartext: Boolean = false,
+    private val driveVersionJsonFileId: String = DEFAULT_DRIVE_VERSION_JSON_FILE_ID,
+    private val driveApkFileId: String = DEFAULT_DRIVE_APK_FILE_ID,
 ) {
     suspend fun checkForUpdate(
         currentVersion: String,
@@ -51,25 +54,14 @@ class AppUpdateChecker(
                         url = versionJsonUrlOverride,
                         supportedAbis = supportedAbis,
                         allowCleartextDownloadUrl = allowDebugCleartext,
+                        sourceLabel = "version.json",
                     )
                 ) {
                     FetchOutcome.NotFound -> FetchOutcome.HttpError(404, "update manifest")
                     else -> overrideOutcome
                 }
             } else {
-                val cdnUrl =
-                    "https://github.com/$owner/$repo/releases/latest/download/version.json?t=" +
-                        System.currentTimeMillis()
-                when (
-                    val cdnOutcome = fetchVersionJson(
-                        url = cdnUrl,
-                        supportedAbis = supportedAbis,
-                        allowCleartextDownloadUrl = false,
-                    )
-                ) {
-                    FetchOutcome.NotFound -> fetchLatestReleaseApi(supportedAbis)
-                    else -> cdnOutcome
-                }
+                checkGithubWithDriveFallback(supportedAbis)
             }
 
             when (outcome) {
@@ -88,6 +80,7 @@ class AppUpdateChecker(
                 is FetchOutcome.InvalidPayload -> Result.failure(
                     IllegalStateException("Invalid release metadata from ${outcome.source}."),
                 )
+                is FetchOutcome.NetworkError -> Result.failure(outcome.cause)
             }
         } catch (e: CancellationException) {
             throw e
@@ -96,9 +89,69 @@ class AppUpdateChecker(
         }
     }
 
+    private fun checkGithubWithDriveFallback(supportedAbis: Array<String>): FetchOutcome {
+        val cdnUrl =
+            "https://github.com/$owner/$repo/releases/latest/download/version.json?t=" +
+                System.currentTimeMillis()
+        val cdnOutcome = fetchVersionJson(
+            url = cdnUrl,
+            supportedAbis = supportedAbis,
+            allowCleartextDownloadUrl = false,
+            sourceLabel = "version.json",
+        )
+        val primaryOutcome = if (cdnOutcome == FetchOutcome.NotFound) {
+            fetchLatestReleaseApi(supportedAbis)
+        } else {
+            cdnOutcome
+        }
+
+        if (primaryOutcome is FetchOutcome.Found) {
+            val fallbackUrl = primaryOutcome.release.fallbackDownloadUrl
+                ?: driveApkFileId.takeIf { isValidDriveFileId(it) }?.let { driveDirectDownloadUrl(it) }
+            return FetchOutcome.Found(primaryOutcome.release.copy(fallbackDownloadUrl = fallbackUrl))
+        }
+
+        if (!shouldFallbackToDrive(primaryOutcome) || !isValidDriveFileId(driveVersionJsonFileId)) {
+            return primaryOutcome
+        }
+
+        val driveOutcome = fetchVersionJson(
+            url = driveDirectDownloadUrl(driveVersionJsonFileId, cacheBust = true),
+            supportedAbis = supportedAbis,
+            allowCleartextDownloadUrl = false,
+            isDriveMirror = true,
+            sourceLabel = "Google Drive version.json",
+        )
+        return when (driveOutcome) {
+            is FetchOutcome.Found -> driveOutcome
+            is FetchOutcome.InvalidPayload -> driveOutcome
+            FetchOutcome.NotFound -> primaryOutcome
+            is FetchOutcome.HttpError -> {
+                if (primaryOutcome == FetchOutcome.NotFound) driveOutcome else primaryOutcome
+            }
+            is FetchOutcome.NetworkError -> {
+                if (primaryOutcome == FetchOutcome.NotFound) driveOutcome else primaryOutcome
+            }
+        }
+    }
+
+    private fun shouldFallbackToDrive(outcome: FetchOutcome): Boolean = when (outcome) {
+        FetchOutcome.NotFound,
+        is FetchOutcome.NetworkError,
+        -> true
+        is FetchOutcome.HttpError -> outcome.code == 403 || outcome.code in 500..599
+        is FetchOutcome.Found,
+        is FetchOutcome.InvalidPayload,
+        -> false
+    }
+
     private fun httpErrorException(code: Int, source: String): IllegalStateException {
         val message = when (code) {
-            403 -> "GitHub rate limit exceeded (HTTP 403)."
+            403 -> if (source.contains("Drive", ignoreCase = true)) {
+                "Google Drive access denied (HTTP 403)."
+            } else {
+                "GitHub rate limit exceeded (HTTP 403)."
+            }
             404 -> "Could not find $source (HTTP 404)."
             in 500..599 -> "Server error checking updates (HTTP $code)."
             else -> "Update check failed (HTTP $code)."
@@ -110,6 +163,8 @@ class AppUpdateChecker(
         url: String,
         supportedAbis: Array<String>,
         allowCleartextDownloadUrl: Boolean,
+        isDriveMirror: Boolean = false,
+        sourceLabel: String = "version.json",
     ): FetchOutcome {
         val request = Request.Builder()
             .url(url)
@@ -118,26 +173,42 @@ class AppUpdateChecker(
             .header("Pragma", "no-cache")
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            if (response.code == 404) {
-                return FetchOutcome.NotFound
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    return FetchOutcome.NotFound
+                }
+                if (!response.isSuccessful) {
+                    return FetchOutcome.HttpError(response.code, sourceLabel)
+                }
+                val finalUrl = response.request.url
+                val schemeAllowed = finalUrl.scheme.equals("https", ignoreCase = true) ||
+                    (allowCleartextDownloadUrl && isAllowedLocalDebugHost(finalUrl.host))
+                if (!schemeAllowed) {
+                    return FetchOutcome.NetworkError(
+                        SecurityException("Refused non-HTTPS redirect (${finalUrl.scheme})."),
+                    )
+                }
+                val body = response.body.string()
+                val parsed = parseVersionJson(
+                    body = body,
+                    owner = owner,
+                    repo = repo,
+                    supportedAbis = supportedAbis,
+                    allowCleartextDownloadUrl = allowCleartextDownloadUrl,
+                    isDriveMirror = isDriveMirror,
+                    defaultDriveApkFileId = driveApkFileId,
+                )
+                if (parsed != null) {
+                    FetchOutcome.Found(parsed)
+                } else {
+                    FetchOutcome.InvalidPayload(sourceLabel)
+                }
             }
-            if (!response.isSuccessful) {
-                return FetchOutcome.HttpError(response.code, "version.json")
-            }
-            val body = response.body.string()
-            val parsed = parseVersionJson(
-                body = body,
-                owner = owner,
-                repo = repo,
-                supportedAbis = supportedAbis,
-                allowCleartextDownloadUrl = allowCleartextDownloadUrl,
-            )
-            return if (parsed != null) {
-                FetchOutcome.Found(parsed)
-            } else {
-                FetchOutcome.InvalidPayload("version.json")
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            FetchOutcome.NetworkError(e)
         }
     }
 
@@ -149,25 +220,31 @@ class AppUpdateChecker(
             .cacheControl(CacheControl.FORCE_NETWORK)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            if (response.code == 404) {
-                return FetchOutcome.NotFound
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    return FetchOutcome.NotFound
+                }
+                if (!response.isSuccessful) {
+                    return FetchOutcome.HttpError(response.code, "GitHub API")
+                }
+                val body = response.body.string()
+                val parsed = parseLatestReleaseApi(
+                    body = body,
+                    owner = owner,
+                    repo = repo,
+                    supportedAbis = supportedAbis,
+                )
+                if (parsed != null) {
+                    FetchOutcome.Found(parsed)
+                } else {
+                    FetchOutcome.InvalidPayload("GitHub API")
+                }
             }
-            if (!response.isSuccessful) {
-                return FetchOutcome.HttpError(response.code, "GitHub API")
-            }
-            val body = response.body.string()
-            val parsed = parseLatestReleaseApi(
-                body = body,
-                owner = owner,
-                repo = repo,
-                supportedAbis = supportedAbis,
-            )
-            return if (parsed != null) {
-                FetchOutcome.Found(parsed)
-            } else {
-                FetchOutcome.InvalidPayload("GitHub API")
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            FetchOutcome.NetworkError(e)
         }
     }
 
@@ -176,6 +253,7 @@ class AppUpdateChecker(
         data object NotFound : FetchOutcome
         data class HttpError(val code: Int, val source: String) : FetchOutcome
         data class InvalidPayload(val source: String) : FetchOutcome
+        data class NetworkError(val cause: Exception) : FetchOutcome
     }
 
     suspend fun downloadAndVerifyApk(
@@ -183,28 +261,60 @@ class AppUpdateChecker(
         targetDir: File,
         onProgress: (downloaded: Long, total: Long) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
-        val urlAllowed = release.apkDownloadUrl.startsWith("https://", ignoreCase = true) ||
-            (allowDebugCleartext && isAllowedLocalDebugUrl(release.apkDownloadUrl))
+        val candidateUrls = buildList {
+            add(release.apkDownloadUrl)
+            val fallback = release.fallbackDownloadUrl?.trim()?.ifBlank { null }
+            if (fallback != null && fallback != release.apkDownloadUrl) {
+                add(fallback)
+            }
+        }
+
+        targetDir.mkdirs()
+        var lastError: Throwable = IllegalStateException("No download URL available.")
+
+        for (candidateUrl in candidateUrls) {
+            val attempt = downloadAndVerifyFromUrl(
+                downloadUrl = candidateUrl,
+                release = release,
+                targetDir = targetDir,
+                onProgress = onProgress,
+            )
+            if (attempt.isSuccess) {
+                return@withContext attempt
+            }
+            lastError = attempt.exceptionOrNull() ?: lastError
+        }
+
+        Result.failure(lastError)
+    }
+
+    private suspend fun downloadAndVerifyFromUrl(
+        downloadUrl: String,
+        release: RemoteReleaseInfo,
+        targetDir: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Result<File> {
+        val urlAllowed = downloadUrl.startsWith("https://", ignoreCase = true) ||
+            (allowDebugCleartext && isAllowedLocalDebugUrl(downloadUrl))
         if (!urlAllowed) {
-            return@withContext Result.failure(
+            return Result.failure(
                 SecurityException("Only HTTPS downloads are allowed."),
             )
         }
-        targetDir.mkdirs()
 
         val partFile = File(targetDir, "update.apk.part")
         val finalFile = File(targetDir, "update-${release.version}.apk")
         if (partFile.exists()) partFile.delete()
 
         val request = Request.Builder()
-            .url(release.apkDownloadUrl)
+            .url(downloadUrl)
             .header("Cache-Control", "no-cache")
             .build()
 
-        try {
+        return try {
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    return@withContext Result.failure(
+                    return Result.failure(
                         IllegalStateException("Download failed with HTTP ${response.code}."),
                     )
                 }
@@ -212,7 +322,7 @@ class AppUpdateChecker(
                 val schemeAllowed = finalUrl.scheme.equals("https", ignoreCase = true) ||
                     (allowDebugCleartext && isAllowedLocalDebugHost(finalUrl.host))
                 if (!schemeAllowed) {
-                    return@withContext Result.failure(
+                    return Result.failure(
                         SecurityException("Refused non-HTTPS redirect (${finalUrl.scheme})."),
                     )
                 }
@@ -241,23 +351,23 @@ class AppUpdateChecker(
 
                 if (totalRead <= 0L) {
                     partFile.delete()
-                    return@withContext Result.failure(IllegalStateException("Downloaded APK is empty."))
+                    return Result.failure(IllegalStateException("Downloaded APK is empty."))
                 }
                 if (contentLength > 0L && totalRead != contentLength) {
                     partFile.delete()
-                    return@withContext Result.failure(
+                    return Result.failure(
                         IllegalStateException("Incomplete download ($totalRead of $contentLength bytes)."),
                     )
                 }
                 if (release.apkSizeBytes != null && totalRead != release.apkSizeBytes) {
                     partFile.delete()
-                    return@withContext Result.failure(
+                    return Result.failure(
                         IllegalStateException("APK size mismatch ($totalRead vs ${release.apkSizeBytes})."),
                     )
                 }
                 if (!hasZipMagic(partFile)) {
                     partFile.delete()
-                    return@withContext Result.failure(
+                    return Result.failure(
                         IllegalStateException(
                             "Downloaded file is not a valid APK archive (possible captive portal).",
                         ),
@@ -267,7 +377,7 @@ class AppUpdateChecker(
                 val computedSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!release.sha256.isNullOrBlank() && computedSha != release.sha256.lowercase(Locale.US)) {
                     partFile.delete()
-                    return@withContext Result.failure(
+                    return Result.failure(
                         SecurityException("APK SHA-256 verification failed."),
                     )
                 }
@@ -294,10 +404,21 @@ class AppUpdateChecker(
     companion object {
         const val DEFAULT_OWNER = "larxe1"
         const val DEFAULT_REPO = "TachiMeowmi"
+        const val DEFAULT_DRIVE_VERSION_JSON_FILE_ID = "1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam"
+        const val DEFAULT_DRIVE_APK_FILE_ID = "1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"
         const val ARM64_ASSET_NAME = "TachiMeowmi-arm64-v8a.apk"
         const val UNIVERSAL_ASSET_NAME = "TachiMeowmi-universal.apk"
 
+        private val DRIVE_FILE_ID_REGEX = Regex("^[A-Za-z0-9_-]+$")
         private val json = Json { ignoreUnknownKeys = true }
+
+        fun isValidDriveFileId(fileId: String): Boolean =
+            fileId.isNotBlank() && DRIVE_FILE_ID_REGEX.matches(fileId)
+
+        fun driveDirectDownloadUrl(fileId: String, cacheBust: Boolean = false): String {
+            val base = "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+            return if (cacheBust) "$base&t=${System.currentTimeMillis()}" else base
+        }
 
         fun isAllowedLocalDebugHost(host: String): Boolean =
             host == "10.0.2.2" || host == "127.0.0.1"
@@ -345,6 +466,8 @@ class AppUpdateChecker(
             repo: String = DEFAULT_REPO,
             supportedAbis: Array<String> = emptyArray(),
             allowCleartextDownloadUrl: Boolean = false,
+            isDriveMirror: Boolean = false,
+            defaultDriveApkFileId: String = DEFAULT_DRIVE_APK_FILE_ID,
         ): RemoteReleaseInfo? {
             if (body.isBlank() || body.trimStart().startsWith("<")) return null
             val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
@@ -389,8 +512,21 @@ class AppUpdateChecker(
             } else {
                 null
             }
-            val downloadUrl = overrideDownloadUrl
-                ?: "https://github.com/$owner/$repo/releases/download/v$version/$assetName"
+            val downloadUrl = if (overrideDownloadUrl != null) {
+                overrideDownloadUrl
+            } else if (isDriveMirror) {
+                val resolvedDriveId = (
+                    selectedAbiObj?.stringValue("driveApkFileId")
+                        ?: root.stringValue("driveApkFileId")
+                    )
+                    ?.trim()
+                    ?.ifBlank { null }
+                    ?: defaultDriveApkFileId
+                if (!isValidDriveFileId(resolvedDriveId)) return null
+                driveDirectDownloadUrl(resolvedDriveId)
+            } else {
+                "https://github.com/$owner/$repo/releases/download/v$version/$assetName"
+            }
 
             return RemoteReleaseInfo(
                 version = version,

@@ -1,30 +1,29 @@
 package eu.kanade.presentation.reader
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.material3.CardColors
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
@@ -41,7 +40,6 @@ import tachiyomi.domain.chapter.service.calculateChapterGap
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
-import tachiyomi.presentation.core.util.secondaryItemAlpha
 
 @Composable
 fun ChapterTransition(
@@ -93,48 +91,62 @@ private fun TransitionText(
     fallbackLabel: String,
     chapterGap: Int,
 ) {
-    Column(
+    Surface(
         modifier = Modifier
             .widthIn(max = 460.dp)
             .fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
     ) {
-        if (topChapter != null) {
-            ChapterText(
-                header = topLabel,
-                name = topChapter.name,
-                scanlator = topChapter.scanlator,
-                downloaded = topChapterDownloaded,
-            )
-
-            Spacer(Modifier.height(VerticalSpacerSize))
-        } else {
-            NoChapterNotification(
-                text = fallbackLabel,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
-        }
-
-        if (bottomChapter != null) {
-            if (chapterGap > 0) {
-                ChapterGapWarning(
-                    gapCount = chapterGap,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (topChapter != null) {
+                ChapterText(
+                    header = topLabel,
+                    name = topChapter.name,
+                    scanlator = topChapter.scanlator,
+                    downloaded = topChapterDownloaded,
+                )
+            } else {
+                NoChapterNotification(
+                    text = fallbackLabel,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
-            Spacer(Modifier.height(VerticalSpacerSize))
+            if (bottomChapter != null && chapterGap > 0) {
+                ChapterGapWarning(
+                    gapCount = chapterGap,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+            }
 
-            ChapterText(
-                header = bottomLabel,
-                name = bottomChapter.name,
-                scanlator = bottomChapter.scanlator,
-                downloaded = bottomChapterDownloaded,
-            )
-        } else {
-            NoChapterNotification(
-                text = fallbackLabel,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
+            if (bottomChapter != null) {
+                ChapterText(
+                    header = bottomLabel,
+                    name = bottomChapter.name,
+                    scanlator = bottomChapter.scanlator,
+                    downloaded = bottomChapterDownloaded,
+                )
+            } else {
+                NoChapterNotification(
+                    text = fallbackLabel,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }
@@ -144,25 +156,29 @@ private fun NoChapterNotification(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    OutlinedCard(
+    Surface(
         modifier = modifier,
-        colors = CardColor,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
         Row(
             modifier = Modifier
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = MaterialSymbols.Rounded.Info,
                 tint = MaterialTheme.colorScheme.primary,
                 contentDescription = null,
+                modifier = Modifier.size(18.dp),
             )
 
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -173,24 +189,30 @@ private fun ChapterGapWarning(
     gapCount: Int,
     modifier: Modifier = Modifier,
 ) {
-    OutlinedCard(
+    Surface(
         modifier = modifier,
-        colors = CardColor,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = MaterialSymbols.RoundedFilled.Warning,
                 tint = MaterialTheme.colorScheme.error,
                 contentDescription = null,
+                modifier = Modifier.size(18.dp),
             )
 
             Text(
                 text = pluralStringResource(MR.plurals.missing_chapters_warning, count = gapCount, gapCount),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = MaterialTheme.colorScheme.onErrorContainer,
             )
         }
     }
@@ -201,11 +223,22 @@ private fun ChapterHeaderText(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    Text(
-        text = text,
+    Surface(
         modifier = modifier,
-        style = MaterialTheme.typography.titleMedium,
-    )
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
@@ -215,11 +248,8 @@ private fun ChapterText(
     scanlator: String?,
     downloaded: Boolean,
 ) {
-    Column {
-        ChapterHeaderText(
-            text = header,
-            modifier = Modifier.padding(bottom = 4.dp),
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ChapterHeaderText(text = header)
 
         Text(
             text = buildAnnotatedString {
@@ -229,48 +259,44 @@ private fun ChapterText(
                 }
                 append(name)
             },
-            fontSize = 20.sp,
-            maxLines = 5,
+            maxLines = 4,
             overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontFeatureSettings = "tnum",
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
             inlineContent = mapOf(
                 DOWNLOADED_ICON_ID to InlineTextContent(
                     Placeholder(
-                        width = 22.sp,
-                        height = 22.sp,
+                        width = 18.sp,
+                        height = 18.sp,
                         placeholderVerticalAlign = PlaceholderVerticalAlign.Center,
                     ),
                 ) {
                     Icon(
                         imageVector = MaterialSymbols.RoundedFilled.CheckCircle,
                         contentDescription = stringResource(MR.strings.label_downloaded),
+                        tint = MaterialTheme.colorScheme.tertiary,
                     )
                 },
             ),
         )
 
-        scanlator?.let {
+        scanlator?.takeIf { it.isNotBlank() }?.let {
             Text(
                 text = it,
-                modifier = Modifier
-                    .secondaryItemAlpha()
-                    .padding(top = 2.dp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
 }
 
-private val CardColor: CardColors
-    @Composable
-    get() = CardDefaults.outlinedCardColors(
-        containerColor = Color.Transparent,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    )
-
-private val VerticalSpacerSize = 24.dp
 private const val DOWNLOADED_ICON_ID = "downloaded"
 
 private fun previewChapter(name: String, scanlator: String, chapterNumber: Double) = Chapter.create().copy(

@@ -6,6 +6,7 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.test.runTest
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -19,6 +20,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import java.io.File
 import java.io.IOException
 import java.nio.file.Path
+import java.security.MessageDigest
 
 @Execution(ExecutionMode.CONCURRENT)
 class AppUpdateCheckerTest {
@@ -219,11 +221,12 @@ class AppUpdateCheckerTest {
     }
 
     @Test
-    fun `checkForUpdate returns NoPublishedRelease when CDN and API both return 404`() = runTest {
+    fun `checkForUpdate returns NoPublishedRelease when GitHub and Drive all return 404`() = runTest {
         val client = stubHttpClient { url ->
             when {
                 url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
                 url.contains("api.github.com/repos/") -> 404 to """{"message":"Not Found"}"""
+                url.contains("drive.usercontent.google.com/download") -> 404 to "Not Found"
                 else -> error("Unexpected URL: $url")
             }
         }
@@ -260,6 +263,235 @@ class AppUpdateCheckerTest {
         val update = result.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
         update.release.version shouldBe "0.2.0"
         update.release.apkAssetName shouldBe AppUpdateChecker.ARM64_ASSET_NAME
+        update.release.fallbackDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl(AppUpdateChecker.DEFAULT_DRIVE_APK_FILE_ID)
+    }
+
+    @Test
+    fun `checkForUpdate attaches Drive fallback URL to primary GitHub version json`() = runTest {
+        val githubJson = """
+            {
+              "version": "0.3.0",
+              "build": 3,
+              "releaseNotes": "GitHub primary release"
+            }
+        """.trimIndent()
+        val client = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 200 to githubJson
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.2.0", currentBuild = 2L)
+
+        val update = result.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+        update.release.apkDownloadUrl shouldBe
+            "https://github.com/larxe1/TachiMeowmi/releases/download/v0.3.0/TachiMeowmi-arm64-v8a.apk"
+        update.release.fallbackDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl(AppUpdateChecker.DEFAULT_DRIVE_APK_FILE_ID)
+    }
+
+    @Test
+    fun `checkForUpdate falls back to Google Drive manifest when GitHub returns 404`() = runTest {
+        val driveJson = """
+            {
+              "version": "0.2.0",
+              "build": 2,
+              "releaseNotes": "Drive mirror release",
+              "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
+              "driveApkFileId": "1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"
+            }
+        """.trimIndent()
+        val client = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
+                url.contains("api.github.com/repos/") -> 404 to """{"message":"Not Found"}"""
+                url.contains(AppUpdateChecker.DEFAULT_DRIVE_VERSION_JSON_FILE_ID) -> 200 to driveJson
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val newerResult = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+        val update = newerResult.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+        update.release.version shouldBe "0.2.0"
+        update.release.build shouldBe 2L
+        update.release.apkAssetName shouldBe "TachiMeowmi-arm64-v8a-release.apk"
+        update.release.apkDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl("1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ")
+        update.release.fallbackDownloadUrl.shouldBeNull()
+
+        val currentResult = checker.checkForUpdate(currentVersion = "0.2.0", currentBuild = 2L)
+        currentResult.getOrNull() shouldBe UpdateCheckResult.UpToDate
+    }
+
+    @Test
+    fun `checkForUpdate falls back to Google Drive manifest on GitHub 500 and 403`() = runTest {
+        val driveJson = """
+            {
+              "version": "0.2.0",
+              "build": 2,
+              "releaseNotes": "Mirror fallback",
+              "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
+              "driveApkFileId": "1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"
+            }
+        """.trimIndent()
+
+        val client500 = stubHttpClient { url ->
+            when {
+                url.contains("drive.usercontent.google.com/download") -> 200 to driveJson
+                else -> 500 to "Internal Server Error"
+            }
+        }
+        val checker500 = AppUpdateChecker(httpClient = client500, supportedAbisProvider = { arrayOf("arm64-v8a") })
+        val result500 = checker500.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+        result500.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+            .release.apkDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl("1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ")
+
+        val client403 = stubHttpClient { url ->
+            when {
+                url.contains("releases/latest/download/version.json") -> 403 to "Rate limited"
+                url.contains("drive.usercontent.google.com/download") -> 200 to driveJson
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker403 = AppUpdateChecker(httpClient = client403, supportedAbisProvider = { arrayOf("arm64-v8a") })
+        val result403 = checker403.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+        result403.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+            .release.apkDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl("1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ")
+    }
+
+    @Test
+    fun `checkForUpdate falls back to Google Drive manifest on GitHub IOException`() = runTest {
+        val driveJson = """
+            {
+              "version": "0.2.0",
+              "build": 2,
+              "releaseNotes": "Network fallback",
+              "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
+              "driveApkFileId": "1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"
+            }
+        """.trimIndent()
+        val jsonType = "application/json".toMediaType()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val url = request.url.toString()
+                if (url.contains("drive.usercontent.google.com/download")) {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(driveJson.toResponseBody(jsonType))
+                        .build()
+                } else {
+                    throw IOException("GitHub unreachable")
+                }
+            }
+            .build()
+        val checker = AppUpdateChecker(httpClient = client, supportedAbisProvider = { arrayOf("arm64-v8a") })
+
+        val result = checker.checkForUpdate(currentVersion = "0.1.0", currentBuild = 1L)
+        val update = result.getOrNull().shouldBeInstanceOf<UpdateCheckResult.UpdateAvailable>()
+        update.release.version shouldBe "0.2.0"
+        update.release.apkDownloadUrl shouldBe
+            AppUpdateChecker.driveDirectDownloadUrl("1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ")
+    }
+
+    @Test
+    fun `parseVersionJson rejects invalid driveApkFileId on Drive mirror`() {
+        val badDriveJson = """
+            {
+              "version": "0.2.0",
+              "build": 2,
+              "driveApkFileId": "123&evil=1"
+            }
+        """.trimIndent()
+        AppUpdateChecker.parseVersionJson(body = badDriveJson, isDriveMirror = true).shouldBeNull()
+    }
+
+    @Test
+    fun `downloadAndVerifyApk falls back to Drive URL on primary failure`(@TempDir tempDir: Path) = runTest {
+        val validApkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+        val expectedSha = MessageDigest.getInstance("SHA-256")
+            .digest(validApkBytes)
+            .joinToString("") { "%02x".format(it) }
+        val primaryUrl = "https://github.com/larxe1/TachiMeowmi/releases/download/v0.2.0/TachiMeowmi-arm64-v8a.apk"
+        val fallbackUrl = AppUpdateChecker.driveDirectDownloadUrl(AppUpdateChecker.DEFAULT_DRIVE_APK_FILE_ID)
+
+        val client = stubBinaryHttpClient { url ->
+            when (url) {
+                primaryUrl -> 503 to "text/plain".toMediaType() to "Unavailable".toByteArray()
+                fallbackUrl -> 200 to "application/vnd.android.package-archive".toMediaType() to validApkBytes
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val checker = AppUpdateChecker(httpClient = client)
+        val release = RemoteReleaseInfo(
+            version = "0.2.0",
+            build = 2L,
+            releaseNotes = "",
+            apkAssetName = "TachiMeowmi-arm64-v8a-release.apk",
+            apkDownloadUrl = primaryUrl,
+            apkSizeBytes = validApkBytes.size.toLong(),
+            sha256 = expectedSha,
+            fallbackDownloadUrl = fallbackUrl,
+        )
+
+        val result = checker.downloadAndVerifyApk(release, tempDir.toFile()) { _, _ -> }
+
+        result.isSuccess shouldBe true
+        result.getOrNull().shouldNotBeNull().readBytes() shouldBe validApkBytes
+    }
+
+    @Test
+    fun `downloadAndVerifyApk rejects HTML and bad SHA-256 on Drive fallback`(@TempDir tempDir: Path) = runTest {
+        val validApkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+        val primaryUrl = "https://github.com/larxe1/TachiMeowmi/releases/download/v0.2.0/TachiMeowmi-arm64-v8a.apk"
+        val fallbackUrl = AppUpdateChecker.driveDirectDownloadUrl(AppUpdateChecker.DEFAULT_DRIVE_APK_FILE_ID)
+
+        val htmlClient = stubBinaryHttpClient { url ->
+            when (url) {
+                primaryUrl -> 404 to "text/plain".toMediaType() to "Not Found".toByteArray()
+                fallbackUrl -> 200 to "text/html".toMediaType() to "<html>Virus scan warning</html>".toByteArray()
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val htmlChecker = AppUpdateChecker(httpClient = htmlClient)
+        val htmlRelease = RemoteReleaseInfo(
+            version = "0.2.0",
+            build = 2L,
+            releaseNotes = "",
+            apkAssetName = "TachiMeowmi-arm64-v8a-release.apk",
+            apkDownloadUrl = primaryUrl,
+            apkSizeBytes = null,
+            sha256 = null,
+            fallbackDownloadUrl = fallbackUrl,
+        )
+        val htmlResult = htmlChecker.downloadAndVerifyApk(htmlRelease, tempDir.toFile()) { _, _ -> }
+        htmlResult.isFailure shouldBe true
+        htmlResult.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("not a valid APK archive")
+
+        val badShaClient = stubBinaryHttpClient { url ->
+            when (url) {
+                primaryUrl -> 500 to "text/plain".toMediaType() to "Error".toByteArray()
+                fallbackUrl -> 200 to "application/vnd.android.package-archive".toMediaType() to validApkBytes
+                else -> error("Unexpected URL: $url")
+            }
+        }
+        val badShaChecker = AppUpdateChecker(httpClient = badShaClient)
+        val badShaRelease = htmlRelease.copy(
+            apkSizeBytes = validApkBytes.size.toLong(),
+            sha256 = "0".repeat(64),
+        )
+        val badShaResult = badShaChecker.downloadAndVerifyApk(badShaRelease, tempDir.toFile()) { _, _ -> }
+        badShaResult.isFailure shouldBe true
+        badShaResult.exceptionOrNull()?.message.shouldNotBeNull().shouldContain("SHA-256")
     }
 
     @Test
@@ -279,6 +511,7 @@ class AppUpdateCheckerTest {
             when {
                 url.contains("releases/latest/download/version.json") -> 404 to "Not Found"
                 url.contains("api.github.com/repos/") -> 403 to """{"message":"API rate limit exceeded"}"""
+                url.contains("drive.usercontent.google.com/download") -> 404 to "Not Found"
                 else -> error("Unexpected URL: $url")
             }
         }
@@ -365,6 +598,23 @@ class AppUpdateCheckerTest {
                     .code(code)
                     .message(if (code in 200..299) "OK" else "Error $code")
                     .body(body.toResponseBody(jsonType))
+                    .build()
+            }
+            .build()
+    }
+
+    private fun stubBinaryHttpClient(handler: (String) -> Pair<Pair<Int, MediaType>, ByteArray>): OkHttpClient {
+        return OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val (meta, bytes) = handler(request.url.toString())
+                val (code, mediaType) = meta
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code in 200..299) "OK" else "Error $code")
+                    .body(bytes.toResponseBody(mediaType))
                     .build()
             }
             .build()

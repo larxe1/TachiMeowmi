@@ -10,8 +10,10 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.PanelBookmarkRecord
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
@@ -67,6 +69,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -135,6 +138,7 @@ class ReaderViewModel(
     private val downloadCache: DownloadCache,
     private val getCategories: GetCategories,
     private val meowmiMultiSourceRepository: MeowmiMultiSourceRepository,
+    private val meowmiPanelBookmarkRepository: MeowmiPanelBookmarkRepository,
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
 ) : ViewModel() {
@@ -324,6 +328,33 @@ class ReaderViewModel(
             }
             .launchIn(viewModelScope)
 
+        readerPreferences.nightPaperTint.changes()
+            .onEach { value ->
+                mutableState.update { it.copy(nightPaperTint = value.coerceIn(0, 55)) }
+            }
+            .launchIn(viewModelScope)
+
+        readerPreferences.autoScrollSpeed.changes()
+            .onEach { speed ->
+                mutableState.update { it.copy(autoScrollSpeed = speed.coerceIn(0.5f, 4.0f)) }
+            }
+            .launchIn(viewModelScope)
+
+        combine(
+            meowmiPanelBookmarkRepository.bookmarksFlow,
+            state.map { it.manga?.id }.distinctUntilChanged(),
+        ) { allBookmarks, activeMangaId ->
+            if (activeMangaId == null) {
+                emptyList()
+            } else {
+                allBookmarks.filter { it.mangaId == activeMangaId }
+            }
+        }
+            .onEach { bookmarks ->
+                mutableState.update { it.copy(panelBookmarks = bookmarks) }
+            }
+            .launchIn(viewModelScope)
+
         if (hasValidArgs) {
             viewModelScope.launch { init() }
         }
@@ -387,6 +418,7 @@ class ReaderViewModel(
                 )
 
                 chapterList = loadChapterList()
+                mutableState.update { it.copy(drawerChapters = chapterList) }
                 loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id })
             } catch (e: Throwable) {
                 if (e is CancellationException) {
@@ -820,6 +852,179 @@ class ReaderViewModel(
     }
 
     /**
+     * Loads a chapter from [chapterList] by [chapterId] and navigates to [initialPageIndex].
+     */
+    fun loadChapterById(chapterId: Long, initialPageIndex: Int = 0) {
+        if (!::chapterList.isInitialized) return
+        val targetChapter = chapterList.firstOrNull { it.chapter.id == chapterId } ?: return
+        val targetPageIndex = initialPageIndex.coerceAtLeast(0)
+        val currentChapter = state.value.currentChapter
+
+        mutableState.update {
+            it.copy(
+                drawerVisible = false,
+                bookmarksSheetVisible = false,
+            )
+        }
+
+        if (currentChapter?.chapter?.id == chapterId) {
+            val pages = currentChapter.pages ?: return
+            val safeIndex = targetPageIndex.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+            val page = pages.getOrNull(safeIndex) ?: return
+            chapterPageIndex = safeIndex
+            currentChapter.requestedPage = safeIndex
+            state.value.viewer?.moveToPage(page)
+            return
+        }
+
+        viewModelScope.launch {
+            saveChapterProgress()
+            updateHistory()
+            restartReadTimer()
+            chapterPageIndex = targetPageIndex
+            targetChapter.requestedPage = targetPageIndex
+            loadAdjacent(targetChapter)
+            val current = state.value.currentChapter
+            if (current?.chapter?.id != chapterId) return@launch
+            val loadedPages = current.pages
+            if (loadedPages.isNullOrEmpty()) return@launch
+            val safeIndex = targetPageIndex.coerceIn(0, loadedPages.lastIndex)
+            current.requestedPage = safeIndex
+            chapterPageIndex = safeIndex
+            loadedPages.getOrNull(safeIndex)?.let { page ->
+                state.value.viewer?.moveToPage(page)
+            }
+        }
+    }
+
+    fun savePanelBookmark(page: ReaderPage? = null) {
+        val manga = manga ?: return
+        val currentChapter = getCurrentChapter()
+        val resolvedPage = page
+            ?: currentChapter?.pages?.getOrNull((state.value.currentPage - 1).coerceAtLeast(0))
+        val streamProvider = resolvedPage?.stream
+        if (resolvedPage == null || resolvedPage.status != Page.State.Ready || streamProvider == null) {
+            eventChannel.trySend(Event.PanelBookmark(PanelBookmarkResult.PageNotReady))
+            return
+        }
+        val pageChapter = resolvedPage.chapter.chapter
+        val pageIndex = resolvedPage.index
+
+        viewModelScope.launch {
+            try {
+                meowmiPanelBookmarkRepository.savePanelSnapshot(
+                    mangaId = manga.id,
+                    mangaTitle = manga.title,
+                    chapterId = pageChapter.id,
+                    chapterTitle = pageChapter.name,
+                    pageIndex = pageIndex,
+                    streamProvider = streamProvider,
+                )
+                mutableState.update { it.copy(snapshotFlashSeq = it.snapshotFlashSeq + 1) }
+                eventChannel.trySend(Event.PanelBookmark(PanelBookmarkResult.Saved))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logcat(LogPriority.ERROR, e) { "Failed to save panel bookmark" }
+                eventChannel.trySend(Event.PanelBookmark(PanelBookmarkResult.Error))
+            }
+        }
+    }
+
+    fun deletePanelBookmark(bookmarkId: Long) {
+        viewModelScope.launch {
+            try {
+                meowmiPanelBookmarkRepository.deleteBookmark(bookmarkId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logcat(LogPriority.ERROR, e) { "Failed to delete panel bookmark" }
+                eventChannel.trySend(Event.PanelBookmark(PanelBookmarkResult.Error))
+            }
+        }
+    }
+
+    fun setNightPaperTint(value: Int) {
+        val coerced = value.coerceIn(0, 55)
+        readerPreferences.nightPaperTint.set(coerced)
+        mutableState.update { it.copy(nightPaperTint = coerced) }
+    }
+
+    fun setAutoScrollSpeed(speed: Float) {
+        val coerced = speed.coerceIn(0.5f, 4.0f)
+        readerPreferences.autoScrollSpeed.set(coerced)
+        mutableState.update { it.copy(autoScrollSpeed = coerced) }
+    }
+
+    fun toggleAutoScroll() {
+        mutableState.update { current ->
+            if (!current.isAutoScrollActive) {
+                current.copy(
+                    isAutoScrollActive = true,
+                    isAutoScrollPaused = false,
+                    drawerVisible = false,
+                    quickControlsVisible = false,
+                    bookmarksSheetVisible = false,
+                )
+            } else {
+                current.copy(
+                    isAutoScrollActive = false,
+                    isAutoScrollPaused = false,
+                )
+            }
+        }
+    }
+
+    fun setAutoScrollPaused(paused: Boolean) {
+        mutableState.update { current ->
+            if (!current.isAutoScrollActive || current.isAutoScrollPaused == paused) {
+                current
+            } else {
+                current.copy(isAutoScrollPaused = paused)
+            }
+        }
+    }
+
+    fun closeAutoScroll() {
+        mutableState.update {
+            it.copy(
+                isAutoScrollActive = false,
+                isAutoScrollPaused = false,
+            )
+        }
+    }
+
+    fun setDrawerVisible(visible: Boolean) {
+        mutableState.update {
+            it.copy(
+                drawerVisible = visible,
+                quickControlsVisible = if (visible) false else it.quickControlsVisible,
+                bookmarksSheetVisible = if (visible) false else it.bookmarksSheetVisible,
+            )
+        }
+    }
+
+    fun setQuickControlsVisible(visible: Boolean) {
+        mutableState.update {
+            it.copy(
+                quickControlsVisible = visible,
+                drawerVisible = if (visible) false else it.drawerVisible,
+                bookmarksSheetVisible = if (visible) false else it.bookmarksSheetVisible,
+            )
+        }
+    }
+
+    fun setBookmarksSheetVisible(visible: Boolean) {
+        mutableState.update {
+            it.copy(
+                bookmarksSheetVisible = visible,
+                drawerVisible = if (visible) false else it.drawerVisible,
+                quickControlsVisible = if (visible) false else it.quickControlsVisible,
+            )
+        }
+    }
+
+    /**
      * Returns the currently active chapter.
      */
     private fun getCurrentChapter(): ReaderChapter? {
@@ -1114,6 +1319,12 @@ class ReaderViewModel(
         Error,
     }
 
+    enum class PanelBookmarkResult {
+        Saved,
+        PageNotReady,
+        Error,
+    }
+
     sealed interface SaveImageResult {
         class Success(val uri: Uri) : SaveImageResult
         class Error(val error: Throwable) : SaveImageResult
@@ -1177,6 +1388,16 @@ class ReaderViewModel(
         val dialog: Dialog? = null,
         val menuVisible: Boolean = false,
         @IntRange(from = -100, to = 100) val brightnessOverlayValue: Int = 0,
+        val drawerChapters: List<ReaderChapter> = emptyList(),
+        val panelBookmarks: List<PanelBookmarkRecord> = emptyList(),
+        val isAutoScrollActive: Boolean = false,
+        val isAutoScrollPaused: Boolean = false,
+        val autoScrollSpeed: Float = 1.5f,
+        val nightPaperTint: Int = 0,
+        val drawerVisible: Boolean = false,
+        val quickControlsVisible: Boolean = false,
+        val bookmarksSheetVisible: Boolean = false,
+        val snapshotFlashSeq: Int = 0,
     ) {
         val currentChapter: ReaderChapter?
             get() = viewerChapters?.currChapter
@@ -1198,6 +1419,7 @@ class ReaderViewModel(
         data object PageChanged : Event
         data class SetOrientation(val orientation: Int) : Event
         data class SetCoverResult(val result: SetAsCoverResult) : Event
+        data class PanelBookmark(val result: PanelBookmarkResult) : Event
 
         data class SavedImage(val result: SaveImageResult) : Event
         data class ShareImage(val uri: Uri, val page: ReaderPage) : Event

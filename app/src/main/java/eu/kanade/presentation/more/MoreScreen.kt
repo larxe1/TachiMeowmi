@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.ui.more.DownloadQueueState
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.Label
 import mihon.icons.materialsymbols.rounded.CloudOff
+import mihon.icons.materialsymbols.rounded.CollectionsBookmark
 import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Eyeglasses2
 import mihon.icons.materialsymbols.rounded.Info
@@ -59,6 +60,7 @@ fun MoreScreen(
     onIncognitoModeChange: (Boolean) -> Unit,
     onClickDownloadQueue: () -> Unit,
     onClickCategories: () -> Unit,
+    onClickPanelBookmarks: () -> Unit,
     onClickImportWizard: () -> Unit,
     onClickStats: () -> Unit,
     onClickDataAndStorage: () -> Unit,
@@ -145,6 +147,12 @@ fun MoreScreen(
                         title = stringResource(MR.strings.categories),
                         icon = MaterialSymbols.AutoMirroredRounded.Label,
                         onClick = onClickCategories,
+                    )
+                    MoreRowDivider()
+                    MoreActionRow(
+                        title = androidStringResource(R.string.meowmi_bookmarks_title),
+                        icon = MaterialSymbols.Rounded.CollectionsBookmark,
+                        onClick = onClickPanelBookmarks,
                     )
                     MoreRowDivider()
                     MoreActionRow(

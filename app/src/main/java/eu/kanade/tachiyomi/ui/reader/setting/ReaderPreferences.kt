@@ -160,9 +160,13 @@ class ReaderPreferences(
 
     val invertedColors: Preference<Boolean> = preferenceStore.getBoolean("pref_inverted_colors", false)
 
+    val nightPaperTint: Preference<Int> = preferenceStore.getInt("meowmi_night_paper_tint", 0)
+
     // endregion
 
     // region Controls
+
+    val autoScrollSpeed: Preference<Float> = preferenceStore.getFloat("meowmi_auto_scroll_speed", 1.5f)
 
     val readWithLongTap: Preference<Boolean> = preferenceStore.getBoolean("reader_long_tap", true)
 

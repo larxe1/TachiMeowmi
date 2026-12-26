@@ -3,6 +3,7 @@ package mihon.app.di
 import android.content.Context
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
 import app.tachimeowmi.data.MeowmiUpdateStateStore
@@ -137,6 +138,7 @@ interface AppGraph : ViewModelGraph {
     val meowmiSourceHealthTracker: MeowmiSourceHealthTracker
     val meowmiUpdateStateStore: MeowmiUpdateStateStore
     val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator
+    val meowmiPanelBookmarkRepository: MeowmiPanelBookmarkRepository
 
     @DependencyGraph.Factory
     fun interface Factory {

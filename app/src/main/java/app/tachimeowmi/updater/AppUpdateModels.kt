@@ -10,6 +10,7 @@ data class RemoteReleaseInfo(
     val apkDownloadUrl: String,
     val apkSizeBytes: Long?,
     val sha256: String?,
+    val fallbackDownloadUrl: String? = null,
 )
 
 sealed interface UpdateCheckResult {

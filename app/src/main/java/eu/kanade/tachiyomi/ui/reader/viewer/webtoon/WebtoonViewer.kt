@@ -70,6 +70,14 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     private var currentPage: Any? = null
 
+    /**
+     * Callback invoked whenever the user touches or drags the webtoon so auto-scroll pauses cleanly.
+     */
+    var onAutoScrollUserTouch: (() -> Unit)? = null
+
+    private var isAutoScrolling = false
+    private var autoScrollConsumedDy = 0
+
     private val threshold: Int by lazy { readerPreferences.readerHideThreshold.get().threshold }
 
     init {
@@ -81,12 +89,27 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         recycler.itemAnimator = null
         recycler.layoutManager = layoutManager
         recycler.adapter = adapter
+        recycler.onUserTouchListener = { onAutoScrollUserTouch?.invoke() }
+        frame.onUserTouchListener = { onAutoScrollUserTouch?.invoke() }
         recycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        onAutoScrollUserTouch?.invoke()
+                    }
+                }
+
                 override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    if (isAutoScrolling) {
+                        autoScrollConsumedDy += dy
+                    }
                     onScrolled()
 
-                    if ((dy > threshold || dy < -threshold) && activity.viewModel.state.value.menuVisible) {
+                    if (
+                        !isAutoScrolling &&
+                        (dy > threshold || dy < -threshold) &&
+                        activity.viewModel.state.value.menuVisible
+                    ) {
                         activity.hideMenu()
                     }
 
@@ -194,6 +217,9 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     override fun destroy() {
         super.destroy()
+        onAutoScrollUserTouch = null
+        frame.onUserTouchListener = null
+        recycler.onUserTouchListener = null
         scope.cancel()
     }
 
@@ -272,6 +298,27 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
                 is ReaderPage -> onPageSelected(item, allowPreload)
                 is ChapterTransition -> onTransitionSelected(item)
             }
+        }
+    }
+
+    /**
+     * Programmatically scrolls down by [deltaPx] pixels for auto-scroll.
+     * Returns true if the recycler actually moved, or false if unavailable or at the bottom.
+     */
+    fun scrollByAutoScroll(deltaPx: Int): Boolean {
+        if (deltaPx <= 0 || !recycler.isAttachedToWindow || !recycler.isVisible) {
+            return false
+        }
+        if (!recycler.canScrollVertically(1)) {
+            return false
+        }
+        isAutoScrolling = true
+        autoScrollConsumedDy = 0
+        return try {
+            recycler.scrollBy(0, deltaPx)
+            autoScrollConsumedDy > 0
+        } finally {
+            isAutoScrolling = false
         }
     }
 

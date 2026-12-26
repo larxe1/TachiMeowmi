@@ -39,6 +39,8 @@ class WebtoonFrame(context: Context) : FrameLayout(context) {
             recycler?.zoomOutDisabled = value
         }
 
+    var onUserTouchListener: (() -> Unit)? = null
+
     /**
      * Recycler view added in this frame.
      */
@@ -49,6 +51,9 @@ class WebtoonFrame(context: Context) : FrameLayout(context) {
      * Dispatches a touch event to the detectors.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            onUserTouchListener?.invoke()
+        }
         scaleDetector.onTouchEvent(ev)
         flingDetector.onTouchEvent(ev)
 

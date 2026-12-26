@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_reader_snapshot_panel">Save panel bookmark</string>
+    <string name="meowmi_reader_chapters">Chapters</string>
+    <string name="meowmi_reader_auto_scroll">Auto-Scroll</string>
+    <string name="meowmi_reader_panels_count">Panels (%1$d)</string>
+    <string name="meowmi_reader_controls">Controls</string>
+
+    <string name="meowmi_reader_auto_scroll_play">Play auto-scroll</string>
+    <string name="meowmi_reader_auto_scroll_pause">Pause auto-scroll</string>
+    <string name="meowmi_reader_auto_scroll_close">Close auto-scroll</string>
+    <string name="meowmi_reader_auto_scroll_speed">%1$.1fx</string>
+
+    <string name="meowmi_reader_close">Close</string>
+    <string name="meowmi_reader_quick_controls">Quick Controls</string>
+    <string name="meowmi_reader_brightness">Brightness</string>
+    <string name="meowmi_reader_brightness_auto">Auto</string>
+    <string name="meowmi_reader_brightness_percent">%1$d%%</string>
+    <string name="meowmi_reader_night_paper_tint">Night Paper Tint</string>
+    <string name="meowmi_reader_percent">%1$d%%</string>
+    <string name="meowmi_reader_reading_mode">Reading Mode</string>
+    <string name="meowmi_reader_mode_ltr">LTR</string>
+    <string name="meowmi_reader_mode_rtl">RTL</string>
+    <string name="meowmi_reader_mode_webtoon">Webtoon</string>
+    <string name="meowmi_reader_double_page_spread">Double-Page Spread</string>
+    <string name="meowmi_reader_draw_under_cutout">Draw under cutout</string>
+    <string name="meowmi_reader_tap_zones">Tap Zones</string>
+    <string name="meowmi_reader_tap_default">Default</string>
+    <string name="meowmi_reader_tap_l_shaped">L-shaped</string>
+    <string name="meowmi_reader_tap_kindle">Kindle</string>
+    <string name="meowmi_reader_tap_edge">Edge</string>
+    <string name="meowmi_reader_tap_right_left">R/L</string>
+    <string name="meowmi_reader_tap_off">Off</string>
+    <string name="meowmi_reader_advanced_settings">Advanced reader settings</string>
+
+    <string name="meowmi_reader_panel_bookmarks">Panel Bookmarks</string>
+    <string name="meowmi_reader_save_panel">+ Save</string>
+    <string name="meowmi_reader_panel_bookmarks_empty">No saved panels yet</string>
+    <string name="meowmi_reader_panel_meta">%1$s · p. %2$d</string>
+    <string name="meowmi_reader_panel_meta_fallback">Ch. · p. %1$d</string>
+    <string name="meowmi_reader_delete_panel">Delete panel bookmark</string>
+    <string name="meowmi_reader_bookmark_panel">Bookmark panel</string>
+</resources>
