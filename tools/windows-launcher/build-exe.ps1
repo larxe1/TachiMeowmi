@@ -33,6 +33,58 @@ $TempDir = if (Test-Path "D:\DevTools\temp") { "D:\DevTools\temp" } else { $env:
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 $IcoPath = Join-Path $TempDir "tachimeowmi-launcher.ico"
 $WebUiZip = Join-Path $TempDir "desktop-webui.zip"
+$BuiltInOAuthCs = Join-Path $TempDir "BuiltInOAuthConfig.g.cs"
+$PlaceholderClientId = "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+
+function ConvertTo-CSharpStringLiteral {
+    param([string]$Value)
+    if ($null -eq $Value) { return "" }
+    return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", "").Replace("`n", "")
+}
+
+function Resolve-BuiltInDesktopOAuth {
+    $cid = ""
+    $csec = ""
+
+    $oauthPropsPath = Join-Path $RepoRoot "oauth.properties"
+    if (Test-Path $oauthPropsPath) {
+        foreach ($line in (Get-Content -Path $oauthPropsPath)) {
+            if ($line -match '^\s*googleDesktopClientId\s*=\s*(.*)$') {
+                $cid = $matches[1].Trim()
+            } elseif ($line -match '^\s*googleDesktopClientSecret\s*=\s*(.*)$') {
+                $csec = $matches[1].Trim()
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cid) -or ($cid -eq $PlaceholderClientId)) {
+        $cfgPath = Join-Path $env:LOCALAPPDATA "TachiMeowmi\sync-bridge\config.json"
+        if (Test-Path $cfgPath) {
+            try {
+                $cfg = Get-Content -Path $cfgPath -Raw | ConvertFrom-Json
+                $candidateId = ([string]$cfg.googleClientId).Trim()
+                $candidateSecret = ([string]$cfg.googleClientSecret).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($candidateId) -and ($candidateId -ne $PlaceholderClientId)) {
+                    $cid = $candidateId
+                    $csec = $candidateSecret
+                }
+            } catch {
+                # Ignore invalid local config JSON.
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cid) -or ($cid -eq $PlaceholderClientId)) {
+        $cid = ""
+        $csec = ""
+    }
+
+    return @{
+        ClientId = $cid
+        ClientSecret = $csec
+        Embedded = (-not [string]::IsNullOrWhiteSpace($cid))
+    }
+}
 
 $OutParent = Split-Path -Parent $OutFile
 if (-not [string]::IsNullOrWhiteSpace($OutParent) -and -not (Test-Path $OutParent)) {
@@ -169,6 +221,26 @@ try {
     $webUiCount = New-WebUiZip -SourceDir $WebUiDir -DestZipPath $WebUiZip
     Write-Host "Packaged $webUiCount WebUI file(s)."
 
+    $oauth = Resolve-BuiltInDesktopOAuth
+    $escId = ConvertTo-CSharpStringLiteral -Value $oauth.ClientId
+    $escSec = ConvertTo-CSharpStringLiteral -Value $oauth.ClientSecret
+    $generatedCs = @"
+namespace TachiMeowmiLauncher
+{
+    internal static class BuiltInOAuthConfig
+    {
+        public const string DesktopClientId = "$escId";
+        public const string DesktopClientSecret = "$escSec";
+    }
+}
+"@
+    [System.IO.File]::WriteAllText($BuiltInOAuthCs, $generatedCs, [System.Text.UTF8Encoding]::new($false))
+    if ($oauth.Embedded) {
+        Write-Host "Built-in Desktop OAuth: embedded"
+    } else {
+        Write-Host "Built-in Desktop OAuth: not embedded"
+    }
+
     $CscArgs = @(
         "/nologo",
         "/target:winexe",
@@ -194,6 +266,7 @@ try {
     }
     $CscArgs += "/resource:$WebUiZip,desktop-webui.zip"
     $CscArgs += $SourceCs
+    $CscArgs += $BuiltInOAuthCs
 
     Write-Host "Compiling $OutFile..."
     & $CscExe @CscArgs
@@ -206,4 +279,5 @@ try {
 } finally {
     Remove-Item -Path $IcoPath -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $WebUiZip -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $BuiltInOAuthCs -Force -ErrorAction SilentlyContinue
 }

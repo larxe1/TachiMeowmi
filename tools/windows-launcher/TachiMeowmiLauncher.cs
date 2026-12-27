@@ -91,6 +91,7 @@ namespace TachiMeowmiLauncher
 
             try
             {
+                BridgeHelper.EnsureDefaultCredentialsInConfig();
                 extracted = BridgeHelper.ExtractBridgeResources();
                 webUiExtracted = BridgeHelper.ExtractWebUiResource(suwayomiDir);
             }
@@ -113,6 +114,7 @@ namespace TachiMeowmiLauncher
             result["stateDir"] = BridgeHelper.GetSyncStateDir();
             result["suwayomiDir"] = suwayomiDir;
             result["suwayomiInstalled"] = suwayomiInstalled;
+            result["builtInOAuthEmbedded"] = !string.IsNullOrEmpty(BuiltInOAuthConfig.DesktopClientId);
             result["pythonExe"] = pythonExe ?? "";
             result["pythonFound"] = !string.IsNullOrEmpty(pythonExe);
             if (!string.IsNullOrEmpty(errorMessage))
@@ -553,6 +555,33 @@ namespace TachiMeowmiLauncher
             return cfg;
         }
 
+        public static void EnsureDefaultCredentialsInConfig()
+        {
+            string builtInId = (BuiltInOAuthConfig.DesktopClientId ?? "").Trim();
+            if (builtInId.Length == 0 ||
+                string.Equals(builtInId, Program.PlaceholderClientId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            Dictionary<string, object> cfg = LoadConfig();
+            if (!HasValidClientId(cfg))
+            {
+                SaveConfig(builtInId, BuiltInOAuthConfig.DesktopClientSecret ?? "");
+            }
+        }
+
+        public static bool IsUsingBuiltInCredentials(Dictionary<string, object> cfg)
+        {
+            string builtInId = (BuiltInOAuthConfig.DesktopClientId ?? "").Trim();
+            if (builtInId.Length == 0 || !cfg.ContainsKey("googleClientId") || cfg["googleClientId"] == null)
+            {
+                return false;
+            }
+            string currentId = Convert.ToString(cfg["googleClientId"]).Trim();
+            return string.Equals(currentId, builtInId, StringComparison.Ordinal);
+        }
+
         public static void SaveConfig(string clientId, string clientSecret)
         {
             string dir = GetSyncStateDir();
@@ -894,6 +923,7 @@ namespace TachiMeowmiLauncher
 
         public Dictionary<string, object> GetStatusSnapshot()
         {
+            BridgeHelper.EnsureDefaultCredentialsInConfig();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
             bool hasCreds = BridgeHelper.HasValidClientId(cfg);
             bool signedIn = File.Exists(BridgeHelper.GetTokensPath());
@@ -904,6 +934,7 @@ namespace TachiMeowmiLauncher
                 Dictionary<string, object> status = new Dictionary<string, object>();
                 status["available"] = true;
                 status["hasCredentials"] = hasCreds;
+                status["usingBuiltInCredentials"] = BridgeHelper.IsUsingBuiltInCredentials(cfg);
                 status["isSignedIn"] = signedIn;
                 status["autoSync"] = autoSync;
                 status["isBusy"] = isBusy;
@@ -1124,10 +1155,12 @@ namespace TachiMeowmiLauncher
 
         private Dictionary<string, object> GetStatusSnapshotLocked()
         {
+            BridgeHelper.EnsureDefaultCredentialsInConfig();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
             Dictionary<string, object> status = new Dictionary<string, object>();
             status["available"] = true;
             status["hasCredentials"] = BridgeHelper.HasValidClientId(cfg);
+            status["usingBuiltInCredentials"] = BridgeHelper.IsUsingBuiltInCredentials(cfg);
             status["isSignedIn"] = File.Exists(BridgeHelper.GetTokensPath());
             status["autoSync"] = autoSync;
             status["isBusy"] = isBusy;

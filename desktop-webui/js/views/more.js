@@ -55,7 +55,11 @@ export async function renderMoreView(container) {
         const isBusy = Boolean(syncStatus.isBusy);
         const autoSync = Boolean(syncStatus.autoSync);
         const badgeColor = isConnected ? 'var(--tertiary)' : 'var(--ink-muted)';
-        const statusLine = syncStatus.statusText || (isConnected ? 'Ready to sync' : 'Not connected');
+        const statusLine = isConnected
+            ? (syncStatus.statusText || 'Connected to your private Google Drive.')
+            : hasCreds
+                ? 'Sign in with your Google account to sync your library across devices.'
+                : (syncStatus.statusText || 'Not connected');
 
         return `
           <section class="section-card" id="more-sync-card" style="padding:18px 20px;margin-bottom:16px;">
@@ -75,7 +79,7 @@ export async function renderMoreView(container) {
                   ? `<button type="button" class="btn-primary" id="sync-run-btn"${isBusy ? ' disabled' : ''}>${isBusy ? 'Syncing...' : 'Sync Now'}</button>`
                   : `<button type="button" class="btn-primary" id="sync-login-btn"${isBusy || !hasCreds ? ' disabled' : ''}>Sign in with Google</button>`}
               ${isConnected
-                  ? `<button type="button" class="btn-secondary" id="sync-login-btn"${isBusy ? ' disabled' : ''}>Reconnect Account</button>`
+                  ? `<button type="button" class="btn-secondary" id="sync-login-btn"${isBusy ? ' disabled' : ''}>Reconnect Google</button>`
                   : ''}
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-left:auto;">
                 <input type="checkbox" id="sync-autosync-toggle"${autoSync ? ' checked' : ''}${!isConnected ? ' disabled' : ''}/>
@@ -84,11 +88,11 @@ export async function renderMoreView(container) {
             </div>
 
             <details id="sync-setup-details"${setupOpen || !hasCreds ? ' open' : ''} style="margin-top:14px;padding-top:12px;border-top:1px solid var(--outline-variant);">
-              <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--ink-muted);user-select:none;">Google Cloud Setup</summary>
+              <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink-muted);user-select:none;">${hasCreds ? 'Advanced: Custom Google credentials' : 'Google Cloud Setup'}</summary>
               <form id="sync-creds-form" style="margin-top:12px;display:flex;flex-direction:column;gap:10px;max-width:460px;">
                 <div style="font-size:12px;color:var(--ink-muted);">
                   ${hasCreds && syncStatus.clientIdMasked
-                      ? `Saved Client ID: <span class="tnum">${store.escapeHtml(syncStatus.clientIdMasked)}</span>. Enter new values to replace.`
+                      ? `Using saved Client ID <span class="tnum">${store.escapeHtml(syncStatus.clientIdMasked)}</span>. Enter new values only if you want to override it.`
                       : 'Enter your Google OAuth Desktop Client ID and Secret once. Stored privately on this PC.'}
                 </div>
                 <input class="search-input" type="text" id="sync-client-id" placeholder="Desktop Client ID" autocomplete="off" required/>
