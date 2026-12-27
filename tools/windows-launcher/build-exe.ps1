@@ -24,14 +24,14 @@ $BridgeDir = Join-Path $RepoRoot "tools\windows-sync-bridge"
 $WebUiDir = Join-Path $RepoRoot "desktop-webui"
 $SourceCs = Join-Path $ScriptDir "TachiMeowmiLauncher.cs"
 $VersionJsonPath = Join-Path $RepoRoot "version.json"
-$IconPng = Join-Path $RepoRoot "app\src\main\res\mipmap-xxxhdpi\ic_launcher.png"
+$IconIco = Join-Path $ScriptDir "tachimeowmi.ico"
 $CscExe = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 if (-not (Test-Path $CscExe)) {
     throw "csc.exe not found at $CscExe"
 }
-if (-not (Test-Path $IconPng)) {
-    throw "Icon PNG not found at $IconPng"
+if (-not (Test-Path $IconIco)) {
+    throw "App icon not found at $IconIco"
 }
 if (-not (Test-Path $WebUiDir)) {
     throw "WebUI directory not found at $WebUiDir"
@@ -150,76 +150,6 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-function New-PngInIco {
-    param(
-        [string]$PngPath,
-        [string]$DestIcoPath,
-        [int[]]$Sizes
-    )
-
-    $src = [System.Drawing.Image]::FromFile($PngPath)
-    $frames = New-Object System.Collections.Generic.List[byte[]]
-    try {
-        foreach ($sz in $Sizes) {
-            $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            try {
-                $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-                $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-                $g.Clear([System.Drawing.Color]::Transparent)
-                $g.DrawImage($src, 0, 0, $sz, $sz)
-            } finally {
-                $g.Dispose()
-            }
-
-            $ms = New-Object System.IO.MemoryStream
-            try {
-                $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-                $frames.Add($ms.ToArray())
-            } finally {
-                $ms.Dispose()
-                $bmp.Dispose()
-            }
-        }
-    } finally {
-        $src.Dispose()
-    }
-
-    $fs = New-Object System.IO.FileStream($DestIcoPath, [System.IO.FileMode]::Create)
-    $bw = New-Object System.IO.BinaryWriter($fs)
-    try {
-        # ICONDIR header
-        $bw.Write([uint16]0)
-        $bw.Write([uint16]1)
-        $bw.Write([uint16]$Sizes.Count)
-
-        $offset = 6 + (16 * $Sizes.Count)
-        for ($i = 0; $i -lt $Sizes.Count; $i++) {
-            $sz = $Sizes[$i]
-            $bytes = $frames[$i]
-            $w = if ($sz -ge 256) { [byte]0 } else { [byte]$sz }
-            $h = if ($sz -ge 256) { [byte]0 } else { [byte]$sz }
-            $bw.Write($w)
-            $bw.Write($h)
-            $bw.Write([byte]0)
-            $bw.Write([byte]0)
-            $bw.Write([uint16]1)
-            $bw.Write([uint16]32)
-            $bw.Write([uint32]$bytes.Length)
-            $bw.Write([uint32]$offset)
-            $offset += $bytes.Length
-        }
-
-        for ($i = 0; $i -lt $frames.Count; $i++) {
-            $bw.Write($frames[$i])
-        }
-    } finally {
-        $bw.Dispose()
-        $fs.Dispose()
-    }
-}
-
 function New-WebUiZip {
     param(
         [string]$SourceDir,
@@ -300,8 +230,7 @@ function Get-WebView2Files {
 
 try {
     $sdk = @(Get-WebView2Files)
-    Write-Host "Generating multi-size icon..."
-    New-PngInIco -PngPath $IconPng -DestIcoPath $IcoPath -Sizes @(16, 32, 48, 256)
+    Copy-Item -LiteralPath $IconIco -Destination $IcoPath -Force
 
     Write-Host "Packaging desktop-webui into $WebUiZip (excluding tests/)..."
     $webUiCount = New-WebUiZip -SourceDir $WebUiDir -DestZipPath $WebUiZip
@@ -373,6 +302,7 @@ namespace TachiMeowmiLauncher
         $CscArgs += "/resource:$full,$f"
     }
     $CscArgs += "/resource:$WebUiZip,desktop-webui.zip"
+    $CscArgs += "/resource:$IcoPath,tachimeowmi.ico"
     foreach ($lib in $sdk) {
         $name = [IO.Path]::GetFileName($lib)
         if ($name -like "Microsoft.Web.WebView2.*.dll") { $CscArgs += "/r:$lib" }

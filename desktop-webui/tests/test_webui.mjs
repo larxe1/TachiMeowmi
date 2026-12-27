@@ -691,11 +691,11 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     assert.match(stylesCss, /html\[data-theme="charcoal"\]/);
     assert.match(stylesCss, /html\[data-theme="oled"\]/);
     assert.match(stylesCss, /html\[data-theme="paper"\]/);
-    assert.ok(stylesCss.includes('#E0A458'));
+    assert.ok(stylesCss.includes('#F45D58'));
     assert.ok(stylesCss.includes('#111318'));
     assert.ok(stylesCss.includes('#FAF7F2'));
     assert.ok(stylesCss.includes('#000000'));
-    assert.ok(stylesCss.includes('#B87424'));
+    assert.ok(stylesCss.includes('#C01A1E'));
 
     const emojiRe = /\p{Extended_Pictographic}/u;
     const appJs = fs.readFileSync(path.join(webuiRoot, 'js', 'app.js'), 'utf8');

@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -163,9 +164,10 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
+                        itemVerticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.meowmi_updater_title),
@@ -174,7 +176,6 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -319,7 +320,7 @@ private fun UpdateActionButton(
     state: AppUpdateState,
     manager: AppUpdateManager,
 ) {
-    val amberTonalColors = ButtonDefaults.filledTonalButtonColors(
+    val brandTonalColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.primary,
     )
@@ -331,7 +332,7 @@ private fun UpdateActionButton(
             FilledTonalButton(
                 onClick = { manager.checkForUpdate() },
                 shape = ActionShape,
-                colors = amberTonalColors,
+                colors = brandTonalColors,
                 contentPadding = ActionPadding,
                 modifier = Modifier.heightIn(min = 34.dp),
             ) {
@@ -407,7 +408,7 @@ private fun UpdateActionButton(
             FilledTonalButton(
                 onClick = { manager.retryCachedInstall() },
                 shape = ActionShape,
-                colors = amberTonalColors,
+                colors = brandTonalColors,
                 contentPadding = ActionPadding,
                 modifier = Modifier.heightIn(min = 34.dp),
             ) {
@@ -423,7 +424,7 @@ private fun UpdateActionButton(
             FilledTonalButton(
                 onClick = { manager.confirmPendingInstall() },
                 shape = ActionShape,
-                colors = amberTonalColors,
+                colors = brandTonalColors,
                 contentPadding = ActionPadding,
                 modifier = Modifier.heightIn(min = 34.dp),
             ) {
@@ -446,7 +447,7 @@ private fun UpdateActionButton(
                         }
                     },
                     shape = ActionShape,
-                    colors = amberTonalColors,
+                    colors = brandTonalColors,
                     contentPadding = ActionPadding,
                     modifier = Modifier.heightIn(min = 34.dp),
                 ) {

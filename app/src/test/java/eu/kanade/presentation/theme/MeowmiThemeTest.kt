@@ -38,23 +38,30 @@ class MeowmiThemeTest {
     }
 
     @Test
-    fun `every non-Monet AppTheme resolves safely in light dark and AMOLED modes`() {
-        val nonMonetThemes = AppTheme.entries.filter { it != AppTheme.MONET }
+    fun `every AppTheme resolves to the TachiMeowmi scheme in light dark and AMOLED modes`() {
+        val allThemes = AppTheme.entries
         val modes = listOf(
             false to false,
             true to false,
             true to true,
         )
 
-        nonMonetThemes.forEach { theme ->
+        allThemes.forEach { theme ->
             modes.forEach { (isDark, isAmoled) ->
-                shouldNotThrowAny {
+                val actual = shouldNotThrowAny {
                     resolveColorScheme(
                         appTheme = theme,
                         isDark = isDark,
                         isAmoled = isAmoled,
                     )
                 }
+                val expected = resolveColorScheme(AppTheme.DEFAULT, isDark = isDark, isAmoled = isAmoled)
+                actual.primary shouldBe expected.primary
+                actual.secondary shouldBe expected.secondary
+                actual.error shouldBe expected.error
+                actual.background shouldBe expected.background
+                actual.surface shouldBe expected.surface
+                actual.onSurface shouldBe expected.onSurface
             }
         }
     }
@@ -94,13 +101,13 @@ class MeowmiThemeTest {
         scheme.onBackground shouldBe Color(0xFFF5F0E6)
         scheme.onSurface shouldBe Color(0xFFF5F0E6)
         scheme.onSurfaceVariant shouldBe Color(0xFFA5ABB8)
-        scheme.primary shouldBe Color(0xFFE0A458)
-        scheme.onPrimary shouldBe Color(0xFF231807)
-        scheme.primaryContainer shouldBe Color(0xFF3B2B14)
-        scheme.onPrimaryContainer shouldBe Color(0xFFFCE0B6)
-        scheme.secondary shouldBe Color(0xFF8E9CB8)
+        scheme.primary shouldBe Color(0xFFF45D58)
+        scheme.onPrimary shouldBe Color(0xFF2B0706)
+        scheme.primaryContainer shouldBe Color(0xFF4A1415)
+        scheme.onPrimaryContainer shouldBe Color(0xFFFFDAD6)
+        scheme.secondary shouldBe Color(0xFF86B6DE)
         scheme.tertiary shouldBe Color(0xFF6DC49A)
-        scheme.error shouldBe Color(0xFFEF6B6B)
+        scheme.error shouldBe Color(0xFFFF8FB1)
         scheme.outline shouldBe Color(0xFF394052)
         scheme.outlineVariant shouldBe Color(0xFF262B38)
     }
@@ -118,10 +125,10 @@ class MeowmiThemeTest {
         scheme.surfaceContainer shouldBe Color(0xFF13161D)
         scheme.surfaceContainerHigh shouldBe Color(0xFF1A1E27)
         scheme.surfaceContainerHighest shouldBe Color(0xFF232834)
-        scheme.primary shouldBe Color(0xFFE0A458)
-        scheme.secondary shouldBe Color(0xFF8E9CB8)
+        scheme.primary shouldBe Color(0xFFF45D58)
+        scheme.secondary shouldBe Color(0xFF86B6DE)
         scheme.tertiary shouldBe Color(0xFF6DC49A)
-        scheme.error shouldBe Color(0xFFEF6B6B)
+        scheme.error shouldBe Color(0xFFFF8FB1)
     }
 
     @Test
@@ -138,13 +145,13 @@ class MeowmiThemeTest {
         scheme.onBackground shouldBe Color(0xFF191B22)
         scheme.onSurface shouldBe Color(0xFF191B22)
         scheme.onSurfaceVariant shouldBe Color(0xFF5B606E)
-        scheme.primary shouldBe Color(0xFFB87424)
+        scheme.primary shouldBe Color(0xFFC01A1E)
         scheme.onPrimary shouldBe Color(0xFFFFFFFF)
-        scheme.primaryContainer shouldBe Color(0xFFF8DFBA)
-        scheme.onPrimaryContainer shouldBe Color(0xFF382003)
-        scheme.secondary shouldBe Color(0xFF4D5B78)
+        scheme.primaryContainer shouldBe Color(0xFFFFDAD6)
+        scheme.onPrimaryContainer shouldBe Color(0xFF410003)
+        scheme.secondary shouldBe Color(0xFF27659C)
         scheme.tertiary shouldBe Color(0xFF287A56)
-        scheme.error shouldBe Color(0xFFC43E3E)
+        scheme.error shouldBe Color(0xFF9E1146)
         scheme.outline shouldBe Color(0xFF8B847A)
         scheme.outlineVariant shouldBe Color(0xFFD8CFC2)
     }

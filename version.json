@@ -1,7 +1,7 @@
 {
-  "version": "1.0.11",
-  "build": 16,
+  "version": "1.0.12",
+  "build": 17,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.11: embed the Windows desktop reader inside a native WebView2 window (x64) with single-instance window restore, tray Open in browser, --external-reader option, and automatic browser fallback; flush pending reader progress reliably on quick Back, Escape, chapter changes, page hide, window close, and tray Quit while keeping incognito unsaved; and refine desktop Home and Vault navigation with direct sidebar links, cover density controls, and a dedicated Vault view. Note: the embedded WebView2 window uses its own local profile, so browser-profile preferences, incognito state, and Drive-only local resume positions from the previous Edge/Chrome app window do not transfer automatically (use tray Open in browser to reach the old profile)."
+  "releaseNotes": "TachiMeowmi v1.0.12: a new identity for Android and PC. The reading cat is now the app icon everywhere (launcher, themed icon, notifications, shortcuts, PC window, taskbar, tray and browser tab), redrawn sharp at every size; startup shows the cat blinking and turning a page instead of the Mihon animation; the accent colour moves from amber to the icon red across dark, true-black and paper themes on both platforms; empty screens show the cat; and the inherited Mihon colour themes are removed, leaving Light, Dark, System and true-black (anyone on a removed theme moves to the TachiMeowmi look automatically)."
 }

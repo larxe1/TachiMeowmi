@@ -5,13 +5,14 @@ Canonical visual and interaction specification for TachiMeowmi (Stage 2 onward).
 ## Identity and Principles
 
 - **Editorial readability first.** Manga cover art and reading pages are the visual hero. Chrome stays quiet, flat-toned, and low-chroma.
-- **Warm neutral ink and paper.** Charcoal Dark (`#111318`) with cream ink (`#F5F0E6`) and muted amber-gold (`#E0A458`) is the default dark experience; Warm Paper Light (`#FAF7F2`) with deep charcoal ink (`#191B22`) and darkened amber (`#B87424`) is the default light experience.
+- **Warm neutral ink and paper, icon-red accent.** Charcoal Dark (`#111318`) with cream ink (`#F5F0E6`) and the icon red lifted for dark surfaces (`#F45D58`) is the default dark experience; Warm Paper Light (`#FAF7F2`) with deep charcoal ink (`#191B22`) and deep icon red (`#C01A1E`) is the default light experience. The seal itself is always drawn in its own red (`#D32426`); the icon blue (`#2D80C1`) appears only as the launcher tile and as the quiet `secondary` family. Amber is reserved for warnings.
 - **Minimalist copy, zero handholding.** Controls name their action. Do not add subtitles that repeat a heading, captions under self-explanatory buttons, or verbose status banners. Use single-glyph icons for state (download check, lock shield, source dot) rather than wordy text pills.
 - **Strict text containment.** Every card, cover tile, list row, and flex/grid child enforces `min-w-0` / weighted constraints, clipping, and ellipsis or `maxLines` truncation so long titles never overflow or collide.
-- **Subtle Meowmi charm.** The cat-ear open-book mark (see `app/src/main/res/drawable/ic_launcher_foreground.xml`) appears ONLY in:
-  1. App launcher icon and monochrome icon.
-  2. Brand mark in compact top-level headers and the Vault lock header.
-  3. Empty-state line-art illustrations.
+- **The reading cat is the brand.** The seal (black cat reading a book inside a red ring; `ic_launcher_foreground.xml`, `ic_meowmi_mark.xml`, composable `MeowmiSeal`) is the same artwork on Android and PC, regenerated from `tools/brand/`. It appears ONLY in:
+  1. App launcher icon, themed (monochrome) icon, shortcuts, PC window, taskbar, tray and browser tab icons. Notifications use the cat-head glyph (ic_meowmi_notification.xml).
+  2. Startup: the cat blinks, then turns a page (vd_meowmi_splash.xml, about 0.6 s, the one authored motion moment).
+  3. Brand mark in the More header, the Vault lock header and the PC sidebar.
+  4. Empty and loading states (72dp seal above one short line).
   Do not place cat motifs, paw icons, or mascots on manga covers, navigation tabs, source rows, or reader chrome.
 
 ## Color Tokens
@@ -32,22 +33,22 @@ All color values match the Stage 2 editorial contract verbatim across `DESIGN.md
 | `onBackground` | `#F5F0E6` | Primary text on canvas |
 | `onSurface` | `#F5F0E6` | Primary text on surfaces |
 | `onSurfaceVariant` | `#A5ABB8` | Secondary metadata, inactive icons |
-| `primary` | `#E0A458` | Active tab indicator, primary CTAs, progress bar |
-| `onPrimary` | `#231807` | Text/icons on primary fills |
-| `primaryContainer` | `#3B2B14` | Selected chips, highlighted pill fills |
-| `onPrimaryContainer` | `#FCE0B6` | Text/icons on primary container |
-| `secondary` | `#8E9CB8` | Neutral secondary accents |
-| `onSecondary` | `#151B27` | Text/icons on secondary fills |
-| `secondaryContainer` | `#252D3D` | Tonal secondary buttons, badges |
-| `onSecondaryContainer` | `#D6DFF2` | Text/icons on secondary container |
+| `primary` | `#F45D58` | Active tab indicator, primary CTAs, progress bar |
+| `onPrimary` | `#2B0706` | Text/icons on primary fills |
+| `primaryContainer` | `#4A1415` | Selected chips, highlighted pill fills |
+| `onPrimaryContainer` | `#FFDAD6` | Text/icons on primary container |
+| `secondary` | `#86B6DE` | Neutral secondary accents |
+| `onSecondary` | `#0B2238` | Text/icons on secondary fills |
+| `secondaryContainer` | `#1D3248` | Tonal secondary buttons, badges |
+| `onSecondaryContainer` | `#D3E6F8` | Text/icons on secondary container |
 | `tertiary` | `#6DC49A` | Healthy state, completed/downloaded accents |
 | `onTertiary` | `#092619` | Text/icons on tertiary fills |
 | `tertiaryContainer` | `#183A2B` | Healthy badge fill |
 | `onTertiaryContainer` | `#BCEFD4` | Text/icons on tertiary container |
-| `error` | `#EF6B6B` | Dead source, destructive actions, errors |
-| `onError` | `#2F0B0B` | Text/icons on error fills |
-| `errorContainer` | `#4A191B` | Error badge fill, destructive container |
-| `onErrorContainer` | `#FFDAD6` | Text/icons on error container |
+| `error` | `#FF8FB1` | Dead source, destructive actions, errors |
+| `onError` | `#3D0A1E` | Text/icons on error fills |
+| `errorContainer` | `#4D1830` | Error badge fill, destructive container |
+| `onErrorContainer` | `#FFD9E3` | Text/icons on error container |
 | `outline` | `#394052` | Focused borders, active dividers |
 | `outlineVariant` | `#262B38` | Hairline separators (1dp) |
 
@@ -81,22 +82,22 @@ Preserves all ink, `primary`, `secondary`, `tertiary`, `error`, and `outline` ac
 | `onBackground` | `#191B22` | Primary text on canvas |
 | `onSurface` | `#191B22` | Primary text on surfaces |
 | `onSurfaceVariant` | `#5B606E` | Secondary metadata, inactive icons |
-| `primary` | `#B87424` | Active tab indicator, primary CTAs, progress bar |
+| `primary` | `#C01A1E` | Active tab indicator, primary CTAs, progress bar |
 | `onPrimary` | `#FFFFFF` | Text/icons on primary fills |
-| `primaryContainer` | `#F8DFBA` | Selected chips, highlighted pill fills |
-| `onPrimaryContainer` | `#382003` | Text/icons on primary container |
-| `secondary` | `#4D5B78` | Neutral secondary accents |
+| `primaryContainer` | `#FFDAD6` | Selected chips, highlighted pill fills |
+| `onPrimaryContainer` | `#410003` | Text/icons on primary container |
+| `secondary` | `#27659C` | Neutral secondary accents |
 | `onSecondary` | `#FFFFFF` | Text/icons on secondary fills |
-| `secondaryContainer` | `#DCE3F2` | Tonal secondary buttons, badges |
-| `onSecondaryContainer` | `#182236` | Text/icons on secondary container |
+| `secondaryContainer` | `#D5E6F6` | Tonal secondary buttons, badges |
+| `onSecondaryContainer` | `#0C2740` | Text/icons on secondary container |
 | `tertiary` | `#287A56` | Healthy state, completed/downloaded accents |
 | `onTertiary` | `#FFFFFF` | Text/icons on tertiary fills |
 | `tertiaryContainer` | `#C4EED7` | Healthy badge fill |
 | `onTertiaryContainer` | `#08291A` | Text/icons on tertiary container |
-| `error` | `#C43E3E` | Dead source, destructive actions, errors |
+| `error` | `#9E1146` | Dead source, destructive actions, errors |
 | `onError` | `#FFFFFF` | Text/icons on error fills |
-| `errorContainer` | `#FFDAD6` | Error badge fill, destructive container |
-| `onErrorContainer` | `#410002` | Text/icons on error container |
+| `errorContainer` | `#FFD9E2` | Error badge fill, destructive container |
+| `onErrorContainer` | `#3F0018` | Text/icons on error container |
 | `outline` | `#8B847A` | Focused borders, active dividers |
 | `outlineVariant` | `#D8CFC2` | Hairline separators (1dp) |
 
@@ -107,9 +108,9 @@ Used in the Multi-Source Sources panel, Updates retry chips, and Browse / Extens
 | State | Dark / OLED | Light | Meaning |
 | --- | --- | --- | --- |
 | Healthy | `#6DC49A` | `#287A56` | Normal latency and HTTP 2xx responses |
-| Cloudflare / Warning | `#E0A458` | `#B87424` | Challenge gate or update available |
+| Cloudflare / Warning | `#E0A458` | `#96590F` | Challenge gate or update available |
 | Throttled / Slow | `#E88D4F` | `#C25E1A` | HTTP 429 or degraded transfer speed |
-| Dead / Error | `#EF6B6B` | `#C43E3E` | Likely dead (404/DNS/repeated failure) or removed from store |
+| Dead / Error | `#FF8FB1` | `#9E1146` | Likely dead (404/DNS/repeated failure) or removed from store |
 
 ## Elevation and Surface Ladder
 
@@ -200,7 +201,7 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - **Continue Reading** hero strip shows active reading progress (`Ch. X · Y%`), thin primary progress bar, and direct `Resume` action.
 - Status Shelf pills (`Reading`, `Plan to Read`, `Completed`, `On Hold`) and Custom Collections filter the cover grid in place.
 - Cover tiles carry at most two minimal corner glyphs: unread count pill (top-left) and compact downloaded check icon (top-right). Zero `"Offline"` or `"Synced"` text banners.
-- Empty state uses the minimalist cat-ear open-book SVG illustration, concise title, and one primary action.
+- Empty state uses the reading-cat seal, concise title, and one primary action.
 
 ### 2. Hidden NSFW Vault
 - Entered from the discrete Vault icon or More -> Shelves & Vault.
@@ -235,7 +236,7 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 ## Compatibility and Contract Invariants
 
 - Do not remove or rename any existing `AppTheme` enum entry in `AppTheme.kt`; `.tachibk` backups referencing legacy themes must restore without error.
-- `AppTheme.DEFAULT` maps to `MeowmiEditorialColorScheme` in `TachiyomiTheme.kt`.
+- Every `AppTheme` entry resolves to `MeowmiEditorialColorScheme` in `TachiyomiTheme.kt`; the inherited Mihon colour themes and the colour-theme picker are gone. Users choose only Light, Dark or System, plus true black.
 - `UiPreferences.appTheme` defaults to `AppTheme.DEFAULT` so fresh installs render TachiMeowmi Editorial immediately.
 - Keep all existing public composable signatures in `presentation-core` and `eu/kanade/presentation/components` backwards-compatible.
 - All extension-host rules in [docs/CONTRACT.md](docs/CONTRACT.md) apply unchanged; theme and UI work never touches `source-api/**`, `network/**`, `extension/**`, `injekt/**`, `app/proguard-rules.pro`, or extension-ABI dependencies in `gradle/libs.versions.toml`.

@@ -1992,6 +1992,109 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    static class AppIconLoader
+    {
+        public const string IconResource = "tachimeowmi.ico";
+
+        // The embedded .ico carries every size Windows asks for, so the window, taskbar and tray stay sharp.
+        public static Icon Load()
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(IconResource))
+                {
+                    if (stream != null) return new Icon(stream);
+                }
+            }
+            catch { }
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return SystemIcons.Application; }
+        }
+
+        public static Icon Sized(Icon icon, Size size)
+        {
+            if (icon == null) return null;
+            try { return new Icon(icon, size); }
+            catch { return icon; }
+        }
+
+        // Largest artwork for in-app logos: the 256 px PNG frame, read straight from the embedded .ico.
+        public static Bitmap LargeBitmap(Icon fallback)
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(IconResource))
+                {
+                    if (stream != null)
+                    {
+                        byte[] data = new byte[stream.Length];
+                        int read = 0;
+                        while (read < data.Length)
+                        {
+                            int got = stream.Read(data, read, data.Length - read);
+                            if (got <= 0) break;
+                            read += got;
+                        }
+                        int count = BitConverter.ToUInt16(data, 4);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int entry = 6 + (16 * i);
+                            int length = BitConverter.ToInt32(data, entry + 8);
+                            int offset = BitConverter.ToInt32(data, entry + 12);
+                            if (data[entry] != 0 || data[offset] != 0x89) continue;
+                            using (MemoryStream png = new MemoryStream(data, offset, length))
+                            using (Image image = Image.FromStream(png))
+                            {
+                                return new Bitmap(image);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            try { return fallback == null ? null : Sized(fallback, new Size(64, 64)).ToBitmap(); }
+            catch { return null; }
+        }
+    }
+
+    static class ShellIconRefresh
+    {
+        private const int SHCNE_UPDATEITEM = 0x00002000;
+        private const int SHCNE_ASSOCCHANGED = 0x08000000;
+        private const uint SHCNF_IDLIST = 0x0000;
+        private const uint SHCNF_PATHW = 0x0005;
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern void SHChangeNotify(int eventId, uint flags, string item1, IntPtr item2);
+
+        [DllImport("shell32.dll")]
+        private static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+
+        // Windows keeps showing a cached icon for an updated exe; nudge the shell once per new build.
+        public static void RunIfExeChanged()
+        {
+            try
+            {
+                string exePath = Application.ExecutablePath;
+                FileInfo info = new FileInfo(exePath);
+                string stamp = info.Length.ToString(CultureInfo.InvariantCulture) + ":" +
+                    info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+                string appDir = BridgeHelper.GetAppDir();
+                string stampPath = Path.Combine(appDir, "icon-stamp.txt");
+                if (File.Exists(stampPath) && File.ReadAllText(stampPath) == stamp) return;
+
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, exePath, IntPtr.Zero);
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero);
+                Directory.CreateDirectory(appDir);
+                File.WriteAllText(stampPath, stamp, new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                BridgeHelper.Log("Icon refresh skipped: " + ex.Message);
+            }
+        }
+    }
+
     static class WindowBrandingHelper
     {
         private const uint WM_SETICON = 0x0080;
@@ -8914,16 +9017,16 @@ namespace TachiMeowmiLauncher
         }
     }
 
-    class GoldProgressBar : Control
+    class BrandProgressBar : Control
     {
         private readonly Color TrackColor = Color.FromArgb(34, 39, 51);
-        private readonly Color FillColor = Color.FromArgb(224, 164, 88);
+        private readonly Color FillColor = Color.FromArgb(244, 93, 88);
         private readonly System.Windows.Forms.Timer animTimer;
         private int value;
         private bool indeterminate = true;
         private float marqueePos;
 
-        public GoldProgressBar()
+        public BrandProgressBar()
         {
             DoubleBuffered = true;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
@@ -9024,7 +9127,7 @@ namespace TachiMeowmiLauncher
         private readonly Color TextMuted = Color.FromArgb(165, 171, 184);
 
         private Label lblStatus;
-        private GoldProgressBar progressBar;
+        private BrandProgressBar progressBar;
 
         public SplashForm(Icon appIcon)
         {
@@ -9051,7 +9154,7 @@ namespace TachiMeowmiLauncher
             picLogo.BackColor = BgCard;
             if (appIcon != null)
             {
-                try { picLogo.Image = appIcon.ToBitmap(); } catch { }
+                picLogo.Image = AppIconLoader.LargeBitmap(appIcon);
             }
             Controls.Add(picLogo);
 
@@ -9083,7 +9186,7 @@ namespace TachiMeowmiLauncher
             lblStatus.Bounds = new Rectangle(24, 86, 312, 20);
             Controls.Add(lblStatus);
 
-            progressBar = new GoldProgressBar();
+            progressBar = new BrandProgressBar();
             progressBar.Bounds = new Rectangle(24, 116, 312, 6);
             progressBar.Indeterminate = true;
             Controls.Add(progressBar);
@@ -9148,14 +9251,8 @@ namespace TachiMeowmiLauncher
             this.releaseMutex = releaseMutex;
             suwayomiDir = BridgeHelper.GetSuwayomiDir();
             baseUrl = BridgeHelper.GetSuwayomiBaseUrl();
-            try
-            {
-                appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-                appIcon = SystemIcons.Application;
-            }
+            appIcon = AppIconLoader.Load();
+            ShellIconRefresh.RunIfExeChanged();
 
             // Force a persistent UI-thread HWND so PostToUi always marshals cleanly after splash closes.
             uiMarshal = new Control();
@@ -9184,7 +9281,7 @@ namespace TachiMeowmiLauncher
 
             trayIcon = new NotifyIcon();
             trayIcon.Text = "TachiMeowmi";
-            trayIcon.Icon = appIcon;
+            trayIcon.Icon = AppIconLoader.Sized(appIcon, SystemInformation.SmallIconSize);
             trayIcon.ContextMenuStrip = menu;
             trayIcon.Visible = false;
             trayIcon.MouseDoubleClick += delegate(object sender, MouseEventArgs e)

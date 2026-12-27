@@ -171,7 +171,7 @@ class LibraryUpdateNotifier(
         ) {
             setContentTitle(context.pluralStringResource(MR.plurals.notification_update_error, failed, failed))
             setContentText(context.stringResource(MR.strings.action_show_errors))
-            setSmallIcon(R.drawable.ic_mihon)
+            setSmallIcon(R.drawable.ic_meowmi_notification)
 
             setContentIntent(NotificationReceiver.openErrorLogPendingActivity(context, uri))
         }
@@ -238,7 +238,7 @@ class LibraryUpdateNotifier(
                 }
             }
 
-            setSmallIcon(R.drawable.ic_mihon)
+            setSmallIcon(R.drawable.ic_meowmi_notification)
             setLargeIcon(notificationBitmap)
 
             if (containsHidden) {
@@ -276,7 +276,7 @@ class LibraryUpdateNotifier(
         return context.notificationBuilder(Notifications.CHANNEL_NEW_CHAPTERS) {
             setContentTitle(MASKED_NOTIFICATION_TEXT)
             setContentText(MASKED_NOTIFICATION_TEXT)
-            setSmallIcon(R.drawable.ic_mihon)
+            setSmallIcon(R.drawable.ic_meowmi_notification)
             setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             setGroup(Notifications.GROUP_NEW_CHAPTERS)
             setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -295,7 +295,7 @@ class LibraryUpdateNotifier(
             setContentText(description)
             setStyle(NotificationCompat.BigTextStyle().bigText(description))
 
-            setSmallIcon(R.drawable.ic_mihon)
+            setSmallIcon(R.drawable.ic_meowmi_notification)
 
             if (icon != null) {
                 setLargeIcon(icon)

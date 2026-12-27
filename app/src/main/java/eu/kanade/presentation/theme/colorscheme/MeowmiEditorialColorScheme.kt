@@ -9,6 +9,9 @@ import androidx.compose.ui.graphics.Color
  *
  * Charcoal Dark (default dark), OLED True-Black (isAmoled = true),
  * and Warm Paper Light (default light).
+ *
+ * The accent is the seal red from the app icon, lifted on dark surfaces so it stays readable;
+ * secondary is the icon's blue. Error sits on a rose hue so it never reads as the brand accent.
  */
 internal object MeowmiEditorialColorScheme : BaseColorScheme() {
 
@@ -22,15 +25,15 @@ internal object MeowmiEditorialColorScheme : BaseColorScheme() {
     override val amoledSurfaceContainerHighest = Color(0xFF232834)
 
     override val darkScheme = darkColorScheme(
-        primary = Color(0xFFE0A458),
-        onPrimary = Color(0xFF231807),
-        primaryContainer = Color(0xFF3B2B14),
-        onPrimaryContainer = Color(0xFFFCE0B6),
-        inversePrimary = Color(0xFFB87424),
-        secondary = Color(0xFF8E9CB8),
-        onSecondary = Color(0xFF151B27),
-        secondaryContainer = Color(0xFF252D3D),
-        onSecondaryContainer = Color(0xFFD6DFF2),
+        primary = Color(0xFFF45D58),
+        onPrimary = Color(0xFF2B0706),
+        primaryContainer = Color(0xFF4A1415),
+        onPrimaryContainer = Color(0xFFFFDAD6),
+        inversePrimary = Color(0xFFC01A1E),
+        secondary = Color(0xFF86B6DE),
+        onSecondary = Color(0xFF0B2238),
+        secondaryContainer = Color(0xFF1D3248),
+        onSecondaryContainer = Color(0xFFD3E6F8),
         tertiary = Color(0xFF6DC49A),
         onTertiary = Color(0xFF092619),
         tertiaryContainer = Color(0xFF183A2B),
@@ -41,13 +44,13 @@ internal object MeowmiEditorialColorScheme : BaseColorScheme() {
         onSurface = Color(0xFFF5F0E6),
         surfaceVariant = Color(0xFF1B1F28),
         onSurfaceVariant = Color(0xFFA5ABB8),
-        surfaceTint = Color(0xFFE0A458),
+        surfaceTint = Color(0xFFF45D58),
         inverseSurface = Color(0xFFF5F0E6),
         inverseOnSurface = Color(0xFF191B22),
-        error = Color(0xFFEF6B6B),
-        onError = Color(0xFF2F0B0B),
-        errorContainer = Color(0xFF4A191B),
-        onErrorContainer = Color(0xFFFFDAD6),
+        error = Color(0xFFFF8FB1),
+        onError = Color(0xFF3D0A1E),
+        errorContainer = Color(0xFF4D1830),
+        onErrorContainer = Color(0xFFFFD9E3),
         outline = Color(0xFF394052),
         outlineVariant = Color(0xFF262B38),
         surfaceContainerLowest = Color(0xFF0C0E12),
@@ -58,15 +61,15 @@ internal object MeowmiEditorialColorScheme : BaseColorScheme() {
     )
 
     override val lightScheme = lightColorScheme(
-        primary = Color(0xFFB87424),
+        primary = Color(0xFFC01A1E),
         onPrimary = Color(0xFFFFFFFF),
-        primaryContainer = Color(0xFFF8DFBA),
-        onPrimaryContainer = Color(0xFF382003),
-        inversePrimary = Color(0xFFE0A458),
-        secondary = Color(0xFF4D5B78),
+        primaryContainer = Color(0xFFFFDAD6),
+        onPrimaryContainer = Color(0xFF410003),
+        inversePrimary = Color(0xFFF45D58),
+        secondary = Color(0xFF27659C),
         onSecondary = Color(0xFFFFFFFF),
-        secondaryContainer = Color(0xFFDCE3F2),
-        onSecondaryContainer = Color(0xFF182236),
+        secondaryContainer = Color(0xFFD5E6F6),
+        onSecondaryContainer = Color(0xFF0C2740),
         tertiary = Color(0xFF287A56),
         onTertiary = Color(0xFFFFFFFF),
         tertiaryContainer = Color(0xFFC4EED7),
@@ -77,13 +80,13 @@ internal object MeowmiEditorialColorScheme : BaseColorScheme() {
         onSurface = Color(0xFF191B22),
         surfaceVariant = Color(0xFFEDE6DC),
         onSurfaceVariant = Color(0xFF5B606E),
-        surfaceTint = Color(0xFFB87424),
+        surfaceTint = Color(0xFFC01A1E),
         inverseSurface = Color(0xFF1B1F28),
         inverseOnSurface = Color(0xFFF5F0E6),
-        error = Color(0xFFC43E3E),
+        error = Color(0xFF9E1146),
         onError = Color(0xFFFFFFFF),
-        errorContainer = Color(0xFFFFDAD6),
-        onErrorContainer = Color(0xFF410002),
+        errorContainer = Color(0xFFFFD9E2),
+        onErrorContainer = Color(0xFF3F0018),
         outline = Color(0xFF8B847A),
         outlineVariant = Color(0xFFD8CFC2),
         surfaceContainerLowest = Color(0xFFFFFFFF),

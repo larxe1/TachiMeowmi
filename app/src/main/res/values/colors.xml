@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="splash">@color/accent_blue</color>
+    <!-- Startup always opens on the ink base so the red seal reads the same in every theme -->
+    <color name="splash">#111318</color>
 
-    <color name="accent_blue">#0058A0</color>
+    <!-- Seal red from the TachiMeowmi icon -->
+    <color name="brand_accent">#D32426</color>
     <color name="icon_background">#15171E</color>
 </resources>

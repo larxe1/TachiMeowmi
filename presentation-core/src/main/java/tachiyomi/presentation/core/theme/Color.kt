@@ -16,13 +16,13 @@ object MeowmiHealthColors {
     val HealthyLight = Color(0xFF287A56)
 
     val WarningDark = Color(0xFFE0A458)
-    val WarningLight = Color(0xFFB87424)
+    val WarningLight = Color(0xFF96590F)
 
     val ThrottledDark = Color(0xFFE88D4F)
     val ThrottledLight = Color(0xFFC25E1A)
 
-    val DeadDark = Color(0xFFEF6B6B)
-    val DeadLight = Color(0xFFC43E3E)
+    val DeadDark = Color(0xFFFF8FB1)
+    val DeadLight = Color(0xFF9E1146)
 
     @Composable
     fun healthy(isDark: Boolean = isSystemInDarkTheme()): Color =

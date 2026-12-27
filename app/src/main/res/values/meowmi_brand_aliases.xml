@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The extension installer (untouched Mihon host code) still asks for ic_mihon; it now resolves to the cat. -->
+    <item name="ic_mihon" type="drawable">@drawable/ic_meowmi_notification</item>
+</resources>

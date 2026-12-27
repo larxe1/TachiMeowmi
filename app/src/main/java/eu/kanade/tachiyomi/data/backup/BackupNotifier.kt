@@ -31,7 +31,7 @@ class BackupNotifier(
         Notifications.CHANNEL_BACKUP_RESTORE_PROGRESS,
     ) {
         setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
-        setSmallIcon(R.drawable.ic_mihon)
+        setSmallIcon(R.drawable.ic_meowmi_notification)
         setAutoCancel(false)
         setOngoing(true)
         setOnlyAlertOnce(true)
@@ -42,7 +42,7 @@ class BackupNotifier(
         Notifications.CHANNEL_BACKUP_RESTORE_COMPLETE,
     ) {
         setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
-        setSmallIcon(R.drawable.ic_mihon)
+        setSmallIcon(R.drawable.ic_meowmi_notification)
         setAutoCancel(false)
         setContentIntent(NotificationHandler.openAppPendingActivity(context))
     }

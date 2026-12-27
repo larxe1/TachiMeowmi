@@ -1,7 +1,6 @@
 package app.tachimeowmi.ui.home
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,9 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -78,6 +75,7 @@ import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.roundedfilled.CheckBox
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import tachiyomi.presentation.core.components.MeowmiSeal
 import java.text.DecimalFormat
 import tachiyomi.domain.manga.model.MangaCover as MangaCoverModel
 
@@ -1041,10 +1039,5 @@ private fun VaultFlagSecureBadge() {
 
 @Composable
 private fun MeowmiVaultMark(modifier: Modifier = Modifier) {
-    Image(
-        painter = painterResource(R.drawable.ic_meowmi_brand_icon),
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        modifier = modifier.clip(RoundedCornerShape(14.dp)),
-    )
+    MeowmiSeal(modifier = modifier)
 }
