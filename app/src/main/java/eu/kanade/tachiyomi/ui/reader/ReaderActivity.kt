@@ -267,6 +267,37 @@ class ReaderActivity : BaseActivity() {
             .launchIn(lifecycleScope)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+
+        val newMangaId = intent.getLongExtra("manga", -1L)
+        val newChapterId = intent.getLongExtra("chapter", -1L)
+        if (newMangaId <= 0L) return
+
+        NotificationReceiver.dismissNotification(
+            this,
+            newMangaId.hashCode(),
+            Notifications.ID_NEW_CHAPTERS,
+        )
+
+        if (newMangaId == viewModel.mangaId) {
+            if (newChapterId > 0L && !viewModel.loadChapterById(newChapterId)) {
+                relaunchReader(newMangaId, newChapterId)
+            }
+        } else if (newChapterId > 0L) {
+            relaunchReader(newMangaId, newChapterId)
+        }
+    }
+
+    private fun relaunchReader(mangaId: Long, chapterId: Long) {
+        finish()
+        startActivity(
+            newIntent(this, mangaId, chapterId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+
     private fun ReaderActivityBinding.setComposeOverlay(): Unit = composeOverlay.setComposeContent {
         val state by viewModel.state.collectAsState()
         val showPageNumber by readerPreferences.showPageNumber.collectAsState()

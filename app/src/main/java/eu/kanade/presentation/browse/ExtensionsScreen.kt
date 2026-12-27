@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,20 +16,26 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,21 +60,28 @@ import eu.kanade.presentation.browse.components.ExtensionIcon
 import eu.kanade.presentation.browse.components.ExtensionPill
 import eu.kanade.presentation.browse.components.label
 import eu.kanade.presentation.components.WarningBanner
+import eu.kanade.presentation.more.settings.screen.SettingsBrowseScreen
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
+import eu.kanade.presentation.util.LocalBackPress
+import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.util.rememberRequestPackageInstallsPermissionState
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.extension.model.Extension
 import eu.kanade.tachiyomi.extension.model.InstallStep
+import eu.kanade.tachiyomi.ui.browse.extension.ExtensionContentFilter
 import eu.kanade.tachiyomi.ui.browse.extension.ExtensionUiModel
 import eu.kanade.tachiyomi.ui.browse.extension.ExtensionsViewModel
+import eu.kanade.tachiyomi.ui.browse.extension.InstalledExtensionSort
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import eu.kanade.tachiyomi.util.system.launchRequestPackageInstallsPermission
+import mihon.domain.extension.model.ContentWarning
 import mihon.domain.extension.model.ExtensionStore
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Info
+import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.Public
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Settings
@@ -105,14 +119,30 @@ fun ExtensionScreen(
     onRefresh: () -> Unit,
     onCheckSources: (() -> Unit)? = null,
     onMigrateSource: ((Long) -> Unit)? = null,
+    onSelectContentFilter: ((ExtensionContentFilter) -> Unit)? = null,
+    onSelectInstalledSort: ((InstalledExtensionSort) -> Unit)? = null,
 ) {
     val navigator = LocalNavigator.currentOrThrow
-    val fallbackViewModel = if (onCheckSources == null) metroViewModel<ExtensionsViewModel>() else null
+    val needsFallbackViewModel = onCheckSources == null ||
+        onSelectContentFilter == null ||
+        onSelectInstalledSort == null
+    val fallbackViewModel = if (needsFallbackViewModel) metroViewModel<ExtensionsViewModel>() else null
     val handleCheckSources: () -> Unit = onCheckSources ?: {
         fallbackViewModel?.checkInstalledSources()
         Unit
     }
     val handleMigrateSource = onMigrateSource ?: { sourceId -> navigator.push(MeowmiBatchMigrateScreen(sourceId)) }
+    val handleSelectContentFilter: (ExtensionContentFilter) -> Unit = onSelectContentFilter ?: { filter ->
+        fallbackViewModel?.setContentFilter(filter)
+        Unit
+    }
+    val handleSelectInstalledSort: (InstalledExtensionSort) -> Unit = onSelectInstalledSort ?: { sort ->
+        fallbackViewModel?.setInstalledSort(sort)
+        Unit
+    }
+    val openBrowseSettings: () -> Unit = {
+        navigator.push(BrowseSettingsShortcutScreen())
+    }
 
     PullRefresh(
         refreshing = state.isRefreshing,
@@ -127,17 +157,32 @@ fun ExtensionScreen(
                 } else {
                     MR.strings.empty_screen
                 }
-                EmptyScreen(
-                    stringRes = msg,
-                    modifier = Modifier.padding(contentPadding),
-                    actions = listOf(
-                        EmptyScreenAction(
-                            stringRes = MR.strings.extensionStores,
-                            icon = MaterialSymbols.Rounded.Settings,
-                            onClick = { navigator.push(ExtensionStoresScreen()) },
+                val hasActiveFilter = state.contentFilter != ExtensionContentFilter.ALL
+                Column(modifier = Modifier.padding(contentPadding)) {
+                    if (hasActiveFilter) {
+                        ExtensionFilterSortBar(
+                            state = state,
+                            showInstalledSort = false,
+                            onSelectContentFilter = handleSelectContentFilter,
+                            onSelectInstalledSort = handleSelectInstalledSort,
+                            onOpenBrowseSettings = openBrowseSettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = MaterialTheme.padding.small),
+                        )
+                    }
+                    EmptyScreen(
+                        stringRes = msg,
+                        modifier = Modifier.weight(1f),
+                        actions = listOf(
+                            EmptyScreenAction(
+                                stringRes = MR.strings.extensionStores,
+                                icon = MaterialSymbols.Rounded.Settings,
+                                onClick = { navigator.push(ExtensionStoresScreen()) },
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
             }
             else -> {
                 ExtensionContent(
@@ -154,8 +199,22 @@ fun ExtensionScreen(
                     onClickUpdateAll = onClickUpdateAll,
                     onCheckSources = handleCheckSources,
                     onMigrateSource = handleMigrateSource,
+                    onSelectContentFilter = handleSelectContentFilter,
+                    onSelectInstalledSort = handleSelectInstalledSort,
+                    onOpenBrowseSettings = openBrowseSettings,
                 )
             }
+        }
+    }
+}
+
+private class BrowseSettingsShortcutScreen : Screen() {
+
+    @Composable
+    override fun Content() {
+        val navigator = LocalNavigator.currentOrThrow
+        CompositionLocalProvider(LocalBackPress provides navigator::pop) {
+            SettingsBrowseScreen.Content()
         }
     }
 }
@@ -175,10 +234,18 @@ private fun ExtensionContent(
     onClickUpdateAll: () -> Unit,
     onCheckSources: () -> Unit,
     onMigrateSource: (Long) -> Unit,
+    onSelectContentFilter: (ExtensionContentFilter) -> Unit,
+    onSelectInstalledSort: (InstalledExtensionSort) -> Unit,
+    onOpenBrowseSettings: () -> Unit,
 ) {
     val context = LocalContext.current
     var notLoadedState by remember { mutableStateOf<Extension.NotLoaded?>(null) }
     val installGranted = rememberRequestPackageInstallsPermissionState(initialValue = true)
+    val hasInstalledExtensions = remember(state.items) {
+        state.items.keys.any {
+            it is ExtensionUiModel.Header.Resource && it.textRes == MR.strings.ext_installed
+        }
+    }
 
     FastScrollLazyColumn(
         contentPadding = contentPadding + topSmallPaddingValues + PaddingValues(bottom = 12.dp),
@@ -202,6 +269,18 @@ private fun ExtensionContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = MaterialTheme.padding.medium, vertical = MaterialTheme.padding.extraSmall),
+            )
+        }
+
+        item(key = "meowmi-filter-sort-bar", contentType = "filter-sort") {
+            ExtensionFilterSortBar(
+                state = state,
+                showInstalledSort = hasInstalledExtensions ||
+                    state.installedSort != InstalledExtensionSort.ALPHABETICAL,
+                onSelectContentFilter = onSelectContentFilter,
+                onSelectInstalledSort = onSelectInstalledSort,
+                onOpenBrowseSettings = onOpenBrowseSettings,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
 
@@ -259,11 +338,25 @@ private fun ExtensionContent(
                 val migrateSourceId = remember(item.extension, state.healthMap) {
                     resolveMigrateSourceId(item.extension, state.healthMap)
                 }
+                val maxSpeedKbps = remember(item.extension, state.healthMap) {
+                    (item.extension as? Extension.Loaded)
+                        ?.sources
+                        ?.maxOfOrNull { state.healthMap[it.id]?.avgSpeedKbps ?: 0 }
+                        ?: 0
+                }
+                val libraryCount = remember(item.extension, state.libraryCountBySourceId) {
+                    (item.extension as? Extension.Loaded)
+                        ?.sources
+                        ?.sumOf { state.libraryCountBySourceId[it.id] ?: 0 }
+                        ?: 0
+                }
 
                 ExtensionItem(
                     modifier = Modifier.animateItem(),
                     item = item,
                     health = extHealth,
+                    maxSpeedKbps = maxSpeedKbps,
+                    libraryCount = libraryCount,
                     migrateSourceId = migrateSourceId,
                     onClickItem = {
                         when (it) {
@@ -379,6 +472,147 @@ private fun CheckSourcesRow(
     }
 }
 
+@Composable
+private fun ExtensionFilterSortBar(
+    state: ExtensionsViewModel.State,
+    showInstalledSort: Boolean,
+    onSelectContentFilter: (ExtensionContentFilter) -> Unit,
+    onSelectInstalledSort: (InstalledExtensionSort) -> Unit,
+    onOpenBrowseSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val disabledWarning = when (state.contentFilter) {
+        ExtensionContentFilter.MIXED -> ContentWarning.MIXED.takeIf { it !in state.enabledContentWarnings }
+        ExtensionContentFilter.NSFW -> ContentWarning.NSFW.takeIf { it !in state.enabledContentWarnings }
+        else -> null
+    }
+
+    Column(
+        modifier = modifier.padding(bottom = MaterialTheme.padding.extraSmall),
+        verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = MaterialTheme.padding.medium),
+            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ExtensionContentFilter.entries.forEach { filter ->
+                FilterChip(
+                    selected = state.contentFilter == filter,
+                    onClick = { onSelectContentFilter(filter) },
+                    label = {
+                        Text(
+                            text = androidStringResource(filter.labelRes()),
+                            maxLines = 1,
+                        )
+                    },
+                )
+            }
+
+            if (showInstalledSort) {
+                Box {
+                    OutlinedButton(
+                        onClick = { sortMenuExpanded = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = androidStringResource(state.installedSort.labelRes()),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.KeyboardArrowDown,
+                            contentDescription = androidStringResource(R.string.meowmi_browse_installed_sort_label),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuExpanded,
+                        onDismissRequest = { sortMenuExpanded = false },
+                    ) {
+                        InstalledExtensionSort.entries.forEach { sort ->
+                            DropdownMenuItem(
+                                text = { Text(text = androidStringResource(sort.labelRes())) },
+                                onClick = {
+                                    sortMenuExpanded = false
+                                    onSelectInstalledSort(sort)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showInstalledSort) {
+            Text(
+                text = androidStringResource(R.string.meowmi_browse_installed_sort_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium),
+            )
+        }
+
+        if (disabledWarning != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MaterialTheme.padding.medium),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+                ) {
+                    val hintRes = if (disabledWarning == ContentWarning.NSFW) {
+                        R.string.meowmi_browse_warning_disabled_nsfw
+                    } else {
+                        R.string.meowmi_browse_warning_disabled_mixed
+                    }
+                    Text(
+                        text = androidStringResource(hintRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onOpenBrowseSettings,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = androidStringResource(R.string.meowmi_browse_open_settings),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun ExtensionContentFilter.labelRes(): Int = when (this) {
+    ExtensionContentFilter.ALL -> R.string.meowmi_browse_filter_all
+    ExtensionContentFilter.SFW -> R.string.meowmi_browse_filter_sfw
+    ExtensionContentFilter.MIXED -> R.string.meowmi_browse_filter_mixed
+    ExtensionContentFilter.NSFW -> R.string.meowmi_browse_filter_nsfw
+}
+
+private fun InstalledExtensionSort.labelRes(): Int = when (this) {
+    InstalledExtensionSort.ALPHABETICAL -> R.string.meowmi_browse_sort_alpha
+    InstalledExtensionSort.FASTEST -> R.string.meowmi_browse_sort_fastest
+    InstalledExtensionSort.HEALTHIEST -> R.string.meowmi_browse_sort_healthiest
+    InstalledExtensionSort.MOST_IN_LIBRARY -> R.string.meowmi_browse_sort_library
+}
+
 private fun resolveWorstHealth(
     extension: Extension,
     healthMap: Map<Long, SourceHealthRecord>,
@@ -411,6 +645,8 @@ private fun resolveMigrateSourceId(
 private fun ExtensionItem(
     item: ExtensionUiModel.Item,
     health: SourceHealthRecord?,
+    maxSpeedKbps: Int,
+    libraryCount: Int,
     migrateSourceId: Long?,
     onClickItem: (Extension) -> Unit,
     onLongClickItem: (Extension) -> Unit,
@@ -457,6 +693,8 @@ private fun ExtensionItem(
                 installStep = installStep,
                 store = store,
                 health = health,
+                maxSpeedKbps = maxSpeedKbps,
+                libraryCount = libraryCount,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -469,6 +707,8 @@ private fun ExtensionItemContent(
     installStep: InstallStep,
     store: ExtensionStore?,
     health: SourceHealthRecord?,
+    maxSpeedKbps: Int,
+    libraryCount: Int,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -493,7 +733,13 @@ private fun ExtensionItemContent(
             )
         }
 
-        ExtensionItemMetadata(extension = extension, installStep = installStep, health = health)
+        ExtensionItemMetadata(
+            extension = extension,
+            installStep = installStep,
+            health = health,
+            maxSpeedKbps = maxSpeedKbps,
+            libraryCount = libraryCount,
+        )
     }
 }
 
@@ -537,6 +783,8 @@ private fun ExtensionItemMetadata(
     extension: Extension,
     installStep: InstallStep,
     health: SourceHealthRecord?,
+    maxSpeedKbps: Int,
+    libraryCount: Int,
     modifier: Modifier = Modifier,
 ) {
     FlowRow(
@@ -571,6 +819,20 @@ private fun ExtensionItemMetadata(
                 SourceHealthStatus.DEAD -> MeowmiHealthColors.dead() to R.string.meowmi_browse_health_dead
             }
             HealthDotBadge(text = androidStringResource(labelRes), color = color)
+        }
+
+        if (extension is Extension.Loaded && maxSpeedKbps > 0) {
+            ExtensionPill(
+                text = androidStringResource(R.string.meowmi_browse_speed_kbps, maxSpeedKbps),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (extension is Extension.Loaded && libraryCount > 0) {
+            ExtensionPill(
+                text = androidStringResource(R.string.meowmi_browse_library_count, libraryCount),
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
 
         if (extension is Extension.Installed && extension.hasUpdate) {

@@ -853,10 +853,12 @@ class ReaderViewModel(
 
     /**
      * Loads a chapter from [chapterList] by [chapterId] and navigates to [initialPageIndex].
+     *
+     * @return `true` if the chapter was found in the loaded chapter list, `false` otherwise.
      */
-    fun loadChapterById(chapterId: Long, initialPageIndex: Int = 0) {
-        if (!::chapterList.isInitialized) return
-        val targetChapter = chapterList.firstOrNull { it.chapter.id == chapterId } ?: return
+    fun loadChapterById(chapterId: Long, initialPageIndex: Int = 0): Boolean {
+        if (!::chapterList.isInitialized) return false
+        val targetChapter = chapterList.firstOrNull { it.chapter.id == chapterId } ?: return false
         val targetPageIndex = initialPageIndex.coerceAtLeast(0)
         val currentChapter = state.value.currentChapter
 
@@ -868,13 +870,13 @@ class ReaderViewModel(
         }
 
         if (currentChapter?.chapter?.id == chapterId) {
-            val pages = currentChapter.pages ?: return
+            val pages = currentChapter.pages ?: return true
             val safeIndex = targetPageIndex.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
-            val page = pages.getOrNull(safeIndex) ?: return
+            val page = pages.getOrNull(safeIndex) ?: return true
             chapterPageIndex = safeIndex
             currentChapter.requestedPage = safeIndex
             state.value.viewer?.moveToPage(page)
-            return
+            return true
         }
 
         viewModelScope.launch {
@@ -895,6 +897,7 @@ class ReaderViewModel(
                 state.value.viewer?.moveToPage(page)
             }
         }
+        return true
     }
 
     fun savePanelBookmark(page: ReaderPage? = null) {

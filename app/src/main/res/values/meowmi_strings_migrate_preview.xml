@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_migrate_preview_title">Preview migration</string>
+    <string name="meowmi_migrate_preview_sort_asc">Sort chapters ascending</string>
+    <string name="meowmi_migrate_preview_sort_desc">Sort chapters descending</string>
+    <string name="meowmi_migrate_preview_open_entry">Open candidate entry</string>
+
+    <string name="meowmi_migrate_preview_current_summary">Current (%1$s): %2$d ch</string>
+    <string name="meowmi_migrate_preview_current_summary_latest">Current (%1$s): %2$d ch (latest %3$s)</string>
+    <string name="meowmi_migrate_preview_new_summary">New (%1$s): %2$d ch</string>
+    <string name="meowmi_migrate_preview_new_summary_latest">New (%1$s): %2$d ch (latest %3$s)</string>
+    <string name="meowmi_migrate_preview_new_loading">New (%1$s): Loading chapters…</string>
+
+    <string name="meowmi_migrate_preview_refreshing_chapters">Refreshing chapters…</string>
+    <string name="meowmi_migrate_preview_loading_chapters">Loading chapters from source…</string>
+    <string name="meowmi_migrate_preview_empty_chapters">No chapters found on this source</string>
+    <string name="meowmi_migrate_preview_load_error_fallback">Could not load chapters from source</string>
+    <string name="meowmi_migrate_preview_retry">Retry</string>
+
+    <string name="meowmi_migrate_preview_options_title">Migration options</string>
+    <string name="meowmi_migrate_preview_options_count">%1$d/%2$d</string>
+    <string name="meowmi_migrate_preview_action_link_backup">Link backup</string>
+    <string name="meowmi_migrate_preview_action_copy">Copy</string>
+    <string name="meowmi_migrate_preview_action_migrate">Migrate</string>
+
+    <string name="meowmi_migrate_preview_linked_toast">Linked %1$s as backup</string>
+    <string name="meowmi_migrate_preview_dismiss_error">Dismiss</string>
+    <string name="meowmi_migrate_preview_source_unavailable">Target source is unavailable</string>
+    <string name="meowmi_migrate_preview_entry_not_found">Manga entry could not be loaded</string>
+    <string name="meowmi_migrate_preview_link_failed">Failed to link backup source</string>
+    <string name="meowmi_migrate_preview_migrate_failed">Migration failed</string>
+</resources>

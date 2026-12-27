@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -262,7 +263,7 @@ fun MangaActionRow(
             border = libraryBorder,
             onClick = onAddToLibraryClicked,
             onLongClick = onEditCategory,
-            modifier = Modifier.weight(1.35f),
+            modifier = Modifier.weight(1.15f),
         )
         EditorialActionPill(
             title = if (trackingCount == 0) {
@@ -286,14 +287,15 @@ fun MangaActionRow(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 onClick = onWebViewClicked,
                 onLongClick = onWebViewLongClicked,
-                modifier = Modifier.weight(0.95f),
+                modifier = Modifier.weight(1f),
             )
         }
         if (onEditIntervalClicked != null) {
             val intervalShape = RoundedCornerShape(12.dp)
             Surface(
                 modifier = Modifier
-                    .size(42.dp)
+                    .height(54.dp)
+                    .width(48.dp)
                     .clip(intervalShape)
                     .combinedClickable(onClick = onEditIntervalClicked),
                 shape = intervalShape,
@@ -874,7 +876,7 @@ private fun EditorialActionPill(
     val pillShape = RoundedCornerShape(12.dp)
     Surface(
         modifier = modifier
-            .height(42.dp)
+            .heightIn(min = 54.dp)
             .clip(pillShape)
             .combinedClickable(
                 onClick = onClick,
@@ -884,21 +886,22 @@ private fun EditorialActionPill(
         color = containerColor,
         border = border,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(18.dp),
             )
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelSmall,
                 color = contentColor,
+                textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

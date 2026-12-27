@@ -7,6 +7,7 @@ import com.hippo.unifile.UniFile
 import dev.zacsweers.metro.Inject
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
+import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.storage.getUriCompat
@@ -34,6 +35,7 @@ class BackupNotifier(
         setAutoCancel(false)
         setOngoing(true)
         setOnlyAlertOnce(true)
+        setContentIntent(NotificationHandler.openAppPendingActivity(context))
     }
 
     private val completeNotificationBuilder = context.notificationBuilder(
@@ -42,6 +44,7 @@ class BackupNotifier(
         setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
         setSmallIcon(R.drawable.ic_mihon)
         setAutoCancel(false)
+        setContentIntent(NotificationHandler.openAppPendingActivity(context))
     }
 
     private fun NotificationCompat.Builder.show(id: Int) {

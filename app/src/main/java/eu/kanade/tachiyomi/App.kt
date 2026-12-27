@@ -14,6 +14,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.preference.PreferenceManager
+import app.tachimeowmi.data.MeowmiExtensionAutoUpdateWorker
 import app.tachimeowmi.sync.MeowmiSyncWorker
 import app.tachimeowmi.updater.AppUpdateManager
 import coil3.ImageLoader
@@ -225,6 +226,12 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 enabled = true,
                 intervalHours = syncState.autoSyncIntervalHours,
             )
+        }
+
+        val autoUpdateExtensions = graph.sourcePreferences.autoUpdateExtensions.get()
+        MeowmiExtensionAutoUpdateWorker.setupTask(this, autoUpdateExtensions)
+        if (autoUpdateExtensions) {
+            MeowmiExtensionAutoUpdateWorker.runOnceNow(this)
         }
     }
 

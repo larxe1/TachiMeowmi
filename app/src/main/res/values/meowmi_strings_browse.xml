@@ -7,6 +7,27 @@
     <string name="meowmi_browse_health_dead">Likely dead</string>
     <string name="meowmi_browse_ext_update_needed">Update needed</string>
     <string name="meowmi_browse_ext_removed">Removed</string>
+    <string name="meowmi_browse_speed_kbps">%1$d KB/s</string>
+    <string name="meowmi_browse_library_count">%1$d in library</string>
+
+    <!-- Content Filter & Installed Sort -->
+    <string name="meowmi_browse_filter_all">All</string>
+    <string name="meowmi_browse_filter_sfw">SFW</string>
+    <string name="meowmi_browse_filter_mixed">Mixed</string>
+    <string name="meowmi_browse_filter_nsfw">NSFW</string>
+    <string name="meowmi_browse_installed_sort_label">Sort installed extensions</string>
+    <string name="meowmi_browse_sort_alpha">A-Z</string>
+    <string name="meowmi_browse_sort_fastest">Fastest</string>
+    <string name="meowmi_browse_sort_healthiest">Healthiest</string>
+    <string name="meowmi_browse_sort_library">In library</string>
+    <string name="meowmi_browse_installed_sort_note">Speed, health, and library sorting apply to installed extensions.</string>
+    <string name="meowmi_browse_warning_disabled_mixed">Mixed extensions are disabled. Allow them in Browse settings to view them.</string>
+    <string name="meowmi_browse_warning_disabled_nsfw">NSFW extensions are disabled. Allow them in Browse settings to view them.</string>
+    <string name="meowmi_browse_open_settings">Browse settings</string>
+
+    <!-- Auto-Update Extensions -->
+    <string name="meowmi_browse_auto_update_extensions">Auto-update private extensions</string>
+    <string name="meowmi_browse_auto_update_extensions_summary">Silently update privately installed extensions in the background every 12 hours.</string>
 
     <!-- Actions & Banners -->
     <string name="meowmi_browse_check_sources">Check sources</string>

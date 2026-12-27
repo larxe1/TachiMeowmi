@@ -44,6 +44,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -628,6 +629,14 @@ fun MeowmiVaultSheet(
             }
         } else {
             showNoLockscreenConfirm = true
+        }
+    }
+
+    var hasAutoPrompted by remember { mutableStateOf(false) }
+    LaunchedEffect(isUnlocked) {
+        if (!isUnlocked && !hasAutoPrompted) {
+            hasAutoPrompted = true
+            triggerUnlock()
         }
     }
 

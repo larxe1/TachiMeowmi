@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
 import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.SourceHealthStatus
 import dev.icerock.moko.resources.StringResource
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
@@ -38,6 +39,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import mihon.domain.extension.model.ContentWarning
+import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
 import kotlin.time.Duration
@@ -54,6 +57,7 @@ class ExtensionsViewModel(
     private val context: Context,
     private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
     private val sourceManager: SourceManager,
+    private val getLibraryManga: GetLibraryManga,
 ) : ViewModel() {
 
     private val currentDownloads = MutableStateFlow<Map<String, InstallStep>>(hashMapOf())
@@ -69,6 +73,27 @@ class ExtensionsViewModel(
     private val isRefreshing = MutableStateFlow(false)
     private val isProbingHealth = MutableStateFlow(false)
     private val probeProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    private val contentFilter = MutableStateFlow(ExtensionContentFilter.ALL)
+    private val installedSort = MutableStateFlow(InstalledExtensionSort.ALPHABETICAL)
+
+    private val libraryCountBySourceId = getLibraryManga.subscribe()
+        .map { list -> list.groupingBy { it.manga.source }.eachCount() }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), emptyMap())
+
+    private val filterSortState = combine(
+        contentFilter,
+        installedSort,
+        meowmiSourceHealthTracker.healthFlow,
+        libraryCountBySourceId,
+    ) { filter, sort, healthMap, libraryCounts ->
+        FilterSortState(
+            contentFilter = filter,
+            installedSort = sort,
+            healthMap = healthMap,
+            libraryCountBySourceId = libraryCounts,
+        )
+    }
 
     private fun extensionMapper(map: Map<String, InstallStep>): (Extension) -> ExtensionUiModel.Item = {
         ExtensionUiModel.Item(it, map[it.pkgName] ?: InstallStep.Idle)
@@ -82,25 +107,34 @@ class ExtensionsViewModel(
             .map { searchQueryPredicate(it ?: "") },
         currentDownloads,
         getExtensions.subscribe(),
-    ) { predicate, downloads, (_updates, _loaded, _available, _notLoaded) ->
+        filterSortState,
+    ) { predicate, downloads, (_updates, _loaded, _available, _notLoaded), filterSort ->
+        val contentPredicate: (Extension) -> Boolean = { ext ->
+            predicate(ext) && matchesContentFilter(ext, filterSort.contentFilter)
+        }
         buildMap {
-            val updates = _updates.filter(predicate).map(extensionMapper(downloads))
+            val updates = _updates.filter(contentPredicate).map(extensionMapper(downloads))
             if (updates.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_updates_pending), updates)
             }
 
-            val notLoaded = _notLoaded.filter(predicate).map(extensionMapper(downloads))
+            val notLoaded = _notLoaded.filter(contentPredicate).map(extensionMapper(downloads))
             if (notLoaded.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_not_loaded), notLoaded)
             }
 
-            val loaded = _loaded.filter(predicate).map(extensionMapper(downloads))
+            val loaded = sortInstalledExtensions(
+                extensions = _loaded.filter(contentPredicate),
+                sort = filterSort.installedSort,
+                healthMap = filterSort.healthMap,
+                libraryCountBySourceId = filterSort.libraryCountBySourceId,
+            ).map(extensionMapper(downloads))
             if (loaded.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_installed), loaded)
             }
 
             val languagesWithExtensions = _available
-                .filter(predicate)
+                .filter(contentPredicate)
                 .groupBy { it.lang }
                 .toSortedMap(LocaleHelper.comparator)
                 .map { (lang, exts) ->
@@ -127,29 +161,43 @@ class ExtensionsViewModel(
         )
     }
 
+    private val preferenceState = combine(
+        preferences.extensionUpdatesCount.changes(),
+        basePreferences.extensionInstaller.changes(),
+        preferences.enabledContentWarnings.changes(),
+        contentFilter,
+        installedSort,
+    ) { updates, installer, enabledWarnings, filter, sort ->
+        PreferenceState(
+            updates = updates,
+            installer = installer,
+            enabledContentWarnings = enabledWarnings,
+            contentFilter = filter,
+            installedSort = sort,
+        )
+    }
+
     val state: StateFlow<State> = combine(
-        combine(
-            items,
-            searchQuery,
-            isRefreshing,
-            preferences.extensionUpdatesCount.changes(),
-            basePreferences.extensionInstaller.changes(),
-        ) { items, searchQuery, isRefreshing, updates, installer ->
-            State(
-                isLoading = items == null,
-                isRefreshing = isRefreshing,
-                items = items.orEmpty(),
-                updates = updates,
-                installer = installer,
-                searchQuery = searchQuery,
-            )
-        },
-        healthState,
-    ) { baseState, health ->
-        baseState.copy(
+        items,
+        searchQuery,
+        isRefreshing,
+        preferenceState,
+        combine(healthState, libraryCountBySourceId) { health, libraryCounts -> health to libraryCounts },
+    ) { items, searchQuery, isRefreshing, prefs, (health, libraryCounts) ->
+        State(
+            isLoading = items == null,
+            isRefreshing = isRefreshing,
+            items = items.orEmpty(),
+            updates = prefs.updates,
+            installer = prefs.installer,
+            searchQuery = searchQuery,
             healthMap = health.healthMap,
             isProbingHealth = health.isProbingHealth,
             probeProgress = health.probeProgress,
+            contentFilter = prefs.contentFilter,
+            installedSort = prefs.installedSort,
+            enabledContentWarnings = prefs.enabledContentWarnings,
+            libraryCountBySourceId = libraryCounts,
         )
     }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5.seconds), State())
@@ -207,6 +255,14 @@ class ExtensionsViewModel(
 
     fun search(query: String?) {
         searchQuery.update { query }
+    }
+
+    fun setContentFilter(filter: ExtensionContentFilter) {
+        contentFilter.update { filter }
+    }
+
+    fun setInstalledSort(sort: InstalledExtensionSort) {
+        installedSort.update { sort }
     }
 
     fun updateAllExtensions() {
@@ -272,6 +328,21 @@ class ExtensionsViewModel(
         extensionManager.trust(extension)
     }
 
+    private data class FilterSortState(
+        val contentFilter: ExtensionContentFilter,
+        val installedSort: InstalledExtensionSort,
+        val healthMap: Map<Long, SourceHealthRecord>,
+        val libraryCountBySourceId: Map<Long, Int>,
+    )
+
+    private data class PreferenceState(
+        val updates: Int,
+        val installer: BasePreferences.ExtensionInstaller,
+        val enabledContentWarnings: Set<ContentWarning>,
+        val contentFilter: ExtensionContentFilter,
+        val installedSort: InstalledExtensionSort,
+    )
+
     private data class HealthState(
         val healthMap: Map<Long, SourceHealthRecord>,
         val isProbingHealth: Boolean,
@@ -289,10 +360,79 @@ class ExtensionsViewModel(
         val healthMap: Map<Long, SourceHealthRecord> = emptyMap(),
         val isProbingHealth: Boolean = false,
         val probeProgress: Pair<Int, Int>? = null,
+        val contentFilter: ExtensionContentFilter = ExtensionContentFilter.ALL,
+        val installedSort: InstalledExtensionSort = InstalledExtensionSort.ALPHABETICAL,
+        val enabledContentWarnings: Set<ContentWarning> = setOf(ContentWarning.SAFE),
+        val libraryCountBySourceId: Map<Long, Int> = emptyMap(),
     ) {
         val isEmpty = items.isEmpty()
     }
 }
+
+enum class ExtensionContentFilter {
+    ALL,
+    SFW,
+    MIXED,
+    NSFW,
+}
+
+enum class InstalledExtensionSort {
+    ALPHABETICAL,
+    FASTEST,
+    HEALTHIEST,
+    MOST_IN_LIBRARY,
+}
+
+internal fun matchesContentFilter(
+    extension: Extension,
+    filter: ExtensionContentFilter,
+): Boolean = when (filter) {
+    ExtensionContentFilter.ALL -> true
+    ExtensionContentFilter.SFW -> extension.contentWarning == ContentWarning.SAFE
+    ExtensionContentFilter.MIXED -> extension.contentWarning == ContentWarning.MIXED
+    ExtensionContentFilter.NSFW -> extension.contentWarning == ContentWarning.NSFW
+}
+
+internal fun sortInstalledExtensions(
+    extensions: List<Extension.Loaded>,
+    sort: InstalledExtensionSort,
+    healthMap: Map<Long, SourceHealthRecord>,
+    libraryCountBySourceId: Map<Long, Int>,
+): List<Extension.Loaded> {
+    val byName = compareBy<Extension.Loaded, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
+    val comparator = when (sort) {
+        InstalledExtensionSort.ALPHABETICAL -> compareBy<Extension.Loaded> { !it.isObsolete }.then(byName)
+        InstalledExtensionSort.FASTEST -> compareByDescending<Extension.Loaded> { ext ->
+            ext.maxSpeedKbps(healthMap)
+        }
+            .thenBy { ext -> ext.bestHealthRank(healthMap) }
+            .then(byName)
+        InstalledExtensionSort.HEALTHIEST -> compareBy<Extension.Loaded> { ext ->
+            ext.bestHealthRank(healthMap)
+        }
+            .thenByDescending { ext -> ext.maxSpeedKbps(healthMap) }
+            .then(byName)
+        InstalledExtensionSort.MOST_IN_LIBRARY -> compareByDescending<Extension.Loaded> { ext ->
+            ext.sources.sumOf { libraryCountBySourceId[it.id] ?: 0 }
+        }
+            .then(byName)
+    }
+    return extensions.sortedWith(comparator)
+}
+
+private fun Extension.Loaded.maxSpeedKbps(healthMap: Map<Long, SourceHealthRecord>): Int =
+    sources.maxOfOrNull { healthMap[it.id]?.avgSpeedKbps ?: 0 } ?: 0
+
+private fun Extension.Loaded.bestHealthRank(healthMap: Map<Long, SourceHealthRecord>): Int =
+    sources.minOfOrNull { source ->
+        when (healthMap[source.id]?.status) {
+            SourceHealthStatus.HEALTHY -> 0
+            null -> 1
+            SourceHealthStatus.CLOUDFLARE -> 2
+            SourceHealthStatus.THROTTLED -> 3
+            SourceHealthStatus.DEAD -> 4
+        }
+    } ?: 1
 
 typealias ItemGroups = Map<ExtensionUiModel.Header, List<ExtensionUiModel.Item>>
 

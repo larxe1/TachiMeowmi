@@ -210,7 +210,13 @@ class MainActivity : BaseActivity() {
         lifecycleScope.launch { databaseRepository.awaitOpen() }
 
         // Do not let the launcher create a new activity http://stackoverflow.com/questions/16283079
-        if (!isTaskRoot) {
+        if (
+            shouldFinishDuplicateLauncherLaunch(
+                isTaskRoot = isTaskRoot,
+                action = intent?.action,
+                hasLauncherCategory = intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true,
+            )
+        ) {
             finish()
             return
         }
@@ -684,16 +690,31 @@ class MainActivity : BaseActivity() {
         }
 
         val tabToOpen = when (intent.action) {
-            Constants.SHORTCUT_LIBRARY -> HomeScreen.Tab.Library()
+            Constants.SHORTCUT_LIBRARY -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.Library()
+            }
             Constants.SHORTCUT_MANGA -> {
                 val idToOpen = intent.extras?.getLong(Constants.MANGA_EXTRA) ?: return false
                 navigator.popUntilRoot()
                 HomeScreen.Tab.Library(idToOpen)
             }
-            Constants.SHORTCUT_UPDATES -> HomeScreen.Tab.Updates
-            Constants.SHORTCUT_HISTORY -> HomeScreen.Tab.History
-            Constants.SHORTCUT_SOURCES -> HomeScreen.Tab.Browse(false)
-            Constants.SHORTCUT_EXTENSIONS -> HomeScreen.Tab.Browse(true)
+            Constants.SHORTCUT_UPDATES -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.Updates
+            }
+            Constants.SHORTCUT_HISTORY -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.History
+            }
+            Constants.SHORTCUT_SOURCES -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.Browse(false)
+            }
+            Constants.SHORTCUT_EXTENSIONS -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.Browse(true)
+            }
             Constants.SHORTCUT_DOWNLOADS -> {
                 navigator.popUntilRoot()
                 HomeScreen.Tab.More(toDownloads = true)
@@ -760,6 +781,14 @@ class MainActivity : BaseActivity() {
         const val INTENT_SEARCH_QUERY = "query"
         const val INTENT_SEARCH_FILTER = "filter"
     }
+}
+
+internal fun shouldFinishDuplicateLauncherLaunch(
+    isTaskRoot: Boolean,
+    action: String?,
+    hasLauncherCategory: Boolean,
+): Boolean {
+    return !isTaskRoot && action == Intent.ACTION_MAIN && hasLauncherCategory
 }
 
 // Splash screen

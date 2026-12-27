@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0",
-  "build": 5,
+  "version": "1.0.1",
+  "build": 6,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
-  "releaseNotes": "TachiMeowmi v1.0.0: release hardening, GitHub Actions CI spotless formatting and Contract Guard fix, updated README, friend install guide, expanded smoke checklist, and full Stage 1-6 feature parity."
+  "releaseNotes": "TachiMeowmi v1.0.1: vertical manga action tiles and easier backup source management, chapter-first migration preview with link, copy, and migrate actions, reliable notification tap routing and single biometric vault prompt, reactive extension content-warning filters with installed sorting and automatic updates for private extensions."
 }

@@ -3,14 +3,13 @@ package eu.kanade.tachiyomi.ui.browse.migration.search
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import app.tachimeowmi.ui.migration.MeowmiMigratePreviewScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
 import eu.kanade.presentation.browse.MigrateSearchScreen
 import eu.kanade.presentation.util.Screen
-import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SearchViewModel
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
-import mihon.feature.migration.dialog.MigrateMangaDialog
 import mihon.feature.migration.list.MigrationListScreen
 
 class MigrateSearchScreen(private val mangaId: Long) : Screen() {
@@ -39,7 +38,12 @@ class MigrateSearchScreen(private val mangaId: Long) : Screen() {
                     .lastOrNull()
 
                 if (migrateListScreen == null) {
-                    viewModel.setMigrateDialog(mangaId, it)
+                    navigator.push(
+                        MeowmiMigratePreviewScreen(
+                            currentMangaId = mangaId,
+                            targetMangaId = it.id,
+                        ),
+                    )
                 } else {
                     migrateListScreen.addMatchOverride(current = mangaId, target = it.id)
                     navigator.popUntil { screen -> screen is MigrationListScreen }
@@ -47,27 +51,5 @@ class MigrateSearchScreen(private val mangaId: Long) : Screen() {
             },
             onLongClickItem = { navigator.push(MangaScreen(it.id, true)) },
         )
-
-        when (val dialog = state.dialog) {
-            is SearchViewModel.Dialog.Migrate -> {
-                MigrateMangaDialog(
-                    current = dialog.current,
-                    target = dialog.target,
-                    // Initiated from the context of [dialog.current] so we show [dialog.target].
-                    onClickTitle = { navigator.push(MangaScreen(dialog.target.id, true)) },
-                    onDismissRequest = { viewModel.clearDialog() },
-                    onComplete = {
-                        if (navigator.lastItem is MangaScreen) {
-                            val lastItem = navigator.lastItem
-                            navigator.popUntil { navigator.items.contains(lastItem) }
-                            navigator.push(MangaScreen(dialog.target.id))
-                        } else {
-                            navigator.replace(MangaScreen(dialog.target.id))
-                        }
-                    },
-                )
-            }
-            else -> {}
-        }
     }
 }

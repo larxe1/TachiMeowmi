@@ -4,6 +4,8 @@
     <string name="meowmi_manga_sources">Sources</string>
     <string name="meowmi_manga_manage_sources">Sources</string>
     <string name="meowmi_manga_manage">Manage</string>
+    <string name="meowmi_manga_manage_sources_menu">Manage sources / Add backup</string>
+    <string name="meowmi_manga_add_source_chip">+ Add source</string>
     <string name="meowmi_manga_backup_count">+%1$d</string>
     <plurals name="meowmi_manga_backups_count">
         <item quantity="one">+%1$d backup</item>

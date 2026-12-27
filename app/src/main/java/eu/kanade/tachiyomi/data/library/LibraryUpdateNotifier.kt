@@ -79,6 +79,7 @@ class LibraryUpdateNotifier(
             setLargeIcon(notificationBitmap)
             setOngoing(true)
             setOnlyAlertOnce(true)
+            setContentIntent(getNotificationIntent())
             addAction(
                 MaterialSymbolsR.drawable.rounded_close,
                 context.stringResource(MR.strings.action_cancel),
