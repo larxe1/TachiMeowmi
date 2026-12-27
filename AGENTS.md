@@ -52,12 +52,14 @@ git diff --name-only v0.21.3..HEAD -- source-api core/common/src/main/kotlin/eu/
 
 ## Verification
 
-- Verify builds with Gradle (`.\gradlew.bat clean testDebugUnitTest assembleDebug assembleRelease --no-daemon`) using JDK 21 (`D:\DevTools\jdk-21\jdk-21.0.13.1+2`) and caches pointed at `D:\DevTools\`.
+- Before every commit or push that touches Kotlin/XML code, run `.\gradlew.bat spotlessApply spotlessCheck --no-daemon` (and verify the Contract Guard is still empty so Spotless never modifies forbidden paths), since GitHub `Build & Test` enforces `spotlessCheck`.
+- Verify builds with Gradle (`.\gradlew.bat clean spotlessCheck testDebugUnitTest assembleDebug assembleRelease --no-daemon`) using JDK 21 (`D:\DevTools\jdk-21\jdk-21.0.13.1+2`) and caches pointed at `D:\DevTools\`.
 - Run the Contract Guard command and confirm `git status` contains zero secrets or forbidden-path edits.
 - For UI or behavior changes, validate on a real Android device or emulator against `docs/SMOKE.md`.
 
 ## Google Drive APK Distribution
 
+- **Default Release Trigger (Always Keep Drive Updated):** Whenever user-facing app changes are finalized and pushed to `main` (unless the user explicitly says not to build/release, or the commit is docs/formatting/CI-only), bump `version.json` and `app/build.gradle.kts` in lockstep, push the commit and matching `v<version>` tag, build and `apksigner`-verify the signed release APK (`CN=TachiMeowmi`), and update BOTH persistent Drive files below in place.
 - Target Drive folder: `Games` (`1PKKE3oKSo7HeqIEW-r1VS0cbW_N9fNhI`)
 - Existing persistent APK file ID: `1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ`
 - Existing persistent version manifest file ID (`TachiMeowmi-version.json`): `1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam`
