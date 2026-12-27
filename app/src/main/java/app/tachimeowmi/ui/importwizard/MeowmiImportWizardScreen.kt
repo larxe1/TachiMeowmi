@@ -101,9 +101,9 @@ import tachiyomi.domain.manga.interactor.GetFavorites
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
-import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 import java.util.concurrent.atomic.AtomicBoolean
+import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
 
 object MeowmiImportWizardScreen : Screen() {
 
