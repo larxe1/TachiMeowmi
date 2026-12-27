@@ -1,4 +1,4 @@
-import { api, syncBridge, updaterBridge, resolveAssetUrl } from '../graphql.js';
+import { api, bookmarksBridge, driveBridge, resolveAssetUrl, syncBridge, updaterBridge } from '../graphql.js';
 import { store } from '../state.js';
 
 const THEMES = [
@@ -14,6 +14,67 @@ const ACTIVE_UPDATE_STATES = new Set([
     'installing',
     'restarting',
 ]);
+
+const SETTINGS_TABS = [
+    { id: 'appearance', label: 'Appearance & Display' },
+    { id: 'reader', label: 'Reader Defaults' },
+    { id: 'library', label: 'Library & Metadata' },
+    { id: 'browse', label: 'Browse & Extensions' },
+    { id: 'sync', label: 'Cloud Sync & Drive' },
+    { id: 'tracking', label: 'Tracking Accounts' },
+];
+
+const SYNC_INTERVALS = [15, 30, 60, 180, 360];
+
+const LANGUAGES = [
+    { value: 'all', label: 'All Languages' },
+    { value: 'en', label: 'English (EN)' },
+    { value: 'ja', label: 'Japanese (JA)' },
+    { value: 'ko', label: 'Korean (KO)' },
+    { value: 'zh', label: 'Chinese (ZH)' },
+    { value: 'es', label: 'Spanish (ES)' },
+    { value: 'fr', label: 'French (FR)' },
+    { value: 'de', label: 'German (DE)' },
+    { value: 'pt', label: 'Portuguese (PT)' },
+    { value: 'it', label: 'Italian (IT)' },
+    { value: 'ru', label: 'Russian (RU)' },
+    { value: 'id', label: 'Indonesian (ID)' },
+    { value: 'vi', label: 'Vietnamese (VI)' },
+];
+
+const DEFAULT_BACKUP_STATUS = {
+    isRunning: false,
+    backedUpCount: 0,
+    totalQueued: 0,
+    completedCount: 0,
+    currentTitle: '',
+    currentChapter: '',
+    statusText: '',
+    lastError: '',
+    lastCompletedAt: '',
+    hasDriveFileScope: false,
+    backupDownloadedChapters: false,
+};
+
+const BACK_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M12.5 4.5L7 10l5.5 5.5"/>
+</svg>`;
+
+function safeExternalUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            return parsed.href;
+        }
+        return '';
+    } catch {
+        return '';
+    }
+}
 
 function formatBytes(bytes) {
     const value = Number(bytes);
@@ -44,13 +105,57 @@ function formatSyncErrorHtml(text) {
             url = url.slice(0, -1);
         }
         html += store.escapeHtml(raw.slice(lastIndex, start));
-        const safeUrl = store.escapeHtml(url);
-        html += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;word-break:break-all;user-select:text;">${safeUrl}</a>`;
+        const safeUrl = safeExternalUrl(url);
+        if (safeUrl) {
+            const escUrl = store.escapeHtml(safeUrl);
+            html += `<a href="${escUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;word-break:break-all;user-select:text;">${escUrl}</a>`;
+        } else {
+            html += store.escapeHtml(url);
+        }
         html += store.escapeHtml(trailing);
         lastIndex = start + match[0].length;
     }
     html += store.escapeHtml(raw.slice(lastIndex));
     return html;
+}
+
+function readAppSettings() {
+    const raw = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+    return {
+        incognitoMode: Boolean(raw?.incognitoMode),
+        downloadedOnly: Boolean(raw?.downloadedOnly),
+        autoFetchSynopsis: raw?.autoFetchSynopsis !== false,
+        libraryGridColumns: ['compact', 'comfortable', 'spacious'].includes(raw?.libraryGridColumns)
+            ? raw.libraryGridColumns
+            : 'comfortable',
+        libraryDefaultSort: ['lastRead', 'title', 'unread', 'added'].includes(raw?.libraryDefaultSort)
+            ? raw.libraryDefaultSort
+            : 'lastRead',
+        showUnreadBadge: raw?.showUnreadBadge !== false,
+        showDownloadBadge: raw?.showDownloadBadge !== false,
+        contentFilterMode: ['safe', 'mixed', 'all'].includes(raw?.contentFilterMode)
+            ? raw.contentFilterMode
+            : 'safe',
+        preferredLanguage: String(raw?.preferredLanguage || 'all').trim() || 'all',
+        confirmMarkRead: Boolean(raw?.confirmMarkRead),
+    };
+}
+
+function normalizeBackupStatus(raw) {
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_BACKUP_STATUS };
+    return {
+        isRunning: Boolean(raw.isRunning),
+        backedUpCount: Math.max(0, Math.trunc(Number(raw.backedUpCount) || 0)),
+        totalQueued: Math.max(0, Math.trunc(Number(raw.totalQueued) || 0)),
+        completedCount: Math.max(0, Math.trunc(Number(raw.completedCount) || 0)),
+        currentTitle: String(raw.currentTitle || ''),
+        currentChapter: String(raw.currentChapter || ''),
+        statusText: String(raw.statusText || ''),
+        lastError: String(raw.lastError || ''),
+        lastCompletedAt: String(raw.lastCompletedAt || ''),
+        hasDriveFileScope: Boolean(raw.hasDriveFileScope),
+        backupDownloadedChapters: Boolean(raw.backupDownloadedChapters),
+    };
 }
 
 function buildUpdatePresentation(update) {
@@ -129,17 +234,103 @@ function buildUpdatePresentation(update) {
     };
 }
 
-export async function renderMoreView(container) {
+function isPrimaryTracker(tracker) {
+    const id = Number(tracker?.id);
+    const name = String(tracker?.name || '');
+    return id === 1 || id === 2 || id === 7 || /myanimelist|anilist|mangaupdates/i.test(name);
+}
+
+function computeLibraryStats(library = []) {
+    const list = Array.isArray(library) ? library : [];
+    let totalSeries = list.length;
+    let chaptersRead = 0;
+    let chaptersUnread = 0;
+    let chaptersDownloaded = 0;
+    let chaptersBookmarked = 0;
+    const sourceCounts = new Map();
+    const genreCounts = new Map();
+
+    for (const m of list) {
+        const unread = Math.max(0, Number(m?.unreadCount) || 0);
+        const downloaded = Math.max(0, Number(m?.downloadCount) || 0);
+        const bookmarked = Math.max(0, Number(m?.bookmarkCount) || 0);
+        let read = 0;
+        if (Number.isFinite(Number(m?.readCount)) && Number(m?.readCount) >= 0) {
+            read = Math.trunc(Number(m.readCount));
+        } else if (Number.isFinite(Number(m?.chapters?.totalCount)) && Number(m.chapters.totalCount) >= unread) {
+            read = Math.max(0, Math.trunc(Number(m.chapters.totalCount)) - unread);
+        } else if (m?.lastReadChapter) {
+            const num = Number(m.lastReadChapter.chapterNumber);
+            read = Number.isFinite(num) && num > 0 ? Math.floor(num) : 1;
+        }
+        chaptersRead += read;
+        chaptersUnread += unread;
+        chaptersDownloaded += downloaded;
+        chaptersBookmarked += bookmarked;
+
+        const srcName = String(m?.source?.displayName || m?.sourceId || 'Unknown').trim() || 'Unknown';
+        sourceCounts.set(srcName, (sourceCounts.get(srcName) || 0) + 1);
+
+        const genres = Array.isArray(m?.genre) ? m.genre : [];
+        for (const rawGenre of genres) {
+            const g = String(rawGenre || '').trim();
+            if (!g) continue;
+            genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+        }
+    }
+
+    const totalChapters = chaptersRead + chaptersUnread;
+    const completionPct = totalChapters > 0 ? Math.round((chaptersRead / totalChapters) * 100) : 0;
+
+    const topSources = Array.from(sourceCounts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 8)
+        .map(([label, count]) => ({ label, count }));
+
+    const topGenres = Array.from(genreCounts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 10)
+        .map(([label, count]) => ({ label, count }));
+
+    return {
+        totalSeries,
+        chaptersRead,
+        chaptersUnread,
+        chaptersDownloaded,
+        chaptersBookmarked,
+        completionPct,
+        topSources,
+        topGenres,
+    };
+}
+
+export async function renderMoreView(container, params = {}) {
+    const rawSection = String(params?.section || '').toLowerCase();
+    const activeSection = ['settings', 'stats', 'bookmarks'].includes(rawSection) ? rawSection : '';
+
     let destroyed = false;
     let pollTimer = null;
     let updatePollTimer = null;
+    let backupPollTimer = null;
     let updatePollInFlight = false;
+    let backupPollInFlight = false;
+
     let categories = [];
     let downloadStatus = { state: 'STOPPED', queue: [] };
     let syncStatus = null;
     let updateStatus = null;
+    let backupStatus = { ...DEFAULT_BACKUP_STATUS };
     let setupOpen = false;
     let updateNotesOpen = false;
+
+    let activeSettingsTab = 'appearance';
+    let trackers = [];
+    let trackersError = '';
+    let statsLibrary = [];
+    let statsError = '';
+    let bookmarksList = [];
+    let bookmarksOffline = false;
+    let bookmarksError = '';
 
     function clearPoll() {
         if (pollTimer) {
@@ -155,8 +346,16 @@ export async function renderMoreView(container) {
         }
     }
 
+    function clearBackupPoll() {
+        if (backupPollTimer) {
+            clearInterval(backupPollTimer);
+            backupPollTimer = null;
+        }
+    }
+
     function syncUpdatePolling() {
         const shouldPoll = Boolean(
+            activeSection === '' &&
             updateStatus &&
             updateStatus.available === true &&
             ACTIVE_UPDATE_STATES.has(String(updateStatus.state || '')),
@@ -167,27 +366,99 @@ export async function renderMoreView(container) {
                     clearUpdatePoll();
                     return;
                 }
-                refreshUpdateStatus();
+                void refreshUpdateStatus();
             }, 700);
         } else if (!shouldPoll && updatePollTimer) {
             clearUpdatePoll();
         }
     }
 
+    function syncBackupPolling() {
+        const shouldPoll = Boolean(
+            activeSection === '' &&
+            backupStatus?.isRunning,
+        );
+        if (shouldPoll && !backupPollTimer && !destroyed) {
+            backupPollTimer = setInterval(() => {
+                if (destroyed) {
+                    clearBackupPoll();
+                    return;
+                }
+                void refreshBackupStatus();
+            }, 1200);
+        } else if (!shouldPoll && backupPollTimer) {
+            clearBackupPoll();
+        }
+    }
+
+    async function refreshBackupStatus() {
+        if (backupPollInFlight || destroyed) return;
+        backupPollInFlight = true;
+        try {
+            const res = await driveBridge.getBackupStatus();
+            if (destroyed) return;
+            if (res?.ok && res?.backup) {
+                backupStatus = normalizeBackupStatus(res.backup);
+                rerenderDriveBackupCard();
+                syncBackupPolling();
+            }
+        } catch {
+            // Silent on background poll failure.
+        } finally {
+            backupPollInFlight = false;
+        }
+    }
+
+    function onSettingsChanged() {
+        if (destroyed) return;
+        if (activeSection === '') {
+            const incEl = container.querySelector('#mode-incognito-toggle');
+            const dlEl = container.querySelector('#mode-downloaded-only-toggle');
+            const cur = readAppSettings();
+            if (incEl) incEl.checked = cur.incognitoMode;
+            if (dlEl) dlEl.checked = cur.downloadedOnly;
+        }
+    }
+
+    function renderSubNav() {
+        if (!activeSection) return '';
+        const tabs = [
+            { id: '', label: 'Overview', href: '#more' },
+            { id: 'settings', label: 'Settings', href: '#more/settings' },
+            { id: 'stats', label: 'Stats', href: '#more/stats' },
+            { id: 'bookmarks', label: 'Bookmarks', href: '#more/bookmarks' },
+        ];
+        return `
+          <div class="more-subnav">
+            <a class="btn-secondary" href="#more" style="text-decoration:none;display:inline-flex;align-items:center;gap:4px;">${BACK_ICON}<span>Back to More</span></a>
+            <div class="pill-tabs" role="tablist" aria-label="More sections">
+              ${tabs.map((t) => `<a class="pill-tab${activeSection === t.id ? ' active' : ''}" href="${t.href}" style="text-decoration:none;">${store.escapeHtml(t.label)}</a>`).join('')}
+            </div>
+          </div>`;
+    }
+
     async function reconnectBridge(triggerBtn) {
         if (triggerBtn) triggerBtn.disabled = true;
         try {
             const cfg = await syncBridge.loadConfig(true);
-            const [nextSync, nextUpdate] = await Promise.all([
+            const [nextSync, nextUpdate, nextBackup] = await Promise.all([
                 syncBridge.getStatus().catch(() => ({ available: false })),
                 updaterBridge.getStatus().catch(() => ({ available: false })),
+                driveBridge.getBackupStatus().catch(() => null),
             ]);
             if (destroyed) return;
             syncStatus = nextSync || { available: false };
             updateStatus = nextUpdate || { available: false };
+            if (nextBackup?.ok && nextBackup?.backup) {
+                backupStatus = normalizeBackupStatus(nextBackup.backup);
+            } else if (syncStatus?.backupStatus) {
+                backupStatus = normalizeBackupStatus(syncStatus.backupStatus);
+            }
+            rerenderDriveBackupCard();
             rerenderSyncCard();
             rerenderUpdateCard();
             syncUpdatePolling();
+            syncBackupPolling();
             if (!cfg || syncStatus.available === false) {
                 store.showToast('Desktop launcher bridge is offline. Start TachiMeowmi.exe and retry.', 'warning');
             } else if (syncStatus.authError) {
@@ -198,6 +469,130 @@ export async function renderMoreView(container) {
         } finally {
             if (triggerBtn && !destroyed) triggerBtn.disabled = false;
         }
+    }
+
+    function renderReadingModesCard() {
+        const s = readAppSettings();
+        return `
+          <section class="section-card" id="more-modes-card" style="margin-bottom:16px;">
+            <div style="font-size:16px;font-weight:600;margin-bottom:10px;">Reading Modes</div>
+            <label class="mode-toggle-row">
+              <div style="flex:1;min-width:0;">
+                <div style="font-size:14px;font-weight:600;">Downloaded Only</div>
+                <div style="font-size:12px;color:var(--ink-muted);">Show only library series that have locally downloaded chapters.</div>
+              </div>
+              <input type="checkbox" id="mode-downloaded-only-toggle"${s.downloadedOnly ? ' checked' : ''}/>
+            </label>
+            <div class="divider" style="margin:10px 0;"></div>
+            <label class="mode-toggle-row">
+              <div style="flex:1;min-width:0;">
+                <div style="font-size:14px;font-weight:600;">Incognito Mode</div>
+                <div style="font-size:12px;color:var(--ink-muted);">Pause saving reading progress and chapter read status while reading.</div>
+              </div>
+              <input type="checkbox" id="mode-incognito-toggle"${s.incognitoMode ? ' checked' : ''}/>
+            </label>
+          </section>`;
+    }
+
+    function renderDriveBackupCard() {
+        const bridgeOnline = Boolean(syncStatus?.available);
+        const isSignedIn = Boolean(syncStatus?.isSignedIn);
+        const hasScope = Boolean(syncStatus?.hasDriveFileScope || backupStatus?.hasDriveFileScope);
+        const isRunning = Boolean(backupStatus?.isRunning);
+        const backedUpCount = Number(backupStatus?.backedUpCount) || 0;
+        const totalQueued = Number(backupStatus?.totalQueued) || 0;
+        const completedCount = Number(backupStatus?.completedCount) || 0;
+        const pct = totalQueued > 0
+            ? Math.max(2, Math.min(100, Math.round((completedCount * 100) / totalQueued)))
+            : (isRunning ? 25 : 0);
+
+        let badgeLabel = 'Offline';
+        let badgeColor = 'var(--ink-muted)';
+        let noteText = 'Start TachiMeowmi.exe to view Google Drive backup progress and browse .cbz backups.';
+
+        if (bridgeOnline && syncStatus?.authError) {
+            badgeLabel = 'Bridge error';
+            badgeColor = 'var(--error)';
+            noteText = syncStatus.lastError || 'Bridge authorization failed. Click Reconnect Bridge below.';
+        } else if (bridgeOnline && !isSignedIn) {
+            badgeLabel = 'Not signed in';
+            badgeColor = 'var(--ink-muted)';
+            noteText = 'Sign in to Google Drive below to back up downloads and read from your Drive library.';
+        } else if (bridgeOnline && isSignedIn && !hasScope) {
+            badgeLabel = 'Scope needed';
+            badgeColor = 'var(--warning)';
+            noteText = 'Reconnect Google to grant Drive Library access (drive.file) for .cbz chapter backups.';
+        } else if (bridgeOnline && isSignedIn && hasScope) {
+            badgeLabel = isRunning ? 'Backing up' : 'Connected';
+            badgeColor = isRunning ? 'var(--primary)' : 'var(--tertiary)';
+            noteText = backupStatus.statusText || `${backedUpCount} chapter${backedUpCount === 1 ? '' : 's'} backed up to Google Drive.`;
+        }
+
+        const currentTarget = [backupStatus.currentTitle, backupStatus.currentChapter].filter(Boolean).join(' ');
+        const progressLabel = isRunning
+            ? (totalQueued > 0
+                ? `Backing up ${completedCount} / ${totalQueued}${currentTarget ? ` — ${currentTarget}` : ''}`
+                : (backupStatus.statusText || 'Preparing Google Drive backup...'))
+            : '';
+
+        const canBackupAll = bridgeOnline && isSignedIn && hasScope && !isRunning && !syncStatus?.authError;
+
+        return `
+          <section class="section-card drive-backup-card" id="more-drive-backup-card" style="margin-bottom:16px;">
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span style="font-size:16px;font-weight:600;">Google Drive Backup &amp; Library</span>
+                  <span class="chip tnum" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${store.escapeHtml(badgeLabel)}</span>
+                </div>
+                <div class="drive-backup-meta tnum" style="margin-top:4px;">
+                  <span>${store.escapeHtml(noteText)}</span>
+                  ${bridgeOnline && isSignedIn && hasScope ? `<span>${backedUpCount} backed up</span>` : ''}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn-secondary" id="drive-backup-all-btn"${canBackupAll ? '' : ' disabled'}>${isRunning ? 'Backing up...' : 'Back Up All Downloads'}</button>
+                <a class="btn-primary" href="#drive" style="text-decoration:none;">Browse Drive Library</a>
+              </div>
+            </div>
+
+            ${isRunning ? `
+              <div style="margin-top:12px;">
+                <div class="drive-backup-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"${totalQueued > 0 ? ` aria-valuenow="${pct}"` : ''}>
+                  <div class="progress-bar-fill" style="width:${pct}%;"></div>
+                </div>
+                <div class="drive-backup-meta tnum" style="margin-top:6px;">
+                  <span>${store.escapeHtml(progressLabel)}</span>
+                  ${totalQueued > 0 ? `<span>${pct}%</span>` : ''}
+                </div>
+              </div>` : ''}
+
+            ${backupStatus.lastError ? `
+              <div class="sync-error-banner" role="alert" style="margin-top:10px;">
+                <div class="sync-error-text">${store.escapeHtml(backupStatus.lastError)}</div>
+              </div>` : ''}
+
+            ${!isRunning && backupStatus.lastCompletedAt ? `
+              <div style="font-size:11px;color:var(--ink-muted);margin-top:8px;">Last backup completed ${store.escapeHtml(backupStatus.lastCompletedAt)}</div>` : ''}
+          </section>`;
+    }
+
+    function renderQuickLinksGrid() {
+        return `
+          <section class="more-quick-grid" aria-label="Tools and preferences" style="margin-bottom:16px;">
+            <a class="more-quick-card" href="#more/settings" style="text-decoration:none;color:inherit;">
+              <div style="font-size:15px;font-weight:600;">Settings</div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Appearance, reader defaults, library, browse filters, sync interval, and trackers.</div>
+            </a>
+            <a class="more-quick-card" href="#more/stats" style="text-decoration:none;color:inherit;">
+              <div style="font-size:15px;font-weight:600;">Reading Statistics</div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Total series, read progress, downloaded chapters, top sources, and top genres.</div>
+            </a>
+            <a class="more-quick-card" href="#more/bookmarks" style="text-decoration:none;color:inherit;">
+              <div style="font-size:15px;font-weight:600;">Panel Bookmarks</div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Saved manga panels and notes from the reader with quick jump-back links.</div>
+            </a>
+          </section>`;
     }
 
     function renderUpdateSection() {
@@ -394,6 +789,7 @@ export async function renderMoreView(container) {
         const usingBuiltIn = Boolean(syncStatus.usingBuiltInCredentials);
         const isBusy = Boolean(syncStatus.isBusy);
         const autoSync = Boolean(syncStatus.autoSync);
+        const intervalMin = Number(syncStatus.autoSyncIntervalMinutes) || 15;
         const hasDriveFileScope = Boolean(syncStatus.hasDriveFileScope);
         const backupChapters = Boolean(syncStatus.backupDownloadedChapters);
         const deleteDriveOnLocalDelete = syncStatus.deleteDriveBackupOnLocalDelete !== undefined
@@ -462,7 +858,7 @@ export async function renderMoreView(container) {
                   : ''}
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-left:auto;">
                 <input type="checkbox" id="sync-autosync-toggle"${autoSync ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
-                <span>Auto-sync every 15 min</span>
+                <span>Auto-sync every ${intervalMin} min</span>
               </label>
             </div>
 
@@ -590,6 +986,619 @@ export async function renderMoreView(container) {
           </section>`;
     }
 
+    // --- SETTINGS SECTION ---
+    function renderSettingsPanelContent() {
+        const s = readAppSettings();
+        const r = store.getReaderPrefs();
+        const theme = store.getTheme();
+
+        if (activeSettingsTab === 'appearance') {
+            return `
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Theme</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Switch between dark charcoal, OLED true black, and warm paper light.</div>
+                  </div>
+                  <div class="pill-tabs" id="settings-theme-tabs" role="radiogroup" aria-label="Theme">
+                    ${THEMES.map((t) => `<button type="button" class="pill-tab${theme === t.id ? ' active' : ''}" data-theme-id="${t.id}" role="radio" aria-checked="${theme === t.id ? 'true' : 'false'}">${store.escapeHtml(t.label)}</button>`).join('')}
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Library Grid Density</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Adjust how many cover columns appear on the Home shelf.</div>
+                  </div>
+                  <select class="settings-select" id="set-grid-density" aria-label="Grid density">
+                    <option value="compact"${s.libraryGridColumns === 'compact' ? ' selected' : ''}>Compact</option>
+                    <option value="comfortable"${s.libraryGridColumns === 'comfortable' ? ' selected' : ''}>Comfortable</option>
+                    <option value="spacious"${s.libraryGridColumns === 'spacious' ? ' selected' : ''}>Spacious</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Default Library Sort</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Initial ordering when opening Home.</div>
+                  </div>
+                  <select class="settings-select" id="set-default-sort" aria-label="Default library sort">
+                    <option value="lastRead"${s.libraryDefaultSort === 'lastRead' ? ' selected' : ''}>Last Read</option>
+                    <option value="title"${s.libraryDefaultSort === 'title' ? ' selected' : ''}>Title A-Z</option>
+                    <option value="unread"${s.libraryDefaultSort === 'unread' ? ' selected' : ''}>Unread Count</option>
+                    <option value="added"${s.libraryDefaultSort === 'added' ? ' selected' : ''}>Date Added</option>
+                  </select>
+                </div>
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-weight:600;">Show Unread Badge</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Display unread chapter counts on library covers.</div>
+                  </div>
+                  <input type="checkbox" id="set-show-unread"${s.showUnreadBadge ? ' checked' : ''}/>
+                </label>
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-weight:600;">Show Downloaded Badge</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Display a download checkmark on series with local chapters.</div>
+                  </div>
+                  <input type="checkbox" id="set-show-download"${s.showDownloadBadge ? ' checked' : ''}/>
+                </label>
+              </div>`;
+        }
+
+        if (activeSettingsTab === 'reader') {
+            return `
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Reading Mode</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Default page layout when opening a chapter.</div>
+                  </div>
+                  <select class="settings-select" id="set-reader-mode" aria-label="Reading mode">
+                    <option value="webtoon"${r.mode === 'webtoon' ? ' selected' : ''}>Webtoon (Vertical)</option>
+                    <option value="paged-rtl"${r.mode === 'paged-rtl' ? ' selected' : ''}>Paged RTL (Manga)</option>
+                    <option value="paged-ltr"${r.mode === 'paged-ltr' ? ' selected' : ''}>Paged LTR (Comic)</option>
+                    <option value="double"${r.mode === 'double' ? ' selected' : ''}>Double Page</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Image Fit</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">How pages scale inside the reader viewport.</div>
+                  </div>
+                  <select class="settings-select" id="set-reader-fit" aria-label="Image fit">
+                    <option value="width"${r.fit === 'width' ? ' selected' : ''}>Fit Width</option>
+                    <option value="height"${r.fit === 'height' ? ' selected' : ''}>Fit Height</option>
+                    <option value="original"${r.fit === 'original' ? ' selected' : ''}>Original Size</option>
+                  </select>
+                </div>
+                <label class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Brightness</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Dim or brighten manga pages directly.</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;min-width:190px;">
+                    <input type="range" id="set-reader-brightness" min="60" max="120" step="1" value="${r.brightness}" style="flex:1;"/>
+                    <span class="tnum" id="lbl-set-brightness" style="font-size:12px;min-width:38px;text-align:right;">${r.brightness}%</span>
+                  </div>
+                </label>
+                <label class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Warm Night-Paper Tint</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Softens harsh white pages for late-night reading.</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;min-width:190px;">
+                    <input type="range" id="set-reader-tint" min="0" max="55" step="1" value="${r.warmTint}" style="flex:1;"/>
+                    <span class="tnum" id="lbl-set-tint" style="font-size:12px;min-width:38px;text-align:right;">${r.warmTint}%</span>
+                  </div>
+                </label>
+                <label class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Auto-Scroll Speed</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Default speed for continuous webtoon auto-scroll.</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:10px;min-width:190px;">
+                    <input type="range" id="set-reader-autoscroll" min="0" max="10" step="1" value="${r.autoScrollSpeed}" style="flex:1;"/>
+                    <span class="tnum" id="lbl-set-autoscroll" style="font-size:12px;min-width:48px;text-align:right;">${r.autoScrollSpeed === 0 ? 'Off' : `Lvl ${r.autoScrollSpeed}`}</span>
+                  </div>
+                </label>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Default Page Source</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Choose whether chapters prefer Local, Google Drive, or Online sources.</div>
+                  </div>
+                  <select class="settings-select" id="set-reader-source" aria-label="Default page source">
+                    <option value="auto"${r.pageSource === 'auto' ? ' selected' : ''}>Auto (Local -> Drive -> Online)</option>
+                    <option value="drive"${r.pageSource === 'drive' ? ' selected' : ''}>Google Drive Only</option>
+                    <option value="local_online"${r.pageSource === 'local_online' ? ' selected' : ''}>Local / Online</option>
+                  </select>
+                </div>
+              </div>`;
+        }
+
+        if (activeSettingsTab === 'library') {
+            return `
+              <div class="settings-group">
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-weight:600;">Auto-fill missing synopses (MAL / MangaUpdates)</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Automatically look up blank series descriptions via the desktop bridge.</div>
+                  </div>
+                  <input type="checkbox" id="set-auto-synopsis"${s.autoFetchSynopsis ? ' checked' : ''}/>
+                </label>
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-weight:600;">Confirm before marking all read</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Ask for confirmation before marking every unread chapter as read.</div>
+                  </div>
+                  <input type="checkbox" id="set-confirm-mark-read"${s.confirmMarkRead ? ' checked' : ''}/>
+                </label>
+              </div>`;
+        }
+
+        if (activeSettingsTab === 'browse') {
+            return `
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Content Warning Filter</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Filter extensions in Browse by content rating.</div>
+                  </div>
+                  <select class="settings-select" id="set-content-filter" aria-label="Content warning filter">
+                    <option value="safe"${s.contentFilterMode === 'safe' ? ' selected' : ''}>Safe only</option>
+                    <option value="mixed"${s.contentFilterMode === 'mixed' ? ' selected' : ''}>Safe + Mixed</option>
+                    <option value="all"${s.contentFilterMode === 'all' ? ' selected' : ''}>All incl. 18+</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Preferred Language</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Default language filter in Browse Extensions.</div>
+                  </div>
+                  <select class="settings-select" id="set-pref-lang" aria-label="Preferred language">
+                    ${LANGUAGES.map((l) => `<option value="${l.value}"${s.preferredLanguage.toLowerCase() === l.value ? ' selected' : ''}>${store.escapeHtml(l.label)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Extension Stores</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Manage installed repositories and extension updates.</div>
+                  </div>
+                  <a class="btn-secondary" href="#browse/extensions" style="text-decoration:none;">Open Extension Stores</a>
+                </div>
+              </div>`;
+        }
+
+        if (activeSettingsTab === 'sync') {
+            const online = Boolean(syncStatus?.available);
+            const signedIn = Boolean(syncStatus?.isSignedIn);
+            const autoSync = Boolean(syncStatus?.autoSync);
+            const interval = Number(syncStatus?.autoSyncIntervalMinutes) || 15;
+            const backupDl = Boolean(syncStatus?.backupDownloadedChapters);
+            const deleteDrive = syncStatus?.deleteDriveBackupOnLocalDelete !== undefined
+                ? Boolean(syncStatus.deleteDriveBackupOnLocalDelete)
+                : true;
+            const disabledAttr = !online || !signedIn || syncStatus?.authError ? ' disabled' : '';
+
+            return `
+              <div class="settings-group">
+                ${!online ? `<div style="font-size:13px;color:var(--ink-muted);margin-bottom:10px;">Desktop launcher bridge is offline. Start TachiMeowmi.exe to edit Google Drive sync settings.</div>` : ''}
+                <label class="settings-row" style="cursor:${disabledAttr ? 'not-allowed' : 'pointer'};">
+                  <div>
+                    <div style="font-weight:600;">Auto-Sync</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Periodically sync library progress and categories with Google Drive.</div>
+                  </div>
+                  <input type="checkbox" id="set-sync-auto"${autoSync ? ' checked' : ''}${disabledAttr}/>
+                </label>
+                <div class="settings-row">
+                  <div>
+                    <div style="font-weight:600;">Auto-Sync Interval</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">How often background sync runs while the desktop app is open.</div>
+                  </div>
+                  <select class="settings-select" id="set-sync-interval" aria-label="Auto-sync interval"${online && !syncStatus?.authError ? '' : ' disabled'}>
+                    ${SYNC_INTERVALS.map((m) => `<option value="${m}"${interval === m ? ' selected' : ''}>Every ${m >= 60 ? `${m / 60} hr${m > 60 ? 's' : ''}` : `${m} min`}</option>`).join('')}
+                  </select>
+                </div>
+                <label class="settings-row" style="cursor:${disabledAttr ? 'not-allowed' : 'pointer'};">
+                  <div>
+                    <div style="font-weight:600;">Back up downloaded chapters (.cbz)</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Mirror newly downloaded chapters to your Google Drive Library.</div>
+                  </div>
+                  <input type="checkbox" id="set-sync-backup-dl"${backupDl ? ' checked' : ''}${disabledAttr}/>
+                </label>
+                <label class="settings-row" style="cursor:${disabledAttr || !backupDl ? 'not-allowed' : 'pointer'};">
+                  <div>
+                    <div style="font-weight:600;">Delete Drive copy on local delete</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Remove the .cbz file from Google Drive when deleting a local download.</div>
+                  </div>
+                  <input type="checkbox" id="set-sync-delete-drive"${deleteDrive ? ' checked' : ''}${disabledAttr || !backupDl ? ' disabled' : ''}/>
+                </label>
+              </div>`;
+        }
+
+        // tracking tab
+        if (trackersError) {
+            return `<div class="settings-group"><div style="color:var(--error);font-size:13px;">${store.escapeHtml(trackersError)}</div></div>`;
+        }
+        const sortedTrackers = [...trackers].sort((a, b) => {
+            const pa = isPrimaryTracker(a) ? 0 : 1;
+            const pb = isPrimaryTracker(b) ? 0 : 1;
+            if (pa !== pb) return pa - pb;
+            return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+        if (sortedTrackers.length === 0) {
+            return `<div class="settings-group"><div style="font-size:13px;color:var(--ink-muted);">No trackers reported by Suwayomi server.</div></div>`;
+        }
+        return `
+          <div class="settings-group">
+            ${sortedTrackers.map((t) => {
+                const isLoggedIn = Boolean(t.isLoggedIn);
+                const expired = Boolean(t.isTokenExpired);
+                const authUrl = safeExternalUrl(t.authUrl || '');
+                const badgeText = isLoggedIn ? (expired ? 'Token expired' : 'Signed in') : 'Not signed in';
+                const badgeColor = isLoggedIn ? (expired ? 'var(--warning)' : 'var(--tertiary)') : 'var(--ink-muted)';
+                return `
+                  <div class="settings-row" style="flex-wrap:wrap;gap:10px;">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span style="font-weight:600;">${store.escapeHtml(t.name || `Tracker #${t.id}`)}</span>
+                        <span class="chip" style="min-height:22px;padding:0 8px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${badgeText}</span>
+                      </div>
+                      ${authUrl && !isLoggedIn ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">OAuth tracker: <a href="${store.escapeHtml(authUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:underline;">Open authorization page</a></div>` : ''}
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                      ${isLoggedIn
+                          ? `<button type="button" class="btn-ghost" data-tracker-logout="${Number(t.id)}" style="color:var(--error);">Sign Out</button>`
+                          : `<button type="button" class="btn-secondary" data-tracker-login="${Number(t.id)}" data-tracker-name="${store.escapeHtml(t.name || `Tracker #${t.id}`)}">Sign In</button>`}
+                    </div>
+                  </div>`;
+            }).join('')}
+          </div>`;
+    }
+
+    function bindSettingsPanelEvents() {
+        container.querySelector('#settings-theme-tabs')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-theme-id]');
+            if (!btn) return;
+            const themeId = btn.dataset.themeId;
+            store.setTheme(themeId);
+            container.querySelectorAll('#settings-theme-tabs .pill-tab').forEach((b) => {
+                const active = b.dataset.themeId === themeId;
+                b.classList.toggle('active', active);
+                b.setAttribute('aria-checked', active ? 'true' : 'false');
+            });
+        });
+
+        container.querySelector('#set-grid-density')?.addEventListener('change', (e) => {
+            store.setAppSettings({ libraryGridColumns: e.target.value });
+            store.showToast('Library grid density updated.', 'success');
+        });
+        container.querySelector('#set-default-sort')?.addEventListener('change', (e) => {
+            store.setAppSettings({ libraryDefaultSort: e.target.value });
+            store.showToast('Default library sort updated.', 'success');
+        });
+        container.querySelector('#set-show-unread')?.addEventListener('change', (e) => {
+            store.setAppSettings({ showUnreadBadge: Boolean(e.target.checked) });
+        });
+        container.querySelector('#set-show-download')?.addEventListener('change', (e) => {
+            store.setAppSettings({ showDownloadBadge: Boolean(e.target.checked) });
+        });
+
+        container.querySelector('#set-reader-mode')?.addEventListener('change', (e) => {
+            store.setReaderPrefs({ mode: e.target.value });
+        });
+        container.querySelector('#set-reader-fit')?.addEventListener('change', (e) => {
+            store.setReaderPrefs({ fit: e.target.value });
+        });
+        container.querySelector('#set-reader-brightness')?.addEventListener('input', (e) => {
+            const v = Number(e.target.value);
+            store.setReaderPrefs({ brightness: v });
+            const lbl = container.querySelector('#lbl-set-brightness');
+            if (lbl) lbl.textContent = `${v}%`;
+        });
+        container.querySelector('#set-reader-tint')?.addEventListener('input', (e) => {
+            const v = Number(e.target.value);
+            store.setReaderPrefs({ warmTint: v });
+            const lbl = container.querySelector('#lbl-set-tint');
+            if (lbl) lbl.textContent = `${v}%`;
+        });
+        container.querySelector('#set-reader-autoscroll')?.addEventListener('input', (e) => {
+            const v = Number(e.target.value);
+            store.setReaderPrefs({ autoScrollSpeed: v });
+            const lbl = container.querySelector('#lbl-set-autoscroll');
+            if (lbl) lbl.textContent = v === 0 ? 'Off' : `Lvl ${v}`;
+        });
+        container.querySelector('#set-reader-source')?.addEventListener('change', (e) => {
+            store.setReaderPref('pageSource', e.target.value);
+        });
+
+        container.querySelector('#set-auto-synopsis')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            store.setAppSettings({ autoFetchSynopsis: enabled });
+            try {
+                const res = await syncBridge.updateSettings({ autoSynopsisEnabled: enabled });
+                if (res?.status) syncStatus = res.status;
+                store.showToast(enabled ? 'Auto-synopsis enabled.' : 'Auto-synopsis disabled.', 'info');
+            } catch {
+                // Keep local setting active even if desktop bridge is offline.
+            }
+        });
+        container.querySelector('#set-confirm-mark-read')?.addEventListener('change', (e) => {
+            store.setAppSettings({ confirmMarkRead: Boolean(e.target.checked) });
+        });
+
+        container.querySelector('#set-content-filter')?.addEventListener('change', (e) => {
+            store.setAppSettings({ contentFilterMode: e.target.value });
+            store.showToast('Content warning filter updated.', 'success');
+        });
+        container.querySelector('#set-pref-lang')?.addEventListener('change', (e) => {
+            store.setAppSettings({ preferredLanguage: e.target.value });
+            store.showToast('Preferred language updated.', 'success');
+        });
+
+        container.querySelector('#set-sync-auto')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            try {
+                const res = await syncBridge.setAutoSync(enabled);
+                if (!res?.ok) throw new Error(res?.error || 'Could not update auto-sync.');
+                if (res?.status) syncStatus = res.status;
+                store.showToast(enabled ? 'Auto-sync enabled.' : 'Auto-sync disabled.', 'info');
+            } catch (err) {
+                e.target.checked = !enabled;
+                store.showToast(err?.message || 'Could not update auto-sync.', 'error');
+            }
+        });
+        container.querySelector('#set-sync-interval')?.addEventListener('change', async (e) => {
+            const minutes = Number(e.target.value);
+            try {
+                const res = await syncBridge.updateSettings({ autoSyncIntervalMinutes: minutes });
+                if (!res?.ok) throw new Error(res?.error || 'Could not update sync interval.');
+                syncStatus = res?.status || { ...syncStatus, autoSyncIntervalMinutes: minutes };
+                store.showToast(`Auto-sync interval set to ${minutes} minutes.`, 'success');
+            } catch (err) {
+                store.showToast(err?.message || 'Could not update sync interval.', 'error');
+            }
+        });
+        container.querySelector('#set-sync-backup-dl')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            try {
+                const res = await syncBridge.updateSettings({ backupDownloadedChapters: enabled });
+                if (!res?.ok) throw new Error(res?.error || 'Could not update chapter backup setting.');
+                syncStatus = res?.status || { ...syncStatus, backupDownloadedChapters: enabled };
+                renderSettingsView();
+                store.showToast(enabled ? 'Drive chapter backup enabled.' : 'Drive chapter backup disabled.', 'info');
+            } catch (err) {
+                e.target.checked = !enabled;
+                store.showToast(err?.message || 'Could not update chapter backup setting.', 'error');
+            }
+        });
+        container.querySelector('#set-sync-delete-drive')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            try {
+                const res = await syncBridge.updateSettings({ deleteDriveBackupOnLocalDelete: enabled });
+                if (!res?.ok) throw new Error(res?.error || 'Could not update Drive delete setting.');
+                syncStatus = res?.status || { ...syncStatus, deleteDriveBackupOnLocalDelete: enabled };
+            } catch (err) {
+                e.target.checked = !enabled;
+                store.showToast(err?.message || 'Could not update Drive delete setting.', 'error');
+            }
+        });
+
+        container.querySelectorAll('[data-tracker-login]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const trackerId = Number(btn.dataset.trackerLogin);
+                const trackerName = btn.dataset.trackerName || `Tracker #${trackerId}`;
+                store.openModal(`
+                  <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Sign In to ${store.escapeHtml(trackerName)}</h2>
+                  <p style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">Enter your account credentials to authenticate with Suwayomi.</p>
+                  <form id="tracker-login-form" style="display:flex;flex-direction:column;gap:10px;">
+                    <input id="tracker-login-user" class="input-field" type="text" placeholder="Username or email" autocomplete="username" required/>
+                    <input id="tracker-login-pass" class="input-field" type="password" placeholder="Password" autocomplete="current-password" required/>
+                    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+                      <button type="button" class="btn-secondary" id="tracker-login-cancel">Cancel</button>
+                      <button type="submit" class="btn-primary" id="tracker-login-submit">Sign In</button>
+                    </div>
+                  </form>
+                `, (modal) => {
+                    modal.querySelector('#tracker-login-user')?.focus();
+                    modal.querySelector('#tracker-login-cancel')?.addEventListener('click', () => store.closeModal());
+                    modal.querySelector('#tracker-login-form')?.addEventListener('submit', async (ev) => {
+                        ev.preventDefault();
+                        const user = modal.querySelector('#tracker-login-user')?.value.trim() || '';
+                        const pass = modal.querySelector('#tracker-login-pass')?.value || '';
+                        const submitBtn = modal.querySelector('#tracker-login-submit');
+                        if (submitBtn) submitBtn.disabled = true;
+                        try {
+                            const res = await api.loginTrackerCredentials(trackerId, user, pass);
+                            if (!res?.isLoggedIn) throw new Error('Sign-in was not accepted.');
+                            trackers = await api.getTrackers().catch(() => trackers);
+                            store.closeModal();
+                            store.showToast(`Signed in to ${trackerName}.`, 'success');
+                            renderSettingsView();
+                        } catch (err) {
+                            store.showToast(err?.message || 'Tracker sign-in failed.', 'error');
+                            if (submitBtn) submitBtn.disabled = false;
+                        }
+                    });
+                });
+            });
+        });
+
+        container.querySelectorAll('[data-tracker-logout]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const trackerId = Number(btn.dataset.trackerLogout);
+                btn.disabled = true;
+                try {
+                    await api.logoutTracker(trackerId);
+                    trackers = await api.getTrackers().catch(() => trackers);
+                    store.showToast('Signed out of tracker.', 'info');
+                    renderSettingsView();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not sign out.', 'error');
+                    btn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function renderSettingsView() {
+        if (destroyed) return;
+        container.innerHTML = `
+          <div class="page-header">
+            <h1 style="margin:0;">Settings</h1>
+          </div>
+          ${renderSubNav()}
+          <div class="settings-tabs" id="settings-section-tabs" role="tablist" aria-label="Settings categories">
+            ${SETTINGS_TABS.map((t) => `<button type="button" class="chip${activeSettingsTab === t.id ? ' active' : ''}" data-stab="${t.id}" role="tab" aria-selected="${activeSettingsTab === t.id ? 'true' : 'false'}">${store.escapeHtml(t.label)}</button>`).join('')}
+          </div>
+          <section class="section-card settings-panel">
+            ${renderSettingsPanelContent()}
+          </section>
+        `;
+
+        container.querySelector('#settings-section-tabs')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-stab]');
+            if (!btn) return;
+            activeSettingsTab = btn.dataset.stab;
+            renderSettingsView();
+        });
+        bindSettingsPanelEvents();
+    }
+
+    // --- STATS SECTION ---
+    function renderBarList(items, emptyText) {
+        if (!items.length) {
+            return `<div style="font-size:13px;color:var(--ink-muted);">${store.escapeHtml(emptyText)}</div>`;
+        }
+        const maxVal = Math.max(1, items[0].count);
+        return `
+          <div class="stats-bar-list">
+            ${items.map((item) => {
+                const pct = Math.max(4, Math.round((item.count / maxVal) * 100));
+                return `
+                  <div class="stats-bar-row">
+                    <div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;margin-bottom:4px;">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(item.label)}</span>
+                      <span class="tnum" style="color:var(--ink-muted);flex:0 0 auto;">${item.count}</span>
+                    </div>
+                    <div class="progress-bar"><div class="progress-bar-fill" style="width:${pct}%;"></div></div>
+                  </div>`;
+            }).join('')}
+          </div>`;
+    }
+
+    function renderStatsView() {
+        if (destroyed) return;
+        if (statsError) {
+            container.innerHTML = `
+              <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
+              ${renderSubNav()}
+              <div class="empty-state">
+                <p style="color:var(--error);">${store.escapeHtml(statsError)}</p>
+              </div>`;
+            return;
+        }
+        const st = computeLibraryStats(statsLibrary);
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
+          ${renderSubNav()}
+          <div class="stats-grid" style="margin-bottom:16px;">
+            <div class="stats-tile">
+              <div class="tnum" style="font-size:26px;font-weight:700;">${st.totalSeries}</div>
+              <div style="font-size:12px;color:var(--ink-muted);">Total Series</div>
+            </div>
+            <div class="stats-tile">
+              <div class="tnum" style="font-size:26px;font-weight:700;">${st.chaptersRead}</div>
+              <div style="font-size:12px;color:var(--ink-muted);">Chapters Read</div>
+            </div>
+            <div class="stats-tile">
+              <div class="tnum" style="font-size:26px;font-weight:700;">${st.chaptersUnread}</div>
+              <div style="font-size:12px;color:var(--ink-muted);">Chapters Unread</div>
+            </div>
+            <div class="stats-tile">
+              <div class="tnum" style="font-size:26px;font-weight:700;">${st.chaptersDownloaded}</div>
+              <div style="font-size:12px;color:var(--ink-muted);">Downloaded Chapters</div>
+            </div>
+            <div class="stats-tile">
+              <div class="tnum" style="font-size:26px;font-weight:700;color:var(--primary);">${st.completionPct}%</div>
+              <div style="font-size:12px;color:var(--ink-muted);">Overall Completion</div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
+            <section class="section-card">
+              <h2 style="margin:0 0 12px;font-size:16px;font-weight:600;">Top Sources</h2>
+              ${renderBarList(st.topSources, 'No source statistics yet.')}
+            </section>
+            <section class="section-card">
+              <h2 style="margin:0 0 12px;font-size:16px;font-weight:600;">Top Genres</h2>
+              ${renderBarList(st.topGenres, 'No genre tags found in your library.')}
+            </section>
+          </div>
+        `;
+    }
+
+    // --- BOOKMARKS SECTION ---
+    function renderBookmarksView() {
+        if (destroyed) return;
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Panel Bookmarks</h1></div>
+          ${renderSubNav()}
+          ${bookmarksOffline
+              ? `<section class="section-card">
+                  <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Desktop Bridge Offline</div>
+                  <p style="margin:0;font-size:13px;color:var(--ink-muted);">Start TachiMeowmi.exe to view and manage saved panel bookmarks.</p>
+                </section>`
+              : bookmarksError
+                  ? `<div class="empty-state"><p style="color:var(--error);">${store.escapeHtml(bookmarksError)}</p></div>`
+                  : bookmarksList.length === 0
+                      ? `<div class="empty-state">
+                          <h2 style="margin:0 0 6px;font-size:18px;">No panel bookmarks yet</h2>
+                          <p style="margin:0;color:var(--ink-muted);font-size:14px;">Use the Bookmark Panel button in the reader toolbar to save favorite pages and notes.</p>
+                        </div>`
+                      : `<div class="bookmark-grid">
+                          ${bookmarksList.map((b) => {
+                              const mId = Number(b.mangaId);
+                              const cId = Number(b.chapterId);
+                              const canOpen = Number.isInteger(mId) && mId > 0 && Number.isInteger(cId) && cId > 0;
+                              const pageNum = Math.max(1, (Number(b.pageIndex) || 0) + 1);
+                              const when = store.formatRelativeTime(b.createdAt);
+                              return `
+                                <article class="bookmark-card">
+                                  <div class="bookmark-card-body">
+                                    <div style="font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(b.mangaTitle || 'Untitled')}</div>
+                                    <div class="tnum" style="font-size:12px;color:var(--ink-muted);margin-top:2px;">
+                                      ${store.escapeHtml(b.chapterName || 'Chapter')} · Page ${pageNum}${when ? ` · ${store.escapeHtml(when)}` : ''}
+                                    </div>
+                                    ${b.note ? `<p style="margin:8px 0 0;font-size:13px;line-height:1.45;color:var(--ink);white-space:pre-line;">${store.escapeHtml(b.note)}</p>` : ''}
+                                    <div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap;">
+                                      ${canOpen ? `<a class="btn-primary" href="#reader/${mId}/${cId}" style="text-decoration:none;">Open Reader</a>` : ''}
+                                      <button type="button" class="btn-ghost" data-delete-bookmark="${store.escapeHtml(String(b.id || ''))}" style="color:var(--error);margin-left:auto;">Delete</button>
+                                    </div>
+                                  </div>
+                                </article>`;
+                          }).join('')}
+                        </div>`}
+        `;
+
+        container.querySelectorAll('[data-delete-bookmark]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const id = btn.dataset.deleteBookmark;
+                if (!id) return;
+                btn.disabled = true;
+                try {
+                    const res = await bookmarksBridge.remove(id);
+                    if (!res?.ok) throw new Error(res?.error || 'Could not remove bookmark.');
+                    bookmarksList = bookmarksList.filter((item) => String(item.id) !== String(id));
+                    store.showToast('Panel bookmark deleted.', 'info');
+                    renderBookmarksView();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not remove bookmark.', 'error');
+                    btn.disabled = false;
+                }
+            });
+        });
+    }
+
+    // --- HUB EVENT BINDING ---
     function bindUpdateEvents() {
         container.querySelector('#update-notes-details')?.addEventListener('toggle', (e) => {
             updateNotesOpen = e.currentTarget.open;
@@ -679,9 +1688,32 @@ export async function renderMoreView(container) {
         });
     }
 
+    function bindDriveBackupEvents() {
+        container.querySelector('#drive-backup-all-btn')?.addEventListener('click', async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+                const res = await driveBridge.backupAllDownloads();
+                if (res?.backup) {
+                    backupStatus = normalizeBackupStatus(res.backup);
+                }
+                if (!res?.ok) {
+                    store.showToast(res?.error || 'Could not start Google Drive backup.', 'error');
+                } else {
+                    store.showToast('Started backing up downloaded chapters to Google Drive.', 'success');
+                }
+                rerenderDriveBackupCard();
+                syncBackupPolling();
+            } catch (err) {
+                store.showToast(err?.message || 'Could not start Google Drive backup.', 'error');
+                btn.disabled = false;
+            }
+        });
+    }
+
     function bindSyncEvents() {
         container.querySelector('#sync-reconnect-btn')?.addEventListener('click', (e) => {
-            reconnectBridge(e.currentTarget);
+            void reconnectBridge(e.currentTarget);
         });
 
         container.querySelector('#sync-setup-details')?.addEventListener('toggle', (e) => {
@@ -735,7 +1767,11 @@ export async function renderMoreView(container) {
                 const res = await syncBridge.login();
                 if (!res?.ok) throw new Error(res?.error || 'Google sign-in failed.');
                 syncStatus = res.status || await syncBridge.getStatus();
+                if (syncStatus?.backupStatus) {
+                    backupStatus = normalizeBackupStatus(syncStatus.backupStatus);
+                }
                 store.showToast('Connected to Google Drive.', 'success');
+                rerenderDriveBackupCard();
                 rerenderSyncCard();
             } catch (err) {
                 store.showToast(err?.message || 'Sign-in cancelled or failed.', 'error');
@@ -761,8 +1797,10 @@ export async function renderMoreView(container) {
                         const res = await syncBridge.logout();
                         if (!res?.ok) throw new Error(res?.error || 'Could not sign out.');
                         syncStatus = res.status || await syncBridge.getStatus();
+                        backupStatus = { ...DEFAULT_BACKUP_STATUS };
                         store.closeModal();
                         store.showToast('Signed out of Google Drive.', 'info');
+                        rerenderDriveBackupCard();
                         rerenderSyncCard();
                     } catch (err) {
                         store.showToast(err?.message || 'Could not sign out.', 'error');
@@ -780,10 +1818,14 @@ export async function renderMoreView(container) {
                 const res = await syncBridge.runSync();
                 if (!res?.ok) throw new Error(res?.error || 'Sync failed.');
                 syncStatus = res.status || await syncBridge.getStatus();
+                if (syncStatus?.backupStatus) {
+                    backupStatus = normalizeBackupStatus(syncStatus.backupStatus);
+                }
                 const toastMsg = typeof res.summary === 'string' && res.summary.trim()
                     ? res.summary
                     : 'Sync complete.';
                 store.showToast(toastMsg, 'success');
+                rerenderDriveBackupCard();
                 rerenderSyncCard();
             } catch (err) {
                 store.showToast(err?.message || 'Sync failed.', 'error');
@@ -800,6 +1842,7 @@ export async function renderMoreView(container) {
                 if (!res?.ok) throw new Error(res?.error || 'Google sign-in failed.');
                 syncStatus = res.status || await syncBridge.getStatus();
                 store.showToast('Google Drive Library access updated.', 'success');
+                rerenderDriveBackupCard();
                 rerenderSyncCard();
             } catch (err) {
                 store.showToast(err?.message || 'Sign-in cancelled or failed.', 'error');
@@ -814,7 +1857,7 @@ export async function renderMoreView(container) {
                 const res = await syncBridge.setAutoSync(enabled);
                 if (!res?.ok) throw new Error(res?.error || 'Failed to update auto-sync setting.');
                 if (res?.status) syncStatus = res.status;
-                store.showToast(enabled ? 'Auto-sync enabled (every 15 min).' : 'Auto-sync disabled.', 'info');
+                store.showToast(enabled ? 'Auto-sync enabled.' : 'Auto-sync disabled.', 'info');
             } catch (err) {
                 e.target.checked = !enabled;
                 store.showToast(err?.message || 'Failed to update auto-sync setting.', 'error');
@@ -895,6 +1938,17 @@ export async function renderMoreView(container) {
     }
 
     function bindEvents() {
+        container.querySelector('#mode-downloaded-only-toggle')?.addEventListener('change', (e) => {
+            store.setAppSettings({ downloadedOnly: Boolean(e.target.checked) });
+            store.showToast(e.target.checked ? 'Downloaded Only mode enabled.' : 'Downloaded Only mode disabled.', 'info');
+        });
+
+        container.querySelector('#mode-incognito-toggle')?.addEventListener('change', (e) => {
+            store.setAppSettings({ incognitoMode: Boolean(e.target.checked) });
+            store.showToast(e.target.checked ? 'Incognito mode enabled.' : 'Incognito mode disabled.', 'info');
+        });
+
+        bindDriveBackupEvents();
         bindUpdateEvents();
 
         container.querySelector('#more-theme-tabs')?.addEventListener('click', (e) => {
@@ -1042,8 +2096,17 @@ export async function renderMoreView(container) {
         });
     }
 
+    function rerenderDriveBackupCard() {
+        if (destroyed || activeSection !== '') return;
+        const el = container.querySelector('#more-drive-backup-card');
+        if (el) {
+            el.outerHTML = renderDriveBackupCard();
+            bindDriveBackupEvents();
+        }
+    }
+
     function rerenderUpdateCard() {
-        if (destroyed) return;
+        if (destroyed || activeSection !== '') return;
         const el = container.querySelector('#more-update-card');
         if (el) {
             el.outerHTML = renderUpdateSection();
@@ -1052,7 +2115,7 @@ export async function renderMoreView(container) {
     }
 
     function rerenderSyncCard() {
-        if (destroyed) return;
+        if (destroyed || activeSection !== '') return;
         const el = container.querySelector('#more-sync-card');
         if (el) {
             el.outerHTML = renderSyncSection();
@@ -1066,6 +2129,9 @@ export async function renderMoreView(container) {
           <div class="page-header">
             <h1 style="margin:0;">More</h1>
           </div>
+          ${renderReadingModesCard()}
+          ${renderDriveBackupCard()}
+          ${renderQuickLinksGrid()}
           ${renderUpdateSection()}
           ${renderThemeCard()}
           ${renderSyncSection()}
@@ -1107,37 +2173,110 @@ export async function renderMoreView(container) {
         }
     }
 
+    function cleanup() {
+        destroyed = true;
+        clearPoll();
+        clearUpdatePoll();
+        clearBackupPoll();
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+    }
+
+    // --- ROUTE BY SECTION ---
+    if (activeSection === 'settings') {
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Settings</h1></div>
+          ${renderSubNav()}
+          <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading settings...</div>`;
+        const [sRes, tRes] = await Promise.all([
+            syncBridge.getStatus().catch(() => ({ available: false })),
+            api.getTrackers().then((list) => ({ ok: true, list })).catch((err) => ({ ok: false, error: err?.message || 'Could not load trackers.' })),
+        ]);
+        if (destroyed) return cleanup;
+        syncStatus = sRes || { available: false };
+        if (tRes.ok) {
+            trackers = Array.isArray(tRes.list) ? tRes.list : [];
+            trackersError = '';
+        } else {
+            trackers = [];
+            trackersError = tRes.error;
+        }
+        renderSettingsView();
+        return cleanup;
+    }
+
+    if (activeSection === 'stats') {
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
+          ${renderSubNav()}
+          <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Calculating reading statistics...</div>`;
+        try {
+            const libRes = await api.getLibrary();
+            if (destroyed) return cleanup;
+            statsLibrary = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+            statsError = '';
+        } catch (err) {
+            if (destroyed) return cleanup;
+            statsError = err?.message || 'Could not load library statistics.';
+        }
+        renderStatsView();
+        return cleanup;
+    }
+
+    if (activeSection === 'bookmarks') {
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Panel Bookmarks</h1></div>
+          ${renderSubNav()}
+          <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading panel bookmarks...</div>`;
+        const bRes = await bookmarksBridge.list().catch(() => ({ offline: true, ok: false }));
+        if (destroyed) return cleanup;
+        if (bRes?.offline) {
+            bookmarksOffline = true;
+        } else if (!bRes?.ok) {
+            bookmarksError = bRes?.error || 'Could not load panel bookmarks.';
+        } else {
+            bookmarksList = Array.isArray(bRes.bookmarks) ? bRes.bookmarks : [];
+        }
+        renderBookmarksView();
+        return cleanup;
+    }
+
+    // Main More Hub ('')
     container.innerHTML = `
       <div class="page-header"><h1 style="margin:0;">More</h1></div>
       <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading settings...</div>
     `;
 
     try {
-        const [catRes, dlRes, sStatus, uStatus] = await Promise.all([
+        const [catRes, dlRes, sStatus, uStatus, bStatus] = await Promise.all([
             api.getCategories().catch(() => []),
             api.getDownloadStatus().catch(() => ({ state: 'STOPPED', queue: [] })),
             syncBridge.getStatus().catch(() => ({ available: false })),
             updaterBridge.getStatus().catch(() => ({ available: false })),
+            driveBridge.getBackupStatus().catch(() => null),
         ]);
-        if (destroyed) return () => {
-            destroyed = true;
-            clearPoll();
-            clearUpdatePoll();
-        };
+        if (destroyed) return cleanup;
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
         downloadStatus = dlRes || { state: 'STOPPED', queue: [] };
         syncStatus = sStatus || { available: false };
         updateStatus = uStatus || { available: false };
+        if (bStatus?.ok && bStatus?.backup) {
+            backupStatus = normalizeBackupStatus(bStatus.backup);
+        } else if (syncStatus?.backupStatus) {
+            backupStatus = normalizeBackupStatus(syncStatus.backupStatus);
+        }
     } catch {
-        if (destroyed) return () => {
-            destroyed = true;
-            clearPoll();
-            clearUpdatePoll();
-        };
+        if (destroyed) return cleanup;
     }
 
     render();
     syncUpdatePolling();
+    syncBackupPolling();
 
     pollTimer = setInterval(() => {
         if (destroyed) {
@@ -1145,13 +2284,9 @@ export async function renderMoreView(container) {
             return;
         }
         if ((downloadStatus?.queue?.length || 0) > 0 || downloadStatus?.state === 'STARTED') {
-            refreshDownloads();
+            void refreshDownloads();
         }
     }, 3000);
 
-    return () => {
-        destroyed = true;
-        clearPoll();
-        clearUpdatePoll();
-    };
+    return cleanup;
 }

@@ -4,9 +4,15 @@ const VALID_THEMES = new Set(['charcoal', 'oled', 'paper']);
 const VALID_MODES = new Set(['webtoon', 'paged-rtl', 'paged-ltr', 'double']);
 const VALID_FITS = new Set(['width', 'height', 'original']);
 const VALID_PAGE_SOURCES = new Set(['auto', 'drive', 'local_online']);
+const VALID_GRID_COLUMNS = new Set(['compact', 'comfortable', 'spacious']);
+const VALID_LIBRARY_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
+const VALID_CONTENT_FILTERS = new Set(['safe', 'mixed', 'all', 'mature', 'nsfw', 'strict']);
 
 const THEME_STORAGE_KEY = 'tachimeowmi.theme';
 const READER_PREFS_STORAGE_KEY = 'tachimeowmi.readerPrefs';
+const APP_SETTINGS_STORAGE_KEY = 'tachimeowmi.appSettings';
+const SYNOPSES_CACHE_STORAGE_KEY = 'tachimeowmi.synopsesCache';
+const SYNOPSES_CACHE_MAX_ENTRIES = 300;
 
 const DEFAULT_READER_PREFS = Object.freeze({
     mode: 'webtoon',
@@ -15,6 +21,19 @@ const DEFAULT_READER_PREFS = Object.freeze({
     warmTint: 0,
     autoScrollSpeed: 0,
     pageSource: 'auto',
+});
+
+const DEFAULT_APP_SETTINGS = Object.freeze({
+    incognitoMode: false,
+    downloadedOnly: false,
+    autoFetchSynopsis: true,
+    libraryGridColumns: 'comfortable',
+    libraryDefaultSort: 'lastRead',
+    showUnreadBadge: true,
+    showDownloadBadge: true,
+    contentFilterMode: 'safe',
+    preferredLanguage: 'all',
+    confirmMarkRead: false,
 });
 
 function hasStorage() {
@@ -50,6 +69,64 @@ function normalizeReaderPrefs(raw) {
         autoScrollSpeed: Math.round(clampNumber(src.autoScrollSpeed, 0, 100, DEFAULT_READER_PREFS.autoScrollSpeed)),
         pageSource: VALID_PAGE_SOURCES.has(src.pageSource) ? src.pageSource : DEFAULT_READER_PREFS.pageSource,
     };
+}
+
+function normalizeAppSettings(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const cols = String(src.libraryGridColumns ?? '').toLowerCase();
+    const sort = String(src.libraryDefaultSort ?? '');
+    const filter = String(src.contentFilterMode ?? '').toLowerCase();
+    const lang = typeof src.preferredLanguage === 'string' ? src.preferredLanguage.trim().toLowerCase() : '';
+    return {
+        incognitoMode: src.incognitoMode !== undefined
+            ? Boolean(src.incognitoMode)
+            : DEFAULT_APP_SETTINGS.incognitoMode,
+        downloadedOnly: src.downloadedOnly !== undefined
+            ? Boolean(src.downloadedOnly)
+            : DEFAULT_APP_SETTINGS.downloadedOnly,
+        autoFetchSynopsis: src.autoFetchSynopsis !== undefined
+            ? Boolean(src.autoFetchSynopsis)
+            : DEFAULT_APP_SETTINGS.autoFetchSynopsis,
+        libraryGridColumns: VALID_GRID_COLUMNS.has(cols) ? cols : DEFAULT_APP_SETTINGS.libraryGridColumns,
+        libraryDefaultSort: VALID_LIBRARY_SORTS.has(sort) ? sort : DEFAULT_APP_SETTINGS.libraryDefaultSort,
+        showUnreadBadge: src.showUnreadBadge !== undefined
+            ? Boolean(src.showUnreadBadge)
+            : DEFAULT_APP_SETTINGS.showUnreadBadge,
+        showDownloadBadge: src.showDownloadBadge !== undefined
+            ? Boolean(src.showDownloadBadge)
+            : DEFAULT_APP_SETTINGS.showDownloadBadge,
+        contentFilterMode: VALID_CONTENT_FILTERS.has(filter) ? filter : DEFAULT_APP_SETTINGS.contentFilterMode,
+        preferredLanguage: lang || DEFAULT_APP_SETTINGS.preferredLanguage,
+        confirmMarkRead: src.confirmMarkRead !== undefined
+            ? Boolean(src.confirmMarkRead)
+            : DEFAULT_APP_SETTINGS.confirmMarkRead,
+    };
+}
+
+function readSynopsesCacheMap() {
+    if (!hasStorage()) return {};
+    try {
+        const raw = localStorage.getItem(SYNOPSES_CACHE_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        return parsed;
+    } catch {
+        return {};
+    }
+}
+
+function dispatchSettingsChanged(next) {
+    if (typeof window === 'undefined' || !window || typeof window.dispatchEvent !== 'function') {
+        return;
+    }
+    try {
+        if (typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('tachimeowmi:settings-changed', { detail: next }));
+        }
+    } catch {
+        // Ignore event dispatch errors in restricted environments.
+    }
 }
 
 let activeModalCleanup = null;
@@ -113,6 +190,76 @@ export const store = {
 
     setReaderPref(key, value) {
         return this.setReaderPrefs({ [key]: value });
+    },
+
+    getAppSettings() {
+        if (hasStorage()) {
+            try {
+                const raw = localStorage.getItem(APP_SETTINGS_STORAGE_KEY);
+                if (raw) {
+                    return normalizeAppSettings(JSON.parse(raw));
+                }
+            } catch {
+                // Fall back to defaults.
+            }
+        }
+        return { ...DEFAULT_APP_SETTINGS };
+    },
+
+    setAppSettings(patch = {}) {
+        const current = this.getAppSettings();
+        const next = normalizeAppSettings({ ...current, ...(patch && typeof patch === 'object' ? patch : {}) });
+        if (hasStorage()) {
+            try {
+                localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+            } catch {
+                // Ignore storage quota or privacy-mode errors.
+            }
+        }
+        dispatchSettingsChanged(next);
+        return next;
+    },
+
+    getCachedSynopsis(mangaKey) {
+        const key = String(mangaKey ?? '').trim();
+        if (!key) return null;
+        const cache = readSynopsesCacheMap();
+        const entry = cache[key];
+        if (!entry || typeof entry !== 'object') return null;
+        if (typeof entry.synopsis !== 'string') return null;
+        return {
+            synopsis: entry.synopsis,
+            source: typeof entry.source === 'string' ? entry.source : '',
+            updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
+        };
+    },
+
+    setCachedSynopsis(mangaKey, { synopsis, source } = {}) {
+        const key = String(mangaKey ?? '').trim();
+        if (!key) return null;
+        const entry = {
+            synopsis: String(synopsis ?? ''),
+            source: String(source ?? ''),
+            updatedAt: Date.now(),
+        };
+        const cache = readSynopsesCacheMap();
+        cache[key] = entry;
+        const keys = Object.keys(cache);
+        if (keys.length > SYNOPSES_CACHE_MAX_ENTRIES) {
+            keys.sort((a, b) => (Number(cache[a]?.updatedAt) || 0) - (Number(cache[b]?.updatedAt) || 0));
+            const removeCount = keys.length - SYNOPSES_CACHE_MAX_ENTRIES;
+            for (let i = 0; i < removeCount; i += 1) {
+                delete cache[keys[i]];
+            }
+        }
+        if (hasStorage()) {
+            try {
+                localStorage.setItem(SYNOPSES_CACHE_STORAGE_KEY, JSON.stringify(cache));
+            } catch {
+                // Ignore storage quota or privacy-mode errors.
+            }
+        }
+        return entry;
     },
 
     showToast(msg, tone = 'info') {

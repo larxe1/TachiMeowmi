@@ -51,16 +51,19 @@ class WidgetManager(
                             after = BaseUpdatesGridGlanceWidget.DateLimit,
                         ),
                         securityPreferences.useAuthenticator.changes(),
-                        transform = { a, b -> a to b },
-                    )
+                        UpdatesWidgetPreferences.observeDisplayMode(context),
+                    ) { updates, isLocked, displayMode ->
+                        WidgetState(
+                            chapterIds = updates.map { it.chapterId }.toSet(),
+                            isLocked = isLocked,
+                            displayMode = displayMode,
+                        )
+                    }
                 } else {
                     emptyFlow()
                 }
             }
-            .distinctUntilChanged { old, new ->
-                old.second == new.second &&
-                    old.first.map { it.chapterId }.toSet() == new.first.map { it.chapterId }.toSet()
-            }
+            .distinctUntilChanged()
             .onEach {
                 try {
                     widgets.forEach { it.updateAll(context) }
@@ -71,6 +74,12 @@ class WidgetManager(
             .flowOn(Dispatchers.Default)
             .launchIn(scope)
     }
+
+    private data class WidgetState(
+        val chapterIds: Set<Long>,
+        val isLocked: Boolean,
+        val displayMode: UpdatesWidgetDisplayMode,
+    )
 
     companion object {
         private val widgets: List<GlanceAppWidget>

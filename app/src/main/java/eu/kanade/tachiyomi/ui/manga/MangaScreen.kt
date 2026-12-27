@@ -206,6 +206,7 @@ class MangaScreen(
             onInvertSelection = viewModel::invertSelection,
             onManageSourcesClicked = { showManageSourcesSheet = true },
             onChapterSourceBadgeClicked = { switcherChapter = it },
+            onFetchSynopsisClicked = viewModel::fetchSynopsisFromTrackers,
         )
 
         var showScanlatorsDialog by remember { mutableStateOf(false) }

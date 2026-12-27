@@ -1,22 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- TachiMeowmi deep charcoal ink launcher background -->
+<!-- TachiMeowmi outer blue adaptive launcher background matching icon.webp -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M0,0h108v108h-108z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:type="radial"
-                android:centerX="54"
-                android:centerY="51"
-                android:gradientRadius="56">
-                <item android:color="#202430" android:offset="0.0" />
-                <item android:color="#15171E" android:offset="0.58" />
-                <item android:color="#101218" android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <path
+        android:fillColor="#2D80C1"
+        android:pathData="M0,0h108v108h-108z" />
 </vector>

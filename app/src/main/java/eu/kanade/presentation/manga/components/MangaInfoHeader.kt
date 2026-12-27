@@ -9,6 +9,7 @@ import androidx.compose.animation.graphics.vector.AnimatedImageVector
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -340,6 +342,8 @@ fun ExpandableMangaDescription(
     onCopyTagToClipboard: (tag: String) -> Unit,
     onEditNotes: () -> Unit,
     modifier: Modifier = Modifier,
+    isFetchingSynopsis: Boolean = false,
+    onFetchSynopsisClicked: (() -> Unit)? = null,
 ) {
     Column(modifier = modifier) {
         val (expanded, onExpanded) = rememberSaveable {
@@ -365,6 +369,13 @@ fun ExpandableMangaDescription(
                 modifier = Modifier
                     .clickableNoIndication { onExpanded(!expanded) }
                     .padding(horizontal = 14.dp, vertical = 12.dp),
+            )
+        }
+        if (onFetchSynopsisClicked != null && (description.isNullOrBlank() || expanded || isFetchingSynopsis)) {
+            FetchSynopsisPill(
+                isFetching = isFetchingSynopsis,
+                onClick = onFetchSynopsisClicked,
+                modifier = Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp),
             )
         }
         val tags = tagsProvider()
@@ -648,6 +659,53 @@ private fun ColumnScope.MangaContentInfo(
             },
             onClick = { doSearch(source.query(), false) },
         )
+    }
+}
+
+@Composable
+private fun FetchSynopsisPill(
+    isFetching: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        modifier = modifier
+            .clip(shape)
+            .clickable(enabled = !isFetching, onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isFetching) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 1.75.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            } else {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Sync,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = stringResource(
+                    if (isFetching) MR.strings.meowmi_fetching_synopsis else MR.strings.meowmi_action_fetch_synopsis,
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

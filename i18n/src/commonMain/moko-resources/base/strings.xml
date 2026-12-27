@@ -1159,4 +1159,18 @@
     <string name="meowmi_sync_chapter_backup_action_backup_all">Back Up Existing Downloads</string>
     <string name="meowmi_sync_chapter_backup_action_restore">Restore Chapters from Drive</string>
     <string name="meowmi_sync_chapter_backup_sign_in_hint">Sign in with Google Drive above to back up or restore chapter archives.</string>
+    <string name="meowmi_pref_auto_fetch_synopsis">Auto-fill missing synopses (MAL / MangaUpdates)</string>
+    <string name="meowmi_pref_auto_fetch_synopsis_summary">Automatically look up blank series descriptions from bound or matching MyAnimeList and MangaUpdates entries</string>
+    <string name="meowmi_action_fetch_synopsis">Fetch synopsis (MAL / MU)</string>
+    <string name="meowmi_fetching_synopsis">Fetching synopsis&#8230;</string>
+    <string name="meowmi_synopsis_updated">Synopsis updated from %1$s</string>
+    <string name="meowmi_synopsis_not_found">No matching synopsis found</string>
+    <string name="meowmi_synopsis_error">Failed to fetch synopsis: %1$s</string>
+    <string name="meowmi_pref_category_widget">Home screen widget</string>
+    <string name="meowmi_pref_widget_updates_mode">Updates widget view</string>
+    <string name="meowmi_pref_widget_mode_manga_only">Updated series only (scrollable)</string>
+    <string name="meowmi_pref_widget_mode_manga_chapters">Series &amp; updated chapters (scrollable)</string>
+    <string name="meowmi_widget_recent_updates">Recent Updates</string>
+    <string name="meowmi_widget_refresh">Refresh</string>
+    <string name="meowmi_widget_more_chapters">+%1$d more</string>
 </resources>

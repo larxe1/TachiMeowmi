@@ -1,5 +1,6 @@
 package eu.kanade.presentation.more.settings.screen
 
+import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
@@ -12,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.util.fastMap
 import androidx.core.content.ContextCompat
+import app.tachimeowmi.data.MeowmiSynopsisFetcher
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -22,6 +24,7 @@ import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
 import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
+import tachiyomi.core.common.preference.AndroidPreferenceStore
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.library.service.LibraryPreferences.Companion.DEVICE_CHARGING
@@ -117,6 +120,11 @@ object SettingsLibraryScreen : SearchableSettings {
         val autoUpdateIntervalPref = libraryPreferences.autoUpdateInterval
         val autoUpdateCategoriesPref = libraryPreferences.updateCategories
         val autoUpdateCategoriesExcludePref = libraryPreferences.updateCategoriesExclude
+        val autoFetchSynopsisPref = remember {
+            AndroidPreferenceStore(
+                context.getSharedPreferences(MeowmiSynopsisFetcher.PREFS_NAME, Context.MODE_PRIVATE),
+            ).getBoolean(MeowmiSynopsisFetcher.KEY_AUTO_FETCH_SYNOPSIS, true)
+        }
 
         val autoUpdateInterval by autoUpdateIntervalPref.collectAsState()
 
@@ -190,6 +198,11 @@ object SettingsLibraryScreen : SearchableSettings {
                     preference = libraryPreferences.autoUpdateMetadata,
                     title = stringResource(MR.strings.pref_library_update_refresh_metadata),
                     subtitle = stringResource(MR.strings.pref_library_update_refresh_metadata_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = autoFetchSynopsisPref,
+                    title = stringResource(MR.strings.meowmi_pref_auto_fetch_synopsis),
+                    subtitle = stringResource(MR.strings.meowmi_pref_auto_fetch_synopsis_summary),
                 ),
                 Preference.PreferenceItem.MultiSelectListPreference(
                     preference = libraryPreferences.autoUpdateMangaRestrictions,

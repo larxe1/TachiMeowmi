@@ -1,7 +1,7 @@
 {
-  "version": "1.0.7",
-  "build": 12,
+  "version": "1.0.8",
+  "build": 13,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.7: fix Android Google Drive v3 sync concurrency using version and md5Checksum snapshots when HTTP ETag headers are omitted, switch both Android and Windows app updaters to Google Drive first with GitHub Releases fallback, and integrate Google Drive as a Page Source control inside the Desktop Reader while removing the separate top-level Drive tab."
+  "releaseNotes": "TachiMeowmi v1.0.8: new cat app icon across Android and Windows with desktop taskbar icon fix, full 6-tab Windows settings, Google Drive backup status and progress card in More, automatic synopsis lookup from MangaUpdates and MyAnimeList, two-view scrollable Android Updates home-screen widget with a Settings > Appearance view toggle, and Windows parity for reading stats, panel bookmarks, tracking, incognito mode, and downloaded-only filtering."
 }

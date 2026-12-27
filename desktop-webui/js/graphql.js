@@ -17,6 +17,8 @@ const OFFLINE_SYNC_STATUS = {
     backupDownloadedChapters: false,
     deleteDriveBackupOnLocalDelete: true,
     autoSync: false,
+    autoSyncIntervalMinutes: 15,
+    autoSynopsisEnabled: true,
     isBusy: false,
     authError: false,
     statusText: 'Standalone mode',
@@ -24,6 +26,7 @@ const OFFLINE_SYNC_STATUS = {
     clientIdMasked: '',
     lastError: '',
     summary: null,
+    backupStatus: null,
 };
 
 const OFFLINE_UPDATE_STATUS = {
@@ -266,6 +269,19 @@ query MangaDetail($id: Int!) {
                 lastPageRead
                 pageCount
                 sourceOrder
+            }
+        }
+        trackRecords {
+            nodes {
+                id
+                trackerId
+                remoteId
+                title
+                status
+                lastChapterRead
+                totalChapters
+                score
+                remoteUrl
             }
         }
     }
@@ -830,6 +846,193 @@ export const api = {
         }
         return { ok: true };
     },
+
+    async getTrackers() {
+        try {
+            const data = await gql(
+                `query Trackers {
+                    trackers {
+                        nodes {
+                            id
+                            name
+                            icon
+                            isLoggedIn
+                            isTokenExpired
+                            authUrl
+                        }
+                    }
+                }`,
+            );
+            return data?.trackers?.nodes ?? [];
+        } catch {
+            const data = await gql(
+                `query TrackersFallback {
+                    trackers {
+                        nodes {
+                            id
+                            name
+                            isLoggedIn
+                        }
+                    }
+                }`,
+            );
+            return data?.trackers?.nodes ?? [];
+        }
+    },
+
+    async searchTracker(trackerId, query) {
+        const data = await gql(
+            `mutation SearchTracker($input: SearchTrackerInput!) {
+                searchTracker(input: $input) {
+                    trackSearches {
+                        remoteId
+                        title
+                        coverUrl
+                        summary
+                        publishingStatus
+                        totalChapters
+                        trackingUrl
+                    }
+                }
+            }`,
+            {
+                input: {
+                    trackerId: normalizeIntId(trackerId),
+                    query: String(query ?? ''),
+                },
+            },
+        );
+        return data?.searchTracker?.trackSearches ?? [];
+    },
+
+    async bindTrack(mangaId, trackerId, remoteId) {
+        const data = await gql(
+            `mutation BindTrack($input: BindTrackInput!) {
+                bindTrack(input: $input) {
+                    trackRecord {
+                        id
+                        mangaId
+                        trackerId
+                        remoteId
+                        title
+                        status
+                        lastChapterRead
+                        totalChapters
+                        score
+                        remoteUrl
+                    }
+                }
+            }`,
+            {
+                input: {
+                    mangaId: normalizeIntId(mangaId),
+                    trackerId: normalizeIntId(trackerId),
+                    remoteId: String(remoteId ?? ''),
+                },
+            },
+        );
+        return data?.bindTrack?.trackRecord ?? null;
+    },
+
+    async updateTrack(recordId, patch = {}) {
+        const input = { recordId: normalizeIntId(recordId) };
+        if (patch && typeof patch === 'object') {
+            if (Object.prototype.hasOwnProperty.call(patch, 'status') && patch.status !== undefined) {
+                const parsed = Math.trunc(Number(patch.status));
+                if (Number.isFinite(parsed)) input.status = parsed;
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'lastChapterRead') && patch.lastChapterRead !== undefined) {
+                const parsed = Number(patch.lastChapterRead);
+                if (Number.isFinite(parsed)) input.lastChapterRead = parsed;
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'score') && patch.score !== undefined) {
+                const parsed = Number(patch.score);
+                if (Number.isFinite(parsed)) input.score = parsed;
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'startDate') && patch.startDate !== undefined) {
+                input.startDate = patch.startDate === null ? null : String(patch.startDate);
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'finishDate') && patch.finishDate !== undefined) {
+                input.finishDate = patch.finishDate === null ? null : String(patch.finishDate);
+            }
+        }
+        const data = await gql(
+            `mutation UpdateTrack($input: UpdateTrackInput!) {
+                updateTrack(input: $input) {
+                    trackRecord {
+                        id
+                        status
+                        lastChapterRead
+                        score
+                    }
+                }
+            }`,
+            { input },
+        );
+        return data?.updateTrack?.trackRecord ?? null;
+    },
+
+    async unbindTrack(recordId) {
+        const data = await gql(
+            `mutation UnbindTrack($input: UnbindTrackInput!) {
+                unbindTrack(input: $input) {
+                    trackRecord {
+                        id
+                    }
+                }
+            }`,
+            {
+                input: {
+                    recordId: normalizeIntId(recordId),
+                },
+            },
+        );
+        return data?.unbindTrack?.trackRecord ?? null;
+    },
+
+    async loginTrackerCredentials(trackerId, username, password) {
+        const data = await gql(
+            `mutation LoginTrackerCredentials($input: LoginTrackerCredentialsInput!) {
+                loginTrackerCredentials(input: $input) {
+                    isLoggedIn
+                    tracker {
+                        id
+                        name
+                        isLoggedIn
+                    }
+                }
+            }`,
+            {
+                input: {
+                    trackerId: normalizeIntId(trackerId),
+                    username: String(username ?? ''),
+                    password: String(password ?? ''),
+                },
+            },
+        );
+        return data?.loginTrackerCredentials ?? null;
+    },
+
+    async logoutTracker(trackerId) {
+        const data = await gql(
+            `mutation LogoutTracker($input: LogoutTrackerInput!) {
+                logoutTracker(input: $input) {
+                    isLoggedIn
+                    tracker {
+                        id
+                        name
+                        isLoggedIn
+                    }
+                }
+            }`,
+            {
+                input: {
+                    trackerId: normalizeIntId(trackerId),
+                },
+            },
+        );
+        return data?.logoutTracker ?? null;
+    },
 };
 
 let cachedSyncConfigPromise = null;
@@ -1031,6 +1234,15 @@ export const syncBridge = {
             if (Object.prototype.hasOwnProperty.call(patch, 'deleteDriveBackupOnLocalDelete')) {
                 body.deleteDriveBackupOnLocalDelete = Boolean(patch.deleteDriveBackupOnLocalDelete);
             }
+            if (Object.prototype.hasOwnProperty.call(patch, 'autoSyncIntervalMinutes')) {
+                const parsed = Math.trunc(Number(patch.autoSyncIntervalMinutes));
+                if (Number.isFinite(parsed)) {
+                    body.autoSyncIntervalMinutes = parsed;
+                }
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'autoSynopsisEnabled')) {
+                body.autoSynopsisEnabled = Boolean(patch.autoSynopsisEnabled);
+            }
         }
         return syncRequest('/sync/settings', {
             method: 'POST',
@@ -1105,6 +1317,68 @@ export const driveBridge = {
         return syncRequest('/drive/chapter/delete', {
             method: 'POST',
             body,
+        });
+    },
+
+    async getBackupStatus() {
+        return syncRequest('/drive/backup/status', { method: 'GET' });
+    },
+
+    async backupAllDownloads() {
+        return syncRequest('/drive/backup/all', { method: 'POST' });
+    },
+};
+
+export const synopsisBridge = {
+    async lookup(title, { malId, muId } = {}) {
+        const params = new URLSearchParams();
+        if (title !== undefined && title !== null && String(title).trim()) {
+            params.set('title', String(title).trim());
+        }
+        if (malId !== undefined && malId !== null && String(malId).trim()) {
+            params.set('malId', String(malId).trim());
+        }
+        if (muId !== undefined && muId !== null && String(muId).trim()) {
+            params.set('muId', String(muId).trim());
+        }
+        const qs = params.toString();
+        return syncRequest(`/synopsis/lookup${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    },
+
+    async getSaved(mangaKey) {
+        const key = String(mangaKey ?? '').trim();
+        const qs = key ? `?mangaKey=${encodeURIComponent(key)}` : '';
+        return syncRequest(`/synopsis/get${qs}`, { method: 'GET' });
+    },
+
+    async save(mangaKey, synopsis, source) {
+        return syncRequest('/synopsis/save', {
+            method: 'POST',
+            body: {
+                mangaKey: String(mangaKey ?? ''),
+                synopsis: String(synopsis ?? ''),
+                source: String(source ?? ''),
+            },
+        });
+    },
+};
+
+export const bookmarksBridge = {
+    async list() {
+        return syncRequest('/bookmarks/panel', { method: 'GET' });
+    },
+
+    async add(entry = {}) {
+        return syncRequest('/bookmarks/panel', {
+            method: 'POST',
+            body: entry && typeof entry === 'object' ? entry : {},
+        });
+    },
+
+    async remove(id) {
+        return syncRequest('/bookmarks/panel/delete', {
+            method: 'POST',
+            body: { id },
         });
     },
 };

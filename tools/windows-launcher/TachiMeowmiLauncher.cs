@@ -482,6 +482,159 @@ namespace TachiMeowmiLauncher
                 DriveLibraryService.IsImageEntryName("ComicInfo.xml") ||
                 DriveLibraryService.IsImageEntryName("dir/"))
                 errors.Add("IsImageEntryName should skip metadata and folders");
+
+            // Browser launch args checks (offline)
+            string testProfileDir = @"C:\Users\Test\AppData\Local\TachiMeowmi\browser-profile";
+            string testLaunchArgs = BridgeHelper.BuildBrowserLaunchArgs("http://127.0.0.1:4567", testProfileDir);
+            if (testLaunchArgs.IndexOf("--user-data-dir=\"" + testProfileDir + "\"", StringComparison.Ordinal) < 0)
+                errors.Add("BuildBrowserLaunchArgs missing --user-data-dir: " + testLaunchArgs);
+            if (testLaunchArgs.IndexOf("--class=TachiMeowmi", StringComparison.Ordinal) < 0)
+                errors.Add("BuildBrowserLaunchArgs missing --class=TachiMeowmi: " + testLaunchArgs);
+            if (testLaunchArgs.IndexOf("--app=http://127.0.0.1:4567", StringComparison.Ordinal) < 0)
+                errors.Add("BuildBrowserLaunchArgs missing --app=: " + testLaunchArgs);
+
+            // BuildBackupStatus shape checks (offline)
+            Dictionary<string, object> sampleBackupStatus = SyncService.BuildBackupStatus(
+                true, 12, 5, 2, "Berserk", "Ch. 1", "Backing up 2 of 5", "", "2026-01-01T00:00:00Z", true, true);
+            string[] expectedBackupKeys = new string[]
+            {
+                "isRunning", "backedUpCount", "totalQueued", "completedCount",
+                "currentTitle", "currentChapter", "statusText", "lastError",
+                "lastCompletedAt", "hasDriveFileScope", "backupDownloadedChapters"
+            };
+            for (int i = 0; i < expectedBackupKeys.Length; i++)
+            {
+                if (!sampleBackupStatus.ContainsKey(expectedBackupKeys[i]))
+                    errors.Add("BuildBackupStatus missing key: " + expectedBackupKeys[i]);
+            }
+            if (!(sampleBackupStatus["isRunning"] is bool) || !(bool)sampleBackupStatus["isRunning"] ||
+                !(sampleBackupStatus["backedUpCount"] is int) || (int)sampleBackupStatus["backedUpCount"] != 12 ||
+                !(sampleBackupStatus["totalQueued"] is int) || (int)sampleBackupStatus["totalQueued"] != 5 ||
+                !(sampleBackupStatus["completedCount"] is int) || (int)sampleBackupStatus["completedCount"] != 2 ||
+                !string.Equals(Convert.ToString(sampleBackupStatus["currentTitle"]), "Berserk", StringComparison.Ordinal) ||
+                !string.Equals(Convert.ToString(sampleBackupStatus["currentChapter"]), "Ch. 1", StringComparison.Ordinal))
+            {
+                errors.Add("BuildBackupStatus field values mismatch");
+            }
+
+            // Synopsis sanitization checks (offline)
+            string rawSynopsis =
+                "<p>[b]Guts[/b], a former mercenary &amp; lone swordsman, travels a dark world.<br/>" +
+                "[i]See [url=https://example.com]details[/url] &quot;here&quot; &#39;now&#39;.[/i]</p>\n\n" +
+                "[Written by MAL Rewrite]  ";
+            string cleanedSynopsis = SynopsisService.SanitizeSynopsis(rawSynopsis);
+            if (cleanedSynopsis.IndexOf("<p>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cleanedSynopsis.IndexOf("[b]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cleanedSynopsis.IndexOf("[/url]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cleanedSynopsis.IndexOf("MAL Rewrite", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cleanedSynopsis.IndexOf("&amp;", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                errors.Add("SanitizeSynopsis left markup/entities/rewrite tag: " + cleanedSynopsis);
+            }
+            if (cleanedSynopsis.IndexOf("Guts, a former mercenary & lone swordsman", StringComparison.Ordinal) < 0 ||
+                cleanedSynopsis.IndexOf("See details \"here\" 'now'.", StringComparison.Ordinal) < 0)
+            {
+                errors.Add("SanitizeSynopsis altered text unexpectedly: " + cleanedSynopsis);
+            }
+
+            // Title similarity matching checks (offline)
+            double simScore;
+            if (!SynopsisService.IsStrictTitleMatch("Berserk", "Berserk", out simScore) || simScore < 0.99)
+                errors.Add("IsStrictTitleMatch should accept exact match");
+            if (!SynopsisService.IsStrictTitleMatch("Kaguya-sama: Love is War", "Kaguya-sama: Love Is War", out simScore))
+                errors.Add("IsStrictTitleMatch should accept case/punctuation match");
+            if (!SynopsisService.IsStrictTitleMatch("Spy x Family", "SPY\u00D7FAMILY", out simScore))
+                errors.Add("IsStrictTitleMatch should accept multiplication sign match");
+            if (!SynopsisService.IsStrictTitleMatch("Fullmetal Alchemist", "Full Metal Alchemist", out simScore))
+                errors.Add("IsStrictTitleMatch should accept spaceless match");
+            if (SynopsisService.IsStrictTitleMatch("Berserk", "Berserk of Gluttony", out simScore))
+                errors.Add("IsStrictTitleMatch should reject Berserk vs Berserk of Gluttony");
+            if (SynopsisService.IsStrictTitleMatch("Solo Leveling", "Solo Leveling: Ragnarok", out simScore))
+                errors.Add("IsStrictTitleMatch should reject Solo Leveling vs Solo Leveling: Ragnarok");
+            if (SynopsisService.IsStrictTitleMatch("Jujutsu Kaisen", "Jujutsu Kaisen 0", out simScore))
+                errors.Add("IsStrictTitleMatch should reject Jujutsu Kaisen vs Jujutsu Kaisen 0");
+            if (SynopsisService.IsStrictTitleMatch("Naruto", "Boruto", out simScore))
+                errors.Add("IsStrictTitleMatch should reject Naruto vs Boruto");
+
+            // PanelBookmarkStore CRUD checks (offline in temp dir)
+            string bmTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-bm-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(bmTempDir);
+                string bmFile = Path.Combine(bmTempDir, "panel_bookmarks.json");
+                string mockSyncDir = Path.Combine(bmTempDir, "sync-state");
+                Directory.CreateDirectory(mockSyncDir);
+                string mockSnapPath = Path.Combine(mockSyncDir, "sync_snapshot.json");
+                string mockSnapJson =
+                    "{\"panelBookmarks\":[{\"bookmarkKey\":\"123|/m/1|/c/1|4|1700000000000\"," +
+                    "\"source\":123,\"mangaUrl\":\"/m/1\",\"chapterUrl\":\"/c/1\",\"pageIndex\":4," +
+                    "\"mangaTitle\":\"Synced Manga\",\"chapterTitle\":\"Ch. 1\",\"note\":\"From Drive\",\"createdAt\":1700000000000}]}";
+                File.WriteAllText(mockSnapPath, mockSnapJson, new UTF8Encoding(false));
+
+                PanelBookmarkStore store = new PanelBookmarkStore(bmFile, mockSyncDir);
+                Dictionary<string, object> addInput1 = new Dictionary<string, object>();
+                addInput1["mangaId"] = 42;
+                addInput1["mangaKey"] = "100|/manga/berserk";
+                addInput1["mangaTitle"] = "Berserk";
+                addInput1["chapterId"] = 99;
+                addInput1["chapterUrl"] = "/ch/1";
+                addInput1["chapterName"] = "Chapter 1";
+                addInput1["pageIndex"] = 7;
+                addInput1["note"] = "Iconic panel";
+                Dictionary<string, object> added1 = store.Add(addInput1);
+                string addedId1 = added1 != null && added1.ContainsKey("id") ? Convert.ToString(added1["id"]) : "";
+                if (string.IsNullOrEmpty(addedId1))
+                    errors.Add("PanelBookmarkStore.Add did not generate an id");
+
+                Dictionary<string, object> addInput2 = new Dictionary<string, object>();
+                addInput2["mangaKey"] = "100|/manga/vagabond";
+                addInput2["mangaTitle"] = "Vagabond";
+                addInput2["chapterUrl"] = "/ch/2";
+                addInput2["chapterName"] = "Chapter 2";
+                addInput2["pageIndex"] = 12;
+                addInput2["note"] = "";
+                Dictionary<string, object> added2 = store.Add(addInput2);
+                string addedId2 = added2 != null && added2.ContainsKey("id") ? Convert.ToString(added2["id"]) : "";
+
+                // Reload via a fresh store instance to confirm atomic persistence & read-only sync merge
+                PanelBookmarkStore reloaded = new PanelBookmarkStore(bmFile, mockSyncDir);
+                List<Dictionary<string, object>> listed = reloaded.List();
+                if (listed.Count != 3)
+                    errors.Add("PanelBookmarkStore.List expected 3 bookmarks (2 local + 1 merged), got " + listed.Count);
+
+                reloaded.Delete(addedId1);
+                List<Dictionary<string, object>> afterDelete = reloaded.List();
+                if (afterDelete.Count != 2)
+                    errors.Add("PanelBookmarkStore.Delete expected 2 remaining bookmarks, got " + afterDelete.Count);
+                bool stillHasDeleted = false;
+                bool hasSecond = false;
+                for (int i = 0; i < afterDelete.Count; i++)
+                {
+                    string curId = Convert.ToString(afterDelete[i]["id"]);
+                    if (string.Equals(curId, addedId1, StringComparison.Ordinal)) stillHasDeleted = true;
+                    if (string.Equals(curId, addedId2, StringComparison.Ordinal)) hasSecond = true;
+                }
+                if (stillHasDeleted || !hasSecond)
+                    errors.Add("PanelBookmarkStore.Delete did not remove target bookmark cleanly");
+
+                // Ensure mock sync file was never modified
+                string afterSnapJson = File.ReadAllText(mockSnapPath, Encoding.UTF8);
+                if (!string.Equals(afterSnapJson, mockSnapJson, StringComparison.Ordinal))
+                    errors.Add("PanelBookmarkStore must not modify Drive sync files");
+            }
+            catch (Exception ex)
+            {
+                errors.Add("PanelBookmarkStore self-test threw: " + ex.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(bmTempDir))
+                        Directory.Delete(bmTempDir, true);
+                }
+                catch { }
+            }
         }
     }
 
@@ -495,10 +648,30 @@ namespace TachiMeowmiLauncher
             Path.Combine("js", "app.js")
         };
 
-        public static string GetAppDir()
+        public static string GetRootDataDir()
         {
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            return Path.Combine(local, "TachiMeowmi", "app");
+            return Path.Combine(local, "TachiMeowmi");
+        }
+
+        public static string GetBrowserProfileDir()
+        {
+            return Path.Combine(GetRootDataDir(), "browser-profile");
+        }
+
+        public static string GetSynopsesPath()
+        {
+            return Path.Combine(GetRootDataDir(), "synopses.json");
+        }
+
+        public static string GetPanelBookmarksPath()
+        {
+            return Path.Combine(GetRootDataDir(), "panel_bookmarks.json");
+        }
+
+        public static string GetAppDir()
+        {
+            return Path.Combine(GetRootDataDir(), "app");
         }
 
         public static string GetBridgeDir()
@@ -1060,6 +1233,7 @@ namespace TachiMeowmiLauncher
             cfg["syncIntervalMinutes"] = 15;
             cfg["backupDownloadedChapters"] = false;
             cfg["deleteDriveBackupOnLocalDelete"] = true;
+            cfg["autoSynopsisEnabled"] = true;
 
             string path = GetConfigPath();
             if (!File.Exists(path))
@@ -1102,6 +1276,44 @@ namespace TachiMeowmiLauncher
             return defaultValue;
         }
 
+        public static int GetConfigInt(Dictionary<string, object> cfg, string key, int defaultValue, int minValue, int maxValue)
+        {
+            int val = defaultValue;
+            if (cfg != null && cfg.ContainsKey(key) && cfg[key] != null)
+            {
+                object raw = cfg[key];
+                try
+                {
+                    if (raw is int)
+                    {
+                        val = (int)raw;
+                    }
+                    else if (raw is long)
+                    {
+                        long lv = (long)raw;
+                        if (lv >= int.MinValue && lv <= int.MaxValue) val = (int)lv;
+                    }
+                    else if (raw is double)
+                    {
+                        double dv = (double)raw;
+                        if (!double.IsNaN(dv) && !double.IsInfinity(dv)) val = (int)Math.Round(dv);
+                    }
+                    else
+                    {
+                        int parsed;
+                        if (int.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                        {
+                            val = parsed;
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (val < minValue) return minValue;
+            if (val > maxValue) return maxValue;
+            return val;
+        }
+
         public static void SaveConfigDict(Dictionary<string, object> cfg)
         {
             if (!cfg.ContainsKey("suwayomiUrl") || string.IsNullOrWhiteSpace(Convert.ToString(cfg["suwayomiUrl"])))
@@ -1124,12 +1336,20 @@ namespace TachiMeowmiLauncher
             {
                 cfg["deleteDriveBackupOnLocalDelete"] = true;
             }
+            if (!cfg.ContainsKey("autoSynopsisEnabled"))
+            {
+                cfg["autoSynopsisEnabled"] = true;
+            }
 
             JavaScriptSerializer js = new JavaScriptSerializer();
             AtomicWriteText(GetConfigPath(), js.Serialize(cfg));
         }
 
-        public static void SaveSyncSettings(bool? backupDownloadedChapters, bool? deleteDriveBackupOnLocalDelete)
+        public static void SaveSyncSettings(
+            bool? backupDownloadedChapters,
+            bool? deleteDriveBackupOnLocalDelete,
+            int? autoSyncIntervalMinutes,
+            bool? autoSynopsisEnabled)
         {
             Dictionary<string, object> cfg = LoadConfig();
             if (backupDownloadedChapters.HasValue)
@@ -1139,6 +1359,17 @@ namespace TachiMeowmiLauncher
             if (deleteDriveBackupOnLocalDelete.HasValue)
             {
                 cfg["deleteDriveBackupOnLocalDelete"] = deleteDriveBackupOnLocalDelete.Value;
+            }
+            if (autoSyncIntervalMinutes.HasValue)
+            {
+                int clamped = autoSyncIntervalMinutes.Value;
+                if (clamped < 5) clamped = 5;
+                if (clamped > 1440) clamped = 1440;
+                cfg["syncIntervalMinutes"] = clamped;
+            }
+            if (autoSynopsisEnabled.HasValue)
+            {
+                cfg["autoSynopsisEnabled"] = autoSynopsisEnabled.Value;
             }
             SaveConfigDict(cfg);
         }
@@ -1424,8 +1655,25 @@ namespace TachiMeowmiLauncher
             }
         }
 
+        public static string BuildBrowserLaunchArgs(string url, string profileDir)
+        {
+            string safeUrl = (url ?? "").Trim();
+            string safeProfile = (profileDir ?? "").Trim();
+            if (string.IsNullOrEmpty(safeProfile))
+            {
+                safeProfile = GetBrowserProfileDir();
+            }
+            string appArg = safeUrl.IndexOf(' ') >= 0
+                ? ("--app=\"" + safeUrl + "\"")
+                : ("--app=" + safeUrl);
+            return "--user-data-dir=\"" + safeProfile + "\" --class=TachiMeowmi " + appArg;
+        }
+
         public static void OpenReaderWindow(string url)
         {
+            string profileDir = GetBrowserProfileDir();
+            try { Directory.CreateDirectory(profileDir); } catch { }
+
             string[] candidates = new string[]
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
@@ -1440,9 +1688,32 @@ namespace TachiMeowmiLauncher
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = exe;
-                    psi.Arguments = "--app=" + url;
-                    psi.UseShellExecute = true;
-                    Process.Start(psi);
+                    psi.Arguments = BuildBrowserLaunchArgs(url, profileDir);
+                    psi.UseShellExecute = false;
+                    int spawnedPid = 0;
+                    try
+                    {
+                        Process proc = Process.Start(psi);
+                        if (proc != null)
+                        {
+                            try { spawnedPid = proc.Id; } catch { }
+                        }
+                    }
+                    catch
+                    {
+                        psi.UseShellExecute = true;
+                        Process proc = Process.Start(psi);
+                        if (proc != null)
+                        {
+                            try { spawnedPid = proc.Id; } catch { }
+                        }
+                    }
+
+                    try
+                    {
+                        WindowBrandingHelper.ApplyToReaderWindowAsync(spawnedPid, Application.ExecutablePath);
+                    }
+                    catch { }
                     return;
                 }
             }
@@ -1451,6 +1722,344 @@ namespace TachiMeowmiLauncher
             fallback.FileName = url;
             fallback.UseShellExecute = true;
             Process.Start(fallback);
+        }
+    }
+
+    static class WindowBrandingHelper
+    {
+        private const uint WM_SETICON = 0x0080;
+        private const int ICON_SMALL = 0;
+        private const int ICON_BIG = 1;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const ushort VT_LPWSTR = 31;
+        private const string AppUserModelId = "app.tachimeowmi.desktop";
+
+        private static readonly Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+        private static readonly Guid FMTID_AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+        private static readonly object IconLock = new object();
+        private static bool iconsInitialized;
+        private static IntPtr cachedSmallIcon = IntPtr.Zero;
+        private static IntPtr cachedBigIcon = IntPtr.Zero;
+
+        private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PropVariant
+        {
+            public ushort vt;
+            public ushort wReserved1;
+            public ushort wReserved2;
+            public ushort wReserved3;
+            public IntPtr p;
+            public IntPtr p2;
+        }
+
+        [ComImport]
+        [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig]
+            int GetCount(out uint cProps);
+
+            [PreserveSig]
+            int GetAt(uint iProp, out PropertyKey pkey);
+
+            [PreserveSig]
+            int GetValue(ref PropertyKey key, out PropVariant pv);
+
+            [PreserveSig]
+            int SetValue(ref PropertyKey key, ref PropVariant pv);
+
+            [PreserveSig]
+            int Commit();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd,
+            uint Msg,
+            IntPtr wParam,
+            IntPtr lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out IntPtr lpdwResult);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint ExtractIconEx(
+            string lpszFile,
+            int nIconIndex,
+            IntPtr[] phiconLarge,
+            IntPtr[] phiconSmall,
+            uint nIcons);
+
+        [DllImport("shell32.dll", PreserveSig = true)]
+        private static extern int SHGetPropertyStoreForWindow(
+            IntPtr hwnd,
+            ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IPropertyStore propertyStore);
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant pvar);
+
+        public static void ApplyToReaderWindowAsync(int spawnedPid, string exePath)
+        {
+            try
+            {
+                string safeExe = (exePath ?? "").Trim();
+                if (string.IsNullOrEmpty(safeExe)) return;
+
+                Thread t = new Thread(delegate()
+                {
+                    ApplyLoop(spawnedPid, safeExe);
+                });
+                t.IsBackground = true;
+                t.Name = "TachiMeowmiWindowBrand";
+                try { t.SetApartmentState(ApartmentState.STA); } catch { }
+                t.Start();
+            }
+            catch { }
+        }
+
+        private static void EnsureExeIconsLoaded(string exePath, out IntPtr hSmall, out IntPtr hBig)
+        {
+            lock (IconLock)
+            {
+                if (!iconsInitialized)
+                {
+                    iconsInitialized = true;
+                    try
+                    {
+                        IntPtr[] largeArr = new IntPtr[1];
+                        IntPtr[] smallArr = new IntPtr[1];
+                        uint extracted = ExtractIconEx(exePath, 0, largeArr, smallArr, 1);
+                        if (extracted > 0)
+                        {
+                            cachedBigIcon = largeArr[0];
+                            cachedSmallIcon = smallArr[0];
+                        }
+                    }
+                    catch { }
+
+                    if (cachedBigIcon == IntPtr.Zero || cachedSmallIcon == IntPtr.Zero)
+                    {
+                        try
+                        {
+                            Icon fallback = Icon.ExtractAssociatedIcon(exePath);
+                            if (fallback != null)
+                            {
+                                if (cachedBigIcon == IntPtr.Zero) cachedBigIcon = fallback.Handle;
+                                if (cachedSmallIcon == IntPtr.Zero) cachedSmallIcon = fallback.Handle;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                hSmall = cachedSmallIcon;
+                hBig = cachedBigIcon;
+            }
+        }
+
+        private static void ApplyLoop(int spawnedPid, string exePath)
+        {
+            try
+            {
+                Stopwatch totalWatch = Stopwatch.StartNew();
+                const int maxTotalMs = 15000;
+
+                IntPtr hSmall;
+                IntPtr hBig;
+                EnsureExeIconsLoaded(exePath, out hSmall, out hBig);
+
+                List<IntPtr> targets = new List<IntPtr>();
+                while (totalWatch.ElapsedMilliseconds < 11000)
+                {
+                    targets = FindChromiumReaderWindows(spawnedPid);
+                    if (targets.Count > 0)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(250);
+                }
+
+                if (targets.Count == 0)
+                {
+                    return;
+                }
+
+                ApplyToTargets(targets, exePath, hSmall, hBig);
+
+                // Re-apply gently at ~1.5s and ~4s so page load / favicon updates do not reset branding.
+                int[] delaysMs = new int[] { 1500, 2500 };
+                for (int i = 0; i < delaysMs.Length; i++)
+                {
+                    long remaining = maxTotalMs - totalWatch.ElapsedMilliseconds;
+                    if (remaining <= 200) break;
+                    int waitMs = (int)Math.Min(delaysMs[i], remaining - 150);
+                    if (waitMs > 0)
+                    {
+                        Thread.Sleep(waitMs);
+                    }
+                    if (totalWatch.ElapsedMilliseconds >= maxTotalMs) break;
+
+                    List<IntPtr> refreshed = FindChromiumReaderWindows(spawnedPid);
+                    if (refreshed.Count > 0)
+                    {
+                        targets = refreshed;
+                    }
+                    ApplyToTargets(targets, exePath, hSmall, hBig);
+                }
+            }
+            catch { }
+        }
+
+        private static List<IntPtr> FindChromiumReaderWindows(int spawnedPid)
+        {
+            List<IntPtr> found = new List<IntPtr>();
+            try
+            {
+                EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+                {
+                    try
+                    {
+                        if (!IsWindowVisible(hwnd)) return true;
+                        StringBuilder cls = new StringBuilder(64);
+                        int clsLen = GetClassName(hwnd, cls, cls.Capacity);
+                        if (clsLen <= 0) return true;
+                        if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+
+                        uint pid = 0;
+                        GetWindowThreadProcessId(hwnd, out pid);
+                        bool pidMatch = (spawnedPid > 0 && pid == (uint)spawnedPid);
+
+                        bool titleMatch = false;
+                        int textLen = GetWindowTextLength(hwnd);
+                        if (textLen > 0)
+                        {
+                            StringBuilder titleBuf = new StringBuilder(Math.Min(textLen + 1, 512));
+                            GetWindowText(hwnd, titleBuf, titleBuf.Capacity);
+                            string title = titleBuf.ToString();
+                            if (title.IndexOf("TachiMeowmi", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                titleMatch = true;
+                            }
+                        }
+
+                        if (pidMatch || titleMatch)
+                        {
+                            found.Add(hwnd);
+                        }
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
+        private static void ApplyToTargets(List<IntPtr> targets, string exePath, IntPtr hSmall, IntPtr hBig)
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                IntPtr hwnd = targets[i];
+                if (hwnd == IntPtr.Zero) continue;
+                ApplyWindowIcon(hwnd, hSmall, hBig);
+                ApplyWindowAppUserModel(hwnd, exePath);
+            }
+        }
+
+        private static void ApplyWindowIcon(IntPtr hwnd, IntPtr hSmall, IntPtr hBig)
+        {
+            try
+            {
+                IntPtr ignored;
+                if (hSmall != IntPtr.Zero)
+                {
+                    SendMessageTimeout(hwnd, WM_SETICON, new IntPtr(ICON_SMALL), hSmall, SMTO_ABORTIFHUNG, 1500, out ignored);
+                }
+                if (hBig != IntPtr.Zero)
+                {
+                    SendMessageTimeout(hwnd, WM_SETICON, new IntPtr(ICON_BIG), hBig, SMTO_ABORTIFHUNG, 1500, out ignored);
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplyWindowAppUserModel(IntPtr hwnd, string exePath)
+        {
+            IPropertyStore store = null;
+            try
+            {
+                Guid iid = IID_IPropertyStore;
+                int hr = SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+                if (hr != 0 || store == null)
+                {
+                    return;
+                }
+
+                SetStringProperty(store, 5, AppUserModelId);
+                SetStringProperty(store, 3, exePath + ",0");
+                SetStringProperty(store, 4, "TachiMeowmi");
+                SetStringProperty(store, 2, "\"" + exePath + "\"");
+                store.Commit();
+            }
+            catch { }
+            finally
+            {
+                if (store != null)
+                {
+                    try { Marshal.ReleaseComObject(store); } catch { }
+                }
+            }
+        }
+
+        private static void SetStringProperty(IPropertyStore store, uint pid, string value)
+        {
+            PropertyKey key = new PropertyKey();
+            key.fmtid = FMTID_AppUserModel;
+            key.pid = pid;
+
+            PropVariant pv = new PropVariant();
+            pv.vt = VT_LPWSTR;
+            pv.p = Marshal.StringToCoTaskMemUni(value ?? "");
+            try
+            {
+                store.SetValue(ref key, ref pv);
+            }
+            finally
+            {
+                try { PropVariantClear(ref pv); } catch { }
+            }
         }
     }
 
@@ -1473,7 +2082,17 @@ namespace TachiMeowmiLauncher
         private string statusText;
         private string lastSyncedAt;
         private string lastError = "";
+        private int autoSyncIntervalMinutes = 15;
         private System.Threading.Timer autoSyncTimer;
+
+        private bool backupIsRunning;
+        private int backupTotalQueued;
+        private int backupCompletedCount;
+        private string backupCurrentTitle = "";
+        private string backupCurrentChapter = "";
+        private string backupStatusText = "";
+        private string backupLastError = "";
+        private string backupLastCompletedAt = "";
 
         public SyncService()
         {
@@ -1482,7 +2101,9 @@ namespace TachiMeowmiLauncher
             lastSyncedAt = Convert.ToString(state["lastSyncedAt"]);
             statusText = BuildIdleStatusText();
 
-            int intervalMs = 15 * 60 * 1000;
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            autoSyncIntervalMinutes = BridgeHelper.GetConfigInt(cfg, "syncIntervalMinutes", 15, 5, 1440);
+            int intervalMs = autoSyncIntervalMinutes * 60 * 1000;
             autoSyncTimer = new System.Threading.Timer(OnAutoSyncTick, null, intervalMs, intervalMs);
         }
 
@@ -1619,12 +2240,47 @@ namespace TachiMeowmiLauncher
             return GetStatusSnapshot();
         }
 
-        public SyncCommandResult UpdateSyncSettings(bool? backupDownloadedChapters, bool? deleteDriveBackupOnLocalDelete)
+        public SyncCommandResult UpdateSyncSettings(
+            bool? backupDownloadedChapters,
+            bool? deleteDriveBackupOnLocalDelete,
+            int? autoSyncIntervalMinutes,
+            bool? autoSynopsisEnabled)
         {
             SyncCommandResult res = new SyncCommandResult();
             try
             {
-                BridgeHelper.SaveSyncSettings(backupDownloadedChapters, deleteDriveBackupOnLocalDelete);
+                int? clampedInterval = null;
+                if (autoSyncIntervalMinutes.HasValue)
+                {
+                    int v = autoSyncIntervalMinutes.Value;
+                    if (v < 5) v = 5;
+                    if (v > 1440) v = 1440;
+                    clampedInterval = v;
+                }
+
+                BridgeHelper.SaveSyncSettings(
+                    backupDownloadedChapters,
+                    deleteDriveBackupOnLocalDelete,
+                    clampedInterval,
+                    autoSynopsisEnabled);
+
+                if (clampedInterval.HasValue)
+                {
+                    lock (stateLock)
+                    {
+                        this.autoSyncIntervalMinutes = clampedInterval.Value;
+                        if (!disposed && autoSyncTimer != null)
+                        {
+                            int intervalMs = clampedInterval.Value * 60 * 1000;
+                            try
+                            {
+                                autoSyncTimer.Change(intervalMs, intervalMs);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
                 res.Ok = true;
                 res.HttpStatus = 200;
                 res.Status = GetStatusSnapshot();
@@ -1638,6 +2294,528 @@ namespace TachiMeowmiLauncher
                 res.Error = "Could not save sync settings: " + ex.Message;
                 res.Status = GetStatusSnapshot();
                 return res;
+            }
+        }
+
+        public static Dictionary<string, object> BuildBackupStatus(
+            bool isRunning,
+            int backedUpCount,
+            int totalQueued,
+            int completedCount,
+            string currentTitle,
+            string currentChapter,
+            string statusText,
+            string lastError,
+            string lastCompletedAt,
+            bool hasDriveFileScope,
+            bool backupDownloadedChapters)
+        {
+            Dictionary<string, object> backup = new Dictionary<string, object>();
+            backup["isRunning"] = isRunning;
+            backup["backedUpCount"] = backedUpCount < 0 ? 0 : backedUpCount;
+            backup["totalQueued"] = totalQueued < 0 ? 0 : totalQueued;
+            backup["completedCount"] = completedCount < 0 ? 0 : completedCount;
+            backup["currentTitle"] = currentTitle ?? "";
+            backup["currentChapter"] = currentChapter ?? "";
+            backup["statusText"] = statusText ?? "";
+            backup["lastError"] = lastError ?? "";
+            backup["lastCompletedAt"] = lastCompletedAt ?? "";
+            backup["hasDriveFileScope"] = hasDriveFileScope;
+            backup["backupDownloadedChapters"] = backupDownloadedChapters;
+            return backup;
+        }
+
+        public Dictionary<string, object> GetBackupStatusSnapshot()
+        {
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            lock (stateLock)
+            {
+                return BuildBackupStatusLocked(cfg);
+            }
+        }
+
+        private Dictionary<string, object> BuildBackupStatusLocked(Dictionary<string, object> cfg)
+        {
+            int backedUp = CountBackedUpChapters();
+            bool hasScope = BridgeHelper.HasDriveFileScope();
+            bool backupEnabled = BridgeHelper.GetConfigBool(cfg, "backupDownloadedChapters", false);
+            return BuildBackupStatus(
+                backupIsRunning,
+                backedUp,
+                backupTotalQueued,
+                backupCompletedCount,
+                backupCurrentTitle,
+                backupCurrentChapter,
+                backupStatusText,
+                backupLastError,
+                backupLastCompletedAt,
+                hasScope,
+                backupEnabled);
+        }
+
+        private static Dictionary<string, object> ReadBackupEntriesMap()
+        {
+            string path = BridgeHelper.GetDriveBackupsIndexPath();
+            if (!File.Exists(path)) return null;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                js.MaxJsonLength = 8 * 1024 * 1024;
+                Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(raw);
+                if (root == null) return null;
+                if (root.ContainsKey("entries") && root["entries"] is Dictionary<string, object>)
+                {
+                    return (Dictionary<string, object>)root["entries"];
+                }
+                return root;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static int CountBackedUpChapters()
+        {
+            Dictionary<string, object> map = ReadBackupEntriesMap();
+            if (map == null) return 0;
+            int count = 0;
+            foreach (KeyValuePair<string, object> kv in map)
+            {
+                if (kv.Value is Dictionary<string, object>)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private static HashSet<string> LoadBackedUpChapterHashes()
+        {
+            HashSet<string> hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, object> map = ReadBackupEntriesMap();
+            if (map == null) return hashes;
+            foreach (KeyValuePair<string, object> kv in map)
+            {
+                Dictionary<string, object> entry = kv.Value as Dictionary<string, object>;
+                if (entry == null) continue;
+                if (!string.IsNullOrEmpty(kv.Key))
+                {
+                    hashes.Add(kv.Key);
+                }
+                if (entry.ContainsKey("chapterHash") && entry["chapterHash"] != null)
+                {
+                    string chHash = Convert.ToString(entry["chapterHash"]).Trim();
+                    if (chHash.Length > 0) hashes.Add(chHash);
+                }
+            }
+            return hashes;
+        }
+
+        private class DownloadedChapterItem
+        {
+            public int ChapterId;
+            public string MangaTitle;
+            public string ChapterName;
+            public string ChapterHash;
+        }
+
+        public bool StartBackupAll(
+            out int httpStatus,
+            out string code,
+            out string error,
+            out Dictionary<string, object> backupSnapshot)
+        {
+            httpStatus = 200;
+            code = null;
+            error = null;
+
+            if (!BridgeHelper.HasValidTokens())
+            {
+                httpStatus = 400;
+                code = "NOT_SIGNED_IN";
+                error = "Sign in with Google first.";
+                backupSnapshot = GetBackupStatusSnapshot();
+                return false;
+            }
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                httpStatus = 400;
+                code = "MISSING_DRIVE_SCOPE";
+                error = "Sign in again to grant Google Drive file access for chapter backups.";
+                backupSnapshot = GetBackupStatusSnapshot();
+                return false;
+            }
+
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            lock (stateLock)
+            {
+                if (backupIsRunning)
+                {
+                    httpStatus = 409;
+                    code = "BACKUP_BUSY";
+                    error = "A chapter backup is already running.";
+                    backupSnapshot = BuildBackupStatusLocked(cfg);
+                    return false;
+                }
+                backupIsRunning = true;
+                backupTotalQueued = 0;
+                backupCompletedCount = 0;
+                backupCurrentTitle = "";
+                backupCurrentChapter = "";
+                backupLastError = "";
+                backupStatusText = "Scanning downloaded chapters...";
+                backupSnapshot = BuildBackupStatusLocked(cfg);
+            }
+
+            Thread worker = new Thread(RunBackupAllWorker);
+            worker.IsBackground = true;
+            worker.Name = "TachiMeowmiDriveBackupAll";
+            worker.Start();
+            return true;
+        }
+
+        private void RunBackupAllWorker()
+        {
+            int succeeded = 0;
+            int failed = 0;
+            string lastErr = "";
+
+            try
+            {
+                Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+                List<DownloadedChapterItem> downloaded = FetchDownloadedChaptersFromSuwayomi(cfg);
+                HashSet<string> existingHashes = LoadBackedUpChapterHashes();
+
+                List<DownloadedChapterItem> pending = new List<DownloadedChapterItem>();
+                for (int i = 0; i < downloaded.Count; i++)
+                {
+                    DownloadedChapterItem item = downloaded[i];
+                    if (string.IsNullOrEmpty(item.ChapterHash) || !existingHashes.Contains(item.ChapterHash))
+                    {
+                        pending.Add(item);
+                    }
+                }
+
+                lock (stateLock)
+                {
+                    backupTotalQueued = pending.Count;
+                    backupCompletedCount = 0;
+                    if (pending.Count == 0)
+                    {
+                        backupStatusText = "All downloaded chapters are already backed up.";
+                    }
+                    else
+                    {
+                        backupStatusText = string.Format("Queued {0} chapter(s) for Drive backup...", pending.Count);
+                    }
+                }
+
+                if (pending.Count > 0)
+                {
+                    BridgeHelper.ExtractBridgeResources();
+                    string pythonExe = EnsurePythonEmbeddedOrSystem();
+
+                    for (int i = 0; i < pending.Count; i++)
+                    {
+                        bool stop;
+                        lock (stateLock) { stop = disposed; }
+                        if (stop) break;
+
+                        DownloadedChapterItem item = pending[i];
+                        lock (stateLock)
+                        {
+                            backupCurrentTitle = item.MangaTitle ?? "";
+                            backupCurrentChapter = item.ChapterName ?? "";
+                            backupStatusText = string.Format(
+                                "Backing up {0} of {1}: {2}",
+                                i + 1,
+                                pending.Count,
+                                string.IsNullOrEmpty(item.MangaTitle) ? ("Chapter " + item.ChapterId) : item.MangaTitle);
+                        }
+
+                        // Wait briefly if a sync operation is momentarily holding isBusy
+                        int waitLoops = 0;
+                        bool acquiredBusy = false;
+                        while (waitLoops < 60)
+                        {
+                            lock (stateLock)
+                            {
+                                if (disposed) break;
+                                if (!isBusy)
+                                {
+                                    isBusy = true;
+                                    acquiredBusy = true;
+                                    break;
+                                }
+                            }
+                            Thread.Sleep(500);
+                            waitLoops++;
+                        }
+
+                        if (!acquiredBusy)
+                        {
+                            failed++;
+                            lastErr = "Skipped chapter because another sync operation stayed busy.";
+                            lock (stateLock) { backupLastError = lastErr; }
+                            continue;
+                        }
+
+                        try
+                        {
+                            ExecuteBackupChapterProcess(pythonExe, item.ChapterId);
+                            succeeded++;
+                            lock (stateLock)
+                            {
+                                backupCompletedCount = succeeded;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            failed++;
+                            lastErr = ex.Message;
+                            BridgeHelper.Log("Backup-all failed for chapter " + item.ChapterId + ": " + ex.Message);
+                            lock (stateLock)
+                            {
+                                backupLastError = lastErr;
+                            }
+                        }
+                        finally
+                        {
+                            lock (stateLock)
+                            {
+                                isBusy = false;
+                            }
+                        }
+                    }
+                }
+
+                string finishedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                lock (stateLock)
+                {
+                    backupCurrentTitle = "";
+                    backupCurrentChapter = "";
+                    backupLastCompletedAt = finishedAt;
+                    if (pending.Count == 0)
+                    {
+                        backupStatusText = "All downloaded chapters are already backed up.";
+                        backupLastError = "";
+                    }
+                    else if (failed == 0)
+                    {
+                        backupStatusText = string.Format("Backed up {0} chapter(s) to Google Drive.", succeeded);
+                        backupLastError = "";
+                    }
+                    else
+                    {
+                        backupStatusText = string.Format("Backed up {0} of {1} chapter(s) ({2} failed).", succeeded, pending.Count, failed);
+                        backupLastError = lastErr;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeHelper.Log("Backup-all worker failed: " + ex.Message);
+                lock (stateLock)
+                {
+                    backupCurrentTitle = "";
+                    backupCurrentChapter = "";
+                    backupLastError = ex.Message;
+                    backupStatusText = "Backup failed: " + ex.Message;
+                }
+            }
+            finally
+            {
+                lock (stateLock)
+                {
+                    backupIsRunning = false;
+                }
+            }
+        }
+
+        private static List<DownloadedChapterItem> FetchDownloadedChaptersFromSuwayomi(Dictionary<string, object> cfg)
+        {
+            List<DownloadedChapterItem> items = new List<DownloadedChapterItem>();
+            string baseUrl = BridgeHelper.GetSuwayomiBaseUrl().TrimEnd('/');
+            string gqlUrl = baseUrl + "/api/graphql";
+
+            string query1 =
+                "{\"query\":\"{ chapters(condition: { isDownloaded: true }) { nodes { id url name chapterNumber isDownloaded manga { id sourceId url title source { id } } } } }\"}";
+            Dictionary<string, object> resp1 = PostSuwayomiGraphQL(gqlUrl, query1, cfg);
+            Dictionary<string, object> data1 = resp1 != null && resp1.ContainsKey("data")
+                ? resp1["data"] as Dictionary<string, object> : null;
+            Dictionary<string, object> chaptersObj = data1 != null && data1.ContainsKey("chapters")
+                ? data1["chapters"] as Dictionary<string, object> : null;
+
+            if (chaptersObj != null && chaptersObj.ContainsKey("nodes") && chaptersObj["nodes"] is System.Collections.IEnumerable)
+            {
+                foreach (object nodeObj in (System.Collections.IEnumerable)chaptersObj["nodes"])
+                {
+                    Dictionary<string, object> ch = nodeObj as Dictionary<string, object>;
+                    if (ch == null) continue;
+                    Dictionary<string, object> manga = ch.ContainsKey("manga") ? ch["manga"] as Dictionary<string, object> : null;
+                    AddDownloadedChapterIfValid(items, manga, ch);
+                }
+                return items;
+            }
+
+            // Fallback query through in-library mangas
+            string query2 =
+                "{\"query\":\"{ mangas(condition: { inLibrary: true }) { nodes { id sourceId url title source { id } chapters { nodes { id url name chapterNumber isDownloaded } } } } }\"}";
+            Dictionary<string, object> resp2 = PostSuwayomiGraphQL(gqlUrl, query2, cfg);
+            Dictionary<string, object> data2 = resp2 != null && resp2.ContainsKey("data")
+                ? resp2["data"] as Dictionary<string, object> : null;
+            Dictionary<string, object> mangasObj = data2 != null && data2.ContainsKey("mangas")
+                ? data2["mangas"] as Dictionary<string, object> : null;
+
+            if (mangasObj != null && mangasObj.ContainsKey("nodes") && mangasObj["nodes"] is System.Collections.IEnumerable)
+            {
+                foreach (object mObj in (System.Collections.IEnumerable)mangasObj["nodes"])
+                {
+                    Dictionary<string, object> manga = mObj as Dictionary<string, object>;
+                    if (manga == null) continue;
+                    Dictionary<string, object> chConn = manga.ContainsKey("chapters") ? manga["chapters"] as Dictionary<string, object> : null;
+                    if (chConn == null || !chConn.ContainsKey("nodes") || !(chConn["nodes"] is System.Collections.IEnumerable)) continue;
+                    foreach (object cObj in (System.Collections.IEnumerable)chConn["nodes"])
+                    {
+                        Dictionary<string, object> ch = cObj as Dictionary<string, object>;
+                        if (ch == null) continue;
+                        AddDownloadedChapterIfValid(items, manga, ch);
+                    }
+                }
+            }
+
+            return items;
+        }
+
+        private static void AddDownloadedChapterIfValid(
+            List<DownloadedChapterItem> items,
+            Dictionary<string, object> manga,
+            Dictionary<string, object> ch)
+        {
+            if (manga == null || ch == null) return;
+            bool isDownloaded = ch.ContainsKey("isDownloaded") && ch["isDownloaded"] is bool && (bool)ch["isDownloaded"];
+            if (!isDownloaded) return;
+
+            int chId = 0;
+            if (ch.ContainsKey("id") && ch["id"] != null)
+            {
+                int.TryParse(Convert.ToString(ch["id"], CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out chId);
+            }
+            if (chId <= 0) return;
+
+            string chUrl = ch.ContainsKey("url") && ch["url"] != null ? Convert.ToString(ch["url"]) : "";
+            string mangaUrl = manga.ContainsKey("url") && manga["url"] != null ? Convert.ToString(manga["url"]) : "";
+            if (string.IsNullOrEmpty(chUrl) || string.IsNullOrEmpty(mangaUrl)) return;
+
+            string sourceIdStr = "";
+            if (manga.ContainsKey("sourceId") && manga["sourceId"] != null)
+            {
+                sourceIdStr = Convert.ToString(manga["sourceId"], CultureInfo.InvariantCulture).Trim();
+            }
+            if (string.IsNullOrEmpty(sourceIdStr) || sourceIdStr == "0")
+            {
+                Dictionary<string, object> srcObj = manga.ContainsKey("source") ? manga["source"] as Dictionary<string, object> : null;
+                if (srcObj != null && srcObj.ContainsKey("id") && srcObj["id"] != null)
+                {
+                    sourceIdStr = Convert.ToString(srcObj["id"], CultureInfo.InvariantCulture).Trim();
+                }
+            }
+            if (string.IsNullOrEmpty(sourceIdStr)) sourceIdStr = "0";
+
+            string mangaKey = sourceIdStr + "|" + mangaUrl;
+            DownloadedChapterItem item = new DownloadedChapterItem();
+            item.ChapterId = chId;
+            item.MangaTitle = manga.ContainsKey("title") && manga["title"] != null ? Convert.ToString(manga["title"]) : "";
+            item.ChapterName = ch.ContainsKey("name") && ch["name"] != null ? Convert.ToString(ch["name"]) : ("Chapter " + chId);
+            item.ChapterHash = DriveLibraryService.ComputeChapterHash(mangaKey, chUrl);
+            items.Add(item);
+        }
+
+        private static Dictionary<string, object> PostSuwayomiGraphQL(string gqlUrl, string jsonBody, Dictionary<string, object> cfg)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(gqlUrl);
+            req.Method = "POST";
+            req.ContentType = "application/json";
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 30000;
+
+            string authMode = cfg != null && cfg.ContainsKey("suwayomiAuthMode") && cfg["suwayomiAuthMode"] != null
+                ? Convert.ToString(cfg["suwayomiAuthMode"]).Trim() : "NONE";
+            if (string.Equals(authMode, "BASIC_AUTH", StringComparison.OrdinalIgnoreCase))
+            {
+                string user = cfg.ContainsKey("suwayomiUsername") && cfg["suwayomiUsername"] != null ? Convert.ToString(cfg["suwayomiUsername"]) : "";
+                string pass = cfg.ContainsKey("suwayomiPassword") && cfg["suwayomiPassword"] != null ? Convert.ToString(cfg["suwayomiPassword"]) : "";
+                string basic = Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
+                req.Headers["Authorization"] = "Basic " + basic;
+            }
+
+            byte[] payloadBytes = Encoding.UTF8.GetBytes(jsonBody);
+            req.ContentLength = payloadBytes.Length;
+            using (Stream reqStream = req.GetRequestStream())
+            {
+                reqStream.Write(payloadBytes, 0, payloadBytes.Length);
+            }
+
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = sr.ReadToEnd();
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                js.MaxJsonLength = 16 * 1024 * 1024;
+                return js.Deserialize<Dictionary<string, object>>(text);
+            }
+        }
+
+        private string ExecuteBackupChapterProcess(string pythonExe, int chapterId)
+        {
+            string entry = Path.Combine(BridgeHelper.GetBridgeDir(), "tachimeowmi_sync_bridge.py");
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = pythonExe;
+            psi.Arguments = "\"" + entry + "\" backup-chapter --chapter-id " + chapterId.ToString(CultureInfo.InvariantCulture);
+            psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            using (Process p = new Process())
+            {
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                {
+                    if (ev.Data != null) stdout.AppendLine(ev.Data);
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                {
+                    if (ev.Data != null) stderr.AppendLine(ev.Data);
+                };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                if (!p.WaitForExit(180000))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new TimeoutException("Chapter backup timed out. Please try again.");
+                }
+                p.WaitForExit();
+
+                string summary = PickLastMeaningfulLine(stdout.ToString());
+                string errText = PickLastMeaningfulLine(stderr.ToString());
+                if (p.ExitCode != 0)
+                {
+                    string msg = !string.IsNullOrEmpty(errText) ? errText :
+                        (!string.IsNullOrEmpty(summary) ? summary : "Chapter backup failed.");
+                    throw new InvalidOperationException(msg);
+                }
+
+                return !string.IsNullOrEmpty(summary) ? summary : "Chapter backed up to Google Drive.";
             }
         }
 
@@ -1696,60 +2874,15 @@ namespace TachiMeowmiLauncher
             {
                 BridgeHelper.ExtractBridgeResources();
                 string pythonExe = EnsurePythonEmbeddedOrSystem();
-                string entry = Path.Combine(BridgeHelper.GetBridgeDir(), "tachimeowmi_sync_bridge.py");
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = pythonExe;
-                psi.Arguments = "\"" + entry + "\" backup-chapter --chapter-id " + chapterId.ToString(CultureInfo.InvariantCulture);
-                psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-
-                StringBuilder stdout = new StringBuilder();
-                StringBuilder stderr = new StringBuilder();
-                using (Process p = new Process())
+                string okSummary = ExecuteBackupChapterProcess(pythonExe, chapterId);
+                lock (stateLock)
                 {
-                    p.StartInfo = psi;
-                    p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
-                    {
-                        if (ev.Data != null) stdout.AppendLine(ev.Data);
-                    };
-                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
-                    {
-                        if (ev.Data != null) stderr.AppendLine(ev.Data);
-                    };
-                    p.Start();
-                    p.BeginOutputReadLine();
-                    p.BeginErrorReadLine();
-
-                    if (!p.WaitForExit(180000))
-                    {
-                        try { p.Kill(); } catch { }
-                        throw new TimeoutException("Chapter backup timed out. Please try again.");
-                    }
-                    p.WaitForExit();
-
-                    string summary = PickLastMeaningfulLine(stdout.ToString());
-                    string errText = PickLastMeaningfulLine(stderr.ToString());
-                    if (p.ExitCode != 0)
-                    {
-                        string msg = !string.IsNullOrEmpty(errText) ? errText :
-                            (!string.IsNullOrEmpty(summary) ? summary : "Chapter backup failed.");
-                        throw new InvalidOperationException(msg);
-                    }
-
-                    string okSummary = !string.IsNullOrEmpty(summary) ? summary : "Chapter backed up to Google Drive.";
-                    lock (stateLock)
-                    {
-                        lastError = "";
-                        statusText = okSummary;
-                    }
-                    res.Ok = true;
-                    res.HttpStatus = 200;
-                    res.Summary = okSummary;
+                    lastError = "";
+                    statusText = okSummary;
                 }
+                res.Ok = true;
+                res.HttpStatus = 200;
+                res.Summary = okSummary;
             }
             catch (Exception ex)
             {
@@ -1970,12 +3103,15 @@ namespace TachiMeowmiLauncher
             status["backupDownloadedChapters"] = BridgeHelper.GetConfigBool(cfg, "backupDownloadedChapters", false);
             status["deleteDriveBackupOnLocalDelete"] = BridgeHelper.GetConfigBool(cfg, "deleteDriveBackupOnLocalDelete", true);
             status["autoSync"] = autoSync;
+            status["autoSyncIntervalMinutes"] = BridgeHelper.GetConfigInt(cfg, "syncIntervalMinutes", autoSyncIntervalMinutes, 5, 1440);
+            status["autoSynopsisEnabled"] = BridgeHelper.GetConfigBool(cfg, "autoSynopsisEnabled", true);
             status["isBusy"] = isBusy;
             status["statusText"] = statusText ?? "";
             status["lastSyncedAt"] = lastSyncedAt ?? "";
             status["clientIdMasked"] = BridgeHelper.MaskClientId(cfg);
             status["lastError"] = lastError ?? "";
             status["summary"] = BridgeHelper.LoadLastSyncSummary();
+            status["backupStatus"] = BuildBackupStatusLocked(cfg);
             return status;
         }
 
@@ -4614,6 +5750,1037 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    class SynopsisService
+    {
+        private const string UserAgent = "TachiMeowmi-Desktop/1.0";
+        private const int HttpTimeoutMs = 10000;
+
+        private static readonly Regex HtmlLineBreakRegex =
+            new Regex(@"<\s*(?:br\s*/?|/\s*p|/\s*div)\s*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HtmlTagRegex =
+            new Regex(@"<[^>]+>", RegexOptions.Compiled);
+        private static readonly Regex BbCodeTagRegex =
+            new Regex(@"\[/?(?:b|i|u|s|url|img|quote|spoiler|color|size|list|center|code|hr|\*)(?:=[^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex MalRewriteRegex =
+            new Regex(@"\s*\[Written by MAL Rewrite\]\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HorizontalSpacesRegex =
+            new Regex(@"[ \t]+", RegexOptions.Compiled);
+        private static readonly Regex ExcessNewlinesRegex =
+            new Regex(@"\n{3,}", RegexOptions.Compiled);
+        private static readonly Regex DigitRunRegex =
+            new Regex(@"\d+", RegexOptions.Compiled);
+
+        private readonly object storeLock = new object();
+        private readonly string storePath;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        public SynopsisService()
+            : this(BridgeHelper.GetSynopsesPath())
+        {
+        }
+
+        public SynopsisService(string storePath)
+        {
+            this.storePath = string.IsNullOrEmpty(storePath) ? BridgeHelper.GetSynopsesPath() : storePath;
+            serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        public static string SanitizeSynopsis(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+
+            string text = raw.Replace("\r\n", "\n").Replace("\r", "\n");
+            text = HtmlLineBreakRegex.Replace(text, "\n");
+            text = HtmlTagRegex.Replace(text, "");
+            text = WebUtility.HtmlDecode(text);
+            text = text.Replace('\u00A0', ' ');
+            text = BbCodeTagRegex.Replace(text, "");
+
+            // Strip trailing "[Written by MAL Rewrite]" (repeat in case duplicated)
+            for (int i = 0; i < 3; i++)
+            {
+                string next = MalRewriteRegex.Replace(text, "");
+                if (next.Length == text.Length) break;
+                text = next;
+            }
+
+            string[] lines = text.Split('\n');
+            StringBuilder sb = new StringBuilder(text.Length);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = HorizontalSpacesRegex.Replace(lines[i], " ").Trim();
+                if (i > 0) sb.Append('\n');
+                sb.Append(line);
+            }
+
+            string normalized = ExcessNewlinesRegex.Replace(sb.ToString(), "\n\n").Trim();
+            return normalized;
+        }
+
+        public static string NormalizeTitleForMatch(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return "";
+            string s = title.Replace('\u00D7', 'x')
+                            .Replace("'", "")
+                            .Replace("\u2019", "")
+                            .Replace("\u2018", "")
+                            .ToLowerInvariant();
+            StringBuilder sb = new StringBuilder(s.Length);
+            bool prevSpace = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+                else
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static List<string> ExtractDigitTokens(string normalized)
+        {
+            List<string> digits = new List<string>();
+            if (string.IsNullOrEmpty(normalized)) return digits;
+            MatchCollection matches = DigitRunRegex.Matches(normalized);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                digits.Add(matches[i].Value);
+            }
+            return digits;
+        }
+
+        private static int LevenshteinDistance(string a, string b)
+        {
+            int n = a.Length;
+            int m = b.Length;
+            if (n == 0) return m;
+            if (m == 0) return n;
+
+            int[] prev = new int[m + 1];
+            int[] curr = new int[m + 1];
+            for (int j = 0; j <= m; j++) prev[j] = j;
+
+            for (int i = 1; i <= n; i++)
+            {
+                curr[0] = i;
+                char ca = a[i - 1];
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = (ca == b[j - 1]) ? 0 : 1;
+                    int del = prev[j] + 1;
+                    int ins = curr[j - 1] + 1;
+                    int sub = prev[j - 1] + cost;
+                    int best = del < ins ? del : ins;
+                    if (sub < best) best = sub;
+                    curr[j] = best;
+                }
+                int[] swap = prev;
+                prev = curr;
+                curr = swap;
+            }
+            return prev[m];
+        }
+
+        public static bool IsStrictTitleMatch(string queryTitle, string candidateTitle, out double score)
+        {
+            score = 0.0;
+            string na = NormalizeTitleForMatch(queryTitle);
+            string nb = NormalizeTitleForMatch(candidateTitle);
+            if (na.Length == 0 || nb.Length == 0)
+            {
+                return false;
+            }
+            if (string.Equals(na, nb, StringComparison.Ordinal))
+            {
+                score = 1.0;
+                return true;
+            }
+
+            string compactA = na.Replace(" ", "");
+            string compactB = nb.Replace(" ", "");
+            if (compactA.Length > 0 && string.Equals(compactA, compactB, StringComparison.Ordinal))
+            {
+                score = 0.98;
+                return true;
+            }
+
+            int maxLen = Math.Max(na.Length, nb.Length);
+            double levSim = 1.0 - ((double)LevenshteinDistance(na, nb) / (double)maxLen);
+
+            List<string> digitsA = ExtractDigitTokens(na);
+            List<string> digitsB = ExtractDigitTokens(nb);
+            if (digitsA.Count != digitsB.Count)
+            {
+                score = Math.Max(0.0, 0.4 * levSim);
+                return false;
+            }
+            for (int i = 0; i < digitsA.Count; i++)
+            {
+                if (!string.Equals(digitsA[i], digitsB[i], StringComparison.Ordinal))
+                {
+                    score = Math.Max(0.0, 0.4 * levSim);
+                    return false;
+                }
+            }
+
+            string[] tokensA = na.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] tokensB = nb.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            Dictionary<string, int> countsB = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < tokensB.Length; i++)
+            {
+                int c;
+                countsB[tokensB[i]] = countsB.TryGetValue(tokensB[i], out c) ? (c + 1) : 1;
+            }
+            int common = 0;
+            for (int i = 0; i < tokensA.Length; i++)
+            {
+                int c;
+                if (countsB.TryGetValue(tokensA[i], out c) && c > 0)
+                {
+                    common++;
+                    countsB[tokensA[i]] = c - 1;
+                }
+            }
+            double dice = (tokensA.Length + tokensB.Length) > 0
+                ? (2.0 * common) / (double)(tokensA.Length + tokensB.Length)
+                : 0.0;
+
+            score = (0.5 * levSim) + (0.5 * dice);
+            if ((levSim >= 0.85 && dice >= 0.80) || (levSim >= 0.90 && tokensA.Length == tokensB.Length))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private class LookupCandidate
+        {
+            public bool Found;
+            public string Synopsis;
+            public string Source;
+            public string MatchedTitle;
+            public string SourceUrl;
+        }
+
+        public Dictionary<string, object> Lookup(string title, int malId, long muId)
+        {
+            string cleanTitle = (title ?? "").Trim();
+            if (muId <= 0 && malId <= 0 && cleanTitle.Length == 0)
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "Expected 'title', 'malId', or 'muId'.";
+                return err;
+            }
+
+            int cleanSuccesses = 0;
+            string lastError = "";
+            LookupCandidate hit = null;
+
+            // (a) Direct MangaUpdates ID lookup
+            if (muId > 0)
+            {
+                string stepErr;
+                hit = FetchMangaUpdatesById(muId, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                if (hit != null && hit.Found)
+                {
+                    return BuildLookupSuccess(hit);
+                }
+            }
+
+            // (b) Direct MyAnimeList (Jikan) ID lookup
+            if (malId > 0)
+            {
+                string stepErr;
+                hit = FetchJikanById(malId, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                if (hit != null && hit.Found)
+                {
+                    return BuildLookupSuccess(hit);
+                }
+            }
+
+            // (c) Fallback title search: MangaUpdates first, then Jikan
+            if (cleanTitle.Length > 0)
+            {
+                string muErr;
+                hit = SearchMangaUpdates(cleanTitle, out muErr);
+                if (string.IsNullOrEmpty(muErr)) cleanSuccesses++;
+                else lastError = muErr;
+                if (hit != null && hit.Found)
+                {
+                    return BuildLookupSuccess(hit);
+                }
+
+                string jikanErr;
+                hit = SearchJikan(cleanTitle, out jikanErr);
+                if (string.IsNullOrEmpty(jikanErr)) cleanSuccesses++;
+                else lastError = jikanErr;
+                if (hit != null && hit.Found)
+                {
+                    return BuildLookupSuccess(hit);
+                }
+            }
+
+            if (cleanSuccesses == 0 && !string.IsNullOrEmpty(lastError))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = lastError;
+                return err;
+            }
+
+            Dictionary<string, object> notFound = new Dictionary<string, object>();
+            notFound["ok"] = true;
+            notFound["found"] = false;
+            notFound["synopsis"] = "";
+            notFound["source"] = "";
+            notFound["matchedTitle"] = "";
+            notFound["sourceUrl"] = "";
+            return notFound;
+        }
+
+        private static Dictionary<string, object> BuildLookupSuccess(LookupCandidate hit)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["ok"] = true;
+            payload["found"] = true;
+            payload["synopsis"] = hit.Synopsis ?? "";
+            payload["source"] = hit.Source ?? "";
+            payload["matchedTitle"] = hit.MatchedTitle ?? "";
+            payload["sourceUrl"] = hit.SourceUrl ?? "";
+            return payload;
+        }
+
+        private LookupCandidate FetchMangaUpdatesById(long muId, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.mangaupdates.com/v1/series/" + muId.ToString(CultureInfo.InvariantCulture);
+                Dictionary<string, object> data = HttpGetJson(url);
+                if (data == null) return null;
+
+                string synopsis = SanitizeSynopsis(GetDictString(data, "description"));
+                if (synopsis.Length == 0) return null;
+
+                LookupCandidate cand = new LookupCandidate();
+                cand.Found = true;
+                cand.Synopsis = synopsis;
+                cand.Source = "MangaUpdates";
+                cand.MatchedTitle = WebUtility.HtmlDecode(GetDictString(data, "title"));
+                cand.SourceUrl = GetDictString(data, "url");
+                if (string.IsNullOrEmpty(cand.SourceUrl))
+                {
+                    cand.SourceUrl = "https://www.mangaupdates.com/series.html?id=" + muId.ToString(CultureInfo.InvariantCulture);
+                }
+                return cand;
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return null;
+                }
+                error = "MangaUpdates lookup failed: " + ex.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = "MangaUpdates lookup failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private LookupCandidate FetchJikanById(int malId, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.jikan.moe/v4/manga/" + malId.ToString(CultureInfo.InvariantCulture);
+                Dictionary<string, object> root = HttpGetJson(url);
+                Dictionary<string, object> data = root != null && root.ContainsKey("data")
+                    ? root["data"] as Dictionary<string, object> : null;
+                if (data == null) return null;
+
+                string synopsis = SanitizeSynopsis(GetDictString(data, "synopsis"));
+                if (synopsis.Length == 0) return null;
+
+                LookupCandidate cand = new LookupCandidate();
+                cand.Found = true;
+                cand.Synopsis = synopsis;
+                cand.Source = "MyAnimeList";
+                cand.MatchedTitle = GetDictString(data, "title");
+                cand.SourceUrl = GetDictString(data, "url");
+                if (string.IsNullOrEmpty(cand.SourceUrl))
+                {
+                    cand.SourceUrl = "https://myanimelist.net/manga/" + malId.ToString(CultureInfo.InvariantCulture);
+                }
+                return cand;
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return null;
+                }
+                error = "MyAnimeList lookup failed: " + ex.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = "MyAnimeList lookup failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private LookupCandidate SearchMangaUpdates(string title, out string error)
+        {
+            error = null;
+            try
+            {
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                reqBody["search"] = title;
+                reqBody["perpage"] = 5;
+                Dictionary<string, object> root = HttpPostJson("https://api.mangaupdates.com/v1/series/search", reqBody);
+                if (root == null || !root.ContainsKey("results") || !(root["results"] is System.Collections.IEnumerable))
+                {
+                    return null;
+                }
+
+                double bestScore = -1.0;
+                Dictionary<string, object> bestRecord = null;
+                string bestMatchedTitle = "";
+
+                foreach (object itemObj in (System.Collections.IEnumerable)root["results"])
+                {
+                    Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                    if (item == null) continue;
+                    Dictionary<string, object> rec = item.ContainsKey("record")
+                        ? item["record"] as Dictionary<string, object> : null;
+                    if (rec == null) continue;
+
+                    List<string> candidateTitles = new List<string>();
+                    string recTitle = WebUtility.HtmlDecode(GetDictString(rec, "title"));
+                    string hitTitle = WebUtility.HtmlDecode(GetDictString(item, "hit_title"));
+                    if (!string.IsNullOrWhiteSpace(recTitle)) candidateTitles.Add(recTitle);
+                    if (!string.IsNullOrWhiteSpace(hitTitle)) candidateTitles.Add(hitTitle);
+
+                    for (int i = 0; i < candidateTitles.Count; i++)
+                    {
+                        double score;
+                        if (IsStrictTitleMatch(title, candidateTitles[i], out score) && score > bestScore)
+                        {
+                            bestScore = score;
+                            bestRecord = rec;
+                            bestMatchedTitle = !string.IsNullOrWhiteSpace(recTitle) ? recTitle : candidateTitles[i];
+                        }
+                    }
+                }
+
+                if (bestRecord == null) return null;
+
+                string synopsis = SanitizeSynopsis(GetDictString(bestRecord, "description"));
+                string sourceUrl = GetDictString(bestRecord, "url");
+                long seriesId = GetDictLong(bestRecord, "series_id", 0);
+
+                // If search snippet is empty or truncated with ellipsis, try full series detail endpoint
+                if ((synopsis.Length == 0 || synopsis.EndsWith("...", StringComparison.Ordinal)) && seriesId > 0)
+                {
+                    string detailErr;
+                    LookupCandidate full = FetchMangaUpdatesById(seriesId, out detailErr);
+                    if (full != null && full.Found && full.Synopsis.Length >= synopsis.Length)
+                    {
+                        return full;
+                    }
+                }
+
+                if (synopsis.Length == 0) return null;
+
+                LookupCandidate cand = new LookupCandidate();
+                cand.Found = true;
+                cand.Synopsis = synopsis;
+                cand.Source = "MangaUpdates";
+                cand.MatchedTitle = bestMatchedTitle;
+                cand.SourceUrl = sourceUrl;
+                return cand;
+            }
+            catch (Exception ex)
+            {
+                error = "MangaUpdates search failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private LookupCandidate SearchJikan(string title, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.jikan.moe/v4/manga?q=" + Uri.EscapeDataString(title) + "&limit=5";
+                Dictionary<string, object> root = HttpGetJson(url);
+                if (root == null || !root.ContainsKey("data") || !(root["data"] is System.Collections.IEnumerable))
+                {
+                    return null;
+                }
+
+                double bestScore = -1.0;
+                LookupCandidate bestCandidate = null;
+
+                foreach (object itemObj in (System.Collections.IEnumerable)root["data"])
+                {
+                    Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                    if (item == null) continue;
+
+                    string synopsis = SanitizeSynopsis(GetDictString(item, "synopsis"));
+                    if (synopsis.Length == 0) continue;
+
+                    List<string> titles = new List<string>();
+                    AddIfNonEmpty(titles, GetDictString(item, "title"));
+                    AddIfNonEmpty(titles, GetDictString(item, "title_english"));
+                    AddIfNonEmpty(titles, GetDictString(item, "title_japanese"));
+                    if (item.ContainsKey("title_synonyms") && item["title_synonyms"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object syn in (System.Collections.IEnumerable)item["title_synonyms"])
+                        {
+                            AddIfNonEmpty(titles, syn != null ? Convert.ToString(syn) : "");
+                        }
+                    }
+                    if (item.ContainsKey("titles") && item["titles"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object tObj in (System.Collections.IEnumerable)item["titles"])
+                        {
+                            Dictionary<string, object> tDict = tObj as Dictionary<string, object>;
+                            if (tDict != null)
+                            {
+                                AddIfNonEmpty(titles, GetDictString(tDict, "title"));
+                            }
+                        }
+                    }
+
+                    double itemBest = -1.0;
+                    for (int i = 0; i < titles.Count; i++)
+                    {
+                        double score;
+                        if (IsStrictTitleMatch(title, titles[i], out score) && score > itemBest)
+                        {
+                            itemBest = score;
+                        }
+                    }
+
+                    if (itemBest > bestScore)
+                    {
+                        bestScore = itemBest;
+                        bestCandidate = new LookupCandidate();
+                        bestCandidate.Found = true;
+                        bestCandidate.Synopsis = synopsis;
+                        bestCandidate.Source = "MyAnimeList";
+                        bestCandidate.MatchedTitle = GetDictString(item, "title");
+                        bestCandidate.SourceUrl = GetDictString(item, "url");
+                    }
+                }
+
+                return bestCandidate;
+            }
+            catch (Exception ex)
+            {
+                error = "MyAnimeList search failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private static void AddIfNonEmpty(List<string> list, string val)
+        {
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                list.Add(val.Trim());
+            }
+        }
+
+        private Dictionary<string, object> HttpGetJson(string url)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = UserAgent;
+            req.Accept = "application/json";
+            req.Timeout = HttpTimeoutMs;
+            req.ReadWriteTimeout = HttpTimeoutMs;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string raw = sr.ReadToEnd();
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                return serializer.Deserialize<Dictionary<string, object>>(raw);
+            }
+        }
+
+        private Dictionary<string, object> HttpPostJson(string url, object bodyObj)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.UserAgent = UserAgent;
+            req.Accept = "application/json";
+            req.ContentType = "application/json; charset=utf-8";
+            req.Timeout = HttpTimeoutMs;
+            req.ReadWriteTimeout = HttpTimeoutMs;
+            byte[] payload = Encoding.UTF8.GetBytes(serializer.Serialize(bodyObj));
+            req.ContentLength = payload.Length;
+            using (Stream reqStream = req.GetRequestStream())
+            {
+                reqStream.Write(payload, 0, payload.Length);
+            }
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string raw = sr.ReadToEnd();
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                return serializer.Deserialize<Dictionary<string, object>>(raw);
+            }
+        }
+
+        public Dictionary<string, object> GetSaved(string mangaKey)
+        {
+            string key = (mangaKey ?? "").Trim();
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["ok"] = true;
+            result["found"] = false;
+            result["synopsis"] = "";
+            result["source"] = "";
+            result["updatedAt"] = "";
+
+            if (key.Length == 0) return result;
+
+            lock (storeLock)
+            {
+                Dictionary<string, object> all = LoadStoreLocked();
+                if (all.ContainsKey(key) && all[key] is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> entry = (Dictionary<string, object>)all[key];
+                    result["found"] = true;
+                    result["synopsis"] = GetDictString(entry, "synopsis");
+                    result["source"] = GetDictString(entry, "source");
+                    result["updatedAt"] = GetDictString(entry, "updatedAt");
+                }
+            }
+            return result;
+        }
+
+        public void Save(string mangaKey, string synopsis, string source)
+        {
+            string key = (mangaKey ?? "").Trim();
+            if (key.Length == 0)
+            {
+                throw new ArgumentException("Expected non-empty 'mangaKey'.");
+            }
+
+            lock (storeLock)
+            {
+                Dictionary<string, object> all = LoadStoreLocked();
+                Dictionary<string, object> entry = new Dictionary<string, object>();
+                entry["synopsis"] = synopsis ?? "";
+                entry["source"] = source ?? "";
+                entry["updatedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                all[key] = entry;
+                BridgeHelper.AtomicWriteText(storePath, serializer.Serialize(all));
+            }
+        }
+
+        private Dictionary<string, object> LoadStoreLocked()
+        {
+            if (!File.Exists(storePath))
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal);
+            }
+            try
+            {
+                string raw = File.ReadAllText(storePath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    return new Dictionary<string, object>(StringComparer.Ordinal);
+                }
+                Dictionary<string, object> loaded = serializer.Deserialize<Dictionary<string, object>>(raw);
+                return loaded ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            }
+            catch
+            {
+                return new Dictionary<string, object>(StringComparer.Ordinal);
+            }
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]) ?? "";
+        }
+
+        private static long GetDictLong(Dictionary<string, object> dict, string key, long defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            object val = dict[key];
+            try
+            {
+                if (val is long) return (long)val;
+                if (val is int) return (int)val;
+                if (val is double) return (long)Math.Round((double)val);
+                long parsed;
+                if (long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+    }
+
+    class PanelBookmarkStore
+    {
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        private readonly object storeLock = new object();
+        private readonly string storePath;
+        private readonly string syncStateDir;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        public PanelBookmarkStore()
+            : this(BridgeHelper.GetPanelBookmarksPath(), BridgeHelper.GetSyncStateDir())
+        {
+        }
+
+        public PanelBookmarkStore(string storePath, string syncStateDir)
+        {
+            this.storePath = string.IsNullOrEmpty(storePath) ? BridgeHelper.GetPanelBookmarksPath() : storePath;
+            this.syncStateDir = string.IsNullOrEmpty(syncStateDir) ? BridgeHelper.GetSyncStateDir() : syncStateDir;
+            serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        public List<Dictionary<string, object>> List()
+        {
+            lock (storeLock)
+            {
+                List<Dictionary<string, object>> local = LoadLocalLocked();
+                List<Dictionary<string, object>> merged = new List<Dictionary<string, object>>();
+                HashSet<string> seenIds = new HashSet<string>(StringComparer.Ordinal);
+                HashSet<string> seenComposite = new HashSet<string>(StringComparer.Ordinal);
+
+                for (int i = 0; i < local.Count; i++)
+                {
+                    Dictionary<string, object> item = NormalizeBookmark(local[i]);
+                    string id = Convert.ToString(item["id"]);
+                    string comp = BuildCompositeKey(item);
+                    if (!string.IsNullOrEmpty(id)) seenIds.Add(id);
+                    if (!string.IsNullOrEmpty(comp)) seenComposite.Add(comp);
+                    merged.Add(item);
+                }
+
+                // Read-only merge from any cached Drive sync bookmarks if present (ZERO writes to Drive sync files)
+                List<Dictionary<string, object>> cachedDrive = ReadCachedDriveSyncBookmarksReadOnly();
+                for (int i = 0; i < cachedDrive.Count; i++)
+                {
+                    Dictionary<string, object> item = cachedDrive[i];
+                    string id = Convert.ToString(item["id"]);
+                    string comp = BuildCompositeKey(item);
+                    if ((!string.IsNullOrEmpty(id) && seenIds.Contains(id)) ||
+                        (!string.IsNullOrEmpty(comp) && seenComposite.Contains(comp)))
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrEmpty(id)) seenIds.Add(id);
+                    if (!string.IsNullOrEmpty(comp)) seenComposite.Add(comp);
+                    merged.Add(item);
+                }
+
+                merged.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+                {
+                    long ta = ToLong(a.ContainsKey("createdAt") ? a["createdAt"] : null, 0);
+                    long tb = ToLong(b.ContainsKey("createdAt") ? b["createdAt"] : null, 0);
+                    return tb.CompareTo(ta);
+                });
+
+                return merged;
+            }
+        }
+
+        public Dictionary<string, object> Add(Dictionary<string, object> input)
+        {
+            if (input == null)
+            {
+                throw new ArgumentException("Invalid bookmark payload.");
+            }
+
+            long nowMs = (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+            Dictionary<string, object> entry = new Dictionary<string, object>();
+            entry["id"] = "bm_" + Guid.NewGuid().ToString("N");
+            entry["mangaId"] = ToNullableInt(input.ContainsKey("mangaId") ? input["mangaId"] : null);
+            entry["mangaKey"] = ToStr(input.ContainsKey("mangaKey") ? input["mangaKey"] : null);
+            entry["mangaTitle"] = ToStr(input.ContainsKey("mangaTitle") ? input["mangaTitle"] : null);
+            entry["chapterId"] = ToNullableInt(input.ContainsKey("chapterId") ? input["chapterId"] : null);
+            entry["chapterUrl"] = ToStr(input.ContainsKey("chapterUrl") ? input["chapterUrl"] : null);
+            entry["chapterName"] = ToStr(input.ContainsKey("chapterName") ? input["chapterName"] : null);
+            int pageIdx = ToInt(input.ContainsKey("pageIndex") ? input["pageIndex"] : null, 0);
+            entry["pageIndex"] = pageIdx < 0 ? 0 : pageIdx;
+            entry["note"] = ToStr(input.ContainsKey("note") ? input["note"] : null);
+            entry["createdAt"] = nowMs;
+
+            lock (storeLock)
+            {
+                List<Dictionary<string, object>> local = LoadLocalLocked();
+                local.Add(entry);
+                SaveLocalLocked(local);
+            }
+            return entry;
+        }
+
+        public bool Delete(string id)
+        {
+            string targetId = (id ?? "").Trim();
+            if (targetId.Length == 0)
+            {
+                throw new ArgumentException("Expected non-empty 'id'.");
+            }
+
+            lock (storeLock)
+            {
+                List<Dictionary<string, object>> local = LoadLocalLocked();
+                List<Dictionary<string, object>> kept = new List<Dictionary<string, object>>(local.Count);
+                bool removed = false;
+                for (int i = 0; i < local.Count; i++)
+                {
+                    Dictionary<string, object> item = local[i];
+                    string curId = item != null && item.ContainsKey("id") && item["id"] != null
+                        ? Convert.ToString(item["id"]).Trim() : "";
+                    if (string.Equals(curId, targetId, StringComparison.Ordinal))
+                    {
+                        removed = true;
+                        continue;
+                    }
+                    kept.Add(item);
+                }
+                if (removed)
+                {
+                    SaveLocalLocked(kept);
+                }
+                return removed;
+            }
+        }
+
+        private List<Dictionary<string, object>> LoadLocalLocked()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            if (!File.Exists(storePath)) return list;
+            try
+            {
+                string raw = File.ReadAllText(storePath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return list;
+
+                object parsed = serializer.DeserializeObject(raw);
+                System.Collections.IEnumerable seq = null;
+                Dictionary<string, object> rootDict = parsed as Dictionary<string, object>;
+                if (rootDict != null && rootDict.ContainsKey("bookmarks"))
+                {
+                    seq = rootDict["bookmarks"] as System.Collections.IEnumerable;
+                }
+                else if (parsed is System.Collections.IEnumerable)
+                {
+                    seq = (System.Collections.IEnumerable)parsed;
+                }
+
+                if (seq != null)
+                {
+                    foreach (object itemObj in seq)
+                    {
+                        Dictionary<string, object> d = itemObj as Dictionary<string, object>;
+                        if (d != null)
+                        {
+                            list.Add(NormalizeBookmark(d));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private void SaveLocalLocked(List<Dictionary<string, object>> items)
+        {
+            Dictionary<string, object> wrapper = new Dictionary<string, object>();
+            wrapper["bookmarks"] = items;
+            BridgeHelper.AtomicWriteText(storePath, serializer.Serialize(wrapper));
+        }
+
+        private List<Dictionary<string, object>> ReadCachedDriveSyncBookmarksReadOnly()
+        {
+            List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+            if (string.IsNullOrEmpty(syncStateDir) || !Directory.Exists(syncStateDir)) return result;
+
+            string[] candidateFiles = new string[]
+            {
+                Path.Combine(syncStateDir, "sync_snapshot.json"),
+                Path.Combine(syncStateDir, "tachimeowmi_sync_v1.json")
+            };
+
+            for (int f = 0; f < candidateFiles.Length; f++)
+            {
+                string path = candidateFiles[f];
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    string raw = File.ReadAllText(path, Encoding.UTF8);
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                    if (root == null || !root.ContainsKey("panelBookmarks")) continue;
+                    System.Collections.IEnumerable seq = root["panelBookmarks"] as System.Collections.IEnumerable;
+                    if (seq == null) continue;
+
+                    foreach (object obj in seq)
+                    {
+                        Dictionary<string, object> src = obj as Dictionary<string, object>;
+                        if (src == null) continue;
+
+                        string bmKey = ToStr(src.ContainsKey("bookmarkKey") ? src["bookmarkKey"] : null);
+                        long sourceId = ToLong(src.ContainsKey("source") ? src["source"] : null, 0);
+                        string mangaUrl = ToStr(src.ContainsKey("mangaUrl") ? src["mangaUrl"] : null);
+                        string chapterUrl = ToStr(src.ContainsKey("chapterUrl") ? src["chapterUrl"] : null);
+                        string mangaKey = ToStr(src.ContainsKey("mangaKey") ? src["mangaKey"] : null);
+                        if (string.IsNullOrEmpty(mangaKey) && !string.IsNullOrEmpty(mangaUrl))
+                        {
+                            mangaKey = sourceId.ToString(CultureInfo.InvariantCulture) + "|" + mangaUrl;
+                        }
+                        int pageIndex = ToInt(src.ContainsKey("pageIndex") ? src["pageIndex"] : null, 0);
+                        long createdAt = ToLong(src.ContainsKey("createdAt") ? src["createdAt"] : null, 0);
+                        string id = !string.IsNullOrEmpty(bmKey)
+                            ? ("sync:" + bmKey)
+                            : ("sync:" + mangaKey + "|" + chapterUrl + "|" + pageIndex.ToString(CultureInfo.InvariantCulture));
+
+                        Dictionary<string, object> converted = new Dictionary<string, object>();
+                        converted["id"] = id;
+                        converted["mangaId"] = null;
+                        converted["mangaKey"] = mangaKey;
+                        converted["mangaTitle"] = ToStr(src.ContainsKey("mangaTitle") ? src["mangaTitle"] : null);
+                        converted["chapterId"] = null;
+                        converted["chapterUrl"] = chapterUrl;
+                        string chName = ToStr(src.ContainsKey("chapterName") ? src["chapterName"] : null);
+                        if (string.IsNullOrEmpty(chName))
+                        {
+                            chName = ToStr(src.ContainsKey("chapterTitle") ? src["chapterTitle"] : null);
+                        }
+                        converted["chapterName"] = chName;
+                        converted["pageIndex"] = pageIndex < 0 ? 0 : pageIndex;
+                        converted["note"] = ToStr(src.ContainsKey("note") ? src["note"] : null);
+                        converted["createdAt"] = createdAt;
+                        result.Add(converted);
+                    }
+                }
+                catch { }
+            }
+
+            return result;
+        }
+
+        private static Dictionary<string, object> NormalizeBookmark(Dictionary<string, object> src)
+        {
+            Dictionary<string, object> norm = new Dictionary<string, object>();
+            string id = ToStr(src.ContainsKey("id") ? src["id"] : null);
+            if (string.IsNullOrEmpty(id)) id = "bm_" + Guid.NewGuid().ToString("N");
+            norm["id"] = id;
+            norm["mangaId"] = ToNullableInt(src.ContainsKey("mangaId") ? src["mangaId"] : null);
+            norm["mangaKey"] = ToStr(src.ContainsKey("mangaKey") ? src["mangaKey"] : null);
+            norm["mangaTitle"] = ToStr(src.ContainsKey("mangaTitle") ? src["mangaTitle"] : null);
+            norm["chapterId"] = ToNullableInt(src.ContainsKey("chapterId") ? src["chapterId"] : null);
+            norm["chapterUrl"] = ToStr(src.ContainsKey("chapterUrl") ? src["chapterUrl"] : null);
+            norm["chapterName"] = ToStr(src.ContainsKey("chapterName") ? src["chapterName"] : null);
+            int pageIdx = ToInt(src.ContainsKey("pageIndex") ? src["pageIndex"] : null, 0);
+            norm["pageIndex"] = pageIdx < 0 ? 0 : pageIdx;
+            norm["note"] = ToStr(src.ContainsKey("note") ? src["note"] : null);
+            norm["createdAt"] = ToLong(src.ContainsKey("createdAt") ? src["createdAt"] : null, 0);
+            return norm;
+        }
+
+        private static string BuildCompositeKey(Dictionary<string, object> bm)
+        {
+            string mk = ToStr(bm.ContainsKey("mangaKey") ? bm["mangaKey"] : null);
+            string cu = ToStr(bm.ContainsKey("chapterUrl") ? bm["chapterUrl"] : null);
+            int pi = ToInt(bm.ContainsKey("pageIndex") ? bm["pageIndex"] : null, 0);
+            if (string.IsNullOrEmpty(mk) || string.IsNullOrEmpty(cu)) return "";
+            return mk + "|" + cu + "|" + pi.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string ToStr(object val)
+        {
+            if (val == null) return "";
+            return Convert.ToString(val) ?? "";
+        }
+
+        private static object ToNullableInt(object val)
+        {
+            if (val == null) return null;
+            try
+            {
+                if (val is int) return (int)val;
+                if (val is long)
+                {
+                    long lv = (long)val;
+                    if (lv >= int.MinValue && lv <= int.MaxValue) return (int)lv;
+                    return null;
+                }
+                if (val is double)
+                {
+                    double dv = (double)val;
+                    if (!double.IsNaN(dv) && !double.IsInfinity(dv)) return (int)Math.Round(dv);
+                    return null;
+                }
+                string s = Convert.ToString(val, CultureInfo.InvariantCulture).Trim();
+                if (s.Length == 0) return null;
+                int parsed;
+                if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static int ToInt(object val, int defaultValue)
+        {
+            object nullable = ToNullableInt(val);
+            return nullable is int ? (int)nullable : defaultValue;
+        }
+
+        private static long ToLong(object val, long defaultValue)
+        {
+            if (val == null) return defaultValue;
+            try
+            {
+                if (val is long) return (long)val;
+                if (val is int) return (int)val;
+                if (val is double) return (long)Math.Round((double)val);
+                long parsed;
+                if (long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+    }
+
     class SyncHttpServer : IDisposable
     {
         private static readonly string[] AllowedOrigins = new string[]
@@ -4628,6 +6795,8 @@ namespace TachiMeowmiLauncher
         private readonly SyncService syncService;
         private readonly AppUpdateService updateService;
         private readonly DriveLibraryService driveService;
+        private readonly SynopsisService synopsisService;
+        private readonly PanelBookmarkStore bookmarkStore;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private HttpListener listener;
         private Thread acceptThread;
@@ -4645,6 +6814,9 @@ namespace TachiMeowmiLauncher
             this.syncService = syncService;
             this.updateService = updateService;
             this.driveService = driveService;
+            this.synopsisService = new SynopsisService();
+            this.bookmarkStore = new PanelBookmarkStore();
+            this.serializer.MaxJsonLength = 8 * 1024 * 1024;
         }
 
         public static bool IsAllowedOrigin(string origin)
@@ -4857,9 +7029,14 @@ namespace TachiMeowmiLauncher
 
             if (method == "GET" && path == "/sync/status")
             {
+                Dictionary<string, object> snapshot = syncService.GetStatusSnapshot();
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = true;
-                payload["status"] = syncService.GetStatusSnapshot();
+                payload["status"] = snapshot;
+                if (snapshot != null && snapshot.ContainsKey("backupStatus"))
+                {
+                    payload["backupStatus"] = snapshot["backupStatus"];
+                }
                 WriteJson(resp, 200, payload);
                 return;
             }
@@ -4956,6 +7133,9 @@ namespace TachiMeowmiLauncher
 
                 bool? backupChapters = null;
                 bool? deleteOnLocalDelete = null;
+                int? autoSyncIntervalMinutes = null;
+                bool? autoSynopsisEnabled = null;
+
                 if (body.ContainsKey("backupDownloadedChapters") && body["backupDownloadedChapters"] != null)
                 {
                     if (!(body["backupDownloadedChapters"] is bool))
@@ -4984,8 +7164,41 @@ namespace TachiMeowmiLauncher
                     }
                     deleteOnLocalDelete = (bool)body["deleteDriveBackupOnLocalDelete"];
                 }
+                if (body.ContainsKey("autoSyncIntervalMinutes") && body["autoSyncIntervalMinutes"] != null)
+                {
+                    int parsedInterval;
+                    if (!TryGetInt(body["autoSyncIntervalMinutes"], out parsedInterval))
+                    {
+                        Dictionary<string, object> bad = new Dictionary<string, object>();
+                        bad["ok"] = false;
+                        bad["code"] = "INVALID_JSON";
+                        bad["error"] = "Expected integer field 'autoSyncIntervalMinutes'.";
+                        bad["status"] = syncService.GetStatusSnapshot();
+                        WriteJson(resp, 400, bad);
+                        return;
+                    }
+                    autoSyncIntervalMinutes = parsedInterval;
+                }
+                if (body.ContainsKey("autoSynopsisEnabled") && body["autoSynopsisEnabled"] != null)
+                {
+                    if (!(body["autoSynopsisEnabled"] is bool))
+                    {
+                        Dictionary<string, object> bad = new Dictionary<string, object>();
+                        bad["ok"] = false;
+                        bad["code"] = "INVALID_JSON";
+                        bad["error"] = "Expected boolean field 'autoSynopsisEnabled'.";
+                        bad["status"] = syncService.GetStatusSnapshot();
+                        WriteJson(resp, 400, bad);
+                        return;
+                    }
+                    autoSynopsisEnabled = (bool)body["autoSynopsisEnabled"];
+                }
 
-                SyncCommandResult res = syncService.UpdateSyncSettings(backupChapters, deleteOnLocalDelete);
+                SyncCommandResult res = syncService.UpdateSyncSettings(
+                    backupChapters,
+                    deleteOnLocalDelete,
+                    autoSyncIntervalMinutes,
+                    autoSynopsisEnabled);
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = res.Ok;
                 if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
@@ -5105,6 +7318,139 @@ namespace TachiMeowmiLauncher
                 }
             }
 
+            if (method == "GET" && path == "/drive/backup/status")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["backup"] = syncService.GetBackupStatusSnapshot();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/drive/backup/all")
+            {
+                int httpStatus;
+                string code;
+                string errMsg;
+                Dictionary<string, object> backupSnap;
+                bool started = syncService.StartBackupAll(out httpStatus, out code, out errMsg, out backupSnap);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = started;
+                if (!started)
+                {
+                    if (!string.IsNullOrEmpty(code)) payload["code"] = code;
+                    payload["error"] = errMsg ?? "Could not start backup.";
+                }
+                payload["backup"] = backupSnap;
+                WriteJson(resp, httpStatus, payload);
+                return;
+            }
+
+            if (method == "GET" && path == "/synopsis/lookup")
+            {
+                string title = GetQueryValue(query, "title");
+                int malId = 0;
+                long muId = 0;
+                int parsedMalId;
+                if (int.TryParse(GetQueryValue(query, "malId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedMalId) && parsedMalId > 0)
+                {
+                    malId = parsedMalId;
+                }
+                long parsedMuId;
+                if (long.TryParse(GetQueryValue(query, "muId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedMuId) && parsedMuId > 0)
+                {
+                    muId = parsedMuId;
+                }
+
+                Dictionary<string, object> lookupRes = synopsisService.Lookup(title, malId, muId);
+                bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
+                int statusCode = ok ? 200 : ((malId <= 0 && muId <= 0 && string.IsNullOrWhiteSpace(title)) ? 400 : 502);
+                WriteJson(resp, statusCode, lookupRes);
+                return;
+            }
+
+            if (method == "GET" && path == "/synopsis/get")
+            {
+                string mangaKey = GetQueryValue(query, "mangaKey");
+                Dictionary<string, object> saved = synopsisService.GetSaved(mangaKey);
+                WriteJson(resp, 200, saved);
+                return;
+            }
+
+            if (method == "POST" && path == "/synopsis/save")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string mangaKey = body.ContainsKey("mangaKey") && body["mangaKey"] != null
+                    ? Convert.ToString(body["mangaKey"]).Trim() : "";
+                if (mangaKey.Length == 0)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Expected non-empty 'mangaKey'.");
+                    return;
+                }
+                string synopsis = body.ContainsKey("synopsis") && body["synopsis"] != null
+                    ? Convert.ToString(body["synopsis"]) : "";
+                string source = body.ContainsKey("source") && body["source"] != null
+                    ? Convert.ToString(body["source"]) : "";
+
+                synopsisService.Save(mangaKey, synopsis, source);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "GET" && path == "/bookmarks/panel")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["bookmarks"] = bookmarkStore.List();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/bookmarks/panel")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                Dictionary<string, object> created = bookmarkStore.Add(body);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["bookmark"] = created;
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/bookmarks/panel/delete")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string id = body.ContainsKey("id") && body["id"] != null
+                    ? Convert.ToString(body["id"]).Trim() : "";
+                if (id.Length == 0)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Expected non-empty 'id'.");
+                    return;
+                }
+                bookmarkStore.Delete(id);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
             if (method == "POST" && path == "/drive/chapter/backup")
             {
                 Dictionary<string, object> body = ReadJsonBody(req);
@@ -5219,6 +7565,46 @@ namespace TachiMeowmiLauncher
                 return val ?? "";
             }
             return "";
+        }
+
+        private static bool TryGetInt(object value, out int result)
+        {
+            result = 0;
+            if (value == null || value is bool) return false;
+            try
+            {
+                if (value is int)
+                {
+                    result = (int)value;
+                    return true;
+                }
+                if (value is long)
+                {
+                    long v = (long)value;
+                    if (v >= int.MinValue && v <= int.MaxValue) { result = (int)v; return true; }
+                    return false;
+                }
+                if (value is double)
+                {
+                    double v = (double)value;
+                    if (!double.IsNaN(v) && !double.IsInfinity(v) &&
+                        v >= int.MinValue && v <= int.MaxValue &&
+                        Math.Abs(v - Math.Round(v)) < 0.00001)
+                    {
+                        result = (int)Math.Round(v);
+                        return true;
+                    }
+                    return false;
+                }
+                int parsed;
+                if (int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    result = parsed;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static bool TryGetPositiveInt(object value, out int result)

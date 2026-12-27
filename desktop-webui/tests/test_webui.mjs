@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { driveBridge, gql, resolveAssetUrl, syncBridge, updaterBridge } from '../js/graphql.js';
+import { api, bookmarksBridge, driveBridge, gql, resolveAssetUrl, syncBridge, synopsisBridge, updaterBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -764,4 +764,265 @@ test('more.js refreshes sync status on login error, escapes console URLs, and au
     assert.match(moreJs, /#backup-restore-input[\s\S]*?await\s+api\.restoreBackupFile\(file\);[\s\S]*?if\s*\(syncStatus\?\.available\s*&&\s*syncStatus\?\.isSignedIn\)/);
     assert.match(moreJs, /Backup restored\. Syncing to Google Drive\.\.\./);
     assert.match(moreJs, /Backup synced to Google Drive\./);
+});
+
+test('store appSettings and synopsesCache normalize values and dispatch settings-changed event', () => {
+    const backing = new Map();
+    const originalStorage = globalThis.localStorage;
+    const originalWindow = globalThis.window;
+    const dispatched = [];
+    globalThis.localStorage = {
+        getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+        setItem: (k, v) => backing.set(k, String(v)),
+        removeItem: (k) => backing.delete(k),
+    };
+    globalThis.window = {
+        dispatchEvent: (ev) => dispatched.push(ev),
+    };
+    try {
+        const defaults = store.getAppSettings();
+        assert.equal(defaults.incognitoMode, false);
+        assert.equal(defaults.downloadedOnly, false);
+        assert.equal(defaults.autoFetchSynopsis, true);
+        assert.equal(defaults.libraryGridColumns, 'comfortable');
+        assert.equal(defaults.libraryDefaultSort, 'lastRead');
+        assert.equal(defaults.showUnreadBadge, true);
+        assert.equal(defaults.showDownloadBadge, true);
+        assert.equal(defaults.contentFilterMode, 'safe');
+        assert.equal(defaults.preferredLanguage, 'all');
+        assert.equal(defaults.confirmMarkRead, false);
+
+        const updated = store.setAppSettings({
+            incognitoMode: 1,
+            downloadedOnly: true,
+            libraryGridColumns: 'bogus',
+            libraryDefaultSort: 'unread',
+            contentFilterMode: 'mixed',
+            preferredLanguage: 'en',
+        });
+        assert.equal(updated.incognitoMode, true);
+        assert.equal(updated.downloadedOnly, true);
+        assert.equal(updated.libraryGridColumns, 'comfortable');
+        assert.equal(updated.libraryDefaultSort, 'unread');
+        assert.equal(updated.contentFilterMode, 'mixed');
+        assert.equal(updated.preferredLanguage, 'en');
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].type, 'tachimeowmi:settings-changed');
+
+        assert.equal(store.getCachedSynopsis('1|/manga/x'), null);
+        const saved = store.setCachedSynopsis('1|/manga/x', { synopsis: 'A great story.', source: 'MangaUpdates' });
+        assert.equal(saved.synopsis, 'A great story.');
+        assert.equal(saved.source, 'MangaUpdates');
+        const roundTrip = store.getCachedSynopsis('1|/manga/x');
+        assert.equal(roundTrip.synopsis, 'A great story.');
+        assert.equal(roundTrip.source, 'MangaUpdates');
+    } finally {
+        globalThis.localStorage = originalStorage;
+        globalThis.window = originalWindow;
+    }
+});
+
+test('driveBridge backup endpoints, synopsisBridge, bookmarksBridge, and syncBridge extended settings hit exact paths', async () => {
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'r1-tok',
+                        version: '1.0.8',
+                        build: 13,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true, found: true, bookmarks: [], backup: { isRunning: false } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            calls.length = 0;
+
+            await driveBridge.getBackupStatus();
+            await driveBridge.backupAllDownloads();
+            await synopsisBridge.lookup('Yotsuba&!', { malId: 104, muId: 5 });
+            await synopsisBridge.getSaved('123|/manga/104');
+            await synopsisBridge.save('123|/manga/104', 'Clean synopsis', 'MyAnimeList');
+            await bookmarksBridge.list();
+            await bookmarksBridge.add({ mangaId: 1, chapterId: 2, pageIndex: 3, note: 'Best panel' });
+            await bookmarksBridge.remove('bm-1');
+            await syncBridge.updateSettings({
+                autoSyncIntervalMinutes: 60,
+                autoSynopsisEnabled: false,
+            });
+
+            assert.equal(calls.length, 9);
+            for (const c of calls) {
+                assert.equal(c.init.headers['X-Meowmi-Token'], 'r1-tok');
+            }
+            assert.equal(calls[0].init.method, 'GET');
+            assert.equal(new URL(calls[0].url).pathname, '/drive/backup/status');
+
+            assert.equal(calls[1].init.method, 'POST');
+            assert.equal(new URL(calls[1].url).pathname, '/drive/backup/all');
+
+            const lookupUrl = new URL(calls[2].url);
+            assert.equal(calls[2].init.method, 'GET');
+            assert.equal(lookupUrl.pathname, '/synopsis/lookup');
+            assert.equal(lookupUrl.searchParams.get('title'), 'Yotsuba&!');
+            assert.equal(lookupUrl.searchParams.get('malId'), '104');
+            assert.equal(lookupUrl.searchParams.get('muId'), '5');
+
+            const getSavedUrl = new URL(calls[3].url);
+            assert.equal(calls[3].init.method, 'GET');
+            assert.equal(getSavedUrl.pathname, '/synopsis/get');
+            assert.equal(getSavedUrl.searchParams.get('mangaKey'), '123|/manga/104');
+
+            assert.equal(calls[4].init.method, 'POST');
+            assert.equal(new URL(calls[4].url).pathname, '/synopsis/save');
+            assert.deepEqual(JSON.parse(calls[4].init.body), {
+                mangaKey: '123|/manga/104',
+                synopsis: 'Clean synopsis',
+                source: 'MyAnimeList',
+            });
+
+            assert.equal(calls[5].init.method, 'GET');
+            assert.equal(new URL(calls[5].url).pathname, '/bookmarks/panel');
+
+            assert.equal(calls[6].init.method, 'POST');
+            assert.equal(new URL(calls[6].url).pathname, '/bookmarks/panel');
+            assert.equal(JSON.parse(calls[6].init.body).note, 'Best panel');
+
+            assert.equal(calls[7].init.method, 'POST');
+            assert.equal(new URL(calls[7].url).pathname, '/bookmarks/panel/delete');
+            assert.deepEqual(JSON.parse(calls[7].init.body), { id: 'bm-1' });
+
+            assert.equal(calls[8].init.method, 'POST');
+            assert.equal(new URL(calls[8].url).pathname, '/sync/settings');
+            assert.deepEqual(JSON.parse(calls[8].init.body), {
+                autoSyncIntervalMinutes: 60,
+                autoSynopsisEnabled: false,
+            });
+        },
+    );
+});
+
+test('api tracker GraphQL methods issue expected queries and mutations', async () => {
+    const ops = [];
+    await withMockFetch(
+        async (_url, init) => {
+            const payload = JSON.parse(init.body);
+            ops.push(payload);
+            const q = payload.query || '';
+            if (q.includes('trackers {')) {
+                return new Response(JSON.stringify({ data: { trackers: { nodes: [{ id: 1, name: 'MyAnimeList', isLoggedIn: true }] } } }), { status: 200 });
+            }
+            if (q.includes('searchTracker')) {
+                return new Response(JSON.stringify({ data: { searchTracker: { trackSearches: [{ remoteId: '10', title: 'Test' }] } } }), { status: 200 });
+            }
+            if (q.includes('unbindTrack')) {
+                return new Response(JSON.stringify({ data: { unbindTrack: { trackRecord: { id: 99 } } } }), { status: 200 });
+            }
+            if (q.includes('bindTrack')) {
+                return new Response(JSON.stringify({ data: { bindTrack: { trackRecord: { id: 99, trackerId: 1, remoteId: '10' } } } }), { status: 200 });
+            }
+            if (q.includes('updateTrack')) {
+                return new Response(JSON.stringify({ data: { updateTrack: { trackRecord: { id: 99, status: 2, lastChapterRead: 5, score: 8 } } } }), { status: 200 });
+            }
+            if (q.includes('loginTrackerCredentials')) {
+                return new Response(JSON.stringify({ data: { loginTrackerCredentials: { isLoggedIn: true, tracker: { id: 7, name: 'MangaUpdates', isLoggedIn: true } } } }), { status: 200 });
+            }
+            if (q.includes('logoutTracker')) {
+                return new Response(JSON.stringify({ data: { logoutTracker: { isLoggedIn: false, tracker: { id: 7, name: 'MangaUpdates', isLoggedIn: false } } } }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ data: {} }), { status: 200 });
+        },
+        async () => {
+            const list = await api.getTrackers();
+            assert.equal(list.length, 1);
+            const hits = await api.searchTracker(1, 'Test');
+            assert.equal(hits.length, 1);
+            const bound = await api.bindTrack(5, 1, '10');
+            assert.equal(bound.id, 99);
+            const updated = await api.updateTrack(99, { status: 2, lastChapterRead: 5, score: 8 });
+            assert.equal(updated.status, 2);
+            const unbound = await api.unbindTrack(99);
+            assert.equal(unbound.id, 99);
+            const loginRes = await api.loginTrackerCredentials(7, 'user', 'pass');
+            assert.equal(loginRes.isLoggedIn, true);
+            const logoutRes = await api.logoutTracker(7);
+            assert.equal(logoutRes.isLoggedIn, false);
+            assert.equal(ops.length, 7);
+        },
+    );
+});
+
+test('Release 1 manifest, icons, and view contracts are present with zero emojis', () => {
+    const manifestPath = path.join(webuiRoot, 'manifest.webmanifest');
+    assert.equal(fs.existsSync(manifestPath), true, 'manifest.webmanifest must exist');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.name, 'TachiMeowmi');
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
+
+    for (const rel of ['icons/icon-32.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/favicon.ico']) {
+        const full = path.join(webuiRoot, rel);
+        assert.equal(fs.existsSync(full), true, `${rel} must exist`);
+        assert.ok(fs.statSync(full).size > 0, `${rel} must be non-empty`);
+    }
+
+    const indexHtml = fs.readFileSync(path.join(webuiRoot, 'index.html'), 'utf8');
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+    const homeJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'home.js'), 'utf8');
+    const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
+    const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
+    const browseJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'browse.js'), 'utf8');
+    const graphqlJs = fs.readFileSync(path.join(webuiRoot, 'js', 'graphql.js'), 'utf8');
+
+    assert.match(indexHtml, /manifest\.webmanifest/);
+    assert.match(indexHtml, /id="mode-banner-root"/);
+    assert.match(graphqlJs, /trackRecords\s*\{/);
+
+    assert.match(moreJs, /id="mode-downloaded-only-toggle"/);
+    assert.match(moreJs, /id="mode-incognito-toggle"/);
+    assert.match(moreJs, /id="more-drive-backup-card"/);
+    assert.match(moreJs, /id="drive-backup-all-btn"/);
+    assert.match(moreJs, /Browse Drive Library/);
+    assert.match(moreJs, /#more\/settings/);
+    assert.match(moreJs, /#more\/stats/);
+    assert.match(moreJs, /#more\/bookmarks/);
+    assert.match(moreJs, /Auto-fill missing synopses/);
+
+    assert.match(homeJs, /tachimeowmi:settings-changed/);
+    assert.match(homeJs, /density-\$\{appSettings\.libraryGridColumns\}/);
+    assert.match(homeJs, /showUnreadBadge/);
+    assert.match(homeJs, /showDownloadBadge/);
+
+    assert.match(mangaJs, /synopsis-fetch-btn/);
+    assert.match(mangaJs, /Fetch Synopsis \(MAL \/ MU\)/);
+    assert.match(mangaJs, /manga-tracking-section/);
+    assert.match(mangaJs, /safeExternalUrl/);
+
+    assert.match(readerJs, /reader-incognito-pill/);
+    assert.match(readerJs, /reader-bookmark-panel-btn/);
+    assert.match(readerJs, /bookmarksBridge\.add/);
+    assert.match(readerJs, /isIncognitoEnabled\(\)/);
+
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    for (const [name, content] of [
+        ['more.js', moreJs],
+        ['home.js', homeJs],
+        ['manga.js', mangaJs],
+        ['reader.js', readerJs],
+        ['browse.js', browseJs],
+    ]) {
+        assert.equal(emojiRe.test(content), false, `${name} must not contain emojis`);
+    }
 });

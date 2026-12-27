@@ -17,7 +17,9 @@ import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
+import app.tachimeowmi.data.MeowmiSynopsisFetcher
 import app.tachimeowmi.data.SourceHealthRecord
+import app.tachimeowmi.data.SynopsisFetchResult
 import app.tachimeowmi.data.UnifiedChapter
 import app.tachimeowmi.data.UnifiedWork
 import app.tachimeowmi.data.WorkSourceLink
@@ -174,6 +176,7 @@ class MangaViewModel(
     private val meowmiMultiSourceRepository: MeowmiMultiSourceRepository,
     private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
     private val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator,
+    private val meowmiSynopsisFetcher: MeowmiSynopsisFetcher,
     private val getManga: GetManga,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val networkToLocalManga: NetworkToLocalManga,
@@ -223,6 +226,8 @@ class MangaViewModel(
     private val dialog = MutableStateFlow<Dialog?>(null)
 
     private val isRefreshingData = MutableStateFlow(false)
+
+    private val isFetchingSynopsis = MutableStateFlow(false)
 
     private val downloadStates = MutableStateFlow(emptyMap<Long, Download.State>())
 
@@ -314,13 +319,13 @@ class MangaViewModel(
         scanlators,
         trackers,
         combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
-        combine(dialog, isRefreshingData, ::Pair),
+        combine(dialog, isRefreshingData, isFetchingSynopsis, ::Triple),
     ) {
             (mangaAndChapters, multiSource),
             (availableScanlators, excludedScanlators),
             (trackingCount, hasLoggedInTrackers),
             (selectedIds, downloads),
-            (dialog, isRefreshingData),
+            (dialog, isRefreshingData, isFetchingSynopsis),
         ->
         val effectiveChapters = if (multiSource.linkedSources.size > 1) {
             val activeExcluded = excludedScanlators.intersect(availableScanlators)
@@ -362,6 +367,7 @@ class MangaViewModel(
             trackingCount = trackingCount,
             hasLoggedInTrackers = hasLoggedInTrackers,
             isRefreshingData = isRefreshingData,
+            isFetchingSynopsis = isFetchingSynopsis,
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
             unifiedWork = multiSource.unifiedWork,
@@ -417,6 +423,45 @@ class MangaViewModel(
                     fetchChapters = needRefreshChapter,
                 )
                 isRefreshingData.value = false
+            } else if (manga.description.isNullOrBlank()) {
+                triggerAutoSynopsisFetch(manga)
+            }
+        }
+    }
+
+    private fun triggerAutoSynopsisFetch(manga: Manga) {
+        if (!manga.description.isNullOrBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            meowmiSynopsisFetcher.fetchAndApplyIfMissing(manga)
+        }
+    }
+
+    fun fetchSynopsisFromTrackers() {
+        if (isFetchingSynopsis.value) return
+        val targetManga = successState?.manga ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            isFetchingSynopsis.value = true
+            try {
+                val result = meowmiSynopsisFetcher.fetchAndApplyManual(targetManga)
+                val message = when (result) {
+                    is SynopsisFetchResult.Updated -> {
+                        context.stringResource(MR.strings.meowmi_synopsis_updated, result.source)
+                    }
+                    SynopsisFetchResult.NotFound -> {
+                        context.stringResource(MR.strings.meowmi_synopsis_not_found)
+                    }
+                    is SynopsisFetchResult.Error -> {
+                        context.stringResource(MR.strings.meowmi_synopsis_error, result.message)
+                    }
+                    SynopsisFetchResult.Skipped -> null
+                }
+                if (message != null) {
+                    viewModelScope.launch {
+                        snackbarHostState.showSnackbar(message = message)
+                    }
+                }
+            } finally {
+                isFetchingSynopsis.value = false
             }
         }
     }
@@ -452,6 +497,10 @@ class MangaViewModel(
 
             if (manualFetch) {
                 downloadNewChapters(update.newChapters)
+            }
+            val latestManga = getMangaAndChapters.awaitManga(manga.id)
+            if (latestManga.description.isNullOrBlank()) {
+                triggerAutoSynopsisFetch(latestManga)
             }
         } catch (_: CancellationException) {
             // ignore
@@ -1617,6 +1666,7 @@ class MangaViewModel(
             val trackingCount: Int = 0,
             val hasLoggedInTrackers: Boolean = false,
             val isRefreshingData: Boolean = false,
+            val isFetchingSynopsis: Boolean = false,
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
             val unifiedWork: UnifiedWork? = null,

@@ -5,22 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark light">
     <title>TachiMeowmi</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='24' fill='%23111318'/%3E%3Cpath fill='%23E0A458' d='M 51.39,63.88 L 56.61,63.88 L 56.61,75.04 L 54.00,72.16 L 51.39,75.04 Z'/%3E%3Cpath fill='%23F5F0E6' d='M 52.47,43.90 C 48.96,41.20 44.37,39.85 39.96,39.49 L 36.63,34.00 C 35.64,32.38 33.75,32.92 33.66,34.90 L 33.66,59.74 C 33.66,61.36 34.83,62.53 36.45,62.71 C 43.02,63.43 48.15,64.78 52.47,67.12 Z'/%3E%3Cpath fill='%23F5F0E6' d='M 55.53,43.90 C 59.04,41.20 63.63,39.85 68.04,39.49 L 71.37,34.00 C 72.36,32.38 74.25,32.92 74.34,34.90 L 74.34,59.74 C 74.34,61.36 73.17,62.53 71.55,62.71 C 64.98,63.43 59.85,64.78 55.53,67.12 Z'/%3E%3Cpath fill='%23E0A458' d='M 35.64,37.06 L 38.52,40.93 C 37.17,40.84 36.27,40.93 35.64,41.29 Z'/%3E%3Cpath fill='%23E0A458' d='M 72.36,37.06 L 69.48,40.93 C 70.83,40.84 71.73,40.93 72.36,41.29 Z'/%3E%3Cpath fill='none' stroke='%23F5F0E6' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' d='M 30.24,43.72 L 30.24,63.88 C 30.24,65.50 31.41,66.49 33.03,66.67 C 39.24,67.30 44.91,68.38 48.87,70.09 M 77.76,43.72 L 77.76,63.88 C 77.76,65.50 76.59,66.49 74.97,66.67 C 68.76,67.30 63.09,68.38 59.13,70.09'/%3E%3C/svg%3E">
+    <link rel="icon" type="image/x-icon" href="/icons/favicon.ico">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="theme-color" content="#111318">
     <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
     <div id="app-shell" class="app-shell">
         <aside class="nav-rail" aria-label="Primary navigation">
             <a href="#home" class="brand-mark" aria-label="TachiMeowmi Home">
-                <svg class="brand-emblem" viewBox="26 28 56 50" width="30" height="27" aria-hidden="true">
-                    <path class="emblem-accent" d="M 51.39,63.88 L 56.61,63.88 L 56.61,75.04 L 54.00,72.16 L 51.39,75.04 Z" />
-                    <path class="emblem-ink" d="M 52.47,43.90 C 48.96,41.20 44.37,39.85 39.96,39.49 L 36.63,34.00 C 35.64,32.38 33.75,32.92 33.66,34.90 L 33.66,59.74 C 33.66,61.36 34.83,62.53 36.45,62.71 C 43.02,63.43 48.15,64.78 52.47,67.12 Z" />
-                    <path class="emblem-ink" d="M 55.53,43.90 C 59.04,41.20 63.63,39.85 68.04,39.49 L 71.37,34.00 C 72.36,32.38 74.25,32.92 74.34,34.90 L 74.34,59.74 C 74.34,61.36 73.17,62.53 71.55,62.71 C 64.98,63.43 59.85,64.78 55.53,67.12 Z" />
-                    <path class="emblem-accent" d="M 35.64,37.06 L 38.52,40.93 C 37.17,40.84 36.27,40.93 35.64,41.29 Z" />
-                    <path class="emblem-accent" d="M 72.36,37.06 L 69.48,40.93 C 70.83,40.84 71.73,40.93 72.36,41.29 Z" />
-                    <path class="emblem-stroke" d="M 30.24,43.72 L 30.24,63.88 C 30.24,65.50 31.41,66.49 33.03,66.67 C 39.24,67.30 44.91,68.38 48.87,70.09" />
-                    <path class="emblem-stroke" d="M 77.76,43.72 L 77.76,63.88 C 77.76,65.50 76.59,66.49 74.97,66.67 C 68.76,67.30 63.09,68.38 59.13,70.09" />
-                </svg>
+                <img class="brand-emblem-img" src="/icons/icon-192.png" width="30" height="30" alt="" aria-hidden="true">
                 <span class="brand-wordmark">TachiMeowmi</span>
             </a>
 
@@ -67,6 +62,8 @@
                 </a>
             </nav>
         </aside>
+
+        <div id="mode-banner-root" class="mode-banner-root" aria-live="polite" hidden></div>
 
         <main id="view-root" class="view-root" tabindex="-1"></main>
 

@@ -64,8 +64,34 @@ export async function renderBrowseView(container, params = {}) {
     let globalSearching = false;
 
     // Extensions tab state
+    const initialSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+    let contentFilterMode = ['safe', 'mixed', 'all'].includes(initialSettings?.contentFilterMode)
+        ? initialSettings.contentFilterMode
+        : 'safe';
     let extFilter = '';
-    let extLang = 'all';
+    const rawPrefLang = String(initialSettings?.preferredLanguage || 'all').trim();
+    let extLang = rawPrefLang && rawPrefLang.toLowerCase() !== 'all' ? rawPrefLang.toUpperCase() : 'all';
+
+    function matchesContentFilter(ext) {
+        const warning = String(ext?.contentWarning || '').toUpperCase();
+        if (contentFilterMode === 'all') return true;
+        if (contentFilterMode === 'mixed') return warning !== 'NSFW';
+        // 'safe': hide NSFW and MIXED
+        return warning !== 'NSFW' && warning !== 'MIXED';
+    }
+
+    function onSettingsChanged() {
+        if (destroyed) return;
+        const next = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        contentFilterMode = ['safe', 'mixed', 'all'].includes(next?.contentFilterMode)
+            ? next.contentFilterMode
+            : 'safe';
+        const nextLang = String(next?.preferredLanguage || 'all').trim();
+        extLang = nextLang && nextLang.toLowerCase() !== 'all' ? nextLang.toUpperCase() : 'all';
+        if (activeTab === 'extensions') {
+            void renderExtensionsTab(false);
+        }
+    }
 
     // Migrate tab state
     let migrateSourceId = '';
@@ -430,10 +456,12 @@ export async function renderBrowseView(container, params = {}) {
         const q = extFilter.trim().toLowerCase();
 
         const filtered = extensions.filter((e) => {
+            if (!matchesContentFilter(e)) return false;
             if (extLang !== 'all' && (e.lang || 'other').toUpperCase() !== extLang) return false;
             if (q && !`${e.name || ''} ${e.pkgName || ''} ${e.lang || ''}`.toLowerCase().includes(q)) return false;
             return true;
         });
+        const hiddenByContentCount = extensions.filter((e) => !matchesContentFilter(e)).length;
 
         const updatesList = filtered.filter((e) => e.isInstalled && e.hasUpdate);
         const installedList = filtered.filter((e) => e.isInstalled && !e.hasUpdate);
@@ -476,6 +504,7 @@ export async function renderBrowseView(container, params = {}) {
               ${langs.map((l) => `<option value="${store.escapeHtml(l)}"${extLang === l ? ' selected' : ''}>${store.escapeHtml(l)}</option>`).join('')}
             </select>
           </div>
+          ${hiddenByContentCount > 0 ? `<div style="font-size:12px;color:var(--ink-muted);margin:-6px 0 12px;">Hiding ${hiddenByContentCount} extension${hiddenByContentCount === 1 ? '' : 's'} by content filter (${store.escapeHtml(contentFilterMode)}). <a href="#more/settings" style="color:var(--primary);text-decoration:underline;">Change in Settings</a></div>` : ''}
 
           ${updatesList.length > 0 ? `
             <section class="section-card" style="padding:8px 0;margin-bottom:14px;">
@@ -820,7 +849,14 @@ export async function renderBrowseView(container, params = {}) {
         }
     }
 
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+    }
+
     return () => {
         destroyed = true;
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        }
     };
 }

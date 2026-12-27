@@ -1,4 +1,4 @@
-import { api, driveBridge, resolveAssetUrl } from '../graphql.js';
+import { api, bookmarksBridge, driveBridge, resolveAssetUrl } from '../graphql.js';
 import { store } from '../state.js';
 
 const BACK_ICON = `
@@ -32,6 +32,11 @@ const PAUSE_ICON = `
 <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
   <rect x="4" y="3" width="3" height="10" rx="0.8"/>
   <rect x="9" y="3" width="3" height="10" rx="0.8"/>
+</svg>`;
+
+const BOOKMARK_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+  <path d="M5.5 3.5h9a1 1 0 0 1 1 1v12l-5.5-3.2L4.5 16.5v-12a1 1 0 0 1 1-1z"/>
 </svg>`;
 
 function computeWarmTintColor(warmTintPct) {
@@ -98,6 +103,11 @@ function sortDriveSiblings(list) {
             sensitivity: 'base',
         });
     });
+}
+
+function isIncognitoEnabled() {
+    if (typeof store.getAppSettings !== 'function') return false;
+    return Boolean(store.getAppSettings()?.incognitoMode);
 }
 
 export async function renderReaderView(container, params = {}) {
@@ -228,6 +238,17 @@ export async function renderReaderView(container, params = {}) {
         pill.setAttribute('aria-label', `Page source: ${meta.label}. Click to change.`);
     }
 
+    function updateIncognitoPill() {
+        const pill = container.querySelector('#reader-incognito-pill');
+        if (!pill) return;
+        pill.hidden = !isIncognitoEnabled();
+    }
+
+    function onSettingsChanged() {
+        if (destroyed) return;
+        updateIncognitoPill();
+    }
+
     async function switchPageSource(nextSource, { persist = true } = {}) {
         if (isDriveOnlyMode || !VALID_PAGE_SOURCES.has(nextSource) || sourceLoading) return;
         const mySeq = ++loadSeq;
@@ -349,6 +370,9 @@ export async function renderReaderView(container, params = {}) {
 
     async function persistProgress(pageIdx, forceRead = false) {
         if (!currentChapter || pages.length === 0) return;
+        if (isIncognitoEnabled()) {
+            return;
+        }
         const effectivePage = getEffectivePage(pageIdx);
         if (isDriveOnlyMode) {
             saveDriveProgress(driveFileId, effectivePage);
@@ -427,6 +451,61 @@ export async function renderReaderView(container, params = {}) {
         if (prefs.fit === 'height') return 'max-height:100vh;width:auto;max-width:100%;object-fit:contain;';
         if (prefs.fit === 'original') return 'max-width:none;width:auto;height:auto;';
         return 'width:100%;max-width:960px;height:auto;';
+    }
+
+    function openBookmarkPanelModal() {
+        if (!currentChapter || pages.length === 0) {
+            store.showToast('Load chapter pages before bookmarking a panel.', 'warning');
+            return;
+        }
+        const safeMangaTitle = store.escapeHtml(manga?.title || 'Untitled');
+        const chDisplay = currentChapter?.name
+            || (currentChapter?.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(currentChapter.chapterNumber)}` : 'Chapter');
+        const safeChapterTitle = store.escapeHtml(chDisplay);
+        const pageNum = Math.min(pages.length, Math.max(1, currentPage + 1));
+
+        store.openModal(`
+          <h2 style="margin:0 0 6px;font-size:18px;font-weight:600;">Bookmark Panel</h2>
+          <p class="tnum" style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">${safeMangaTitle} · ${safeChapterTitle} · Page ${pageNum}</p>
+          <form id="panel-bookmark-form" style="display:flex;flex-direction:column;gap:12px;">
+            <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+              <span style="font-weight:600;color:var(--ink-muted);">Note (optional)</span>
+              <input id="panel-bookmark-note" class="input-field" type="text" maxlength="280" placeholder="Favorite panel, quote, or moment"/>
+            </label>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn-secondary" id="panel-bookmark-cancel">Cancel</button>
+              <button type="submit" class="btn-primary" id="panel-bookmark-save">Save Bookmark</button>
+            </div>
+          </form>
+        `, (modal) => {
+            modal.querySelector('#panel-bookmark-note')?.focus();
+            modal.querySelector('#panel-bookmark-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#panel-bookmark-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const note = modal.querySelector('#panel-bookmark-note')?.value.trim() || '';
+                const saveBtn = modal.querySelector('#panel-bookmark-save');
+                if (saveBtn) saveBtn.disabled = true;
+                try {
+                    const entry = {
+                        mangaId: !isDriveOnlyMode && mangaId > 0 ? mangaId : null,
+                        mangaKey: `${manga?.sourceId || ''}|${manga?.url || ''}`,
+                        mangaTitle: String(manga?.title || 'Untitled'),
+                        chapterId: !isDriveOnlyMode && chapterId > 0 ? chapterId : null,
+                        chapterUrl: String(currentChapter?.url || ''),
+                        chapterName: String(chDisplay),
+                        pageIndex: Math.max(0, currentPage),
+                        note,
+                    };
+                    const res = await bookmarksBridge.add(entry);
+                    if (!res?.ok) throw new Error(res?.error || 'Could not save panel bookmark.');
+                    store.closeModal();
+                    store.showToast(`Bookmarked page ${pageNum}.`, 'success');
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not save panel bookmark.', 'error');
+                    if (saveBtn) saveBtn.disabled = false;
+                }
+            });
+        });
     }
 
     function renderStagePages() {
@@ -872,6 +951,7 @@ export async function renderReaderView(container, params = {}) {
     const mangaTitle = store.escapeHtml(manga?.title || 'Reader');
     const chapterTitle = store.escapeHtml(currentChapter?.name || (currentChapter?.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(currentChapter.chapterNumber)}` : 'Chapter'));
     const pillMeta = getSourcePillMeta(pageSource);
+    const incognitoActive = isIncognitoEnabled();
 
     container.innerHTML = `
       <div class="reader-shell">
@@ -887,7 +967,9 @@ export async function renderReaderView(container, params = {}) {
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex:0 0 auto;">
+            <span class="reader-incognito-pill" id="reader-incognito-pill"${incognitoActive ? '' : ' hidden'} title="Incognito mode: reading progress is not saved">Incognito</span>
             <button type="button" class="chip reader-source-pill ${pillMeta.cls}" data-source-pill="${pageSource}" title="Change page source" aria-label="Page source: ${pillMeta.label}. Click to change.">${pillMeta.label}</button>
+            <button type="button" class="btn-ghost" id="reader-bookmark-panel-btn" aria-label="Bookmark Panel" title="Bookmark Panel" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${BOOKMARK_ICON}</button>
             <button type="button" class="btn-ghost" id="reader-chapters-btn" aria-label="Chapters" title="Chapters" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${LIST_ICON}</button>
             <button type="button" class="btn-ghost" id="reader-controls-btn" aria-label="Quick controls" title="Quick controls" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${SLIDERS_ICON}</button>
           </div>
@@ -942,6 +1024,7 @@ export async function renderReaderView(container, params = {}) {
     container.querySelector('#reader-scrubber')?.addEventListener('input', (e) => {
         goToPage(Number(e.target.value) - 1);
     });
+    container.querySelector('#reader-bookmark-panel-btn')?.addEventListener('click', openBookmarkPanelModal);
     container.querySelector('#reader-controls-btn')?.addEventListener('click', () => {
         openDrawer = openDrawer === 'controls' ? null : 'controls';
         renderDrawer();
@@ -956,11 +1039,17 @@ export async function renderReaderView(container, params = {}) {
     });
 
     window.addEventListener('keydown', onKeyDown);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+    }
     renderStagePages();
 
     return () => {
         destroyed = true;
         window.removeEventListener('keydown', onKeyDown);
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        }
         stopAutoScroll(false);
         clearPersistTimer();
         disconnectObserver();

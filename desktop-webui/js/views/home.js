@@ -28,6 +28,9 @@ const SEARCH_ICON = `
   <path d="M13.2 13.2L17 17"/>
 </svg>`;
 
+const VALID_DENSITIES = new Set(['compact', 'comfortable', 'spacious']);
+const VALID_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
+
 function toEpochMs(value) {
     if (!value) return 0;
     const n = Number(value);
@@ -66,6 +69,17 @@ function getChapterProgress(ch) {
     return { pct: 0, label: chLabel };
 }
 
+function readSettings() {
+    const raw = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+    return {
+        downloadedOnly: Boolean(raw?.downloadedOnly),
+        libraryGridColumns: VALID_DENSITIES.has(raw?.libraryGridColumns) ? raw.libraryGridColumns : 'comfortable',
+        libraryDefaultSort: VALID_SORTS.has(raw?.libraryDefaultSort) ? raw.libraryDefaultSort : 'lastRead',
+        showUnreadBadge: raw?.showUnreadBadge !== false,
+        showDownloadBadge: raw?.showDownloadBadge !== false,
+    };
+}
+
 function renderContinueHero(manga) {
     if (!manga || !manga.lastReadChapter) return '';
     const ch = manga.lastReadChapter;
@@ -102,11 +116,13 @@ function renderContinueHero(manga) {
     </section>`;
 }
 
-function renderMangaCard(manga) {
+function renderMangaCard(manga, settings) {
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
     const unread = Number(manga.unreadCount) || 0;
     const downloaded = Number(manga.downloadCount) || 0;
+    const showUnread = settings.showUnreadBadge && unread > 0;
+    const showDownload = settings.showDownloadBadge && downloaded > 0;
 
     return `
     <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" style="text-decoration:none;color:inherit;min-width:0;">
@@ -114,10 +130,10 @@ function renderMangaCard(manga) {
         ${cover
             ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy"/>`
             : `<div class="manga-cover-placeholder">No Cover</div>`}
-        ${unread > 0
+        ${showUnread
             ? `<span class="badge-unread tnum" title="${unread} unread">${unread}</span>`
             : ''}
-        ${downloaded > 0
+        ${showDownload
             ? `<span class="badge-downloaded" title="${downloaded} downloaded" aria-label="${downloaded} downloaded">${DL_CHECK_ICON}</span>`
             : ''}
       </div>
@@ -137,11 +153,22 @@ function renderEmptyLibrary() {
 
 export async function renderHomeView(container) {
     let destroyed = false;
+    let appSettings = readSettings();
     let activeCategoryId = 'all';
     let searchQuery = '';
-    let sortBy = 'lastRead';
+    let sortBy = appSettings.libraryDefaultSort;
     let mangas = [];
     let categories = [];
+
+    function onSettingsChanged() {
+        if (destroyed) return;
+        const prevDefaultSort = appSettings.libraryDefaultSort;
+        appSettings = readSettings();
+        if (appSettings.libraryDefaultSort !== prevDefaultSort) {
+            sortBy = appSettings.libraryDefaultSort;
+        }
+        renderFull();
+    }
 
     container.innerHTML = `
       <div class="page-header">
@@ -175,9 +202,16 @@ export async function renderHomeView(container) {
         return () => { destroyed = true; };
     }
 
-    function getCategoryCount(catId) {
-        if (catId === 'all') return mangas.length;
-        return mangas.filter((m) => {
+    function getBaseLibrary() {
+        if (appSettings.downloadedOnly) {
+            return mangas.filter((m) => (Number(m.downloadCount) || 0) > 0);
+        }
+        return mangas;
+    }
+
+    function getCategoryCount(catId, baseList = getBaseLibrary()) {
+        if (catId === 'all') return baseList.length;
+        return baseList.filter((m) => {
             const nodes = m.categories?.nodes || m.categories || [];
             if (nodes.length === 0 && Number(catId) === 0) return true;
             return nodes.some((c) => String(c.id) === String(catId));
@@ -186,7 +220,8 @@ export async function renderHomeView(container) {
 
     function getFilteredAndSorted() {
         const q = searchQuery.trim().toLowerCase();
-        const filtered = mangas.filter((m) => {
+        const baseList = getBaseLibrary();
+        const filtered = baseList.filter((m) => {
             if (activeCategoryId !== 'all') {
                 const nodes = m.categories?.nodes || m.categories || [];
                 const inDefault = nodes.length === 0 && Number(activeCategoryId) === 0;
@@ -230,12 +265,25 @@ export async function renderHomeView(container) {
         if (!gridEl) return;
         const list = getFilteredAndSorted();
         if (list.length === 0) {
-            gridEl.innerHTML = `
-              <div class="empty-state" style="padding:48px 16px;">
-                <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No matching titles</h3>
-                <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Try a different shelf or search term.</p>
-                <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
-              </div>`;
+            const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
+            gridEl.innerHTML = downloadedEmpty
+                ? `
+                  <div class="empty-state" style="padding:48px 16px;">
+                    <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No downloaded series</h3>
+                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Downloaded Only is active, and none of your ${mangas.length} library series have local downloads.</p>
+                    <button type="button" class="btn-secondary" id="home-disable-dl-only">Turn off Downloaded Only</button>
+                  </div>`
+                : `
+                  <div class="empty-state" style="padding:48px 16px;">
+                    <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No matching titles</h3>
+                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Try a different shelf or search term.</p>
+                    <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
+                  </div>`;
+            gridEl.querySelector('#home-disable-dl-only')?.addEventListener('click', () => {
+                if (typeof store.setAppSettings === 'function') {
+                    store.setAppSettings({ downloadedOnly: false });
+                }
+            });
             gridEl.querySelector('#home-reset-filters')?.addEventListener('click', () => {
                 activeCategoryId = 'all';
                 searchQuery = '';
@@ -246,7 +294,8 @@ export async function renderHomeView(container) {
             });
             return;
         }
-        gridEl.innerHTML = `<div class="manga-grid">${list.map(renderMangaCard).join('')}</div>`;
+        const densityClass = `density-${appSettings.libraryGridColumns}`;
+        gridEl.innerHTML = `<div class="manga-grid ${densityClass}">${list.map((m) => renderMangaCard(m, appSettings)).join('')}</div>`;
     }
 
     function updateChips() {
@@ -258,6 +307,7 @@ export async function renderHomeView(container) {
     }
 
     function renderFull() {
+        if (destroyed) return;
         if (mangas.length === 0) {
             container.innerHTML = `
               <div class="page-header">
@@ -267,18 +317,24 @@ export async function renderHomeView(container) {
             return;
         }
 
-        const continueManga = getContinueReadingManga(mangas);
+        const baseList = getBaseLibrary();
+        const continueManga = getContinueReadingManga(baseList);
         const visibleCats = categories
-            .filter((c) => c && (getCategoryCount(c.id) > 0 || Number(c.id) !== 0))
+            .filter((c) => c && (getCategoryCount(c.id, baseList) > 0 || Number(c.id) !== 0))
             .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
 
         const chipsHtml = [
-            `<button type="button" class="chip active" data-cat-id="all">All <span class="tnum" style="opacity:0.75;margin-left:4px;">${mangas.length}</span></button>`,
+            `<button type="button" class="chip${activeCategoryId === 'all' ? ' active' : ''}" data-cat-id="all">All <span class="tnum" style="opacity:0.75;margin-left:4px;">${baseList.length}</span></button>`,
             ...visibleCats.map((c) => {
-                const count = getCategoryCount(c.id);
-                return `<button type="button" class="chip" data-cat-id="${store.escapeHtml(String(c.id))}">${store.escapeHtml(c.name || 'Shelf')} <span class="tnum" style="opacity:0.75;margin-left:4px;">${count}</span></button>`;
+                const count = getCategoryCount(c.id, baseList);
+                const active = String(activeCategoryId) === String(c.id);
+                return `<button type="button" class="chip${active ? ' active' : ''}" data-cat-id="${store.escapeHtml(String(c.id))}">${store.escapeHtml(c.name || 'Shelf')} <span class="tnum" style="opacity:0.75;margin-left:4px;">${count}</span></button>`;
             }),
         ].join('');
+
+        const dlOnlyNote = appSettings.downloadedOnly
+            ? `<div class="tnum" style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">Showing ${baseList.length} downloaded series of ${mangas.length} total.</div>`
+            : '';
 
         container.innerHTML = `
           <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
@@ -304,6 +360,8 @@ export async function renderHomeView(container) {
           <div class="chip-row" id="home-chip-row" role="tablist" aria-label="Shelves" style="margin:16px 0 18px;">
             ${chipsHtml}
           </div>
+
+          ${dlOnlyNote}
 
           <div id="home-grid-container"></div>
         `;
@@ -334,9 +392,16 @@ export async function renderHomeView(container) {
         updateGrid();
     }
 
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+    }
+
     renderFull();
 
     return () => {
         destroyed = true;
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        }
     };
 }

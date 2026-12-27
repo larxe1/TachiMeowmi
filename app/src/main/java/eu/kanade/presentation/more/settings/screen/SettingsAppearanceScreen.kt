@@ -1,6 +1,7 @@
 package eu.kanade.presentation.more.settings.screen
 
 import android.app.Activity
+import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
@@ -22,13 +23,20 @@ import eu.kanade.presentation.more.settings.widget.AppThemeModePreferenceWidget
 import eu.kanade.presentation.more.settings.widget.AppThemePreferenceWidget
 import eu.kanade.presentation.util.rememberIs24HourSystem
 import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toJavaLocalDateTime
 import kotlinx.datetime.toLocalDateTime
 import mihon.app.di.appGraph
+import tachiyomi.core.common.preference.AndroidPreferenceStore
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
+import tachiyomi.presentation.widget.UpdatesWidgetDisplayMode
+import tachiyomi.presentation.widget.UpdatesWidgetPreferences
+import tachiyomi.presentation.widget.updateAllUpdatesWidgets
 import kotlin.time.Clock
 
 object SettingsAppearanceScreen : SearchableSettings {
@@ -45,6 +53,7 @@ object SettingsAppearanceScreen : SearchableSettings {
         return listOf(
             getThemeGroup(uiPreferences = uiPreferences),
             getDisplayGroup(uiPreferences = uiPreferences),
+            getWidgetGroup(),
         )
     }
 
@@ -165,6 +174,51 @@ object SettingsAppearanceScreen : SearchableSettings {
                 Preference.PreferenceItem.SwitchPreference(
                     preference = uiPreferences.imagesInDescription,
                     title = stringResource(MR.strings.pref_display_images_description),
+                ),
+            ),
+        )
+    }
+
+    @Composable
+    private fun getWidgetGroup(): Preference.PreferenceGroup {
+        val context = LocalContext.current
+        val appContext = context.applicationContext
+        val displayModePref = remember(appContext) {
+            AndroidPreferenceStore(
+                appContext.getSharedPreferences(
+                    UpdatesWidgetPreferences.PREFS_NAME,
+                    Context.MODE_PRIVATE,
+                ),
+            ).getString(
+                UpdatesWidgetPreferences.KEY_DISPLAY_MODE,
+                UpdatesWidgetDisplayMode.MANGA_AND_CHAPTERS.prefValue,
+            )
+        }
+
+        return Preference.PreferenceGroup(
+            title = stringResource(MR.strings.meowmi_pref_category_widget),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.ListPreference(
+                    preference = displayModePref,
+                    entries = mapOf(
+                        UpdatesWidgetDisplayMode.MANGA_ONLY.prefValue to
+                            stringResource(MR.strings.meowmi_pref_widget_mode_manga_only),
+                        UpdatesWidgetDisplayMode.MANGA_AND_CHAPTERS.prefValue to
+                            stringResource(MR.strings.meowmi_pref_widget_mode_manga_chapters),
+                    ),
+                    title = stringResource(MR.strings.meowmi_pref_widget_updates_mode),
+                    onValueChanged = { newValue ->
+                        UpdatesWidgetPreferences.setDisplayMode(
+                            appContext,
+                            UpdatesWidgetDisplayMode.fromPrefValue(newValue),
+                        )
+                        CoroutineScope(Dispatchers.IO).launch {
+                            runCatching {
+                                updateAllUpdatesWidgets(appContext)
+                            }
+                        }
+                        true
+                    },
                 ),
             ),
         )

@@ -63,9 +63,9 @@ function parseRoute(rawHash) {
             };
         }
         if (segments[1]) {
-            return { name: 'drive', nav: 'drive', params: { folderId: segments[1] } };
+            return { name: 'drive', nav: 'more', params: { folderId: segments[1] } };
         }
-        return { name: 'drive', nav: 'drive', params: {} };
+        return { name: 'drive', nav: 'more', params: {} };
     }
     if (segments[0] === 'manga' && segments[1]) {
         return { name: 'manga', nav: 'home', params: { id: segments[1] } };
@@ -220,8 +220,53 @@ function handleGlobalSearchShortcut(event) {
     }
 }
 
+function renderModeBanner() {
+    const root = document.getElementById('mode-banner-root');
+    if (!root) return;
+
+    const settings = store.getAppSettings();
+    const pills = [];
+    if (settings.incognitoMode) {
+        pills.push(`
+            <div class="mode-pill mode-pill-incognito" role="status">
+                <span class="mode-pill-dot" aria-hidden="true"></span>
+                <span class="mode-pill-label">Incognito mode is on — reading history is paused</span>
+                <button type="button" class="mode-pill-btn" data-disable-mode="incognitoMode">Turn off</button>
+            </div>
+        `);
+    }
+    if (settings.downloadedOnly) {
+        pills.push(`
+            <div class="mode-pill mode-pill-downloaded" role="status">
+                <span class="mode-pill-dot" aria-hidden="true"></span>
+                <span class="mode-pill-label">Downloaded only — showing offline chapters</span>
+                <button type="button" class="mode-pill-btn" data-disable-mode="downloadedOnly">Turn off</button>
+            </div>
+        `);
+    }
+
+    if (pills.length === 0) {
+        root.hidden = true;
+        root.innerHTML = '';
+        return;
+    }
+
+    root.hidden = false;
+    root.innerHTML = `<div class="mode-banner">${pills.join('')}</div>`;
+    root.querySelectorAll('[data-disable-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const key = btn.getAttribute('data-disable-mode');
+            if (key === 'incognitoMode' || key === 'downloadedOnly') {
+                store.setAppSettings({ [key]: false });
+            }
+        });
+    });
+}
+
 function bootstrap() {
     store.setTheme(store.getTheme());
+    renderModeBanner();
+    window.addEventListener('tachimeowmi:settings-changed', renderModeBanner);
     if (!window.location.hash) {
         window.location.replace('#home');
     }

@@ -135,6 +135,9 @@ fun MangaScreen(
     // Multi-source
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+
+    // Synopsis fetch
+    onFetchSynopsisClicked: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val onCopyTagToClipboard: (tag: String) -> Unit = {
@@ -181,6 +184,7 @@ fun MangaScreen(
             onInvertSelection = onInvertSelection,
             onManageSourcesClicked = onManageSourcesClicked,
             onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+            onFetchSynopsisClicked = onFetchSynopsisClicked,
         )
     } else {
         MangaScreenLargeImpl(
@@ -220,6 +224,7 @@ fun MangaScreen(
             onInvertSelection = onInvertSelection,
             onManageSourcesClicked = onManageSourcesClicked,
             onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+            onFetchSynopsisClicked = onFetchSynopsisClicked,
         )
     }
 }
@@ -277,6 +282,9 @@ private fun MangaScreenSmallImpl(
     // Multi-source
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+
+    // Synopsis fetch
+    onFetchSynopsisClicked: (() -> Unit)? = null,
 ) {
     val chapterListState = rememberLazyListState()
 
@@ -443,6 +451,8 @@ private fun MangaScreenSmallImpl(
                             onTagSearch = onTagSearch,
                             onCopyTagToClipboard = onCopyTagToClipboard,
                             onEditNotes = onEditNotesClicked,
+                            isFetchingSynopsis = state.isFetchingSynopsis,
+                            onFetchSynopsisClicked = onFetchSynopsisClicked,
                         )
                     }
 
@@ -533,6 +543,9 @@ fun MangaScreenLargeImpl(
     // Multi-source
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+
+    // Synopsis fetch
+    onFetchSynopsisClicked: (() -> Unit)? = null,
 ) {
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
@@ -673,6 +686,8 @@ fun MangaScreenLargeImpl(
                             onTagSearch = onTagSearch,
                             onCopyTagToClipboard = onCopyTagToClipboard,
                             onEditNotes = onEditNotesClicked,
+                            isFetchingSynopsis = state.isFetchingSynopsis,
+                            onFetchSynopsisClicked = onFetchSynopsisClicked,
                         )
                     }
                 },

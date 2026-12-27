@@ -15,6 +15,8 @@ import tachiyomi.presentation.widget.util.appWidgetInnerRadius
 
 val CoverWidth = 58.dp
 val CoverHeight = 87.dp
+val WidgetThumbnailWidth = 44.dp
+val WidgetThumbnailHeight = 62.dp
 
 @Composable
 fun UpdatesMangaCover(

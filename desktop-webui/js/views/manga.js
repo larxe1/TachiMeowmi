@@ -1,4 +1,4 @@
-import { api, driveBridge, resolveAssetUrl, syncBridge } from '../graphql.js';
+import { api, driveBridge, resolveAssetUrl, synopsisBridge, syncBridge } from '../graphql.js';
 import { store } from '../state.js';
 
 const PLAY_ICON = `
@@ -35,6 +35,99 @@ const CHECK_ICON = `
   <path d="M4.5 10.5l3.5 3.5 7.5-8"/>
 </svg>`;
 
+const TRACKER_NAMES = {
+    1: 'MyAnimeList',
+    2: 'AniList',
+    3: 'Kitsu',
+    4: 'Shikimori',
+    5: 'Bangumi',
+    6: 'Komga',
+    7: 'MangaUpdates',
+    8: 'Kavita',
+    9: 'Suwayomi',
+    10: 'Hikka',
+    11: 'MangaBaka',
+    12: 'ComicK',
+};
+
+const TRACK_STATUS_OPTIONS = {
+    1: [ // MyAnimeList
+        { value: 1, label: 'Reading' },
+        { value: 2, label: 'Completed' },
+        { value: 3, label: 'On Hold' },
+        { value: 4, label: 'Dropped' },
+        { value: 6, label: 'Plan to Read' },
+        { value: 7, label: 'Rereading' },
+    ],
+    2: [ // AniList
+        { value: 1, label: 'Reading' },
+        { value: 2, label: 'Completed' },
+        { value: 3, label: 'On Hold' },
+        { value: 4, label: 'Dropped' },
+        { value: 5, label: 'Plan to Read' },
+        { value: 6, label: 'Rereading' },
+    ],
+    7: [ // MangaUpdates
+        { value: 0, label: 'Reading List' },
+        { value: 1, label: 'Wish List' },
+        { value: 2, label: 'Complete List' },
+        { value: 3, label: 'Unfinished List' },
+        { value: 4, label: 'On Hold List' },
+    ],
+};
+
+function safeExternalUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            return parsed.href;
+        }
+        return '';
+    } catch {
+        return '';
+    }
+}
+
+function getTrackerLabel(trackerId, trackersList = []) {
+    const id = Number(trackerId);
+    const match = trackersList.find((t) => Number(t.id) === id);
+    if (match?.name) return match.name;
+    return TRACKER_NAMES[id] || `Tracker #${id}`;
+}
+
+function getStatusOptionsForTracker(trackerId) {
+    const id = Number(trackerId);
+    return TRACK_STATUS_OPTIONS[id] || TRACK_STATUS_OPTIONS[1];
+}
+
+function getTrackStatusLabel(trackerId, statusVal) {
+    const opts = getStatusOptionsForTracker(trackerId);
+    const found = opts.find((o) => Number(o.value) === Number(statusVal));
+    if (found) return found.label;
+    return Number.isFinite(Number(statusVal)) ? `Status ${statusVal}` : 'Unknown';
+}
+
+function extractTrackerIds(manga, trackersList = []) {
+    const records = manga?.trackRecords?.nodes || [];
+    let malId = 0;
+    let muId = 0;
+    for (const rec of records) {
+        const tid = Number(rec?.trackerId);
+        const rid = Number(rec?.remoteId);
+        if (!Number.isFinite(rid) || rid <= 0) continue;
+        const name = getTrackerLabel(tid, trackersList);
+        if (tid === 1 || /myanimelist|\bmal\b/i.test(name)) {
+            if (!malId) malId = Math.trunc(rid);
+        } else if (tid === 7 || /mangaupdates|\bmu\b/i.test(name)) {
+            if (!muId) muId = Math.trunc(rid);
+        }
+    }
+    return { malId, muId };
+}
+
 function toEpochMs(value) {
     if (!value) return 0;
     const n = Number(value);
@@ -44,6 +137,11 @@ function toEpochMs(value) {
 
 function getChapters(manga) {
     const raw = manga?.chapters?.nodes || manga?.chapters || [];
+    return Array.isArray(raw) ? [...raw] : [];
+}
+
+function getTrackRecords(manga) {
+    const raw = manga?.trackRecords?.nodes || manga?.trackRecords || [];
     return Array.isArray(raw) ? [...raw] : [];
 }
 
@@ -143,15 +241,26 @@ export async function renderMangaView(container, params = {}) {
     let destroyed = false;
     let manga = null;
     let categories = [];
+    let trackers = [];
     let descExpanded = false;
     let chapterFilter = 'all';
     let sortNewestFirst = true;
     let syncStatus = null;
     let driveBackupMap = new Map();
 
+    // Auto-synopsis state
+    let resolvedSynopsis = '';
+    let synopsisSource = '';
+    let synopsisSourceUrl = '';
+    let isFetchingSynopsis = false;
+
+    function getMangaKey() {
+        return `${manga?.sourceId || ''}|${manga?.url || ''}`;
+    }
+
     async function refreshDriveBackups() {
         if (!manga || destroyed) return;
-        const mangaKey = `${manga.sourceId || ''}|${manga.url || ''}`;
+        const mangaKey = getMangaKey();
         const [sRes, dRes] = await Promise.all([
             syncBridge.getStatus().catch(() => null),
             driveBridge.getMangaBackups(mangaKey, manga.title || '').catch(() => null),
@@ -168,16 +277,408 @@ export async function renderMangaView(container, params = {}) {
         renderChapterList();
     }
 
+    async function runManualSynopsisFetch() {
+        if (!manga || isFetchingSynopsis || destroyed) return;
+        isFetchingSynopsis = true;
+        renderSynopsisArea();
+        try {
+            const { malId, muId } = extractTrackerIds(manga, trackers);
+            const res = await synopsisBridge.lookup(manga.title || '', { malId, muId });
+            if (destroyed) return;
+            if (!res?.ok) {
+                throw new Error(res?.error || 'Could not reach synopsis lookup bridge.');
+            }
+            if (!res.found || !String(res.synopsis || '').trim()) {
+                store.showToast('No matching synopsis found on MangaUpdates or MyAnimeList.', 'info');
+                return;
+            }
+            const cleanText = String(res.synopsis).trim();
+            const source = String(res.source || 'Tracker').trim();
+            resolvedSynopsis = cleanText;
+            synopsisSource = source;
+            synopsisSourceUrl = safeExternalUrl(res.sourceUrl || '');
+            const mangaKey = getMangaKey();
+            if (typeof store.setCachedSynopsis === 'function') {
+                store.setCachedSynopsis(mangaKey, { synopsis: cleanText, source });
+            }
+            await synopsisBridge.save(mangaKey, cleanText, source).catch(() => null);
+            store.showToast(`Synopsis updated from ${source}.`, 'success');
+        } catch (err) {
+            if (!destroyed) {
+                store.showToast(err?.message || 'Synopsis lookup failed.', 'error');
+            }
+        } finally {
+            isFetchingSynopsis = false;
+            if (!destroyed) renderSynopsisArea();
+        }
+    }
+
+    async function hydrateAutoSynopsis() {
+        if (!manga || destroyed) return;
+        const originalDesc = String(manga.description || '').trim();
+        const mangaKey = getMangaKey();
+
+        // Check saved/cached synopsis first if description is blank
+        if (!originalDesc) {
+            const saved = await synopsisBridge.getSaved(mangaKey).catch(() => null);
+            if (destroyed) return;
+            if (saved?.ok && saved?.found && String(saved.synopsis || '').trim()) {
+                resolvedSynopsis = String(saved.synopsis).trim();
+                synopsisSource = String(saved.source || '').trim();
+                if (typeof store.setCachedSynopsis === 'function') {
+                    store.setCachedSynopsis(mangaKey, { synopsis: resolvedSynopsis, source: synopsisSource });
+                }
+                renderSynopsisArea();
+                return;
+            }
+
+            if (typeof store.getCachedSynopsis === 'function') {
+                const cached = store.getCachedSynopsis(mangaKey);
+                if (cached?.synopsis && String(cached.synopsis).trim()) {
+                    resolvedSynopsis = String(cached.synopsis).trim();
+                    synopsisSource = String(cached.source || '').trim();
+                    renderSynopsisArea();
+                    return;
+                }
+            }
+
+            const appSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+            if (appSettings?.autoFetchSynopsis === false) {
+                return;
+            }
+
+            isFetchingSynopsis = true;
+            renderSynopsisArea();
+            try {
+                const { malId, muId } = extractTrackerIds(manga, trackers);
+                const res = await synopsisBridge.lookup(manga.title || '', { malId, muId });
+                if (destroyed) return;
+                if (res?.ok && res?.found && String(res.synopsis || '').trim()) {
+                    const cleanText = String(res.synopsis).trim();
+                    const source = String(res.source || '').trim();
+                    resolvedSynopsis = cleanText;
+                    synopsisSource = source;
+                    synopsisSourceUrl = safeExternalUrl(res.sourceUrl || '');
+                    if (typeof store.setCachedSynopsis === 'function') {
+                        store.setCachedSynopsis(mangaKey, { synopsis: cleanText, source });
+                    }
+                    await synopsisBridge.save(mangaKey, cleanText, source).catch(() => null);
+                }
+            } catch {
+                // Silent on background auto-fill failure.
+            } finally {
+                isFetchingSynopsis = false;
+                if (!destroyed) renderSynopsisArea();
+            }
+        }
+    }
+
+    function renderSynopsisArea() {
+        const slot = container.querySelector('#manga-synopsis-slot');
+        if (!slot || !manga) return;
+        const description = (resolvedSynopsis || String(manga.description || '').trim());
+        const isLongDesc = description.length > 260;
+        const visibleDesc = (!isLongDesc || descExpanded) ? description : `${description.slice(0, 260)}...`;
+        const safeSrcUrl = safeExternalUrl(synopsisSourceUrl);
+        const sourceChip = synopsisSource
+            ? (safeSrcUrl
+                ? `<a class="synopsis-source-chip" href="${store.escapeHtml(safeSrcUrl)}" target="_blank" rel="noopener noreferrer">via ${store.escapeHtml(synopsisSource)}</a>`
+                : `<span class="synopsis-source-chip">via ${store.escapeHtml(synopsisSource)}</span>`)
+            : '';
+
+        slot.innerHTML = `
+          <div class="synopsis-header-row">
+            <span style="font-size:12px;font-weight:600;color:var(--ink-muted);text-transform:uppercase;letter-spacing:0.04em;">Synopsis</span>
+            ${sourceChip}
+            <button type="button" class="btn-ghost synopsis-fetch-btn" id="synopsis-fetch-btn"${isFetchingSynopsis ? ' disabled' : ''}>
+              ${isFetchingSynopsis ? 'Fetching...' : 'Fetch Synopsis (MAL / MU)'}
+            </button>
+          </div>
+          ${description
+              ? `<div style="font-size:14px;line-height:1.55;color:var(--ink-muted);white-space:pre-line;max-width:72ch;">${store.escapeHtml(visibleDesc)}</div>
+                 ${isLongDesc ? `<button type="button" class="btn-ghost" id="desc-toggle-btn" style="align-self:flex-start;padding:4px 8px;">${descExpanded ? 'Show less' : 'Read more'}</button>` : ''}`
+              : `<div style="font-size:13px;color:var(--ink-muted);font-style:italic;">${isFetchingSynopsis ? 'Looking up synopsis on MangaUpdates and MyAnimeList...' : 'No synopsis available yet.'}</div>`}
+        `;
+
+        slot.querySelector('#synopsis-fetch-btn')?.addEventListener('click', () => {
+            void runManualSynopsisFetch();
+        });
+        slot.querySelector('#desc-toggle-btn')?.addEventListener('click', () => {
+            descExpanded = !descExpanded;
+            renderSynopsisArea();
+        });
+    }
+
+    function openEditTrackModal(record) {
+        const trackerName = getTrackerLabel(record.trackerId, trackers);
+        const opts = getStatusOptionsForTracker(record.trackerId);
+        const total = Number(record.totalChapters) || 0;
+        const curCh = Number(record.lastChapterRead) || 0;
+        const curScore = Number(record.score) || 0;
+
+        store.openModal(`
+          <h2 style="margin:0 0 6px;font-size:18px;font-weight:600;">Edit Tracking · ${store.escapeHtml(trackerName)}</h2>
+          <p style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">${store.escapeHtml(record.title || manga?.title || '')}</p>
+          <form id="track-edit-form" style="display:flex;flex-direction:column;gap:12px;">
+            <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+              <span style="font-weight:600;color:var(--ink-muted);">Status</span>
+              <select id="track-edit-status" class="select-field">
+                ${opts.map((o) => `<option value="${o.value}"${Number(record.status) === o.value ? ' selected' : ''}>${store.escapeHtml(o.label)}</option>`).join('')}
+              </select>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+              <span style="font-weight:600;color:var(--ink-muted);">Last Chapter Read${total > 0 ? ` (of ${total})` : ''}</span>
+              <input id="track-edit-chapter" class="input-field tnum" type="number" min="0" step="0.5"${total > 0 ? ` max="${total}"` : ''} value="${curCh}"/>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+              <span style="font-weight:600;color:var(--ink-muted);">Score</span>
+              <input id="track-edit-score" class="input-field tnum" type="number" min="0" max="100" step="0.5" value="${curScore}"/>
+            </label>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+              <button type="button" class="btn-secondary" id="track-edit-cancel">Cancel</button>
+              <button type="submit" class="btn-primary" id="track-edit-save">Save</button>
+            </div>
+          </form>
+        `, (modal) => {
+            modal.querySelector('#track-edit-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#track-edit-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const saveBtn = modal.querySelector('#track-edit-save');
+                if (saveBtn) saveBtn.disabled = true;
+                try {
+                    const patch = {
+                        status: Number(modal.querySelector('#track-edit-status')?.value),
+                        lastChapterRead: Number(modal.querySelector('#track-edit-chapter')?.value) || 0,
+                        score: Number(modal.querySelector('#track-edit-score')?.value) || 0,
+                    };
+                    const updated = await api.updateTrack(Number(record.id), patch);
+                    if (updated) {
+                        Object.assign(record, updated);
+                    } else {
+                        Object.assign(record, patch);
+                    }
+                    store.closeModal();
+                    store.showToast('Tracking updated.', 'success');
+                    renderTrackingSection();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not update tracking.', 'error');
+                    if (saveBtn) saveBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function openAddTrackModal() {
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Add Tracking</h2>
+          <div id="track-add-body" style="font-size:13px;color:var(--ink-muted);">Loading trackers...</div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+            <button type="button" class="btn-secondary" id="track-add-close">Close</button>
+          </div>
+        `, async (modal) => {
+            modal.querySelector('#track-add-close')?.addEventListener('click', () => store.closeModal());
+            const body = modal.querySelector('#track-add-body');
+            if (!body) return;
+
+            let list = [];
+            try {
+                list = await api.getTrackers();
+                if (Array.isArray(list)) trackers = list;
+            } catch (err) {
+                body.innerHTML = `<div style="color:var(--error);margin-bottom:8px;">${store.escapeHtml(err?.message || 'Could not load trackers.')}</div><a href="#more/settings" class="btn-secondary" id="track-goto-settings" style="text-decoration:none;">Open Settings</a>`;
+                body.querySelector('#track-goto-settings')?.addEventListener('click', () => store.closeModal());
+                return;
+            }
+
+            const loggedIn = (Array.isArray(list) ? list : []).filter((t) => t?.isLoggedIn);
+            if (loggedIn.length === 0) {
+                body.innerHTML = `
+                  <p style="margin:0 0 12px;color:var(--ink-muted);">No tracking accounts are signed in yet. Sign in to AniList, MyAnimeList, or MangaUpdates in Settings.</p>
+                  <a href="#more/settings" class="btn-primary" id="track-goto-settings" style="text-decoration:none;">Open Tracking Settings</a>`;
+                body.querySelector('#track-goto-settings')?.addEventListener('click', () => store.closeModal());
+                return;
+            }
+
+            let selectedTrackerId = Number(loggedIn[0].id);
+            body.innerHTML = `
+              <form id="track-search-form" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <select id="track-search-tracker" class="select-field" style="min-width:150px;">
+                    ${loggedIn.map((t) => `<option value="${Number(t.id)}">${store.escapeHtml(t.name || getTrackerLabel(t.id, list))}</option>`).join('')}
+                  </select>
+                  <input id="track-search-query" class="input-field" type="search" value="${store.escapeHtml(manga?.title || '')}" placeholder="Search title" style="flex:1;min-width:160px;" required/>
+                  <button type="submit" class="btn-primary" id="track-search-btn">Search</button>
+                </div>
+              </form>
+              <div id="track-search-results" class="tracker-search-list" style="margin-top:12px;">
+                <div style="font-size:12px;color:var(--ink-muted);">Search to bind this series to a tracker entry.</div>
+              </div>
+            `;
+
+            const runSearch = async () => {
+                const q = body.querySelector('#track-search-query')?.value.trim() || '';
+                selectedTrackerId = Number(body.querySelector('#track-search-tracker')?.value);
+                const resBox = body.querySelector('#track-search-results');
+                const sBtn = body.querySelector('#track-search-btn');
+                if (!q || !resBox) return;
+                if (sBtn) sBtn.disabled = true;
+                resBox.innerHTML = `<div style="font-size:12px;color:var(--ink-muted);">Searching...</div>`;
+                try {
+                    const hits = await api.searchTracker(selectedTrackerId, q);
+                    if (!Array.isArray(hits) || hits.length === 0) {
+                        resBox.innerHTML = `<div style="font-size:12px;color:var(--ink-muted);">No matching entries found.</div>`;
+                        return;
+                    }
+                    resBox.innerHTML = hits.slice(0, 10).map((hit) => {
+                        const cover = safeExternalUrl(hit.coverUrl || '') || resolveAssetUrl(hit.coverUrl || '');
+                        const summary = String(hit.summary || '').trim().slice(0, 120);
+                        return `
+                          <div class="tracker-search-row">
+                            ${cover
+                                ? `<img src="${store.escapeHtml(cover)}" alt="" loading="lazy" style="width:38px;aspect-ratio:2/3;object-fit:cover;border-radius:6px;flex:0 0 auto;background:var(--surface-highest);"/>`
+                                : `<div style="width:38px;aspect-ratio:2/3;border-radius:6px;background:var(--surface-highest);flex:0 0 auto;"></div>`}
+                            <div style="flex:1;min-width:0;">
+                              <div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(hit.title || 'Untitled')}</div>
+                              <div class="tnum" style="font-size:11px;color:var(--ink-muted);">${store.escapeHtml(hit.publishingStatus || '')}${Number(hit.totalChapters) > 0 ? ` · ${Number(hit.totalChapters)} ch` : ''}</div>
+                              ${summary ? `<div style="font-size:11px;color:var(--ink-muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(summary)}</div>` : ''}
+                            </div>
+                            <button type="button" class="btn-primary" data-bind-remote="${store.escapeHtml(String(hit.remoteId))}" style="flex:0 0 auto;">Bind</button>
+                          </div>`;
+                    }).join('');
+
+                    resBox.querySelectorAll('[data-bind-remote]').forEach((btn) => {
+                        btn.addEventListener('click', async () => {
+                            const remoteId = btn.dataset.bindRemote;
+                            btn.disabled = true;
+                            btn.textContent = 'Binding...';
+                            try {
+                                const bound = await api.bindTrack(mangaId, selectedTrackerId, remoteId);
+                                if (!manga.trackRecords) manga.trackRecords = { nodes: [] };
+                                if (!Array.isArray(manga.trackRecords.nodes)) manga.trackRecords.nodes = [];
+                                if (bound) {
+                                    manga.trackRecords.nodes.push(bound);
+                                }
+                                store.closeModal();
+                                store.showToast('Tracker bound.', 'success');
+                                renderTrackingSection();
+                            } catch (err) {
+                                store.showToast(err?.message || 'Could not bind tracker.', 'error');
+                                btn.disabled = false;
+                                btn.textContent = 'Bind';
+                            }
+                        });
+                    });
+                } catch (err) {
+                    resBox.innerHTML = `<div style="font-size:12px;color:var(--error);">${store.escapeHtml(err?.message || 'Tracker search failed.')}</div>`;
+                } finally {
+                    if (sBtn) sBtn.disabled = false;
+                }
+            };
+
+            body.querySelector('#track-search-form')?.addEventListener('submit', (ev) => {
+                ev.preventDefault();
+                void runSearch();
+            });
+        });
+    }
+
+    function renderTrackingSection() {
+        const slot = container.querySelector('#manga-tracking-section');
+        if (!slot || !manga) return;
+        const records = getTrackRecords(manga);
+
+        slot.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <h2 style="margin:0;font-size:16px;font-weight:600;">Tracking <span class="tnum" style="color:var(--ink-muted);font-weight:500;">(${records.length})</span></h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <a href="#more/settings" class="btn-ghost" style="text-decoration:none;">Manage Accounts</a>
+              <button type="button" class="btn-secondary" id="track-add-btn">Add Tracking</button>
+            </div>
+          </div>
+          ${records.length === 0
+              ? `<div style="font-size:13px;color:var(--ink-muted);">Not tracked on AniList, MyAnimeList, or MangaUpdates yet.</div>`
+              : `<div class="tracker-grid">
+                  ${records.map((rec) => {
+                      const tName = getTrackerLabel(rec.trackerId, trackers);
+                      const statusLabel = getTrackStatusLabel(rec.trackerId, rec.status);
+                      const chRead = Number(rec.lastChapterRead) || 0;
+                      const total = Number(rec.totalChapters) || 0;
+                      const progressText = total > 0 ? `Ch. ${chRead} / ${total}` : `Ch. ${chRead}`;
+                      const scoreText = Number(rec.score) > 0 ? `Score ${Number(rec.score)}` : 'Unrated';
+                      const extUrl = safeExternalUrl(rec.remoteUrl || '');
+                      return `
+                        <article class="tracker-card">
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                            <span style="font-size:13px;font-weight:600;">${store.escapeHtml(tName)}</span>
+                            <span class="chip" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;">${store.escapeHtml(statusLabel)}</span>
+                          </div>
+                          ${rec.title ? `<div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:4px;">${store.escapeHtml(rec.title)}</div>` : ''}
+                          <div class="tnum" style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">${store.escapeHtml(progressText)} · ${store.escapeHtml(scoreText)}</div>
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                            <button type="button" class="btn-secondary" data-edit-track="${Number(rec.id)}">Edit</button>
+                            ${extUrl ? `<a class="btn-ghost" href="${store.escapeHtml(extUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open</a>` : ''}
+                            <button type="button" class="btn-ghost" data-unbind-track="${Number(rec.id)}" style="color:var(--error);margin-left:auto;">Remove</button>
+                          </div>
+                        </article>`;
+                  }).join('')}
+                </div>`}
+        `;
+
+        slot.querySelector('#track-add-btn')?.addEventListener('click', openAddTrackModal);
+        slot.querySelectorAll('[data-edit-track]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const recId = Number(btn.dataset.editTrack);
+                const rec = getTrackRecords(manga).find((r) => Number(r.id) === recId);
+                if (rec) openEditTrackModal(rec);
+            });
+        });
+        slot.querySelectorAll('[data-unbind-track]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const recId = Number(btn.dataset.unbindTrack);
+                const rec = getTrackRecords(manga).find((r) => Number(r.id) === recId);
+                if (!rec) return;
+                const tName = getTrackerLabel(rec.trackerId, trackers);
+                store.openModal(`
+                  <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Remove Tracking</h2>
+                  <p style="margin:0 0 18px;font-size:14px;color:var(--ink-muted);">Unbind this series from ${store.escapeHtml(tName)}?</p>
+                  <div style="display:flex;justify-content:flex-end;gap:8px;">
+                    <button type="button" class="btn-secondary" id="unbind-cancel">Cancel</button>
+                    <button type="button" class="btn-danger" id="unbind-confirm">Remove</button>
+                  </div>
+                `, (modal) => {
+                    modal.querySelector('#unbind-cancel')?.addEventListener('click', () => store.closeModal());
+                    modal.querySelector('#unbind-confirm')?.addEventListener('click', async (ev) => {
+                        ev.currentTarget.disabled = true;
+                        try {
+                            await api.unbindTrack(recId);
+                            if (Array.isArray(manga?.trackRecords?.nodes)) {
+                                manga.trackRecords.nodes = manga.trackRecords.nodes.filter((r) => Number(r.id) !== recId);
+                            }
+                            store.closeModal();
+                            store.showToast(`Removed ${tName} tracking.`, 'info');
+                            renderTrackingSection();
+                        } catch (err) {
+                            store.showToast(err?.message || 'Could not remove tracking.', 'error');
+                            ev.currentTarget.disabled = false;
+                        }
+                    });
+                });
+            });
+        });
+    }
+
     container.innerHTML = `<div class="section-card" style="padding:36px;text-align:center;color:var(--ink-muted);">Loading series...</div>`;
 
     try {
-        const [mRes, cRes] = await Promise.all([
+        const [mRes, cRes, tRes] = await Promise.all([
             api.getManga(mangaId),
             api.getCategories().catch(() => []),
+            api.getTrackers().catch(() => []),
         ]);
         if (destroyed) return () => {};
         manga = mRes;
         categories = Array.isArray(cRes) ? cRes : (cRes?.nodes || []);
+        trackers = Array.isArray(tRes) ? tRes : [];
 
         if (manga && (manga.initialized === false || getChapters(manga).length === 0)) {
             try {
@@ -415,6 +916,21 @@ export async function renderMangaView(container, params = {}) {
         });
     }
 
+    async function markAllChaptersRead() {
+        const ids = getChapters(manga).filter((c) => !c.isRead).map((c) => Number(c.id));
+        if (ids.length === 0) return;
+        try {
+            await api.updateChapters(ids, { isRead: true });
+            for (const c of getChapters(manga)) {
+                c.isRead = true;
+            }
+            store.showToast('Marked all chapters read.', 'success');
+            render();
+        } catch (err) {
+            store.showToast(err?.message || 'Could not update chapters.', 'error');
+        }
+    }
+
     function render() {
         if (destroyed || !manga) return;
         const cover = resolveAssetUrl(manga.thumbnailUrl);
@@ -423,9 +939,6 @@ export async function renderMangaView(container, params = {}) {
         const sourceName = manga.source?.displayName || '';
         const status = manga.status ? manga.status.replace(/_/g, ' ') : '';
         const genres = Array.isArray(manga.genre) ? manga.genre : [];
-        const description = (manga.description || '').trim();
-        const isLongDesc = description.length > 260;
-        const visibleDesc = (!isLongDesc || descExpanded) ? description : `${description.slice(0, 260)}...`;
         const allChapters = getChapters(manga);
         const unreadCount = allChapters.filter((c) => !c.isRead).length;
         const startChapter = getPrimaryStartChapter();
@@ -447,9 +960,8 @@ export async function renderMangaView(container, params = {}) {
                 <div class="chip-row" style="margin-top:2px;">
                   ${genres.slice(0, 12).map((g) => `<span class="chip" style="pointer-events:none;font-size:12px;">${store.escapeHtml(g)}</span>`).join('')}
                 </div>` : ''}
-              ${description ? `
-                <div style="font-size:14px;line-height:1.55;color:var(--ink-muted);white-space:pre-line;max-width:72ch;">${store.escapeHtml(visibleDesc)}</div>
-                ${isLongDesc ? `<button type="button" class="btn-ghost" id="desc-toggle-btn" style="align-self:flex-start;padding:4px 8px;">${descExpanded ? 'Show less' : 'Read more'}</button>` : ''}` : ''}
+
+              <div id="manga-synopsis-slot" style="display:flex;flex-direction:column;gap:6px;"></div>
 
               <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:8px;">
                 ${startChapter ? `
@@ -466,7 +978,9 @@ export async function renderMangaView(container, params = {}) {
             </div>
           </div>
 
-          <section class="section-card" style="margin-top:22px;padding:12px 0 6px;">
+          <section class="section-card" id="manga-tracking-section" style="margin-top:20px;"></section>
+
+          <section class="section-card" style="margin-top:16px;padding:12px 0 6px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:0 16px 12px;">
               <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
                 <h2 class="tnum" style="margin:0;font-size:16px;font-weight:600;">Chapters (${allChapters.length})</h2>
@@ -487,11 +1001,6 @@ export async function renderMangaView(container, params = {}) {
             <div class="chapter-list" id="manga-chapter-list"></div>
           </section>
         `;
-
-        container.querySelector('#desc-toggle-btn')?.addEventListener('click', () => {
-            descExpanded = !descExpanded;
-            render();
-        });
 
         container.querySelector('#manga-start-btn')?.addEventListener('click', () => {
             if (startChapter) store.navigate(`#reader/${mangaId}/${startChapter.id}`);
@@ -523,6 +1032,9 @@ export async function renderMangaView(container, params = {}) {
                 if (updated) manga = updated;
                 store.showToast('Series refreshed.', 'success');
                 render();
+                if (!String(manga?.description || '').trim()) {
+                    void hydrateAutoSynopsis();
+                }
             } catch (err) {
                 store.showToast(err?.message || 'Refresh failed.', 'error');
                 btn.disabled = false;
@@ -560,26 +1072,37 @@ export async function renderMangaView(container, params = {}) {
             renderChapterList();
         });
 
-        container.querySelector('#manga-mark-all-btn')?.addEventListener('click', async () => {
-            const ids = getChapters(manga).filter((c) => !c.isRead).map((c) => Number(c.id));
-            if (ids.length === 0) return;
-            try {
-                await api.updateChapters(ids, { isRead: true });
-                for (const c of getChapters(manga)) {
-                    c.isRead = true;
-                }
-                store.showToast('Marked all chapters read.', 'success');
-                render();
-            } catch (err) {
-                store.showToast(err?.message || 'Could not update chapters.', 'error');
+        container.querySelector('#manga-mark-all-btn')?.addEventListener('click', () => {
+            const confirmRequired = Boolean(typeof store.getAppSettings === 'function' && store.getAppSettings()?.confirmMarkRead);
+            if (!confirmRequired) {
+                void markAllChaptersRead();
+                return;
             }
+            const unread = getChapters(manga).filter((c) => !c.isRead).length;
+            store.openModal(`
+              <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Mark All Read</h2>
+              <p class="tnum" style="margin:0 0 18px;font-size:14px;color:var(--ink-muted);">Mark ${unread} unread chapter${unread === 1 ? '' : 's'} as read?</p>
+              <div style="display:flex;justify-content:flex-end;gap:8px;">
+                <button type="button" class="btn-secondary" id="mark-all-cancel">Cancel</button>
+                <button type="button" class="btn-primary" id="mark-all-confirm">Mark All Read</button>
+              </div>
+            `, (modal) => {
+                modal.querySelector('#mark-all-cancel')?.addEventListener('click', () => store.closeModal());
+                modal.querySelector('#mark-all-confirm')?.addEventListener('click', async () => {
+                    store.closeModal();
+                    await markAllChaptersRead();
+                });
+            });
         });
 
+        renderSynopsisArea();
+        renderTrackingSection();
         renderChapterList();
     }
 
     render();
     void refreshDriveBackups();
+    void hydrateAutoSynopsis();
 
     return () => {
         destroyed = true;
