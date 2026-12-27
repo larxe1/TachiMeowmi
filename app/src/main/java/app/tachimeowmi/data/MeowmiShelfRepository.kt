@@ -31,7 +31,8 @@ class MeowmiShelfRepository(
             val initialCategories = getCategories.await().filterNot { it.isSystemCategory }
             val currentMeta = database.getAllShelfCategoryMeta().toMutableMap()
 
-            // First map any existing categories matching the 4 default shelf names (case-insensitive).
+            // Map metadata only for already-existing categories matching built-in shelf names.
+            // Never automatically recreate deleted shelves (Plan to Read, Completed, On Hold, Reading).
             for (category in initialCategories) {
                 val matchedKind = defaultShelfKindForName(category.name)
                 if (matchedKind != ShelfKind.COLLECTION && category.id !in currentMeta) {
@@ -42,39 +43,6 @@ class MeowmiShelfRepository(
                     )
                     database.upsertShelfCategoryMeta(meta)
                     currentMeta[category.id] = meta
-                }
-            }
-
-            // Create any missing default shelves without duplicating existing categories or kinds.
-            var createdAny = false
-            for ((defaultName, kind) in DEFAULT_SHELVES) {
-                val hasCategoryByName = initialCategories.any {
-                    it.name.trim().equals(defaultName, ignoreCase = true)
-                }
-                val hasCategoryByKind = initialCategories.any { cat ->
-                    currentMeta[cat.id]?.shelfKind == kind
-                }
-                if (!hasCategoryByName && !hasCategoryByKind) {
-                    val result = createCategoryWithName.await(defaultName)
-                    if (result is CreateCategoryWithName.Result.Success) {
-                        createdAny = true
-                    }
-                }
-            }
-
-            if (createdAny) {
-                val refreshedCategories = getCategories.await().filterNot { it.isSystemCategory }
-                for (category in refreshedCategories) {
-                    val matchedKind = defaultShelfKindForName(category.name)
-                    if (matchedKind != ShelfKind.COLLECTION && category.id !in currentMeta) {
-                        val meta = ShelfCategoryMeta(
-                            categoryId = category.id,
-                            shelfKind = matchedKind,
-                            isHiddenVault = false,
-                        )
-                        database.upsertShelfCategoryMeta(meta)
-                        currentMeta[category.id] = meta
-                    }
                 }
             }
 

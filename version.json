@@ -1,7 +1,7 @@
 {
-  "version": "1.0.9",
-  "build": 14,
+  "version": "1.0.10",
+  "build": 15,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.9: Keep-Drive-Copy safe cloud Trash with no automatic deletions, strict dual-scan removal verification with a collapse circuit-breaker, opt-in PIN-locked Windows Vault with privacy-wins filtering, and race-free per-device cloud sync convergence with old-writer warnings."
+  "releaseNotes": "TachiMeowmi v1.0.10: fix Desktop series loading, refresh, and tracker search GraphQL compatibility with Suwayomi, stop automatically recreating deleted Plan to Read, Completed, On Hold, and Reading shelves, replace the remaining Android More/About, Vault, splash, and themed icons with the new cat reading a book icon, and add a quick Vault unlock/lock button on Desktop Home."
 }

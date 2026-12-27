@@ -29,7 +29,7 @@ class MeowmiVaultAndShelfTest {
     }
 
     @Test
-    fun `ensureDefaultShelvesExist maps existing categories without duplicating and creates missing shelves`() =
+    fun `ensureDefaultShelvesExist maps existing categories without recreating deleted shelves`() =
         runTest {
             val db = MeowmiMetaDatabase.createInMemory()
             val categories = mutableListOf(
@@ -38,29 +38,21 @@ class MeowmiVaultAndShelfTest {
                 Category(id = 2L, name = "Completed", order = 2L, flags = 0L),
                 Category(id = 3L, name = "Action", order = 3L, flags = 0L),
             )
-            var nextId = 4L
 
             val getCategories = mockk<GetCategories>()
             coEvery { getCategories.await() } answers { categories.toList() }
 
             val createCategory = mockk<CreateCategoryWithName>()
-            coEvery { createCategory.await(any()) } answers {
-                val name = firstArg<String>()
-                categories.add(Category(id = nextId++, name = name, order = nextId, flags = 0L))
-                CreateCategoryWithName.Result.Success
-            }
+            coEvery { createCategory.await(any()) } returns CreateCategoryWithName.Result.Success
 
             val repo = MeowmiShelfRepository(db, getCategories, createCategory)
             repo.ensureDefaultShelvesExist()
 
-            coVerify(exactly = 0) { createCategory.await("Reading") }
-            coVerify(exactly = 0) { createCategory.await("Completed") }
-            coVerify(exactly = 1) { createCategory.await("Plan to Read") }
-            coVerify(exactly = 1) { createCategory.await("On Hold") }
+            coVerify(exactly = 0) { createCategory.await(any()) }
 
             repo.readingShelfCategoryIds() shouldContainExactlyInAnyOrder setOf(1L)
-            repo.completedOrOnHoldCategoryIds() shouldContainExactlyInAnyOrder setOf(2L, 5L)
-            repo.activeShelfCategoryIds() shouldContainExactlyInAnyOrder setOf(1L, 4L)
+            repo.completedOrOnHoldCategoryIds() shouldContainExactlyInAnyOrder setOf(2L)
+            repo.activeShelfCategoryIds() shouldContainExactlyInAnyOrder setOf(1L)
         }
 
     @Test

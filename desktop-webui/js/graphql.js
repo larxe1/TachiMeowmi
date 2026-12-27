@@ -388,7 +388,7 @@ query MangaDetail($id: Int!) {
             displayName
             lang
         }
-        chapters(orderBy: SOURCE_ORDER, orderByType: DESC) {
+        chapters {
             nodes {
                 id
                 url
@@ -556,10 +556,8 @@ export const api = {
         const mangaId = normalizeIntId(id);
         await gql(
             `mutation RefreshManga($id: Int!) {
-                fetchManga(input: { id: $id }) {
+                fetchMangaAndChapters(input: { id: $id, fetchManga: true, fetchChapters: true }) {
                     manga { id }
-                }
-                fetchChapters(input: { mangaId: $id }) {
                     chapters { id }
                 }
             }`,
@@ -1023,7 +1021,7 @@ export const api = {
 
     async searchTracker(trackerId, query) {
         const data = await gql(
-            `mutation SearchTracker($input: SearchTrackerInput!) {
+            `query SearchTracker($input: SearchTrackerInput!) {
                 searchTracker(input: $input) {
                     trackSearches {
                         remoteId

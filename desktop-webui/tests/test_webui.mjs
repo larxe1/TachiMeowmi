@@ -980,8 +980,18 @@ test('api tracker GraphQL methods issue expected queries and mutations', async (
             const logoutRes = await api.logoutTracker(7);
             assert.equal(logoutRes.isLoggedIn, false);
             assert.equal(ops.length, 7);
+            assert.match(ops[1].query, /^\s*query\s+SearchTracker\b/);
         },
     );
+});
+
+test('MANGA_QUERY omits orderBy/orderByType on manga.chapters and refreshManga uses fetchMangaAndChapters', () => {
+    const src = fs.readFileSync(path.join(webuiRoot, 'js', 'graphql.js'), 'utf8');
+    const mangaQueryMatch = src.match(/const MANGA_QUERY = `([\s\S]*?)`;/);
+    assert.ok(mangaQueryMatch, 'MANGA_QUERY must exist');
+    assert.doesNotMatch(mangaQueryMatch[1], /chapters\s*\(\s*orderBy/i);
+    assert.match(mangaQueryMatch[1], /\bchapters\s*\{/);
+    assert.match(src, /fetchMangaAndChapters\s*\(\s*input:\s*\{\s*id:\s*\$id,\s*fetchManga:\s*true,\s*fetchChapters:\s*true\s*\}/);
 });
 
 test('Release 1 manifest, icons, and view contracts are present with zero emojis', () => {

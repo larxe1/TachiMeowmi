@@ -7,16 +7,8 @@ import {
 } from '../graphql.js';
 import { store } from '../state.js';
 
-const CAT_BOOK_SVG = `
-<svg viewBox="0 0 120 88" width="108" height="80" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M60 28C51 22 40 20 29 20L22 10C20.2 7.4 17 8.4 16.8 11.8V56C16.8 59.5 19.2 62 22.8 62.4C37 63.8 49 66.8 60 72" stroke="var(--ink)"/>
-  <path d="M60 28C69 22 80 20 91 20L98 10C99.8 7.4 103 8.4 103.2 11.8V56C103.2 59.5 100.8 62 97.2 62.4C83 63.8 71 66.8 60 72" stroke="var(--ink)"/>
-  <path d="M60 28V72" stroke="var(--ink)"/>
-  <path d="M56 71V83L60 79.2L64 83V71" fill="var(--primary)" stroke="var(--primary)"/>
-  <path d="M21 15L26 21" stroke="var(--primary)" stroke-width="2.2"/>
-  <path d="M99 15L94 21" stroke="var(--primary)" stroke-width="2.2"/>
-  <path d="M28 36H48M28 45H44M72 36H92M72 45H88" opacity="0.45"/>
-</svg>`;
+const CAT_BOOK_IMG = `
+<img src="/icons/icon-192.png" width="84" height="84" style="border-radius:18px;margin-bottom:8px;object-fit:cover;" alt="" aria-hidden="true">`;
 
 const DL_CHECK_ICON = `
 <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -150,7 +142,7 @@ function renderMangaCard(manga, settings) {
 function renderEmptyLibrary() {
     return `
     <div class="empty-state">
-      ${CAT_BOOK_SVG}
+      ${CAT_BOOK_IMG}
       <h2 style="margin:8px 0 4px;font-size:22px;font-weight:600;">Your library is empty</h2>
       <p style="margin:0 0 16px;color:var(--ink-muted);font-size:14px;">Install an extension store and add your first series.</p>
       <a class="btn-primary" href="#browse/extensions" style="text-decoration:none;">Browse Extensions</a>
@@ -165,6 +157,7 @@ export async function renderHomeView(container) {
     let sortBy = appSettings.libraryDefaultSort;
     let mangas = [];
     let categories = [];
+    let vaultAvailable = false;
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -173,6 +166,60 @@ export async function renderHomeView(container) {
         hiddenCategoryNames: [],
         hiddenMangaKeys: [],
     };
+
+    function dispatchVaultChanged(nextVault) {
+        if (nextVault && typeof nextVault === 'object') {
+            vaultState = nextVault;
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: vaultState }));
+        }
+    }
+
+    function openHomeVaultUnlockModal() {
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Unlock Windows Vault</h2>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);">Enter your Vault PIN to show hidden shelves and series in this session.</p>
+          <form id="home-vault-unlock-form" style="display:flex;flex-direction:column;gap:10px;">
+            <input type="password" id="home-vault-pin" class="search-input" placeholder="Vault PIN" autocomplete="off" required/>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn-secondary" id="home-vault-cancel">Cancel</button>
+              <button type="submit" class="btn-primary" id="home-vault-submit">Unlock</button>
+            </div>
+          </form>
+        `, (modal) => {
+            const pinInput = modal.querySelector('#home-vault-pin');
+            pinInput?.focus();
+            modal.querySelector('#home-vault-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#home-vault-unlock-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const pin = pinInput?.value || '';
+                const submitBtn = modal.querySelector('#home-vault-submit');
+                if (submitBtn) submitBtn.disabled = true;
+                try {
+                    const res = await vaultBridge.unlock(pin);
+                    if (!res?.ok) throw new Error(res?.error || 'Incorrect Vault PIN.');
+                    store.closeModal();
+                    store.showToast('Vault unlocked for this session.', 'success');
+                    dispatchVaultChanged(res.vault);
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not unlock Vault.', 'error');
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function renderHomeVaultButton() {
+        if (!vaultAvailable) return '';
+        if (vaultState?.enabled && vaultState?.isUnlocked) {
+            return `<button type="button" class="btn-secondary" id="home-vault-btn" data-vault-action="lock">Lock Vault</button>`;
+        }
+        if (vaultState?.enabled) {
+            return `<button type="button" class="btn-tonal" id="home-vault-btn" data-vault-action="unlock">Unlock Vault</button>`;
+        }
+        return `<a class="btn-ghost" id="home-vault-btn" href="#more" style="text-decoration:none;">Vault</a>`;
+    }
 
     function onSettingsChanged() {
         if (destroyed) return;
@@ -227,6 +274,7 @@ export async function renderHomeView(container) {
         mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
         if (vaultRes?.vault) vaultState = vaultRes.vault;
+        vaultAvailable = vaultRes?.ok === true;
     } catch (err) {
         if (destroyed) return () => {};
         container.innerHTML = `
@@ -357,12 +405,16 @@ export async function renderHomeView(container) {
     function renderFull() {
         if (destroyed) return;
         const visibleLibrary = getVisibleLibrary();
+        const homeVaultBtnHtml = renderHomeVaultButton();
+
         if (visibleLibrary.length === 0) {
             container.innerHTML = `
-              <div class="page-header">
-                <h1>Home</h1>
+              <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <h1 style="margin:0;">Home</h1>
+                ${homeVaultBtnHtml}
               </div>
               ${renderEmptyLibrary()}`;
+            bindHomeVaultButton();
             return;
         }
 
@@ -401,6 +453,7 @@ export async function renderHomeView(container) {
                 <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>
                 <option value="added"${sortBy === 'added' ? ' selected' : ''}>Recently Added</option>
               </select>
+              ${homeVaultBtnHtml}
             </div>
           </div>
 
@@ -438,7 +491,32 @@ export async function renderHomeView(container) {
             updateGrid();
         });
 
+        bindHomeVaultButton();
         updateGrid();
+    }
+
+    function bindHomeVaultButton() {
+        const btn = container.querySelector('#home-vault-btn');
+        if (!btn || btn.tagName !== 'BUTTON') return;
+        btn.addEventListener('click', async () => {
+            const action = btn.dataset.vaultAction;
+            if (action === 'unlock') {
+                openHomeVaultUnlockModal();
+                return;
+            }
+            if (action === 'lock') {
+                btn.disabled = true;
+                try {
+                    const res = await vaultBridge.lock();
+                    if (!res?.ok) throw new Error(res?.error || 'Could not lock Vault.');
+                    store.showToast('Vault locked.', 'info');
+                    dispatchVaultChanged(res.vault);
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not lock Vault.', 'error');
+                    btn.disabled = false;
+                }
+            }
+        });
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

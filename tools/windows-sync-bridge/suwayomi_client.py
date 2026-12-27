@@ -2710,11 +2710,11 @@ class SuwayomiClient:
         return data
 
     def fetch_chapters(self, manga_id: int) -> bool:
-        """Best-effort fetchChapters mutation for an existing manga."""
+        """Best-effort fetchMangaAndChapters mutation for an existing manga."""
         self._ensure_ui_login()
         mutation = """
-        mutation FetchChapters($input: FetchChaptersInput!) {
-          fetchChapters(input: $input) {
+        mutation FetchChapters($id: Int!) {
+          fetchMangaAndChapters(input: { id: $id, fetchManga: false, fetchChapters: true }) {
             chapters {
               id
             }
@@ -2722,7 +2722,7 @@ class SuwayomiClient:
         }
         """
         try:
-            self._post_graphql(mutation, {"input": {"mangaId": manga_id}})
+            self._post_graphql(mutation, {"id": manga_id})
             return True
         except SuwayomiError:
             return False
