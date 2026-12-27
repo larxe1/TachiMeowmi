@@ -62,6 +62,10 @@ object MeowmiSyncMerger {
             remotePriority = remote.extensionStorePriority,
             remoteUpdatedAt = remote.extensionStorePriorityUpdatedAt,
         )
+        val mergedSources = mergeSources(
+            localSources = local.sources,
+            remoteSources = remote.sources,
+        )
 
         return SyncEnvelopeV1(
             schemaVersion = 1,
@@ -82,6 +86,7 @@ object MeowmiSyncMerger {
             deletedExtensions = mergedDeletedExtensions,
             extensionStorePriority = mergedStorePriority,
             extensionStorePriorityUpdatedAt = mergedStorePriorityUpdatedAt,
+            sources = mergedSources,
         )
     }
 
@@ -219,6 +224,10 @@ object MeowmiSyncMerger {
         val viewerFlags: Long
         val chapterFlags: Long
         val categories: List<String>
+        val notes: String?
+        val excludedScanlators: List<String>
+        val updateStrategy: Int
+        val initialized: Boolean
 
         when {
             local.updatedAt > remote.updatedAt -> {
@@ -233,6 +242,10 @@ object MeowmiSyncMerger {
                 viewerFlags = local.viewerFlags
                 chapterFlags = local.chapterFlags
                 categories = local.categories
+                notes = local.notes
+                excludedScanlators = local.excludedScanlators
+                updateStrategy = local.updateStrategy
+                initialized = local.initialized
             }
             remote.updatedAt > local.updatedAt -> {
                 title = remote.title
@@ -246,6 +259,10 @@ object MeowmiSyncMerger {
                 viewerFlags = remote.viewerFlags
                 chapterFlags = remote.chapterFlags
                 categories = remote.categories
+                notes = remote.notes
+                excludedScanlators = remote.excludedScanlators
+                updateStrategy = remote.updateStrategy
+                initialized = remote.initialized
             }
             else -> {
                 title = preferNonBlankOrRemote(local.title, remote.title)
@@ -259,6 +276,10 @@ object MeowmiSyncMerger {
                 viewerFlags = if (remote.viewerFlags != 0L) remote.viewerFlags else local.viewerFlags
                 chapterFlags = if (remote.chapterFlags != 0L) remote.chapterFlags else local.chapterFlags
                 categories = preferNonEmptyOrRemote(local.categories, remote.categories)
+                notes = preferNonBlankNullableOrRemote(local.notes, remote.notes)
+                excludedScanlators = preferNonEmptyOrRemote(local.excludedScanlators, remote.excludedScanlators)
+                updateStrategy = if (remote.updateStrategy != 0) remote.updateStrategy else local.updateStrategy
+                initialized = local.initialized || remote.initialized
             }
         }
 
@@ -281,6 +302,10 @@ object MeowmiSyncMerger {
             chapters = mergeChapters(local.chapters, remote.chapters),
             history = mergeHistory(local.history, remote.history),
             tracks = mergeTracks(local.tracks, remote.tracks),
+            notes = notes,
+            excludedScanlators = excludedScanlators,
+            updateStrategy = updateStrategy,
+            initialized = initialized,
         )
     }
 
@@ -721,6 +746,47 @@ object MeowmiSyncMerger {
             else -> preferNonEmptyOrRemote(localPriority, remotePriority)
         }
         return mergedPriority to mergedUpdatedAt
+    }
+
+    private fun mergeSources(
+        localSources: List<SyncSourceV1>,
+        remoteSources: List<SyncSourceV1>,
+    ): List<SyncSourceV1> {
+        val localById = LinkedHashMap<Long, SyncSourceV1>()
+        for (src in localSources) {
+            val prev = localById[src.sourceId]
+            localById[src.sourceId] = if (prev == null) {
+                src
+            } else {
+                SyncSourceV1(
+                    sourceId = src.sourceId,
+                    name = preferNonBlankOrRemote(prev.name, src.name),
+                )
+            }
+        }
+        val remoteById = LinkedHashMap<Long, SyncSourceV1>()
+        for (src in remoteSources) {
+            val prev = remoteById[src.sourceId]
+            remoteById[src.sourceId] = if (prev == null) {
+                src
+            } else {
+                SyncSourceV1(
+                    sourceId = src.sourceId,
+                    name = preferNonBlankOrRemote(prev.name, src.name),
+                )
+            }
+        }
+        val allIds = localById.keys + remoteById.keys
+        return allIds.map { sourceId ->
+            val local = localById[sourceId]
+            val remote = remoteById[sourceId]
+            val name = when {
+                local != null && remote != null -> preferNonBlankOrRemote(local.name, remote.name)
+                local != null -> local.name
+                else -> remote!!.name
+            }
+            SyncSourceV1(sourceId = sourceId, name = name)
+        }.sortedBy { it.sourceId }
     }
 
     private fun earliestPositive(a: Long, b: Long): Long {

@@ -806,4 +806,206 @@ class MeowmiSyncMergerTest {
         db.clearAllSyncMetadata()
         db.getSyncSnapshots().shouldBeEmpty()
     }
+
+    @Test
+    fun `sources merge unions by sourceId prefers non-blank name then remote and sorts deterministically`() {
+        val local = SyncEnvelopeV1(
+            sources = listOf(
+                SyncSourceV1(sourceId = 300L, name = ""),
+                SyncSourceV1(sourceId = 100L, name = "Local Only Source"),
+                SyncSourceV1(sourceId = 200L, name = "Local Name"),
+            ),
+        )
+        val remote = SyncEnvelopeV1(
+            sources = listOf(
+                SyncSourceV1(sourceId = 300L, name = "Remote Resolved Name"),
+                SyncSourceV1(sourceId = 200L, name = "Remote Name"),
+                SyncSourceV1(sourceId = 400L, name = "Remote Only Source"),
+                SyncSourceV1(sourceId = 100L, name = ""),
+            ),
+        )
+
+        val merged = MeowmiSyncMerger.merge(local = local, remote = remote)
+        merged.sources shouldContainExactly listOf(
+            SyncSourceV1(sourceId = 100L, name = "Local Only Source"),
+            SyncSourceV1(sourceId = 200L, name = "Remote Name"),
+            SyncSourceV1(sourceId = 300L, name = "Remote Resolved Name"),
+            SyncSourceV1(sourceId = 400L, name = "Remote Only Source"),
+        )
+    }
+
+    @Test
+    fun `manga tachibk fidelity fields follow LWW winner and merge cleanly on timestamp ties`() {
+        val local = SyncEnvelopeV1(
+            manga = listOf(
+                // Local newer -> local wins even if blank/empty
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/local-wins",
+                    title = "Local Wins",
+                    updatedAt = 3_000L,
+                    notes = "Updated local note",
+                    excludedScanlators = listOf("GroupA"),
+                    updateStrategy = 1,
+                    initialized = true,
+                ),
+                // Remote newer -> remote wins
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/remote-wins",
+                    title = "Remote Wins",
+                    updatedAt = 1_000L,
+                    notes = "Stale local note",
+                    excludedScanlators = listOf("OldGroup"),
+                    updateStrategy = 0,
+                    initialized = false,
+                ),
+                // Equal timestamp -> prefers non-blank notes, non-empty excludedScanlators, OR initialized
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/tie-local-filled",
+                    title = "Tie Local",
+                    updatedAt = 2_000L,
+                    notes = "Keep local note",
+                    excludedScanlators = listOf("ScanX", "ScanY"),
+                    updateStrategy = 1,
+                    initialized = true,
+                ),
+                // Equal timestamp with both populated -> remote wins on notes/scanlators/strategy, OR initialized
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/tie-both-filled",
+                    title = "Tie Both",
+                    updatedAt = 2_000L,
+                    notes = "Local note",
+                    excludedScanlators = listOf("LocalScan"),
+                    updateStrategy = 0,
+                    initialized = false,
+                ),
+            ),
+        )
+        val remote = SyncEnvelopeV1(
+            manga = listOf(
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/local-wins",
+                    title = "Local Wins",
+                    updatedAt = 2_000L,
+                    notes = "Older remote note",
+                    excludedScanlators = listOf("GroupB"),
+                    updateStrategy = 0,
+                    initialized = false,
+                ),
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/remote-wins",
+                    title = "Remote Wins",
+                    updatedAt = 4_000L,
+                    notes = "Newer remote note",
+                    excludedScanlators = listOf("NewGroup"),
+                    updateStrategy = 1,
+                    initialized = true,
+                ),
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/tie-local-filled",
+                    title = "Tie Local",
+                    updatedAt = 2_000L,
+                    notes = null,
+                    excludedScanlators = emptyList(),
+                    updateStrategy = 0,
+                    initialized = false,
+                ),
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/tie-both-filled",
+                    title = "Tie Both",
+                    updatedAt = 2_000L,
+                    notes = "Remote note",
+                    excludedScanlators = listOf("RemoteScan"),
+                    updateStrategy = 1,
+                    initialized = true,
+                ),
+            ),
+        )
+
+        val byUrl = MeowmiSyncMerger.merge(local = local, remote = remote).manga.associateBy { it.url }
+
+        byUrl.getValue("/m/local-wins").apply {
+            notes shouldBe "Updated local note"
+            excludedScanlators shouldContainExactly listOf("GroupA")
+            updateStrategy shouldBe 1
+            initialized shouldBe true
+        }
+        byUrl.getValue("/m/remote-wins").apply {
+            notes shouldBe "Newer remote note"
+            excludedScanlators shouldContainExactly listOf("NewGroup")
+            updateStrategy shouldBe 1
+            initialized shouldBe true
+        }
+        byUrl.getValue("/m/tie-local-filled").apply {
+            notes shouldBe "Keep local note"
+            excludedScanlators shouldContainExactly listOf("ScanX", "ScanY")
+            updateStrategy shouldBe 1
+            initialized shouldBe true
+        }
+        byUrl.getValue("/m/tie-both-filled").apply {
+            notes shouldBe "Remote note"
+            excludedScanlators shouldContainExactly listOf("RemoteScan")
+            updateStrategy shouldBe 1
+            initialized shouldBe true
+        }
+    }
+
+    @Test
+    fun `clearAllSyncTombstones clears tombstones without clearing snapshots and backup revival uses now`() {
+        val db = MeowmiMetaDatabase.createInMemory()
+        db.upsertSyncTombstones(
+            listOf(
+                SyncTombstoneRecord(SyncEntityType.MANGA, "10|/m/deleted", 2_000L),
+                SyncTombstoneRecord(SyncEntityType.CATEGORY, "DeletedShelf", 2_000L),
+            ),
+        )
+        db.upsertSyncSnapshots(
+            listOf(
+                SyncSnapshotRecord(SyncEntityType.MANGA, "10|/m/existing", 1_000L),
+            ),
+        )
+
+        db.clearAllSyncTombstones()
+        db.getSyncTombstones().shouldBeEmpty()
+        db.getSyncSnapshots(SyncEntityType.MANGA) shouldContainExactly listOf(
+            SyncSnapshotRecord(SyncEntityType.MANGA, "10|/m/existing", 1_000L),
+        )
+
+        // Newly restored manga revives with now even if backup dateAdded is older than remote tombstone
+        MeowmiCloudSyncManager.resolveMangaUpdatedAt(
+            prevUpdatedAt = null,
+            prevMetaHash = null,
+            currentMetaHash = "h-restored",
+            dateAddedMs = 500L,
+            now = 5_000L,
+            reviveRestoredEntries = true,
+        ) shouldBe 5_000L
+
+        // Existing unchanged manga keeps its previous updatedAt even during backup restore sync
+        MeowmiCloudSyncManager.resolveMangaUpdatedAt(
+            prevUpdatedAt = 1_000L,
+            prevMetaHash = "h-same",
+            currentMetaHash = "h-same",
+            dateAddedMs = 500L,
+            now = 5_000L,
+            reviveRestoredEntries = true,
+        ) shouldBe 1_000L
+
+        // Normal first sync without backup restore keeps dateAddedMs
+        MeowmiCloudSyncManager.resolveMangaUpdatedAt(
+            prevUpdatedAt = null,
+            prevMetaHash = null,
+            currentMetaHash = "h-first",
+            dateAddedMs = 500L,
+            now = 5_000L,
+            reviveRestoredEntries = false,
+        ) shouldBe 500L
+    }
 }

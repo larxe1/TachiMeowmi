@@ -28,6 +28,13 @@ data class SyncEnvelopeV1(
     val deletedExtensions: List<SyncExtensionTombstoneV1> = emptyList(),
     val extensionStorePriority: List<String> = emptyList(),
     val extensionStorePriorityUpdatedAt: Long = 0L,
+    val sources: List<SyncSourceV1> = emptyList(),
+)
+
+@Serializable
+data class SyncSourceV1(
+    val sourceId: Long,
+    val name: String = "",
 )
 
 @Serializable
@@ -66,6 +73,10 @@ data class SyncMangaV1(
     val chapters: List<SyncChapterV1> = emptyList(),
     val history: List<SyncHistoryV1> = emptyList(),
     val tracks: List<SyncTrackV1> = emptyList(),
+    val notes: String? = null,
+    val excludedScanlators: List<String> = emptyList(),
+    val updateStrategy: Int = 0,
+    val initialized: Boolean = false,
 )
 
 @Serializable

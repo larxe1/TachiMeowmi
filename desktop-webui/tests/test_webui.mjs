@@ -584,3 +584,18 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     assert.equal(emojiRe.test(moreJs), false, 'more.js must not contain emojis');
     assert.match(appJs, /handleGlobalSearchShortcut/);
 });
+
+test('more.js refreshes sync status on login error, escapes console URLs, and auto-syncs after backup restore', () => {
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+
+    assert.ok(
+        moreJs.includes('Export or restore compatible .tachibk backups. Restored backups automatically sync to Google Drive and Android when connected.'),
+        'Backup & Restore subtitle must match expected copy',
+    );
+    assert.match(moreJs, /#sync-login-btn[\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?syncStatus\s*=\s*await\s+syncBridge\.getStatus\(\)\.catch\(\(\)\s*=>\s*syncStatus\);[\s\S]*?rerenderSyncCard\(\);/);
+    assert.match(moreJs, /function formatSyncErrorHtml\(text\)/);
+    assert.match(moreJs, /store\.escapeHtml\(/);
+    assert.match(moreJs, /#backup-restore-input[\s\S]*?await\s+api\.restoreBackupFile\(file\);[\s\S]*?if\s*\(syncStatus\?\.available\s*&&\s*syncStatus\?\.isSignedIn\)/);
+    assert.match(moreJs, /Backup restored\. Syncing to Google Drive\.\.\./);
+    assert.match(moreJs, /Backup synced to Google Drive\./);
+});

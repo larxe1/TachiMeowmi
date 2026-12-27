@@ -344,6 +344,148 @@ class MeowmiDriveClientTest {
     }
 
     @Test
+    fun `isApiDisabledError and extractGoogleErrorMessage surface actionable Drive 403 across all endpoints`() =
+        runTest {
+            val actionableMsg = "Google Drive API has not been used in project 123456789 before or it is disabled. " +
+                "Enable it by visiting https://console.developers.google.com/apis/api/drive.googleapis.com/overview" +
+                "?project=123456789 then retry. If you enabled this API recently, wait a few minutes."
+            val accessNotConfiguredBody = """
+                {
+                  "error": {
+                    "code": 403,
+                    "message": "$actionableMsg",
+                    "errors": [
+                      {
+                        "message": "$actionableMsg",
+                        "domain": "usageLimits",
+                        "reason": "accessNotConfigured",
+                        "extendedHelp": "https://console.developers.google.com"
+                      }
+                    ],
+                    "status": "PERMISSION_DENIED",
+                    "details": [
+                      {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "SERVICE_DISABLED",
+                        "domain": "googleapis.com",
+                        "metadata": {
+                          "service": "drive.googleapis.com",
+                          "consumer": "projects/123456789"
+                        }
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+            val serviceDisabledOnlyBody = """
+                {
+                  "error": {
+                    "code": 403,
+                    "message": "Drive service disabled",
+                    "details": [{"reason": "SERVICE_DISABLED"}]
+                  }
+                }
+            """.trimIndent()
+            val messageOnlyDisabledBody = """
+                {
+                  "error": {
+                    "code": 403,
+                    "message": "API has not been used in project 42 before"
+                  }
+                }
+            """.trimIndent()
+            val insufficientPermBody = """
+                {
+                  "error": {
+                    "code": 403,
+                    "message": "Insufficient Permission",
+                    "errors": [{"reason": "insufficientPermissions"}]
+                  }
+                }
+            """.trimIndent()
+
+            MeowmiDriveClient.extractGoogleErrorMessage(accessNotConfiguredBody) shouldBe actionableMsg
+            MeowmiDriveClient.extractGoogleErrorMessage("not json").shouldBeNull()
+            MeowmiDriveClient.isApiDisabledError(403, accessNotConfiguredBody) shouldBe true
+            MeowmiDriveClient.isApiDisabledError(403, serviceDisabledOnlyBody) shouldBe true
+            MeowmiDriveClient.isApiDisabledError(403, messageOnlyDisabledBody) shouldBe true
+            MeowmiDriveClient.isApiDisabledError(401, accessNotConfiguredBody) shouldBe false
+            MeowmiDriveClient.isApiDisabledError(403, insufficientPermBody) shouldBe false
+            MeowmiDriveClient.isUnauthorizedHttpError(403, accessNotConfiguredBody) shouldBe false
+            MeowmiDriveClient.isUnauthorizedHttpError(403, insufficientPermBody) shouldBe true
+
+            // 1. fetchUserProfile & findAppDataFile & syncWithEtagRetry (lookup)
+            val disabledClient = fakeOkHttpClient { request ->
+                jsonResponse(request, 403, accessNotConfiguredBody)
+            }
+            val drive = MeowmiDriveClient(disabledClient)
+
+            val profileRes = drive.fetchUserProfile("tok")
+            profileRes.isFailure shouldBe true
+            val profileErr = profileRes.exceptionOrNull().shouldBeInstanceOf<DriveApiDisabledException>()
+            profileErr.message shouldBe actionableMsg
+
+            val lookupRes = drive.findAppDataFile("tok", MeowmiSyncCodec.SYNC_FILE_NAME)
+            lookupRes.isFailure shouldBe true
+            lookupRes.exceptionOrNull().shouldBeInstanceOf<DriveApiDisabledException>().message shouldBe actionableMsg
+
+            val syncLookupRes = drive.syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+            val failedLookup = syncLookupRes.shouldBeInstanceOf<DriveSyncRetryResult.Failed>()
+            failedLookup.message shouldBe actionableMsg
+            failedLookup.cause.shouldBeInstanceOf<DriveApiDisabledException>()
+
+            // 2. downloadWithEtag & syncWithEtagRetry (download 403)
+            val downloadDisabledClient = fakeOkHttpClient { request ->
+                when {
+                    request.method == "GET" && request.url.encodedPath == "/drive/v3/files" -> {
+                        jsonResponse(
+                            request,
+                            200,
+                            """{"files":[{"id":"f1","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}]}""",
+                        )
+                    }
+                    else -> jsonResponse(request, 403, accessNotConfiguredBody)
+                }
+            }
+            val syncDownloadRes = MeowmiDriveClient(downloadDisabledClient)
+                .syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+            val failedDownload = syncDownloadRes.shouldBeInstanceOf<DriveSyncRetryResult.Failed>()
+            failedDownload.message shouldBe actionableMsg
+            failedDownload.cause.shouldBeInstanceOf<DriveApiDisabledException>()
+
+            // 3. createAppDataFile & uploadPanelBlobIfAbsent (upload 403)
+            val uploadDisabledClient = fakeOkHttpClient { request ->
+                when {
+                    request.method == "GET" && request.url.encodedPath == "/drive/v3/files" -> {
+                        jsonResponse(request, 200, """{"files":[]}""")
+                    }
+                    else -> jsonResponse(request, 403, accessNotConfiguredBody)
+                }
+            }
+            val uploadDrive = MeowmiDriveClient(uploadDisabledClient)
+            val syncCreateRes = uploadDrive.syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+            val failedCreate = syncCreateRes.shouldBeInstanceOf<DriveSyncRetryResult.Failed>()
+            failedCreate.message shouldBe actionableMsg
+            failedCreate.cause.shouldBeInstanceOf<DriveApiDisabledException>()
+
+            val blobUploadRes = uploadDrive.uploadPanelBlobIfAbsent("tok", "abc123", byteArrayOf(1, 2, 3))
+            blobUploadRes.isFailure shouldBe true
+            blobUploadRes.exceptionOrNull()
+                .shouldBeInstanceOf<DriveApiDisabledException>()
+                .message shouldBe actionableMsg
+
+            // 4. downloadPanelBlob (download 403)
+            val blobDownloadRes = MeowmiDriveClient(downloadDisabledClient).downloadPanelBlob(
+                "tok",
+                MeowmiSyncCodec.panelBlobFileName("abc123"),
+            )
+            blobDownloadRes.isFailure shouldBe true
+            blobDownloadRes.exceptionOrNull()
+                .shouldBeInstanceOf<DriveApiDisabledException>()
+                .message shouldBe actionableMsg
+        }
+
+    @Test
     fun `stale knownFileId returning 404 re-queries findAppDataFile before creating duplicate`() = runTest {
         val remoteEnvelope = SyncEnvelopeV1(
             updatedAt = 2_000L,

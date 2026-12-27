@@ -180,8 +180,13 @@ _MANGA_KEYS = frozenset(
         "chapters",
         "history",
         "tracks",
+        "notes",
+        "excludedScanlators",
+        "updateStrategy",
+        "initialized",
     }
 )
+_SOURCE_KEYS = frozenset({"sourceId", "name"})
 _MANGA_TOMBSTONE_KEYS = frozenset({"source", "url", "deletedAt"})
 _WORK_SOURCE_KEYS = frozenset({"source", "url", "priority"})
 _UNIFIED_WORK_KEYS = frozenset(
@@ -230,8 +235,33 @@ _ENVELOPE_KEYS = frozenset(
         "deletedExtensions",
         "extensionStorePriority",
         "extensionStorePriorityUpdatedAt",
+        "sources",
     }
 )
+
+
+@dataclass
+class SyncSourceV1:
+    sourceId: int
+    name: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SyncSourceV1:
+        return cls(
+            sourceId=_as_int(data.get("sourceId"), 0),
+            name=_as_str(data.get("name")),
+            extra=_extract_extra(data, _SOURCE_KEYS),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _apply_extra(
+            {
+                "sourceId": self.sourceId,
+                "name": self.name,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -565,6 +595,10 @@ class SyncMangaV1:
     chapters: list[SyncChapterV1] = field(default_factory=list)
     history: list[SyncHistoryV1] = field(default_factory=list)
     tracks: list[SyncTrackV1] = field(default_factory=list)
+    notes: str | None = None
+    excludedScanlators: list[str] = field(default_factory=list)
+    updateStrategy: int = 0
+    initialized: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -609,6 +643,10 @@ class SyncMangaV1:
             ]
             if isinstance(raw_tracks, list)
             else [],
+            notes=_as_opt_str(data.get("notes")),
+            excludedScanlators=_as_str_list(data.get("excludedScanlators")),
+            updateStrategy=_as_int(data.get("updateStrategy"), 0),
+            initialized=_as_bool(data.get("initialized"), False),
             extra=_extract_extra(data, _MANGA_KEYS),
         )
 
@@ -633,6 +671,10 @@ class SyncMangaV1:
                 "chapters": [c.to_dict() for c in self.chapters],
                 "history": [h.to_dict() for h in self.history],
                 "tracks": [t.to_dict() for t in self.tracks],
+                "notes": self.notes,
+                "excludedScanlators": list(self.excludedScanlators),
+                "updateStrategy": self.updateStrategy,
+                "initialized": self.initialized,
             },
             self.extra,
         )
@@ -868,6 +910,7 @@ class SyncEnvelopeV1:
     deletedExtensions: list[SyncExtensionTombstoneV1] = field(default_factory=list)
     extensionStorePriority: list[str] = field(default_factory=list)
     extensionStorePriorityUpdatedAt: int = 0
+    sources: list[SyncSourceV1] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -897,6 +940,7 @@ class SyncEnvelopeV1:
             deletedExtensions=_list_of("deletedExtensions", SyncExtensionTombstoneV1.from_dict),
             extensionStorePriority=_as_str_list(data.get("extensionStorePriority")),
             extensionStorePriorityUpdatedAt=_as_int(data.get("extensionStorePriorityUpdatedAt"), 0),
+            sources=_list_of("sources", SyncSourceV1.from_dict),
             extra=_extract_extra(data, _ENVELOPE_KEYS),
         )
 
@@ -921,6 +965,7 @@ class SyncEnvelopeV1:
                 "deletedExtensions": [e.to_dict() for e in self.deletedExtensions],
                 "extensionStorePriority": list(self.extensionStorePriority),
                 "extensionStorePriorityUpdatedAt": self.extensionStorePriorityUpdatedAt,
+                "sources": [s.to_dict() for s in self.sources],
             },
             self.extra,
         )
@@ -1104,6 +1149,15 @@ def merge_track(local: SyncTrackV1, remote: SyncTrackV1) -> SyncTrackV1:
     return res
 
 
+def merge_source(local: SyncSourceV1, remote: SyncSourceV1) -> SyncSourceV1:
+    """Merge two source entries keyed by sourceId; prefer non-blank name, then remote."""
+    return SyncSourceV1(
+        sourceId=remote.sourceId,
+        name=_pick_non_blank(remote.name, local.name) or "",
+        extra=_merge_extra(local.extra, remote.extra),
+    )
+
+
 def merge_manga(
     local: SyncMangaV1,
     remote: SyncMangaV1,
@@ -1123,6 +1177,10 @@ def merge_manga(
         chapter_flags = winner.chapterFlags
         favorite = winner.favorite
         categories = list(winner.categories)
+        notes = winner.notes
+        excluded_scanlators = list(winner.excludedScanlators)
+        update_strategy = winner.updateStrategy
+        initialized = winner.initialized
     elif remote.updatedAt > local.updatedAt:
         winner, loser = remote, local
         title = winner.title
@@ -1136,6 +1194,10 @@ def merge_manga(
         chapter_flags = winner.chapterFlags
         favorite = winner.favorite
         categories = list(winner.categories)
+        notes = winner.notes
+        excluded_scanlators = list(winner.excludedScanlators)
+        update_strategy = winner.updateStrategy
+        initialized = winner.initialized
     else:
         winner, loser = remote, local
         title = winner.title if winner.title.strip() != "" else loser.title
@@ -1149,11 +1211,17 @@ def merge_manga(
         chapter_flags = winner.chapterFlags if winner.chapterFlags != 0 else loser.chapterFlags
         favorite = winner.favorite
         categories = _pick_non_empty_list(winner.categories, loser.categories)
+        notes = _pick_non_blank(winner.notes, loser.notes)
+        excluded_scanlators = _pick_non_empty_list(winner.excludedScanlators, loser.excludedScanlators)
+        update_strategy = winner.updateStrategy if winner.updateStrategy != 0 else loser.updateStrategy
+        initialized = local.initialized or remote.initialized
 
     if preserve_remote_android_fields:
         # Suwayomi does not model Mihon viewerFlags or chapterFlags; preserve Android values verbatim.
         viewer_flags = remote.viewerFlags
         chapter_flags = remote.chapterFlags
+        notes = notes if (notes is not None and notes.strip() != "") else remote.notes
+        excluded_scanlators = excluded_scanlators if excluded_scanlators else list(remote.excludedScanlators)
 
     chapter_map: dict[str, SyncChapterV1] = {}
     for ch in local.chapters:
@@ -1198,6 +1266,10 @@ def merge_manga(
         chapters=sorted(chapter_map.values(), key=lambda c: c.url),
         history=sorted(history_map.values(), key=lambda h: h.chapterUrl),
         tracks=sorted(track_map.values(), key=lambda t: t.trackerId),
+        notes=notes,
+        excludedScanlators=excluded_scanlators,
+        updateStrategy=update_strategy,
+        initialized=initialized,
         extra=_merge_extra(loser.extra, winner.extra),
     )
 
@@ -1504,6 +1576,20 @@ def merge_envelopes(
             for k in sorted(surviving_bm_tombstones.keys())
         ]
 
+    # Sources (union keyed by sourceId; prefer non-blank name, then remote)
+    source_map: dict[int, SyncSourceV1] = {}
+    for src in local.sources:
+        existing = source_map.get(src.sourceId)
+        source_map[src.sourceId] = (
+            merge_source(existing, src) if existing else SyncSourceV1.from_dict(src.to_dict())
+        )
+    for src in remote.sources:
+        existing = source_map.get(src.sourceId)
+        source_map[src.sourceId] = (
+            merge_source(existing, src) if existing else SyncSourceV1.from_dict(src.to_dict())
+        )
+    merged_sources = sorted(source_map.values(), key=lambda s: s.sourceId)
+
     resolved_now = _now_ms() if now_ms is None else now_ms
     resolved_device_id = local.lastWriterDeviceId if device_id is None else device_id
 
@@ -1560,6 +1646,7 @@ def merge_envelopes(
         ],
         extensionStorePriority=merged_priority,
         extensionStorePriorityUpdatedAt=merged_priority_updated_at,
+        sources=merged_sources,
         extra=merged_extra,
     )
 

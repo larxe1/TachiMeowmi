@@ -32,10 +32,16 @@ from sync_merger import (
     SyncHistoryV1,
     SyncMangaTombstoneV1,
     SyncMangaV1,
+    SyncSourceV1,
     SyncTrackV1,
     normalize_pkg_name,
     normalize_repo_url,
 )
+
+UPDATE_STRATEGY_STR_TO_INT = {
+    "ALWAYS_UPDATE": 0,
+    "ONLY_FETCH_ONCE": 1,
+}
 
 STATUS_STR_TO_INT = {
     "UNKNOWN": 0,
@@ -110,6 +116,14 @@ def _status_to_int(value: Any) -> int:
         return value
     if isinstance(value, str):
         return STATUS_STR_TO_INT.get(value.strip().upper(), 0)
+    return 0
+
+
+def _update_strategy_to_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return UPDATE_STRATEGY_STR_TO_INT.get(value.strip().upper(), 0)
     return 0
 
 
@@ -220,6 +234,37 @@ def _encode_backup_tracking(t: SyncTrackV1) -> bytes:
     )
 
 
+def _encode_backup_source(src: SyncSourceV1) -> bytes:
+    return b"".join(
+        [
+            _pb_string_field(1, src.name or ""),
+            _pb_varint_field(2, src.sourceId),
+        ]
+    )
+
+
+def _encode_backup_extension_store(repo: SyncExtensionRepoV1) -> bytes:
+    extra = repo.extra or {}
+    badge_label = extra.get("badgeLabel")
+    contact_website = str(extra.get("contactWebsite") or "")
+    contact_discord = extra.get("contactDiscord")
+    parts = [
+        _pb_string_field(1, normalize_repo_url(repo.indexUrl)),
+        _pb_string_field(2, repo.name or ""),
+    ]
+    if badge_label is not None:
+        parts.append(_pb_string_field(3, str(badge_label)))
+    parts.append(_pb_string_field(4, contact_website))
+    parts.append(_pb_string_field(5, repo.signingKey or ""))
+    if contact_discord is not None:
+        parts.append(_pb_string_field(6, str(contact_discord)))
+    if repo.isLegacy is not None:
+        parts.append(_pb_bool_field(7, bool(repo.isLegacy)))
+    if repo.extensionListUrl is not None:
+        parts.append(_pb_string_field(8, repo.extensionListUrl))
+    return b"".join(parts)
+
+
 def _encode_backup_manga(manga: SyncMangaV1, cat_name_to_idx: dict[str, int]) -> bytes:
     parts = [
         _pb_varint_field(1, manga.source),
@@ -251,14 +296,22 @@ def _encode_backup_manga(manga: SyncMangaV1, cat_name_to_idx: dict[str, int]) ->
     parts.append(_pb_varint_field(103, manga.viewerFlags))
     for h in manga.history:
         parts.append(_pb_message_field(104, _encode_backup_history(h)))
+    parts.append(_pb_varint_field(105, manga.updateStrategy))
+    for scanlator in manga.excludedScanlators:
+        parts.append(_pb_string_field(108, scanlator))
+    if manga.notes is not None and manga.notes != "":
+        parts.append(_pb_string_field(110, manga.notes))
+    parts.append(_pb_bool_field(111, manga.initialized))
     return b"".join(parts)
 
 
 def encode_mihon_backup_pb(
     mangas: list[SyncMangaV1],
     categories: list[SyncCategoryV1] | None = None,
+    sources: list[SyncSourceV1] | None = None,
+    extension_repos: list[SyncExtensionRepoV1] | None = None,
 ) -> bytes:
-    """Encode a Mihon Backup protobuf containing the supplied manga and categories."""
+    """Encode a Mihon Backup protobuf containing the supplied manga, categories, sources, and repos."""
     ordered_cats: list[SyncCategoryV1] = []
     seen_names: set[str] = set()
     for cat in sorted(categories or [], key=lambda c: (c.order, c.name)):
@@ -277,15 +330,30 @@ def encode_mihon_backup_pb(
         parts.append(_pb_message_field(1, _encode_backup_manga(m, cat_name_to_idx)))
     for idx, cat in enumerate(ordered_cats):
         parts.append(_pb_message_field(2, _encode_backup_category(cat.name, idx, cat_id=idx + 1, flags=cat.flags)))
+    for src in sources or []:
+        parts.append(_pb_message_field(101, _encode_backup_source(src)))
+    for repo in extension_repos or []:
+        if normalize_repo_url(repo.indexUrl):
+            parts.append(_pb_message_field(106, _encode_backup_extension_store(repo)))
     return b"".join(parts)
 
 
 def encode_mihon_backup_gz(
     mangas: list[SyncMangaV1],
     categories: list[SyncCategoryV1] | None = None,
+    sources: list[SyncSourceV1] | None = None,
+    extension_repos: list[SyncExtensionRepoV1] | None = None,
 ) -> bytes:
     """Encode a gzipped Mihon ``.tachibk`` protobuf backup payload."""
-    return gzip.compress(encode_mihon_backup_pb(mangas, categories), mtime=0)
+    return gzip.compress(
+        encode_mihon_backup_pb(
+            mangas,
+            categories,
+            sources=sources,
+            extension_repos=extension_repos,
+        ),
+        mtime=0,
+    )
 
 
 def build_multipart_form_data(
@@ -399,6 +467,9 @@ class SuwayomiManga:
     category_names: list[str] = field(default_factory=list)
     chapters: list[SuwayomiChapter] = field(default_factory=list)
     tracks: list[SuwayomiTrackRecord] = field(default_factory=list)
+    source_name: str = ""
+    update_strategy: int = 0
+    initialized: bool = False
 
 
 @dataclass
@@ -490,6 +561,7 @@ def _manga_meta_sig(manga: SyncMangaV1) -> dict[str, Any]:
         "thumbnailUrl": manga.thumbnailUrl,
         "favorite": manga.favorite,
         "categories": sorted(manga.categories),
+        "updateStrategy": manga.updateStrategy,
     }
 
 
@@ -645,11 +717,17 @@ def parse_library_response(
 
         raw_genre = node.get("genre")
         genres = [str(g) for g in raw_genre if g is not None] if isinstance(raw_genre, list) else []
+        raw_source = node.get("source")
+        source_obj = raw_source if isinstance(raw_source, dict) else {}
+        source_id = _to_int64(node.get("sourceId"))
+        if source_id == 0 and source_obj.get("id") is not None:
+            source_id = _to_int64(source_obj.get("id"))
+        source_name = str(source_obj.get("name") or "")
 
         mangas.append(
             SuwayomiManga(
                 id=manga_id,
-                source_id=_to_int64(node.get("sourceId")),
+                source_id=source_id,
                 url=url,
                 title=str(node.get("title", "")),
                 artist=str(node["artist"]) if node.get("artist") is not None else None,
@@ -663,6 +741,9 @@ def parse_library_response(
                 category_names=cat_names,
                 chapters=chapters,
                 tracks=tracks,
+                source_name=source_name,
+                update_strategy=_update_strategy_to_int(node.get("updateStrategy")),
+                initialized=bool(node.get("initialized", False)),
             )
         )
 
@@ -792,12 +873,16 @@ def build_local_envelope(
         if prev_name not in seen_cats:
             deleted_categories.append(SyncCategoryTombstoneV1(name=prev_name, deletedAt=ts))
 
-    # Manga, chapters, history, tracks
+    # Manga, chapters, history, tracks, and sources
     sync_manga: list[SyncMangaV1] = []
     seen_manga: set[str] = set()
+    sources_by_id: dict[int, str] = {}
     for m in library.mangas:
         mkey = _manga_key_str(m.source_id, m.url)
         seen_manga.add(mkey)
+        prev_src_name = sources_by_id.get(m.source_id, "")
+        if m.source_name.strip() or m.source_id not in sources_by_id:
+            sources_by_id[m.source_id] = m.source_name if m.source_name.strip() else prev_src_name
         prev_entry = prev_manga.get(mkey) if isinstance(prev_manga.get(mkey), dict) else None
         prev_chapters = (prev_entry or {}).get("chapters") or {}
         prev_tracks = (prev_entry or {}).get("tracks") or {}
@@ -891,6 +976,8 @@ def build_local_envelope(
             chapters=chapters,
             history=history,
             tracks=tracks,
+            updateStrategy=m.update_strategy,
+            initialized=m.initialized,
         )
         cur_meta_sig = _manga_meta_sig(candidate)
         if prev_entry is not None and prev_entry.get("metaSig") == cur_meta_sig:
@@ -926,6 +1013,10 @@ def build_local_envelope(
         deletedExtensionRepos=deleted_repos,
         extensions=sync_exts,
         deletedExtensions=deleted_exts,
+        sources=[
+            SyncSourceV1(sourceId=src_id, name=sources_by_id[src_id])
+            for src_id in sorted(sources_by_id.keys())
+        ],
     )
 
 
@@ -1108,6 +1199,8 @@ def build_snapshot_from_library(
             thumbnailUrl=m.thumbnail_url,
             favorite=m.in_library,
             categories=list(m.category_names),
+            updateStrategy=m.update_strategy,
+            initialized=m.initialized,
         )
         m_updated = (
             matched_m.updatedAt
@@ -1676,6 +1769,12 @@ class SuwayomiClient:
               thumbnailUrl
               inLibrary
               inLibraryAt
+              initialized
+              updateStrategy
+              source {
+                id
+                name
+              }
               categories {
                 nodes {
                   name

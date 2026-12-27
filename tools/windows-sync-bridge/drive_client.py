@@ -71,6 +71,46 @@ class HttpResponse:
 HttpTransport = Callable[[str, str, dict[str, str], bytes | None, int], HttpResponse]
 
 
+def _extract_google_error_detail(resp: HttpResponse) -> str:
+    """Extract an actionable error message from a Google API JSON error body."""
+    if not resp.body:
+        return ""
+    try:
+        data = json.loads(resp.body.decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    err = data.get("error")
+    if isinstance(err, dict):
+        message = str(err.get("message") or "").strip()
+        if message:
+            return message
+        errors_list = err.get("errors")
+        if isinstance(errors_list, list):
+            for item in errors_list:
+                if isinstance(item, dict):
+                    item_msg = str(item.get("message") or "").strip()
+                    if item_msg:
+                        return item_msg
+                    reason = str(item.get("reason") or "").strip()
+                    if reason:
+                        return reason
+        status = str(err.get("status") or "").strip()
+        if status:
+            return status
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    return ""
+
+
+def _drive_http_error_message(fallback: str, resp: HttpResponse) -> str:
+    detail = _extract_google_error_detail(resp)
+    if detail:
+        return f"{detail} (HTTP {resp.status})"
+    return f"{fallback} (HTTP {resp.status})."
+
+
 def default_http_transport(
     method: str,
     url: str,
@@ -393,7 +433,7 @@ class GoogleDriveClient:
             self.refresh_access_token()
             resp = self.transport("GET", url, self._auth_headers(), None, 30)
         if resp.status != 200:
-            raise DriveError(f"Failed to fetch Google profile (HTTP {resp.status}).")
+            raise DriveError(_drive_http_error_message("Failed to fetch Google profile", resp))
         data = self._parse_json(resp, "fetch_user_profile")
         user = data.get("user")
         if not isinstance(user, dict):
@@ -420,7 +460,7 @@ class GoogleDriveClient:
             self.refresh_access_token()
             resp = self.transport("GET", url, self._auth_headers(), None, 30)
         if resp.status != 200:
-            raise DriveError(f"Failed to search Drive appDataFolder (HTTP {resp.status}).")
+            raise DriveError(_drive_http_error_message("Failed to search Drive appDataFolder", resp))
         data = self._parse_json(resp, "find_app_data_file")
         files = data.get("files")
         if isinstance(files, list) and files:
@@ -436,9 +476,9 @@ class GoogleDriveClient:
             self.refresh_access_token()
             resp = self.transport("GET", url, self._auth_headers(), None, 60)
         if resp.status == 404:
-            raise DriveNotFoundError(f"Sync file {file_id} not found on Drive (HTTP 404).")
+            raise DriveNotFoundError(_drive_http_error_message(f"Sync file {file_id} not found on Drive", resp))
         if resp.status != 200:
-            raise DriveError(f"Failed to download sync file {file_id} (HTTP {resp.status}).")
+            raise DriveError(_drive_http_error_message(f"Failed to download sync file {file_id}", resp))
         etag = resp.header("ETag")
         return resp.body, etag
 
@@ -457,7 +497,9 @@ class GoogleDriveClient:
             self.refresh_access_token()
             resp = self.transport("POST", url, self._auth_headers({"Content-Type": multipart_type}), body, 60)
         if resp.status not in {200, 201}:
-            raise DriveError(f"Failed to create {filename} in Drive appDataFolder (HTTP {resp.status}).")
+            raise DriveError(
+                _drive_http_error_message(f"Failed to create {filename} in Drive appDataFolder", resp)
+            )
         data = self._parse_json(resp, "create_app_data_file")
         file_id = str(data.get("id", ""))
         if not file_id:
@@ -480,13 +522,18 @@ class GoogleDriveClient:
             self.refresh_access_token()
             resp = self.transport("PATCH", url, self._auth_headers(extra), payload_bytes, 60)
         if resp.status == 404:
-            raise DriveNotFoundError(f"Drive sync file {file_id} no longer exists (HTTP 404).")
+            raise DriveNotFoundError(
+                _drive_http_error_message(f"Drive sync file {file_id} no longer exists", resp)
+            )
         if resp.status == 412:
+            detail = _extract_google_error_detail(resp)
+            if detail:
+                raise ETagConflictError(f"{detail} (HTTP {resp.status})")
             raise ETagConflictError(
                 "Drive file changed on another device during upload (HTTP 412 Precondition Failed)."
             )
         if resp.status != 200:
-            raise DriveError(f"Failed to update Drive sync file (HTTP {resp.status}).")
+            raise DriveError(_drive_http_error_message("Failed to update Drive sync file", resp))
         return resp.header("ETag")
 
     def sync_with_etag_retry(

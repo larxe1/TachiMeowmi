@@ -12,6 +12,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import dev.zacsweers.metro.Inject
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -37,6 +38,8 @@ class BackupRestoreWorker(private val context: Context, workerParams: WorkerPara
 
     @Inject private lateinit var notifier: BackupNotifier
 
+    @Inject private lateinit var cloudSyncManager: MeowmiCloudSyncManager
+
     override suspend fun doWork(): Result {
         graph.inject(this)
 
@@ -54,6 +57,12 @@ class BackupRestoreWorker(private val context: Context, workerParams: WorkerPara
         return try {
             withContext(Dispatchers.IO) {
                 backupRestorerFactory.create(notifier = notifier, isSync = isSync).restore(uri, options)
+                runCatching {
+                    cloudSyncManager.onBackupRestored()
+                }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                    logcat(LogPriority.WARN, e) { "Failed to trigger cloud sync after backup restore" }
+                }
             }
             Result.success()
         } catch (e: Exception) {

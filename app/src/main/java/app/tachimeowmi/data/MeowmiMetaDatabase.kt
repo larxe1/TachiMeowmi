@@ -89,6 +89,7 @@ internal interface MeowmiMetaStore {
     fun upsertSyncTombstones(records: List<SyncTombstoneRecord>)
     fun deleteSyncTombstone(entityType: SyncEntityType, entityKey: String)
     fun replaceSyncTombstones(records: List<SyncTombstoneRecord>)
+    fun clearSyncTombstones()
     fun getSyncSnapshots(entityType: SyncEntityType? = null): List<SyncSnapshotRecord>
     fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>)
     fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>)
@@ -252,6 +253,12 @@ class MeowmiMetaDatabase internal constructor(
     fun replaceSyncTombstones(records: List<SyncTombstoneRecord>) = synchronized(lock) {
         store.replaceSyncTombstones(records)
     }
+
+    fun clearSyncTombstones() = synchronized(lock) {
+        store.clearSyncTombstones()
+    }
+
+    fun clearAllSyncTombstones() = clearSyncTombstones()
 
     fun getSyncSnapshots(entityType: SyncEntityType? = null): List<SyncSnapshotRecord> = synchronized(lock) {
         store.getSyncSnapshots(entityType)
@@ -963,6 +970,10 @@ private class SqliteMeowmiMetaStore(
         }
     }
 
+    override fun clearSyncTombstones() {
+        writableDatabase.delete("meowmi_sync_tombstone", null, null)
+    }
+
     override fun getSyncSnapshots(entityType: SyncEntityType?): List<SyncSnapshotRecord> {
         val result = mutableListOf<SyncSnapshotRecord>()
         val sql = if (entityType == null) {
@@ -1255,6 +1266,10 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     override fun replaceSyncTombstones(records: List<SyncTombstoneRecord>) {
         syncTombstones.clear()
         upsertSyncTombstones(records)
+    }
+
+    override fun clearSyncTombstones() {
+        syncTombstones.clear()
     }
 
     override fun getSyncSnapshots(entityType: SyncEntityType?): List<SyncSnapshotRecord> {

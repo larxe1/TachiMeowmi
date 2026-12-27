@@ -208,7 +208,12 @@ def run_sync_once(
 
         if truly_missing:
             try:
-                backup_gz = encode_mihon_backup_gz(truly_missing, merged.categories)
+                backup_gz = encode_mihon_backup_gz(
+                    truly_missing,
+                    merged.categories,
+                    sources=merged.sources,
+                    extension_repos=merged.extensionRepos,
+                )
                 suwayomi.import_backup_gz(backup_gz)
                 manga_imported += len(truly_missing)
             except SuwayomiError as exc:

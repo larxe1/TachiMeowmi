@@ -39,6 +39,8 @@ class DriveUnauthorizedException(message: String) : IllegalStateException(messag
 
 class DriveRateLimitException(message: String) : IllegalStateException(message)
 
+class DriveApiDisabledException(message: String) : IllegalStateException(message)
+
 sealed interface DriveDownloadResult {
     data class Success(val bytes: ByteArray, val etag: String?) : DriveDownloadResult {
         override fun equals(other: Any?): Boolean {
@@ -106,15 +108,27 @@ class MeowmiDriveClient(
                         ),
                     )
                 }
+                if (isApiDisabledError(response.code, body)) {
+                    return@withContext Result.failure(
+                        DriveApiDisabledException(
+                            extractGoogleErrorMessage(body)
+                                ?: "Google Drive API is disabled for this project (HTTP ${response.code}).",
+                        ),
+                    )
+                }
                 if (isUnauthorizedHttpError(response.code, body)) {
                     return@withContext Result.failure(
                         DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
                     )
                 }
                 if (!response.isSuccessful) {
-                    return@withContext Result.failure(
-                        IllegalStateException("Failed to fetch Google Drive profile (HTTP ${response.code})."),
-                    )
+                    val detail = extractGoogleErrorMessage(body)
+                    val message = if (detail != null) {
+                        "Failed to fetch Google Drive profile (HTTP ${response.code}): $detail"
+                    } else {
+                        "Failed to fetch Google Drive profile (HTTP ${response.code})."
+                    }
+                    return@withContext Result.failure(IllegalStateException(message))
                 }
                 val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
                 val user = root["user"]?.jsonObject
@@ -168,14 +182,23 @@ class MeowmiDriveClient(
                             ),
                         )
                     }
+                    if (isApiDisabledError(response.code, body)) {
+                        return@withContext Result.failure(
+                            DriveApiDisabledException(
+                                extractGoogleErrorMessage(body)
+                                    ?: "Google Drive API is disabled for this project (HTTP ${response.code}).",
+                            ),
+                        )
+                    }
                     if (isUnauthorizedHttpError(response.code, body)) {
                         return@withContext Result.failure(
                             DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
                         )
                     }
                     if (!response.isSuccessful) {
+                        val detail = extractGoogleErrorMessage(body) ?: body.take(MAX_ERROR_BODY_CHARS)
                         return@withContext Result.failure(
-                            IllegalStateException("Drive file lookup failed (HTTP ${response.code}): $body"),
+                            IllegalStateException("Drive file lookup failed (HTTP ${response.code}): $detail"),
                         )
                     }
                     val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
@@ -231,15 +254,15 @@ class MeowmiDriveClient(
                     401 -> DriveDownloadResult.Unauthorized
                     403 -> {
                         val body = response.body.string()
-                        if (isRateLimitOrQuotaError(response.code, body)) {
-                            DriveDownloadResult.HttpError(code = 403, body = body.take(500))
+                        if (isApiDisabledError(response.code, body) || isRateLimitOrQuotaError(response.code, body)) {
+                            DriveDownloadResult.HttpError(code = 403, body = body.take(MAX_ERROR_BODY_CHARS))
                         } else {
                             DriveDownloadResult.Unauthorized
                         }
                     }
                     else -> DriveDownloadResult.HttpError(
                         code = response.code,
-                        body = response.body.string().take(500),
+                        body = response.body.string().take(MAX_ERROR_BODY_CHARS),
                     )
                 }
             }
@@ -275,17 +298,27 @@ class MeowmiDriveClient(
                             ),
                         )
                     }
+                    if (isApiDisabledError(response.code, body)) {
+                        return@withContext Result.failure(
+                            DriveApiDisabledException(
+                                extractGoogleErrorMessage(body)
+                                    ?: "Google Drive API is disabled for this project (HTTP ${response.code}).",
+                            ),
+                        )
+                    }
                     if (isUnauthorizedHttpError(response.code, body)) {
                         return@withContext Result.failure(
                             DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
                         )
                     }
                     if (!response.isSuccessful) {
-                        return@withContext Result.failure(
-                            IllegalStateException(
-                                "Failed to fetch cloud sync file metadata (HTTP ${response.code}).",
-                            ),
-                        )
+                        val detail = extractGoogleErrorMessage(body)
+                        val message = if (detail != null) {
+                            "Failed to fetch cloud sync file metadata (HTTP ${response.code}): $detail"
+                        } else {
+                            "Failed to fetch cloud sync file metadata (HTTP ${response.code})."
+                        }
+                        return@withContext Result.failure(IllegalStateException(message))
                     }
                     val etag = response.header("ETag")?.takeIf { it.isNotBlank() }
                     Result.success(etag)
@@ -351,13 +384,13 @@ class MeowmiDriveClient(
                 412 -> DriveUploadResult.PreconditionFailed
                 401 -> DriveUploadResult.Unauthorized
                 403 -> {
-                    if (isRateLimitOrQuotaError(response.code, body)) {
-                        DriveUploadResult.HttpError(code = 403, body = body.take(500))
+                    if (isApiDisabledError(response.code, body) || isRateLimitOrQuotaError(response.code, body)) {
+                        DriveUploadResult.HttpError(code = 403, body = body.take(MAX_ERROR_BODY_CHARS))
                     } else {
                         DriveUploadResult.Unauthorized
                     }
                 }
-                else -> DriveUploadResult.HttpError(code = response.code, body = body.take(500))
+                else -> DriveUploadResult.HttpError(code = response.code, body = body.take(MAX_ERROR_BODY_CHARS))
             }
         }
     }
@@ -404,13 +437,13 @@ class MeowmiDriveClient(
                 412 -> DriveUploadResult.PreconditionFailed
                 401 -> DriveUploadResult.Unauthorized
                 403 -> {
-                    if (isRateLimitOrQuotaError(response.code, body)) {
-                        DriveUploadResult.HttpError(code = 403, body = body.take(500))
+                    if (isApiDisabledError(response.code, body) || isRateLimitOrQuotaError(response.code, body)) {
+                        DriveUploadResult.HttpError(code = 403, body = body.take(MAX_ERROR_BODY_CHARS))
                     } else {
                         DriveUploadResult.Unauthorized
                     }
                 }
-                else -> DriveUploadResult.HttpError(code = response.code, body = body.take(500))
+                else -> DriveUploadResult.HttpError(code = response.code, body = body.take(MAX_ERROR_BODY_CHARS))
             }
         }
     }
@@ -514,12 +547,20 @@ class MeowmiDriveClient(
                     }
                     DriveDownloadResult.Unauthorized -> return DriveSyncRetryResult.Unauthorized
                     is DriveDownloadResult.HttpError -> {
-                        val message = if (isRateLimitOrQuotaError(downloaded.code, downloaded.body)) {
-                            "Google Drive rate limit or quota exceeded (HTTP ${downloaded.code}). Try again shortly."
-                        } else {
-                            "Failed to download cloud sync file (HTTP ${downloaded.code})."
+                        val apiDisabled = isApiDisabledError(downloaded.code, downloaded.body)
+                        val message = when {
+                            apiDisabled -> extractGoogleErrorMessage(downloaded.body)
+                                ?: "Google Drive API is disabled for this project (HTTP ${downloaded.code})."
+                            isRateLimitOrQuotaError(downloaded.code, downloaded.body) ->
+                                "Google Drive rate limit or quota exceeded (HTTP ${downloaded.code}). " +
+                                    "Try again shortly."
+                            else -> extractGoogleErrorMessage(downloaded.body)
+                                ?: "Failed to download cloud sync file (HTTP ${downloaded.code})."
                         }
-                        return DriveSyncRetryResult.Failed(message = message)
+                        return DriveSyncRetryResult.Failed(
+                            message = message,
+                            cause = if (apiDisabled) DriveApiDisabledException(message) else null,
+                        )
                     }
                 }
             }
@@ -567,12 +608,19 @@ class MeowmiDriveClient(
                         currentFileId = null
                         continue
                     }
-                    val message = if (isRateLimitOrQuotaError(uploadResult.code, uploadResult.body)) {
-                        "Google Drive rate limit or quota exceeded (HTTP ${uploadResult.code}). Try again shortly."
-                    } else {
-                        "Failed to upload cloud sync file (HTTP ${uploadResult.code})."
+                    val apiDisabled = isApiDisabledError(uploadResult.code, uploadResult.body)
+                    val message = when {
+                        apiDisabled -> extractGoogleErrorMessage(uploadResult.body)
+                            ?: "Google Drive API is disabled for this project (HTTP ${uploadResult.code})."
+                        isRateLimitOrQuotaError(uploadResult.code, uploadResult.body) ->
+                            "Google Drive rate limit or quota exceeded (HTTP ${uploadResult.code}). Try again shortly."
+                        else -> extractGoogleErrorMessage(uploadResult.body)
+                            ?: "Failed to upload cloud sync file (HTTP ${uploadResult.code})."
                     }
-                    return DriveSyncRetryResult.Failed(message = message)
+                    return DriveSyncRetryResult.Failed(
+                        message = message,
+                        cause = if (apiDisabled) DriveApiDisabledException(message) else null,
+                    )
                 }
             }
         }
@@ -603,9 +651,18 @@ class MeowmiDriveClient(
                 DriveUnauthorizedException("Google Drive authorization expired while uploading panel snapshot."),
             )
             DriveUploadResult.PreconditionFailed -> Result.success(fileName)
-            is DriveUploadResult.HttpError -> Result.failure(
-                IllegalStateException("Panel snapshot upload failed (HTTP ${uploaded.code})."),
-            )
+            is DriveUploadResult.HttpError -> {
+                val apiDisabled = isApiDisabledError(uploaded.code, uploaded.body)
+                val message = extractGoogleErrorMessage(uploaded.body)
+                    ?: if (apiDisabled) {
+                        "Google Drive API is disabled for this project (HTTP ${uploaded.code})."
+                    } else {
+                        "Panel snapshot upload failed (HTTP ${uploaded.code})."
+                    }
+                Result.failure(
+                    if (apiDisabled) DriveApiDisabledException(message) else IllegalStateException(message),
+                )
+            }
         }
     }
 
@@ -635,9 +692,18 @@ class MeowmiDriveClient(
             DriveDownloadResult.Unauthorized -> Result.failure(
                 DriveUnauthorizedException("Google Drive authorization expired while downloading panel snapshot."),
             )
-            is DriveDownloadResult.HttpError -> Result.failure(
-                IllegalStateException("Panel snapshot download failed (HTTP ${downloaded.code})."),
-            )
+            is DriveDownloadResult.HttpError -> {
+                val apiDisabled = isApiDisabledError(downloaded.code, downloaded.body)
+                val message = extractGoogleErrorMessage(downloaded.body)
+                    ?: if (apiDisabled) {
+                        "Google Drive API is disabled for this project (HTTP ${downloaded.code})."
+                    } else {
+                        "Panel snapshot download failed (HTTP ${downloaded.code})."
+                    }
+                Result.failure(
+                    if (apiDisabled) DriveApiDisabledException(message) else IllegalStateException(message),
+                )
+            }
         }
     }
 
@@ -647,6 +713,7 @@ class MeowmiDriveClient(
         const val GZIP_MIME_TYPE = "application/gzip"
         const val JPEG_MIME_TYPE = "image/jpeg"
         const val DEFAULT_MAX_ETAG_ATTEMPTS = 3
+        private const val MAX_ERROR_BODY_CHARS = 4096
 
         private val RATE_LIMIT_REASONS = setOf(
             "ratelimitexceeded",
@@ -656,6 +723,64 @@ class MeowmiDriveClient(
             "sharingratelimitexceeded",
             "backenderror",
         )
+
+        private val API_DISABLED_REASONS = setOf(
+            "accessnotconfigured",
+            "service_disabled",
+        )
+
+        internal fun extractGoogleErrorMessage(body: String): String? {
+            if (body.isBlank()) return null
+            val root = runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+                ?: return null
+            val errorObj = root["error"]?.jsonObject
+            val topMessage = errorObj?.get("message")?.jsonPrimitive?.contentOrNull?.trim()
+            if (!topMessage.isNullOrEmpty()) return topMessage
+
+            val errors = errorObj?.get("errors")?.jsonArray.orEmpty()
+            for (entry in errors) {
+                val msg = runCatching {
+                    entry.jsonObject["message"]?.jsonPrimitive?.contentOrNull?.trim()
+                }.getOrNull()
+                if (!msg.isNullOrEmpty()) return msg
+            }
+
+            val oauthDesc = root["error_description"]?.jsonPrimitive?.contentOrNull?.trim()
+            return oauthDesc?.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun isApiDisabledError(code: Int, body: String): Boolean {
+            if (code != 403 || body.isBlank()) return false
+            val root = runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+            if (root != null) {
+                val errorObj = root["error"]?.jsonObject
+                if (errorObj != null) {
+                    val errors = errorObj["errors"]?.jsonArray.orEmpty()
+                    for (entry in errors) {
+                        val reason = runCatching {
+                            entry.jsonObject["reason"]?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        if (!reason.isNullOrBlank() && reason.lowercase() in API_DISABLED_REASONS) {
+                            return true
+                        }
+                    }
+                    val details = errorObj["details"]?.jsonArray.orEmpty()
+                    for (entry in details) {
+                        val reason = runCatching {
+                            entry.jsonObject["reason"]?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        if (!reason.isNullOrBlank() && reason.lowercase() in API_DISABLED_REASONS) {
+                            return true
+                        }
+                    }
+                }
+            }
+            val message = (extractGoogleErrorMessage(body) ?: body).lowercase()
+            return "has not been used in project" in message ||
+                "is disabled" in message ||
+                "service_disabled" in message ||
+                "accessnotconfigured" in message
+        }
 
         internal fun isRateLimitOrQuotaError(code: Int, body: String): Boolean {
             if (code == 429) return true
@@ -679,7 +804,7 @@ class MeowmiDriveClient(
         internal fun isUnauthorizedHttpError(code: Int, body: String): Boolean {
             return when (code) {
                 401 -> true
-                403 -> !isRateLimitOrQuotaError(code, body)
+                403 -> !isApiDisabledError(code, body) && !isRateLimitOrQuotaError(code, body)
                 else -> false
             }
         }

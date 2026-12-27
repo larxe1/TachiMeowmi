@@ -29,6 +29,30 @@ function normalizeVersionTag(version) {
     return clean ? `v${clean}` : '';
 }
 
+function formatSyncErrorHtml(text) {
+    const raw = String(text || '');
+    if (!raw) return '';
+    const urlRe = /https:\/\/console\.[a-z0-9.-]*google\.com(?:\/[^\s<>"')\]]*)?/gi;
+    let html = '';
+    let lastIndex = 0;
+    for (const match of raw.matchAll(urlRe)) {
+        const start = match.index ?? 0;
+        let url = match[0];
+        let trailing = '';
+        while (url.length > 0 && /[.,;:!?]/.test(url[url.length - 1])) {
+            trailing = url[url.length - 1] + trailing;
+            url = url.slice(0, -1);
+        }
+        html += store.escapeHtml(raw.slice(lastIndex, start));
+        const safeUrl = store.escapeHtml(url);
+        html += `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;word-break:break-all;user-select:text;">${safeUrl}</a>`;
+        html += store.escapeHtml(trailing);
+        lastIndex = start + match[0].length;
+    }
+    html += store.escapeHtml(raw.slice(lastIndex));
+    return html;
+}
+
 function buildUpdatePresentation(update) {
     const state = String(update?.state || 'idle');
     const latestTag = normalizeVersionTag(update?.latestVersion);
@@ -410,7 +434,7 @@ export async function renderMoreView(container) {
 
             ${hasError ? `
               <div class="sync-error-banner" role="alert">
-                <div class="sync-error-text">${store.escapeHtml(lastError || statusLine)}</div>
+                <div class="sync-error-text" style="word-break:break-word;user-select:text;">${formatSyncErrorHtml(lastError || statusLine)}</div>
                 <button type="button" class="btn-secondary" id="sync-reconnect-btn">Reconnect Bridge</button>
               </div>` : ''}
 
@@ -532,7 +556,7 @@ export async function renderMoreView(container) {
         return `
           <section class="section-card" style="padding:18px 20px;">
             <div style="font-size:16px;font-weight:600;margin-bottom:6px;">Backup &amp; Restore</div>
-            <p style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">Export or restore compatible .tachibk library backups shared with Android.</p>
+            <p style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">Export or restore compatible .tachibk backups. Restored backups automatically sync to Google Drive and Android when connected.</p>
             <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
               <button type="button" class="btn-primary" id="backup-export-btn">Export .tachibk Backup</button>
               <label class="btn-secondary" style="cursor:pointer;display:inline-flex;align-items:center;">
@@ -692,7 +716,8 @@ export async function renderMoreView(container) {
                 rerenderSyncCard();
             } catch (err) {
                 store.showToast(err?.message || 'Sign-in cancelled or failed.', 'error');
-                btn.disabled = false;
+                syncStatus = await syncBridge.getStatus().catch(() => syncStatus);
+                rerenderSyncCard();
             }
         });
 
@@ -909,7 +934,22 @@ export async function renderMoreView(container) {
             if (!file) return;
             try {
                 await api.restoreBackupFile(file);
-                store.showToast('Backup restored.', 'success');
+                if (syncStatus?.available && syncStatus?.isSignedIn) {
+                    store.showToast('Backup restored. Syncing to Google Drive...', 'info');
+                    try {
+                        const res = await syncBridge.runSync();
+                        if (!res?.ok) throw new Error(res?.error || 'Sync failed.');
+                        syncStatus = res.status || await syncBridge.getStatus().catch(() => syncStatus);
+                        rerenderSyncCard();
+                        store.showToast('Backup synced to Google Drive.', 'success');
+                    } catch (syncErr) {
+                        syncStatus = await syncBridge.getStatus().catch(() => syncStatus);
+                        rerenderSyncCard();
+                        store.showToast(syncErr?.message || 'Backup restored, but Google Drive sync failed.', 'error');
+                    }
+                } else {
+                    store.showToast('Backup restored.', 'success');
+                }
             } catch (err) {
                 store.showToast(err?.message || 'Backup restore failed.', 'error');
             } finally {

@@ -17,9 +17,12 @@ if str(BRIDGE_DIR) not in sys.path:
 
 from drive_client import (
     DRIVE_APPDATA_SCOPE,
+    DriveError,
+    DriveNotFoundError,
     ETagConflictError,
     GoogleDriveClient,
     HttpResponse,
+    _extract_google_error_detail,
     build_pkce_pair,
 )
 from suwayomi_client import (
@@ -54,6 +57,7 @@ from sync_merger import (
     SyncMangaTombstoneV1,
     SyncMangaV1,
     SyncPanelBookmarkV1,
+    SyncSourceV1,
     SyncTrackV1,
     SyncUnifiedWorkV1,
     SyncWorkSourceV1,
@@ -621,6 +625,152 @@ class TestSyncMerger(unittest.TestCase):
         self.assertEqual(merged.panelBookmarks[0].note, "saved panel")
         self.assertEqual(len(merged.deletedPanelBookmarks), 1)
 
+    def test_sync_sources_union_and_manga_tachibk_fields_merge(self) -> None:
+        # Backward compatibility: older envelopes without new keys decode cleanly with defaults.
+        legacy = decode_gzip_json(
+            gzip.compress(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "manga": [{"source": 1, "url": "/legacy", "title": "Legacy"}],
+                    }
+                ).encode("utf-8")
+            )
+        )
+        self.assertEqual(legacy.sources, [])
+        self.assertIsNone(legacy.manga[0].notes)
+        self.assertEqual(legacy.manga[0].excludedScanlators, [])
+        self.assertEqual(legacy.manga[0].updateStrategy, 0)
+        self.assertFalse(legacy.manga[0].initialized)
+
+        # Sources union keyed by sourceId; prefer non-blank name, then remote.
+        local = SyncEnvelopeV1(
+            sources=[
+                SyncSourceV1(sourceId=1, name="Local One"),
+                SyncSourceV1(sourceId=2, name=""),
+                SyncSourceV1(sourceId=3, name="Local Only"),
+            ],
+            manga=[
+                # Local newer -> local wins all 4 fields.
+                SyncMangaV1(
+                    source=1,
+                    url="/local-wins",
+                    updatedAt=5000,
+                    notes="local note",
+                    excludedScanlators=["BadScan"],
+                    updateStrategy=1,
+                    initialized=True,
+                ),
+                # Tie on updatedAt -> non-blank notes (remote preferred), non-empty excludedScanlators,
+                # updateStrategy non-zero fallback, initialized OR.
+                SyncMangaV1(
+                    source=1,
+                    url="/tie",
+                    updatedAt=3000,
+                    notes="local tie note",
+                    excludedScanlators=["LocalScan"],
+                    updateStrategy=1,
+                    initialized=True,
+                ),
+                # Tie with blank remote notes & empty remote excludedScanlators -> fall back to local.
+                SyncMangaV1(
+                    source=1,
+                    url="/tie-fallback",
+                    updatedAt=3000,
+                    notes="kept local note",
+                    excludedScanlators=["OnlyLocal"],
+                    updateStrategy=0,
+                    initialized=False,
+                ),
+            ],
+        )
+        remote = SyncEnvelopeV1(
+            sources=[
+                SyncSourceV1(sourceId=1, name="Remote One"),
+                SyncSourceV1(sourceId=2, name="Remote Two"),
+                SyncSourceV1(sourceId=4, name="Remote Only"),
+            ],
+            manga=[
+                SyncMangaV1(
+                    source=1,
+                    url="/local-wins",
+                    updatedAt=2000,
+                    notes="older remote note",
+                    excludedScanlators=["OldScan"],
+                    updateStrategy=0,
+                    initialized=False,
+                ),
+                SyncMangaV1(
+                    source=1,
+                    url="/tie",
+                    updatedAt=3000,
+                    notes="remote tie note",
+                    excludedScanlators=["RemoteScan"],
+                    updateStrategy=0,
+                    initialized=False,
+                ),
+                SyncMangaV1(
+                    source=1,
+                    url="/tie-fallback",
+                    updatedAt=3000,
+                    notes="   ",
+                    excludedScanlators=[],
+                    updateStrategy=1,
+                    initialized=True,
+                ),
+            ],
+        )
+        merged = merge_envelopes(local, remote, now_ms=6000)
+        self.assertEqual(
+            [(s.sourceId, s.name) for s in merged.sources],
+            [(1, "Remote One"), (2, "Remote Two"), (3, "Local Only"), (4, "Remote Only")],
+        )
+        by_url = {m.url: m for m in merged.manga}
+        self.assertEqual(by_url["/local-wins"].notes, "local note")
+        self.assertEqual(by_url["/local-wins"].excludedScanlators, ["BadScan"])
+        self.assertEqual(by_url["/local-wins"].updateStrategy, 1)
+        self.assertTrue(by_url["/local-wins"].initialized)
+
+        self.assertEqual(by_url["/tie"].notes, "remote tie note")
+        self.assertEqual(by_url["/tie"].excludedScanlators, ["RemoteScan"])
+        self.assertEqual(by_url["/tie"].updateStrategy, 1)
+        self.assertTrue(by_url["/tie"].initialized)
+
+        self.assertEqual(by_url["/tie-fallback"].notes, "kept local note")
+        self.assertEqual(by_url["/tie-fallback"].excludedScanlators, ["OnlyLocal"])
+        self.assertEqual(by_url["/tie-fallback"].updateStrategy, 1)
+        self.assertTrue(by_url["/tie-fallback"].initialized)
+
+        # Windows merge preserves Android notes & excludedScanlators when Suwayomi has none.
+        win_local = SyncEnvelopeV1(
+            lastWriterPlatform="windows",
+            manga=[SyncMangaV1(source=1, url="/win-preserve", updatedAt=9000, notes=None, excludedScanlators=[])],
+        )
+        android_remote = SyncEnvelopeV1(
+            lastWriterPlatform="android",
+            manga=[
+                SyncMangaV1(
+                    source=1,
+                    url="/win-preserve",
+                    updatedAt=1000,
+                    notes="Android personal note",
+                    excludedScanlators=["Watermarked"],
+                )
+            ],
+        )
+        win_merged = merge_windows_with_remote(win_local, android_remote, now_ms=10000, device_id="pc-1")
+        self.assertEqual(win_merged.manga[0].notes, "Android personal note")
+        self.assertEqual(win_merged.manga[0].excludedScanlators, ["Watermarked"])
+
+        # Round-trip gzip JSON retains sources and all 4 manga fields.
+        rt = decode_gzip_json(encode_gzip_json(merged))
+        self.assertEqual(rt.to_dict()["sources"], merged.to_dict()["sources"])
+        rt_by_url = {m.url: m for m in rt.manga}
+        self.assertEqual(rt_by_url["/local-wins"].notes, "local note")
+        self.assertEqual(rt_by_url["/local-wins"].excludedScanlators, ["BadScan"])
+        self.assertEqual(rt_by_url["/local-wins"].updateStrategy, 1)
+        self.assertTrue(rt_by_url["/local-wins"].initialized)
+
 
 class TestDriveClient(unittest.TestCase):
     def test_pkce_pair_format(self) -> None:
@@ -832,6 +982,92 @@ class TestDriveClient(unittest.TestCase):
             client.save_tokens({"access_token": "old", "refresh_token": "ref-1", "expires_at": 1000})
             self.assertEqual(client.get_access_token(), "fresh-token")
 
+    def test_google_drive_403_access_not_configured_surfaces_verbatim_message(self) -> None:
+        enable_url = "https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=123456789"
+        google_msg = (
+            "Google Drive API has not been used in project 123456789 before or it is disabled. "
+            f"Enable it by visiting {enable_url} then retry. If you enabled this API recently, "
+            "wait a few minutes for the action to propagate to our systems and retry."
+        )
+        error_body = json.dumps(
+            {
+                "error": {
+                    "code": 403,
+                    "message": google_msg,
+                    "status": "PERMISSION_DENIED",
+                    "errors": [
+                        {
+                            "message": google_msg,
+                            "domain": "usageLimits",
+                            "reason": "accessNotConfigured",
+                        }
+                    ],
+                }
+            }
+        ).encode("utf-8")
+
+        self.assertEqual(_extract_google_error_detail(HttpResponse(403, {}, error_body)), google_msg)
+        self.assertEqual(_extract_google_error_detail(HttpResponse(403, {}, b"<html>not json</html>")), "")
+        self.assertEqual(
+            _extract_google_error_detail(
+                HttpResponse(403, {}, json.dumps({"error": {"errors": [{"reason": "accessNotConfigured"}]}}).encode())
+            ),
+            "accessNotConfigured",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def return_403(
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: int,
+            ) -> HttpResponse:
+                return HttpResponse(403, {}, error_body)
+
+            client = GoogleDriveClient(
+                client_id="cid",
+                state_dir=Path(tmp),
+                transport=return_403,
+                clock=lambda: 1000.0,
+            )
+            client.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000})
+
+            calls = [
+                lambda: client.fetch_user_profile(),
+                lambda: client.find_app_data_file(),
+                lambda: client.download_with_etag("file-1"),
+                lambda: client.create_app_data_file(SYNC_FILENAME, b"payload"),
+                lambda: client.update_app_data_file_if_match("file-1", b"payload", '"etag-1"'),
+            ]
+            for fn in calls:
+                with self.assertRaises(DriveError) as ctx:
+                    fn()
+                err_text = str(ctx.exception)
+                self.assertIn(google_msg, err_text)
+                self.assertIn(enable_url, err_text)
+
+            # Non-JSON 404 still raises DriveNotFoundError cleanly with fallback text.
+            def return_plain_404(
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: int,
+            ) -> HttpResponse:
+                return HttpResponse(404, {}, b"")
+
+            client_404 = GoogleDriveClient(
+                client_id="cid",
+                state_dir=Path(tmp),
+                transport=return_plain_404,
+                clock=lambda: 1000.0,
+            )
+            client_404.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000})
+            with self.assertRaises(DriveNotFoundError) as ctx404:
+                client_404.download_with_etag("missing-id")
+            self.assertIn("missing-id", str(ctx404.exception))
+
 
 class TestSuwayomiClient(unittest.TestCase):
     def test_graphql_mapping_snapshot_diff_and_reverse_plan(self) -> None:
@@ -1023,6 +1259,10 @@ class TestSuwayomiClient(unittest.TestCase):
             favorite=True,
             dateAdded=1700000000000,
             categories=["Reading"],
+            notes="Keep volume 3 extras",
+            excludedScanlators=["BadTL", "SlowScan"],
+            updateStrategy=1,
+            initialized=True,
             chapters=[
                 SyncChapterV1(
                     url="/ch/1",
@@ -1053,13 +1293,47 @@ class TestSuwayomiClient(unittest.TestCase):
                 )
             ],
         )
-        gz = encode_mihon_backup_gz([manga], [SyncCategoryV1(name="Reading", order=1, flags=64)])
+        sources = [SyncSourceV1(sourceId=neg_source, name="Neg Source EN")]
+        repos = [
+            SyncExtensionRepoV1(
+                indexUrl="https://repo.example/index.min.json/",
+                name="Example Store",
+                signingKey="deadbeef",
+                isLegacy=False,
+                extensionListUrl="https://repo.example/list.json",
+                extra={"badgeLabel": "Verified", "contactWebsite": "https://repo.example", "contactDiscord": "discord.gg/ex"},
+            )
+        ]
+        gz = encode_mihon_backup_gz(
+            [manga],
+            [SyncCategoryV1(name="Reading", order=1, flags=64)],
+            sources=sources,
+            extension_repos=repos,
+        )
         pb = gzip.decompress(gz)
         root = _decode_pb_fields(pb)
         manga_msgs = [v for f, w, v in root if f == 1 and w == 2]
         cat_msgs = [v for f, w, v in root if f == 2 and w == 2]
+        src_msgs = [v for f, w, v in root if f == 101 and w == 2]
+        store_msgs = [v for f, w, v in root if f == 106 and w == 2]
         self.assertEqual(len(manga_msgs), 1)
         self.assertEqual(len(cat_msgs), 1)
+        self.assertEqual(len(src_msgs), 1)
+        self.assertEqual(len(store_msgs), 1)
+
+        src_fields = _decode_pb_fields(src_msgs[0])  # type: ignore[arg-type]
+        self.assertEqual(next(v for f, w, v in src_fields if f == 1), b"Neg Source EN")
+        self.assertEqual(_to_signed_int64(next(v for f, w, v in src_fields if f == 2)), neg_source)  # type: ignore[arg-type]
+
+        store_fields = _decode_pb_fields(store_msgs[0])  # type: ignore[arg-type]
+        self.assertEqual(next(v for f, w, v in store_fields if f == 1), b"https://repo.example/index.min.json")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 2), b"Example Store")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 3), b"Verified")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 4), b"https://repo.example")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 5), b"deadbeef")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 6), b"discord.gg/ex")
+        self.assertEqual(next(v for f, w, v in store_fields if f == 7), 0)
+        self.assertEqual(next(v for f, w, v in store_fields if f == 8), b"https://repo.example/list.json")
 
         m_fields = _decode_pb_fields(manga_msgs[0])  # type: ignore[arg-type]
         raw_src = next(v for f, w, v in m_fields if f == 1 and w == 0)
@@ -1067,6 +1341,10 @@ class TestSuwayomiClient(unittest.TestCase):
         self.assertEqual(next(v for f, w, v in m_fields if f == 2), b"/manga/neg")
         self.assertEqual(next(v for f, w, v in m_fields if f == 17), 0)
         self.assertEqual(next(v for f, w, v in m_fields if f == 100), 1)
+        self.assertEqual(next(v for f, w, v in m_fields if f == 105), 1)
+        self.assertEqual([v for f, w, v in m_fields if f == 108 and w == 2], [b"BadTL", b"SlowScan"])
+        self.assertEqual(next(v for f, w, v in m_fields if f == 110), b"Keep volume 3 extras")
+        self.assertEqual(next(v for f, w, v in m_fields if f == 111), 1)
 
         ch_bytes = next(v for f, w, v in m_fields if f == 16)
         ch_fields = _decode_pb_fields(ch_bytes)  # type: ignore[arg-type]
@@ -1307,6 +1585,143 @@ class TestSuwayomiClient(unittest.TestCase):
         )
         self.assertEqual(next_snap["extensionRepos"], prev_snapshot["extensionRepos"])
         self.assertEqual(next_snap["extensions"], prev_snapshot["extensions"])
+
+    def test_library_exports_sources_update_strategy_and_initialized(self) -> None:
+        lib = parse_library_response(
+            [],
+            [
+                {
+                    "id": 1,
+                    "sourceId": "100",
+                    "source": {"id": "100", "name": ""},
+                    "url": "/m/a",
+                    "title": "A",
+                    "updateStrategy": "ALWAYS_UPDATE",
+                    "initialized": False,
+                    "chapters": {"nodes": []},
+                },
+                {
+                    "id": 2,
+                    "sourceId": "100",
+                    "source": {"id": "100", "name": "MangaDex"},
+                    "url": "/m/b",
+                    "title": "B",
+                    "updateStrategy": "ONLY_FETCH_ONCE",
+                    "initialized": True,
+                    "chapters": {"nodes": []},
+                },
+                {
+                    "id": 3,
+                    "sourceId": "-55",
+                    "source": {"id": "-55", "name": "Local Archive"},
+                    "url": "/m/c",
+                    "title": "C",
+                    "updateStrategy": "ONLY_FETCH_ONCE",
+                    "initialized": True,
+                    "chapters": {"nodes": []},
+                },
+            ],
+        )
+        env = build_local_envelope(lib, snapshot=None, now_ms=12345, device_id="pc")
+        self.assertEqual(
+            [(s.sourceId, s.name) for s in env.sources],
+            [(-55, "Local Archive"), (100, "MangaDex")],
+        )
+        by_url = {m.url: m for m in env.manga}
+        self.assertEqual(by_url["/m/a"].updateStrategy, 0)
+        self.assertFalse(by_url["/m/a"].initialized)
+        self.assertEqual(by_url["/m/b"].updateStrategy, 1)
+        self.assertTrue(by_url["/m/b"].initialized)
+        self.assertEqual(by_url["/m/c"].updateStrategy, 1)
+        self.assertTrue(by_url["/m/c"].initialized)
+
+    def test_run_sync_once_passes_sources_and_repos_into_backup_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            remote_env = SyncEnvelopeV1(
+                lastWriterPlatform="android",
+                sources=[SyncSourceV1(sourceId=42, name="Remote Source")],
+                extensionRepos=[
+                    SyncExtensionRepoV1(
+                        indexUrl="https://repo.example/index.min.json",
+                        name="Repo One",
+                        signingKey="abc",
+                        updatedAt=5000,
+                    )
+                ],
+                manga=[
+                    SyncMangaV1(
+                        source=42,
+                        url="/new-manga",
+                        title="New Manga",
+                        favorite=True,
+                        notes="Imported note",
+                        excludedScanlators=["SkipMe"],
+                        updateStrategy=1,
+                        initialized=True,
+                        updatedAt=5000,
+                    )
+                ],
+            )
+            stored_payload = {"gz": encode_gzip_json(remote_env)}
+
+            def drive_transport(
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: int,
+            ) -> HttpResponse:
+                if method == "GET" and "/files?" in url:
+                    return HttpResponse(200, {}, json.dumps({"files": [{"id": "sync-1"}]}).encode("utf-8"))
+                if method == "GET" and "alt=media" in url:
+                    return HttpResponse(200, {"ETag": '"etag-1"'}, stored_payload["gz"])
+                if method == "PATCH":
+                    stored_payload["gz"] = body or b""
+                    return HttpResponse(200, {"ETag": '"etag-2"'}, b"{}")
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            drive = GoogleDriveClient(
+                client_id="cid",
+                state_dir=state_dir,
+                transport=drive_transport,
+                clock=lambda: 1000.0,
+            )
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000})
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {"categories": {"nodes": []}, "mangas": {"nodes": []}}
+                if "TachiMeowmiExtensionRepos" in query:
+                    return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
+                if "TachiMeowmiExtensions" in query:
+                    return {"extensions": {"nodes": []}}
+                if "FindManga" in query:
+                    return {"mangas": {"nodes": []}}
+                return {}
+
+            imported_gz: list[bytes] = []
+
+            def capture_multipart(url: str, headers: dict[str, str], body: bytes, timeout: int) -> tuple[int, bytes]:
+                marker = b"Content-Type: application/gzip\r\n\r\n"
+                start = body.index(marker) + len(marker)
+                end = body.rindex(b"\r\n--")
+                imported_gz.append(body[start:end])
+                return 200, b"{}"
+
+            suwayomi = SuwayomiClient(graphql_caller=gql_caller, multipart_caller=capture_multipart)
+            bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=10000)
+
+            self.assertEqual(len(imported_gz), 1)
+            root = _decode_pb_fields(gzip.decompress(imported_gz[0]))
+            self.assertEqual(len([v for f, w, v in root if f == 101 and w == 2]), 1)
+            self.assertEqual(len([v for f, w, v in root if f == 106 and w == 2]), 1)
+            m_bytes = next(v for f, w, v in root if f == 1 and w == 2)
+            m_fields = _decode_pb_fields(m_bytes)  # type: ignore[arg-type]
+            self.assertEqual(next(v for f, w, v in m_fields if f == 105), 1)
+            self.assertEqual([v for f, w, v in m_fields if f == 108 and w == 2], [b"SkipMe"])
+            self.assertEqual(next(v for f, w, v in m_fields if f == 110), b"Imported note")
+            self.assertEqual(next(v for f, w, v in m_fields if f == 111), 1)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,8 @@ import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaRemoteUpdate
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.repository.MangaRepository
+import tachiyomi.domain.source.repository.StubSourceRepository
+import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.model.Track
 import tachiyomi.domain.track.repository.TrackRepository
 import tachiyomi.source.local.LocalSource
@@ -69,6 +71,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Instant
 
 enum class SyncPhase {
@@ -148,10 +151,13 @@ class MeowmiCloudSyncManager(
     private val extensionManager: ExtensionManager,
     private val sourcePreferences: SourcePreferences,
     private val basePreferences: BasePreferences,
+    private val sourceManager: SourceManager,
+    private val stubSourceRepository: StubSourceRepository,
 ) {
     private val appContext = context.applicationContext
     private val syncMutex = Mutex()
     private val syncActive = AtomicBoolean(false)
+    private val pendingBackupRestoreRevivalAt = AtomicLong(0L)
 
     @Volatile
     private var isApplyingSync: Boolean = false
@@ -469,6 +475,33 @@ class MeowmiCloudSyncManager(
         }
     }
 
+    /**
+     * Called after a `.tachibk` backup restore succeeds on Android.
+     * Clears local deletion tombstones so restored entries revive cleanly with `nowMs` instead of
+     * being suppressed by older deletions, and launches an immediate non-blocking sync when signed in.
+     */
+    fun onBackupRestored() {
+        val now = System.currentTimeMillis()
+        pendingBackupRestoreRevivalAt.set(now)
+        runCatching {
+            metaDatabase.clearAllSyncTombstones()
+        }.onFailure { e ->
+            logcat(LogPriority.WARN, e) { "Failed to clear local sync tombstones after backup restore" }
+        }
+
+        if (!preferences.isSignedIn) return
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                syncNow(reason = "backup_restore")
+            }.onFailure { e ->
+                if (e !is CancellationException) {
+                    logcat(LogPriority.WARN, e) { "Post-backup-restore cloud sync failed" }
+                }
+            }
+        }
+    }
+
     fun setAutoSyncEnabled(enabled: Boolean) {
         preferences.autoSyncEnabled = enabled
         _state.update { it.copy(autoSyncEnabled = enabled) }
@@ -524,7 +557,20 @@ class MeowmiCloudSyncManager(
         val profileError = profileResult.exceptionOrNull()
         if (profileError != null) {
             val message = profileError.message ?: "Failed to read Google Drive account profile."
-            setAuthFailure(message)
+            if (profileError is DriveApiDisabledException) {
+                val signedIn = preferences.isSignedIn
+                _state.update {
+                    it.copy(
+                        phase = if (signedIn) SyncPhase.ERROR else SyncPhase.SIGNED_OUT,
+                        isSignedIn = signedIn,
+                        lastError = message,
+                        statusDetail = null,
+                        pendingResolution = null,
+                    )
+                }
+            } else {
+                setAuthFailure(message)
+            }
             return Result.failure(profileError)
         }
 
@@ -568,6 +614,7 @@ class MeowmiCloudSyncManager(
     ): Result<SyncCounts> = withContext(Dispatchers.IO) {
         try {
             val now = System.currentTimeMillis()
+            val revivalToken = pendingBackupRestoreRevivalAt.get()
             val syncLibrary = preferences.syncLibraryAndProgress
             val syncShelves = preferences.syncShelvesAndVault
             val syncWorks = preferences.syncMultiSourceLinks
@@ -587,6 +634,7 @@ class MeowmiCloudSyncManager(
                 syncShelves = syncShelves,
                 syncWorks = syncWorks,
                 syncBookmarks = syncBookmarks,
+                reviveRestoredEntries = revivalToken > 0L,
             )
 
             if (syncBookmarks && collected.panelBlobsToUpload.isNotEmpty()) {
@@ -600,7 +648,7 @@ class MeowmiCloudSyncManager(
                         ).getOrThrow()
                     }.onFailure { e ->
                         if (e is CancellationException) throw e
-                        if (e is DriveUnauthorizedException) throw e
+                        if (e is DriveUnauthorizedException || e is DriveApiDisabledException) throw e
                         logcat(LogPriority.WARN, e) { "Skipping failed panel snapshot upload: ${blob.sha256}" }
                     }
                 }
@@ -647,6 +695,9 @@ class MeowmiCloudSyncManager(
 
                     val counts = computeCounts(retryResult.mergedEnvelope)
                     val completedAt = System.currentTimeMillis()
+                    if (revivalToken > 0L) {
+                        pendingBackupRestoreRevivalAt.compareAndSet(revivalToken, 0L)
+                    }
                     preferences.lastDriveFileId = retryResult.fileId
                     preferences.lastSyncedAt = completedAt
                     preferences.lastCounts = counts
@@ -735,6 +786,7 @@ class MeowmiCloudSyncManager(
         syncShelves: Boolean,
         syncWorks: Boolean,
         syncBookmarks: Boolean,
+        reviveRestoredEntries: Boolean = false,
     ): CollectedLocalState {
         val existingTombstones = metaDatabase.getSyncTombstones()
         val existingSnapshots = metaDatabase.getSyncSnapshots()
@@ -914,12 +966,18 @@ class MeowmiCloudSyncManager(
             }
         }
 
-        // 2. Favorite Manga, Chapters, History, Tracks
+        // 2. Favorite Manga, Chapters, History, Tracks, Sources
         val syncMangaList = mutableListOf<SyncMangaV1>()
+        val syncSources = mutableListOf<SyncSourceV1>()
         if (syncLibrary) {
             val favoriteMangas = getFavorites.await()
                 .filterNot { MeowmiSampleDataManager.isSampleManga(it) }
             val mangaIds = favoriteMangas.map { it.id }
+            val excludedScanlatorsByManga = if (mangaIds.isNotEmpty()) {
+                mangaRepository.getExcludedScanlatorsByMangaIds(mangaIds)
+            } else {
+                emptyMap()
+            }
             val chaptersByManga = if (mangaIds.isNotEmpty()) {
                 chapterRepository.getChaptersByMangaIds(mangaIds)
             } else {
@@ -954,6 +1012,14 @@ class MeowmiCloudSyncManager(
                     .map { it.name }
                     .distinct()
                     .sorted()
+                val excludedScanlators = excludedScanlatorsByManga[manga.id]
+                    .orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .sorted()
+                val notes = manga.notes.takeIf { it.isNotEmpty() }
+                val updateStrategyOrdinal = manga.updateStrategy.ordinal
 
                 val dateAddedMs = manga.favoriteAt?.toEpochMilliseconds()?.takeIf { it > 0L } ?: 0L
                 val genres = manga.genre.orEmpty()
@@ -969,16 +1035,20 @@ class MeowmiCloudSyncManager(
                     viewerFlags = manga.viewerFlags,
                     chapterFlags = manga.chapterFlags,
                     categories = categoryNames,
+                    notes = notes,
+                    excludedScanlators = excludedScanlators,
+                    updateStrategy = updateStrategyOrdinal,
+                    initialized = manga.initialized,
                 )
 
-                val prevUpdatedAt = prevMangaSnapshots[mangaKey]
-                val prevMetaHash = mangaMetaHashes[mangaKey]
-                val mangaUpdatedAt = when {
-                    prevUpdatedAt != null && prevMetaHash == currentMetaHash -> prevUpdatedAt
-                    prevMetaHash != null && prevMetaHash != currentMetaHash -> now
-                    dateAddedMs > 0L -> dateAddedMs
-                    else -> now
-                }
+                val mangaUpdatedAt = resolveMangaUpdatedAt(
+                    prevUpdatedAt = prevMangaSnapshots[mangaKey],
+                    prevMetaHash = mangaMetaHashes[mangaKey],
+                    currentMetaHash = currentMetaHash,
+                    dateAddedMs = dateAddedMs,
+                    now = now,
+                    reviveRestoredEntries = reviveRestoredEntries,
+                )
 
                 val localChapters = chaptersByManga[manga.id].orEmpty()
                 val chapterUrlById = HashMap<Long, String>(localChapters.size)
@@ -1070,6 +1140,30 @@ class MeowmiCloudSyncManager(
                         chapters = syncChapters,
                         history = syncHistory,
                         tracks = syncTracks,
+                        notes = notes,
+                        excludedScanlators = excludedScanlators,
+                        updateStrategy = updateStrategyOrdinal,
+                        initialized = manga.initialized,
+                    ),
+                )
+            }
+
+            val sourceIds = favoriteMangas.mapTo(LinkedHashSet()) { it.source }
+            for (sourceId in sourceIds) {
+                val resolvedName = runCatching {
+                    val live = sourceManager.get(sourceId)
+                    when {
+                        live != null && live.name.isNotBlank() -> live.name
+                        else -> stubSourceRepository.getStubSource(sourceId)?.name
+                            ?.takeIf { it.isNotBlank() }
+                            ?: sourceManager.getOrStub(sourceId).name
+                    }
+                }.getOrNull().orEmpty()
+                val cleanName = if (resolvedName == sourceId.toString()) "" else resolvedName
+                syncSources.add(
+                    SyncSourceV1(
+                        sourceId = sourceId,
+                        name = cleanName,
                     ),
                 )
             }
@@ -1293,6 +1387,7 @@ class MeowmiCloudSyncManager(
             deletedExtensions = deletedExtensions,
             extensionStorePriority = localStorePriority,
             extensionStorePriorityUpdatedAt = storePriorityUpdatedAt,
+            sources = syncSources.sortedBy { it.sourceId },
         )
 
         return CollectedLocalState(
@@ -1314,6 +1409,7 @@ class MeowmiCloudSyncManager(
             deletedCategories = if (syncShelves) merged.deletedCategories else remote.deletedCategories,
             manga = if (syncLibrary) merged.manga else remote.manga,
             deletedManga = if (syncLibrary) merged.deletedManga else remote.deletedManga,
+            sources = if (syncLibrary) merged.sources else remote.sources,
             unifiedWorks = if (syncWorks) merged.unifiedWorks else remote.unifiedWorks,
             deletedUnifiedWorks = if (syncWorks) merged.deletedUnifiedWorks else remote.deletedUnifiedWorks,
             panelBookmarks = if (syncBookmarks) merged.panelBookmarks else remote.panelBookmarks,
@@ -1609,6 +1705,28 @@ class MeowmiCloudSyncManager(
     }
 
     private suspend fun applyMangaLibrary(merged: SyncEnvelopeV1, now: Long) {
+        for (syncSource in merged.sources) {
+            if (syncSource.name.isBlank()) continue
+            runCatching {
+                val installed = sourceManager.get(syncSource.sourceId)
+                val existingStub = if (installed == null) {
+                    stubSourceRepository.getStubSource(syncSource.sourceId)
+                } else {
+                    null
+                }
+                if (installed == null && (existingStub == null || existingStub.name.isBlank())) {
+                    stubSourceRepository.upsertStubSource(
+                        id = syncSource.sourceId,
+                        lang = existingStub?.lang.orEmpty(),
+                        name = syncSource.name,
+                    )
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to upsert synced stub source ${syncSource.sourceId}" }
+            }
+        }
+
         val categoriesByName = getCategories.await()
             .filterNot { it.isSystemCategory }
             .associateBy { it.name }
@@ -1635,6 +1753,13 @@ class MeowmiCloudSyncManager(
             } else {
                 null
             }
+            val targetUpdateStrategy = UpdateStrategy.entries
+                .getOrElse(syncManga.updateStrategy) { UpdateStrategy.ALWAYS_UPDATE }
+            val targetInitialized = syncManga.initialized ||
+                syncManga.description != null ||
+                syncManga.author != null ||
+                syncManga.genre.isNotEmpty()
+            val targetNotes = syncManga.notes.orEmpty()
 
             val existing = mangaRepository.getMangaByUrlAndSourceId(syncManga.url, syncManga.source)
             if (existing == null && !syncManga.favorite) {
@@ -1660,23 +1785,25 @@ class MeowmiCloudSyncManager(
                         genre = syncManga.genre.takeIf { it.isNotEmpty() },
                         status = syncManga.status,
                         thumbnailUrl = syncManga.thumbnailUrl,
-                        updateStrategy = UpdateStrategy.ALWAYS_UPDATE,
-                        initialized = syncManga.description != null ||
-                            syncManga.author != null ||
-                            syncManga.genre.isNotEmpty(),
-                        notes = "",
+                        updateStrategy = targetUpdateStrategy,
+                        initialized = targetInitialized,
+                        notes = targetNotes,
                         memo = JsonObject.EMPTY,
                     ),
                 )
                 if (inserted.favorite != syncManga.favorite ||
                     inserted.viewerFlags != syncManga.viewerFlags ||
-                    inserted.chapterFlags != syncManga.chapterFlags
+                    inserted.chapterFlags != syncManga.chapterFlags ||
+                    inserted.notes != targetNotes
                 ) {
                     updateManga.await(
                         MangaUpdate(inserted.id) {
                             favoriteAt = targetFavoriteAt
                             viewerFlags = syncManga.viewerFlags
                             chapterFlags = syncManga.chapterFlags
+                            if (inserted.notes != targetNotes) {
+                                notes = targetNotes
+                            }
                         },
                     )
                 }
@@ -1684,9 +1811,11 @@ class MeowmiCloudSyncManager(
             } else {
                 val favoriteChanged = existing.favorite != syncManga.favorite ||
                     (syncManga.favorite && existing.favoriteAt != targetFavoriteAt && syncManga.dateAdded > 0L)
+                val notesChanged = existing.notes != targetNotes
                 if (favoriteChanged ||
                     existing.viewerFlags != syncManga.viewerFlags ||
-                    existing.chapterFlags != syncManga.chapterFlags
+                    existing.chapterFlags != syncManga.chapterFlags ||
+                    notesChanged
                 ) {
                     updateManga.await(
                         MangaUpdate(existing.id) {
@@ -1699,19 +1828,25 @@ class MeowmiCloudSyncManager(
                             if (existing.chapterFlags != syncManga.chapterFlags) {
                                 chapterFlags = syncManga.chapterFlags
                             }
+                            if (notesChanged) {
+                                notes = targetNotes
+                            }
                         },
                     )
                 }
 
                 val desiredGenres = syncManga.genre.takeIf { it.isNotEmpty() } ?: existing.genre
                 val desiredTitle = syncManga.title.ifBlank { existing.title }
+                val desiredInitialized = existing.initialized || targetInitialized
                 val remoteChanged = desiredTitle != existing.title ||
                     syncManga.author != existing.author ||
                     syncManga.artist != existing.artist ||
                     syncManga.description != existing.description ||
                     desiredGenres != existing.genre ||
                     syncManga.status != existing.status ||
-                    (syncManga.thumbnailUrl != null && syncManga.thumbnailUrl != existing.thumbnailUrl)
+                    (syncManga.thumbnailUrl != null && syncManga.thumbnailUrl != existing.thumbnailUrl) ||
+                    targetUpdateStrategy != existing.updateStrategy ||
+                    desiredInitialized != existing.initialized
                 if (remoteChanged && desiredTitle.isNotBlank()) {
                     mangaRepository.updateRemote(
                         MangaRemoteUpdate(
@@ -1723,16 +1858,24 @@ class MeowmiCloudSyncManager(
                             genre = desiredGenres,
                             status = syncManga.status,
                             thumbnailUrl = syncManga.thumbnailUrl ?: existing.thumbnailUrl,
-                            updateStrategy = existing.updateStrategy,
+                            updateStrategy = targetUpdateStrategy,
                             memo = existing.memo,
-                            initialized = existing.initialized ||
-                                syncManga.description != null ||
-                                syncManga.author != null,
+                            initialized = desiredInitialized,
                             coverLastModified = existing.coverLastModified,
                         ),
                     )
                 }
                 existing
+            }
+
+            // Excluded scanlators
+            val targetExcludedScanlators = syncManga.excludedScanlators
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val currentExcludedScanlators = mangaRepository.getExcludedScanlators(localManga.id)
+            if (targetExcludedScanlators != currentExcludedScanlators) {
+                mangaRepository.setExcludedScanlators(localManga.id, targetExcludedScanlators)
             }
 
             // Categories assignment
@@ -2229,6 +2372,11 @@ class MeowmiCloudSyncManager(
             val actualFavorites = getFavorites.await()
                 .filterNot { MeowmiSampleDataManager.isSampleManga(it) }
             val actualMangaIds = actualFavorites.map { it.id }
+            val actualExcludedScanlatorsByManga = if (actualMangaIds.isNotEmpty()) {
+                mangaRepository.getExcludedScanlatorsByMangaIds(actualMangaIds)
+            } else {
+                emptyMap()
+            }
             val actualCategoriesByManga = if (actualMangaIds.isNotEmpty()) {
                 categoryRepository.getCategoriesByMangaIds(actualMangaIds)
             } else {
@@ -2265,6 +2413,12 @@ class MeowmiCloudSyncManager(
                     .map { it.name }
                     .distinct()
                     .sorted()
+                val excludedScanlators = actualExcludedScanlatorsByManga[manga.id]
+                    .orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .sorted()
                 newMangaHashes[mangaKey] = computeMangaMetaHash(
                     title = manga.title,
                     artist = manga.artist,
@@ -2277,6 +2431,10 @@ class MeowmiCloudSyncManager(
                     viewerFlags = manga.viewerFlags,
                     chapterFlags = manga.chapterFlags,
                     categories = categoryNames,
+                    notes = manga.notes.takeIf { it.isNotEmpty() },
+                    excludedScanlators = excludedScanlators,
+                    updateStrategy = manga.updateStrategy.ordinal,
+                    initialized = manga.initialized,
                 )
                 val mergedChapterModifiedByUrl = mergedManga?.chapters
                     ?.associate { it.url to it.lastModifiedAt }
@@ -2427,6 +2585,10 @@ class MeowmiCloudSyncManager(
         viewerFlags: Long,
         chapterFlags: Long,
         categories: List<String>,
+        notes: String?,
+        excludedScanlators: List<String>,
+        updateStrategy: Int,
+        initialized: Boolean,
     ): String {
         val raw = buildString {
             append(title).append('\u001F')
@@ -2439,7 +2601,11 @@ class MeowmiCloudSyncManager(
             append(favorite).append('\u001F')
             append(viewerFlags).append('\u001F')
             append(chapterFlags).append('\u001F')
-            append(categories.joinToString(","))
+            append(categories.joinToString(",")).append('\u001F')
+            append(notes.orEmpty()).append('\u001F')
+            append(excludedScanlators.joinToString(",")).append('\u001F')
+            append(updateStrategy).append('\u001F')
+            append(initialized)
         }
         return MeowmiSyncCodec.sha256Hex(raw)
     }
@@ -2530,6 +2696,23 @@ class MeowmiCloudSyncManager(
             now: Long,
         ): Long {
             return if (prevUpdatedAt != null && prevHash == currentHash) prevUpdatedAt else now
+        }
+
+        internal fun resolveMangaUpdatedAt(
+            prevUpdatedAt: Long?,
+            prevMetaHash: String?,
+            currentMetaHash: String,
+            dateAddedMs: Long,
+            now: Long,
+            reviveRestoredEntries: Boolean = false,
+        ): Long {
+            return when {
+                prevUpdatedAt != null && prevMetaHash == currentMetaHash -> prevUpdatedAt
+                prevMetaHash != null && prevMetaHash != currentMetaHash -> now
+                reviveRestoredEntries -> now
+                dateAddedMs > 0L -> dateAddedMs
+                else -> now
+            }
         }
 
         internal fun resolveChapterLastModifiedAt(

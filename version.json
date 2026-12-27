@@ -1,7 +1,7 @@
 {
-  "version": "1.0.4",
-  "build": 9,
+  "version": "1.0.5",
+  "build": 10,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.4: fix desktop Jetty stale sync-config.json token caching by initializing the bridge and writing sync config before launching Suwayomi, and add Origin-restricted live /sync/handshake reconnection."
+  "releaseNotes": "TachiMeowmi v1.0.5: surface Google Drive API disabled errors verbatim on Android and PC, refresh the desktop login error card immediately on failure, and auto-sync .tachibk backup restores with source, extension store, notes, excluded scanlators, update strategy, and initialized field transfer between Android and PC."
 }
