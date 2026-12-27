@@ -1,5 +1,6 @@
 param(
-    [string]$OutFile = "D:\DevTools\suwayomi\TachiMeowmi.exe"
+    [Alias("OutFile")]
+    [string]$OutputPath = "D:\DevTools\suwayomi\TachiMeowmi.exe"
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,7 @@ $RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
 $BridgeDir = Join-Path $RepoRoot "tools\windows-sync-bridge"
 $WebUiDir = Join-Path $RepoRoot "desktop-webui"
 $SourceCs = Join-Path $ScriptDir "TachiMeowmiLauncher.cs"
+$VersionJsonPath = Join-Path $RepoRoot "version.json"
 $IconPng = Join-Path $RepoRoot "app\src\main\res\mipmap-xxxhdpi\ic_launcher.png"
 $CscExe = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
@@ -34,12 +36,42 @@ New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 $IcoPath = Join-Path $TempDir "tachimeowmi-launcher.ico"
 $WebUiZip = Join-Path $TempDir "desktop-webui.zip"
 $BuiltInOAuthCs = Join-Path $TempDir "BuiltInOAuthConfig.g.cs"
+$BuiltInVersionCs = Join-Path $TempDir "AppVersionInfo.g.cs"
 $PlaceholderClientId = "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com"
 
 function ConvertTo-CSharpStringLiteral {
     param([string]$Value)
     if ($null -eq $Value) { return "" }
     return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", "").Replace("`n", "")
+}
+
+function Resolve-AppVersionInfo {
+    $version = "1.0.3"
+    $build = 8
+    if (Test-Path $VersionJsonPath) {
+        try {
+            $meta = Get-Content -Path $VersionJsonPath -Raw | ConvertFrom-Json
+            $rawVersion = ([string]$meta.version).Trim()
+            if ($rawVersion.StartsWith("v") -or $rawVersion.StartsWith("V")) {
+                $rawVersion = $rawVersion.Substring(1).Trim()
+            }
+            if (-not [string]::IsNullOrWhiteSpace($rawVersion)) {
+                $version = $rawVersion
+            }
+            $parsedBuild = 0
+            if ($null -ne $meta.build -and [int]::TryParse(([string]$meta.build), [ref]$parsedBuild) -and $parsedBuild -gt 0) {
+                $build = $parsedBuild
+            } elseif ($null -ne $meta.versionCode -and [int]::TryParse(([string]$meta.versionCode), [ref]$parsedBuild) -and $parsedBuild -gt 0) {
+                $build = $parsedBuild
+            }
+        } catch {
+            # Keep safe fallback defaults.
+        }
+    }
+    return @{
+        Version = $version
+        Build = $build
+    }
 }
 
 function Resolve-BuiltInDesktopOAuth {
@@ -75,6 +107,15 @@ function Resolve-BuiltInDesktopOAuth {
     }
 
     if ([string]::IsNullOrWhiteSpace($cid) -or ($cid -eq $PlaceholderClientId)) {
+        $envId = ([string]$env:GOOGLE_DESKTOP_CLIENT_ID).Trim()
+        $envSecret = ([string]$env:GOOGLE_DESKTOP_CLIENT_SECRET).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($envId) -and ($envId -ne $PlaceholderClientId)) {
+            $cid = $envId
+            $csec = $envSecret
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cid) -or ($cid -eq $PlaceholderClientId)) {
         $cid = ""
         $csec = ""
     }
@@ -86,7 +127,7 @@ function Resolve-BuiltInDesktopOAuth {
     }
 }
 
-$OutParent = Split-Path -Parent $OutFile
+$OutParent = Split-Path -Parent $OutputPath
 if (-not [string]::IsNullOrWhiteSpace($OutParent) -and -not (Test-Path $OutParent)) {
     New-Item -ItemType Directory -Path $OutParent -Force | Out-Null
 }
@@ -221,6 +262,22 @@ try {
     $webUiCount = New-WebUiZip -SourceDir $WebUiDir -DestZipPath $WebUiZip
     Write-Host "Packaged $webUiCount WebUI file(s)."
 
+    $versionInfo = Resolve-AppVersionInfo
+    $escVer = ConvertTo-CSharpStringLiteral -Value $versionInfo.Version
+    $buildNum = [int]$versionInfo.Build
+    $generatedVersionCs = @"
+namespace TachiMeowmiLauncher
+{
+    internal static class BuiltInAppVersion
+    {
+        public const string Version = "$escVer";
+        public const int Build = $buildNum;
+    }
+}
+"@
+    [System.IO.File]::WriteAllText($BuiltInVersionCs, $generatedVersionCs, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "App version: $($versionInfo.Version) (build $buildNum)"
+
     $oauth = Resolve-BuiltInDesktopOAuth
     $escId = ConvertTo-CSharpStringLiteral -Value $oauth.ClientId
     $escSec = ConvertTo-CSharpStringLiteral -Value $oauth.ClientSecret
@@ -246,7 +303,8 @@ namespace TachiMeowmiLauncher
         "/target:winexe",
         "/optimize+",
         "/platform:anycpu",
-        "/out:$OutFile",
+        "/d:HAS_APP_VERSION_INFO",
+        "/out:$OutputPath",
         "/win32icon:$IcoPath",
         "/r:System.dll",
         "/r:System.Drawing.dll",
@@ -267,17 +325,19 @@ namespace TachiMeowmiLauncher
     $CscArgs += "/resource:$WebUiZip,desktop-webui.zip"
     $CscArgs += $SourceCs
     $CscArgs += $BuiltInOAuthCs
+    $CscArgs += $BuiltInVersionCs
 
-    Write-Host "Compiling $OutFile..."
+    Write-Host "Compiling $OutputPath..."
     & $CscExe @CscArgs
     $ExitCode = $LASTEXITCODE
     if ($ExitCode -ne 0) {
         throw "csc.exe failed with exit code $ExitCode"
     }
 
-    Write-Host "Built: $OutFile ($((Get-Item $OutFile).Length) bytes)"
+    Write-Host "Built: $OutputPath ($((Get-Item $OutputPath).Length) bytes)"
 } finally {
     Remove-Item -Path $IcoPath -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $WebUiZip -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $BuiltInOAuthCs -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $BuiltInVersionCs -Force -ErrorAction SilentlyContinue
 }

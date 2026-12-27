@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.sync.CloudSyncUiState
+import app.tachimeowmi.sync.PendingMissingExtension
 import app.tachimeowmi.sync.SyncPhase
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -76,6 +77,7 @@ import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.ContentCopy
+import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Error
 import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
@@ -84,9 +86,11 @@ import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.Sync
 import mihon.icons.materialsymbols.roundedfilled.Warning
+import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 import java.security.MessageDigest
+import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
 
 data object MeowmiCloudSyncScreen : Screen() {
 
@@ -160,6 +164,19 @@ data object MeowmiCloudSyncScreen : Screen() {
                             state = state,
                             onReconnectClick = { scope.launch { syncManager.beginSignIn(activity) } },
                             onRetryClick = { scope.launch { syncManager.syncNow("manual_retry") } },
+                        )
+                    }
+                }
+
+                if (state.pendingMissingExtensions.isNotEmpty()) {
+                    item(key = "sync-pending-extensions") {
+                        PendingExtensionsCard(
+                            pendingExtensions = state.pendingMissingExtensions,
+                            isInstalling = state.isInstallingPendingExtensions,
+                            isSyncBusy = state.phase == SyncPhase.SYNCING || state.phase == SyncPhase.AUTHORIZING,
+                            onInstallClick = {
+                                scope.launch { syncManager.installPendingExtensions() }
+                            },
                         )
                     }
                 }
@@ -260,7 +277,9 @@ private fun HeroAccountCard(
     onSyncNowClick: () -> Unit,
     onSignOutClick: () -> Unit,
 ) {
-    val isBusy = state.phase == SyncPhase.SYNCING || state.phase == SyncPhase.AUTHORIZING
+    val isBusy = state.phase == SyncPhase.SYNCING ||
+        state.phase == SyncPhase.AUTHORIZING ||
+        state.isInstallingPendingExtensions
 
     SectionCard {
         Row(
@@ -346,6 +365,17 @@ private fun HeroAccountCard(
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = mokoStringResource(
+                        MR.strings.meowmi_sync_counts_extensions_summary,
+                        state.lastCounts.extensionRepoCount,
+                        state.lastCounts.extensionCount,
+                    ),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!state.statusDetail.isNullOrBlank()) {
@@ -524,6 +554,105 @@ private fun SyncStatusPill(state: CloudSyncUiState) {
                 color = contentColor,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+@Composable
+private fun PendingExtensionsCard(
+    pendingExtensions: List<PendingMissingExtension>,
+    isInstalling: Boolean,
+    isSyncBusy: Boolean,
+    onInstallClick: () -> Unit,
+) {
+    SectionCard {
+        Text(
+            text = mokoStringResource(
+                MR.strings.meowmi_sync_pending_extensions_title,
+                pendingExtensions.size,
+            ),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = mokoStringResource(MR.strings.meowmi_sync_pending_extensions_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            pendingExtensions.forEachIndexed { index, ext ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = ext.name.ifBlank { ext.pkgName },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = buildString {
+                        if (ext.lang.isNotBlank()) {
+                            append(ext.lang.uppercase())
+                            append(" \u00B7 ")
+                        }
+                        append(ext.pkgName)
+                        if (!ext.reason.isNullOrBlank()) {
+                            append(" \u00B7 ")
+                            append(ext.reason)
+                        }
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = onInstallClick,
+            enabled = !isInstalling && !isSyncBusy,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (isInstalling) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Text(
+                    text = mokoStringResource(MR.strings.meowmi_sync_installing_extensions),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Download,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .size(18.dp),
+                )
+                Text(
+                    text = mokoStringResource(MR.strings.meowmi_sync_action_install_missing_extensions),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

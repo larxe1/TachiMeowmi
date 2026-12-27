@@ -1,6 +1,7 @@
 {
-  "version": "1.0.2",
-  "build": 7,
+  "version": "1.0.3",
+  "build": 8,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
-  "releaseNotes": "TachiMeowmi v1.0.2: extension store descriptions matched by signing key, store priority ordering, one row per extension with a multi-store picker, strictest content rating across overlapping stores, store overlap and removal warnings, Import Wizard multi-store selection, and guided Switch store on Extension Details."
+  "windowsAssetName": "TachiMeowmi.exe",
+  "releaseNotes": "TachiMeowmi v1.0.3: full PC and Android cloud sync parity (extension repos, store priority, installed extensions, missing manga/chapter/history/tracker import, post-sync snapshot safety, and sign-out metadata reset), desktop bridge token refresh and Standalone-mode error handling fixes, and Windows EXE self-updating with in-app status and atomic restart."
 }

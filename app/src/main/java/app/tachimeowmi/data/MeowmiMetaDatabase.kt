@@ -22,6 +22,8 @@ enum class SyncEntityType {
     CATEGORY,
     UNIFIED_WORK,
     PANEL_BOOKMARK,
+    EXTENSION_REPO,
+    EXTENSION,
 }
 
 data class SyncTombstoneRecord(
@@ -78,6 +80,7 @@ internal interface MeowmiMetaStore {
         mangaTitle: String? = null,
         chapterTitle: String? = null,
     ): Long
+    fun updatePanelBookmarkSnapshotPath(bookmarkId: Long, snapshotPath: String)
     fun deletePanelBookmark(bookmarkId: Long)
 
     fun getWorkUpdatedAtMap(): Map<Long, Long>
@@ -218,6 +221,10 @@ class MeowmiMetaDatabase internal constructor(
         )
     }
 
+    fun updatePanelBookmarkSnapshotPath(bookmarkId: Long, snapshotPath: String) = synchronized(lock) {
+        store.updatePanelBookmarkSnapshotPath(bookmarkId, snapshotPath)
+    }
+
     fun deletePanelBookmark(bookmarkId: Long) = synchronized(lock) {
         store.deletePanelBookmark(bookmarkId)
     }
@@ -261,6 +268,8 @@ class MeowmiMetaDatabase internal constructor(
     fun clearSyncMetadata() = synchronized(lock) {
         store.clearSyncMetadata()
     }
+
+    fun clearAllSyncMetadata() = clearSyncMetadata()
 
     companion object {
         const val DATABASE_NAME = "meowmi_meta.db"
@@ -828,6 +837,18 @@ private class SqliteMeowmiMetaStore(
         return writableDatabase.insertOrThrow("meowmi_panel_bookmark", null, values)
     }
 
+    override fun updatePanelBookmarkSnapshotPath(bookmarkId: Long, snapshotPath: String) {
+        val values = ContentValues().apply {
+            put("snapshot_path", snapshotPath)
+        }
+        writableDatabase.update(
+            "meowmi_panel_bookmark",
+            values,
+            "bookmark_id = ?",
+            arrayOf(bookmarkId.toString()),
+        )
+    }
+
     override fun deletePanelBookmark(bookmarkId: Long) {
         writableDatabase.delete(
             "meowmi_panel_bookmark",
@@ -1196,6 +1217,11 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
             chapterTitle = chapterTitle,
         )
         return id
+    }
+
+    override fun updatePanelBookmarkSnapshotPath(bookmarkId: Long, snapshotPath: String) {
+        val existing = panelBookmarks[bookmarkId] ?: return
+        panelBookmarks[bookmarkId] = existing.copy(snapshotPath = snapshotPath)
     }
 
     override fun deletePanelBookmark(bookmarkId: Long) {

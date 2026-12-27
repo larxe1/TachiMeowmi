@@ -1140,4 +1140,10 @@
     <string name="donationCampaign.paragraph3">Regardless, Mihon will continue to be maintained by me and the volunteers, and it will stay open source.</string>
     <string name="donationCampaign.contactPlatform">Discord</string>
     <string name="donationCampaign.dismiss">Dismiss</string>
+
+    <string name="meowmi_sync_counts_extensions_summary">%1$d repos &#183; %2$d extensions</string>
+    <string name="meowmi_sync_pending_extensions_title">Missing Synced Extensions (%1$d)</string>
+    <string name="meowmi_sync_pending_extensions_body">These extensions are synced from another device and are not installed locally yet.</string>
+    <string name="meowmi_sync_action_install_missing_extensions">Install Missing Extensions</string>
+    <string name="meowmi_sync_installing_extensions">Installing extensions&#8230;</string>
 </resources>

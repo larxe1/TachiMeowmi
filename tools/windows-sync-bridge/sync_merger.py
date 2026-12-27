@@ -7,6 +7,7 @@ Uses only the Python 3.12 standard library.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import gzip
 import json
@@ -19,6 +20,35 @@ SYNC_FILENAME = "tachimeowmi_sync_v1.json.gz"
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def normalize_repo_url(index_url: str) -> str:
+    """Canonical extension repo key: trim whitespace and strip trailing slashes."""
+    return index_url.strip().rstrip("/")
+
+
+def normalize_pkg_name(pkg_name: str) -> str:
+    """Canonical extension key: trimmed package name."""
+    return pkg_name.strip()
+
+
+def _extract_extra(data: dict[str, Any], known_keys: frozenset[str]) -> dict[str, Any]:
+    return {k: copy.deepcopy(v) for k, v in data.items() if k not in known_keys}
+
+
+def _merge_extra(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = {k: copy.deepcopy(v) for k, v in base.items()}
+    for k, v in overlay.items():
+        merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _apply_extra(target: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    if extra:
+        for k, v in extra.items():
+            if k not in target:
+                target[k] = copy.deepcopy(v)
+    return target
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -97,6 +127,113 @@ def _earliest_positive(a: int, b: int) -> int:
     return 0
 
 
+_CATEGORY_KEYS = frozenset({"name", "order", "flags", "shelfKind", "isHiddenVault", "updatedAt"})
+_CATEGORY_TOMBSTONE_KEYS = frozenset({"name", "deletedAt"})
+_CHAPTER_KEYS = frozenset(
+    {
+        "url",
+        "name",
+        "scanlator",
+        "read",
+        "bookmark",
+        "lastPageRead",
+        "chapterNumber",
+        "sourceOrder",
+        "dateFetch",
+        "dateUpload",
+        "lastModifiedAt",
+    }
+)
+_HISTORY_KEYS = frozenset({"chapterUrl", "lastRead", "readDuration"})
+_TRACK_KEYS = frozenset(
+    {
+        "trackerId",
+        "remoteId",
+        "title",
+        "lastChapterRead",
+        "totalChapters",
+        "status",
+        "score",
+        "remoteUrl",
+        "startDate",
+        "finishDate",
+        "updatedAt",
+    }
+)
+_MANGA_KEYS = frozenset(
+    {
+        "source",
+        "url",
+        "title",
+        "artist",
+        "author",
+        "description",
+        "genre",
+        "status",
+        "thumbnailUrl",
+        "favorite",
+        "dateAdded",
+        "viewerFlags",
+        "chapterFlags",
+        "categories",
+        "updatedAt",
+        "chapters",
+        "history",
+        "tracks",
+    }
+)
+_MANGA_TOMBSTONE_KEYS = frozenset({"source", "url", "deletedAt"})
+_WORK_SOURCE_KEYS = frozenset({"source", "url", "priority"})
+_UNIFIED_WORK_KEYS = frozenset(
+    {"primarySource", "primaryUrl", "downloadMode", "checkAllSources", "updatedAt", "sources"}
+)
+_WORK_TOMBSTONE_KEYS = frozenset({"primarySource", "primaryUrl", "deletedAt"})
+_PANEL_BOOKMARK_KEYS = frozenset(
+    {
+        "bookmarkKey",
+        "source",
+        "mangaUrl",
+        "chapterUrl",
+        "pageIndex",
+        "note",
+        "mangaTitle",
+        "chapterTitle",
+        "createdAt",
+        "snapshotFileName",
+        "snapshotSha256",
+    }
+)
+_BOOKMARK_TOMBSTONE_KEYS = frozenset({"bookmarkKey", "deletedAt"})
+_EXTENSION_REPO_KEYS = frozenset(
+    {"indexUrl", "name", "signingKey", "isLegacy", "extensionListUrl", "updatedAt"}
+)
+_EXTENSION_REPO_TOMBSTONE_KEYS = frozenset({"indexUrl", "deletedAt"})
+_EXTENSION_KEYS = frozenset({"pkgName", "name", "lang", "repoUrl", "versionCode", "updatedAt"})
+_EXTENSION_TOMBSTONE_KEYS = frozenset({"pkgName", "deletedAt"})
+_ENVELOPE_KEYS = frozenset(
+    {
+        "schemaVersion",
+        "updatedAt",
+        "lastWriterDeviceId",
+        "lastWriterPlatform",
+        "categories",
+        "deletedCategories",
+        "manga",
+        "deletedManga",
+        "unifiedWorks",
+        "deletedUnifiedWorks",
+        "panelBookmarks",
+        "deletedPanelBookmarks",
+        "extensionRepos",
+        "deletedExtensionRepos",
+        "extensions",
+        "deletedExtensions",
+        "extensionStorePriority",
+        "extensionStorePriorityUpdatedAt",
+    }
+)
+
+
 @dataclass
 class SyncCategoryV1:
     name: str
@@ -105,6 +242,7 @@ class SyncCategoryV1:
     shelfKind: str | None = None
     isHiddenVault: bool | None = None
     updatedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncCategoryV1:
@@ -115,36 +253,167 @@ class SyncCategoryV1:
             shelfKind=_as_opt_str(data.get("shelfKind")),
             isHiddenVault=_as_opt_bool(data.get("isHiddenVault")),
             updatedAt=_as_int(data.get("updatedAt"), 0),
+            extra=_extract_extra(data, _CATEGORY_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "order": self.order,
-            "flags": self.flags,
-            "shelfKind": self.shelfKind,
-            "isHiddenVault": self.isHiddenVault,
-            "updatedAt": self.updatedAt,
-        }
+        return _apply_extra(
+            {
+                "name": self.name,
+                "order": self.order,
+                "flags": self.flags,
+                "shelfKind": self.shelfKind,
+                "isHiddenVault": self.isHiddenVault,
+                "updatedAt": self.updatedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
 class SyncCategoryTombstoneV1:
     name: str
     deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncCategoryTombstoneV1:
         return cls(
             name=_as_str(data.get("name")),
             deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _CATEGORY_TOMBSTONE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "deletedAt": self.deletedAt,
-        }
+        return _apply_extra(
+            {
+                "name": self.name,
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
+
+
+@dataclass
+class SyncExtensionRepoV1:
+    indexUrl: str
+    name: str = ""
+    signingKey: str | None = None
+    isLegacy: bool | None = None
+    extensionListUrl: str | None = None
+    updatedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SyncExtensionRepoV1:
+        return cls(
+            indexUrl=normalize_repo_url(_as_str(data.get("indexUrl"))),
+            name=_as_str(data.get("name")),
+            signingKey=_as_opt_str(data.get("signingKey")),
+            isLegacy=_as_opt_bool(data.get("isLegacy")),
+            extensionListUrl=_as_opt_str(data.get("extensionListUrl")),
+            updatedAt=_as_int(data.get("updatedAt"), 0),
+            extra=_extract_extra(data, _EXTENSION_REPO_KEYS),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _apply_extra(
+            {
+                "indexUrl": normalize_repo_url(self.indexUrl),
+                "name": self.name,
+                "signingKey": self.signingKey,
+                "isLegacy": self.isLegacy,
+                "extensionListUrl": self.extensionListUrl,
+                "updatedAt": self.updatedAt,
+            },
+            self.extra,
+        )
+
+
+@dataclass
+class SyncExtensionRepoTombstoneV1:
+    indexUrl: str
+    deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SyncExtensionRepoTombstoneV1:
+        return cls(
+            indexUrl=normalize_repo_url(_as_str(data.get("indexUrl"))),
+            deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _EXTENSION_REPO_TOMBSTONE_KEYS),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _apply_extra(
+            {
+                "indexUrl": normalize_repo_url(self.indexUrl),
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
+
+
+@dataclass
+class SyncExtensionV1:
+    pkgName: str
+    name: str = ""
+    lang: str = ""
+    repoUrl: str | None = None
+    versionCode: int = 0
+    updatedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SyncExtensionV1:
+        raw_repo = _as_opt_str(data.get("repoUrl"))
+        repo_url = normalize_repo_url(raw_repo) if raw_repo is not None and raw_repo.strip() != "" else raw_repo
+        return cls(
+            pkgName=normalize_pkg_name(_as_str(data.get("pkgName"))),
+            name=_as_str(data.get("name")),
+            lang=_as_str(data.get("lang")),
+            repoUrl=repo_url,
+            versionCode=_as_int(data.get("versionCode"), 0),
+            updatedAt=_as_int(data.get("updatedAt"), 0),
+            extra=_extract_extra(data, _EXTENSION_KEYS),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _apply_extra(
+            {
+                "pkgName": normalize_pkg_name(self.pkgName),
+                "name": self.name,
+                "lang": self.lang,
+                "repoUrl": self.repoUrl,
+                "versionCode": self.versionCode,
+                "updatedAt": self.updatedAt,
+            },
+            self.extra,
+        )
+
+
+@dataclass
+class SyncExtensionTombstoneV1:
+    pkgName: str
+    deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SyncExtensionTombstoneV1:
+        return cls(
+            pkgName=normalize_pkg_name(_as_str(data.get("pkgName"))),
+            deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _EXTENSION_TOMBSTONE_KEYS),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _apply_extra(
+            {
+                "pkgName": normalize_pkg_name(self.pkgName),
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -160,6 +429,7 @@ class SyncChapterV1:
     dateFetch: int = 0
     dateUpload: int = 0
     lastModifiedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncChapterV1:
@@ -175,22 +445,26 @@ class SyncChapterV1:
             dateFetch=_as_int(data.get("dateFetch"), 0),
             dateUpload=_as_int(data.get("dateUpload"), 0),
             lastModifiedAt=_as_int(data.get("lastModifiedAt"), 0),
+            extra=_extract_extra(data, _CHAPTER_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "url": self.url,
-            "name": self.name,
-            "scanlator": self.scanlator,
-            "read": self.read,
-            "bookmark": self.bookmark,
-            "lastPageRead": self.lastPageRead,
-            "chapterNumber": self.chapterNumber,
-            "sourceOrder": self.sourceOrder,
-            "dateFetch": self.dateFetch,
-            "dateUpload": self.dateUpload,
-            "lastModifiedAt": self.lastModifiedAt,
-        }
+        return _apply_extra(
+            {
+                "url": self.url,
+                "name": self.name,
+                "scanlator": self.scanlator,
+                "read": self.read,
+                "bookmark": self.bookmark,
+                "lastPageRead": self.lastPageRead,
+                "chapterNumber": self.chapterNumber,
+                "sourceOrder": self.sourceOrder,
+                "dateFetch": self.dateFetch,
+                "dateUpload": self.dateUpload,
+                "lastModifiedAt": self.lastModifiedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -198,6 +472,7 @@ class SyncHistoryV1:
     chapterUrl: str
     lastRead: int = 0
     readDuration: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncHistoryV1:
@@ -205,14 +480,18 @@ class SyncHistoryV1:
             chapterUrl=_as_str(data.get("chapterUrl")),
             lastRead=_as_int(data.get("lastRead"), 0),
             readDuration=_as_int(data.get("readDuration"), 0),
+            extra=_extract_extra(data, _HISTORY_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "chapterUrl": self.chapterUrl,
-            "lastRead": self.lastRead,
-            "readDuration": self.readDuration,
-        }
+        return _apply_extra(
+            {
+                "chapterUrl": self.chapterUrl,
+                "lastRead": self.lastRead,
+                "readDuration": self.readDuration,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -228,6 +507,7 @@ class SyncTrackV1:
     startDate: int = 0
     finishDate: int = 0
     updatedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncTrackV1:
@@ -243,22 +523,26 @@ class SyncTrackV1:
             startDate=_as_int(data.get("startDate"), 0),
             finishDate=_as_int(data.get("finishDate"), 0),
             updatedAt=_as_int(data.get("updatedAt"), 0),
+            extra=_extract_extra(data, _TRACK_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trackerId": self.trackerId,
-            "remoteId": self.remoteId,
-            "title": self.title,
-            "lastChapterRead": self.lastChapterRead,
-            "totalChapters": self.totalChapters,
-            "status": self.status,
-            "score": self.score,
-            "remoteUrl": self.remoteUrl,
-            "startDate": self.startDate,
-            "finishDate": self.finishDate,
-            "updatedAt": self.updatedAt,
-        }
+        return _apply_extra(
+            {
+                "trackerId": self.trackerId,
+                "remoteId": self.remoteId,
+                "title": self.title,
+                "lastChapterRead": self.lastChapterRead,
+                "totalChapters": self.totalChapters,
+                "status": self.status,
+                "score": self.score,
+                "remoteUrl": self.remoteUrl,
+                "startDate": self.startDate,
+                "finishDate": self.finishDate,
+                "updatedAt": self.updatedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -281,6 +565,7 @@ class SyncMangaV1:
     chapters: list[SyncChapterV1] = field(default_factory=list)
     history: list[SyncHistoryV1] = field(default_factory=list)
     tracks: list[SyncTrackV1] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncMangaV1:
@@ -324,29 +609,33 @@ class SyncMangaV1:
             ]
             if isinstance(raw_tracks, list)
             else [],
+            extra=_extract_extra(data, _MANGA_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "source": self.source,
-            "url": self.url,
-            "title": self.title,
-            "artist": self.artist,
-            "author": self.author,
-            "description": self.description,
-            "genre": list(self.genre),
-            "status": self.status,
-            "thumbnailUrl": self.thumbnailUrl,
-            "favorite": self.favorite,
-            "dateAdded": self.dateAdded,
-            "viewerFlags": self.viewerFlags,
-            "chapterFlags": self.chapterFlags,
-            "categories": list(self.categories),
-            "updatedAt": self.updatedAt,
-            "chapters": [c.to_dict() for c in self.chapters],
-            "history": [h.to_dict() for h in self.history],
-            "tracks": [t.to_dict() for t in self.tracks],
-        }
+        return _apply_extra(
+            {
+                "source": self.source,
+                "url": self.url,
+                "title": self.title,
+                "artist": self.artist,
+                "author": self.author,
+                "description": self.description,
+                "genre": list(self.genre),
+                "status": self.status,
+                "thumbnailUrl": self.thumbnailUrl,
+                "favorite": self.favorite,
+                "dateAdded": self.dateAdded,
+                "viewerFlags": self.viewerFlags,
+                "chapterFlags": self.chapterFlags,
+                "categories": list(self.categories),
+                "updatedAt": self.updatedAt,
+                "chapters": [c.to_dict() for c in self.chapters],
+                "history": [h.to_dict() for h in self.history],
+                "tracks": [t.to_dict() for t in self.tracks],
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -354,6 +643,7 @@ class SyncMangaTombstoneV1:
     source: int
     url: str
     deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncMangaTombstoneV1:
@@ -361,14 +651,18 @@ class SyncMangaTombstoneV1:
             source=_as_int(data.get("source"), 0),
             url=_as_str(data.get("url")),
             deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _MANGA_TOMBSTONE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "source": self.source,
-            "url": self.url,
-            "deletedAt": self.deletedAt,
-        }
+        return _apply_extra(
+            {
+                "source": self.source,
+                "url": self.url,
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -376,6 +670,7 @@ class SyncWorkSourceV1:
     source: int
     url: str
     priority: int = 1
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncWorkSourceV1:
@@ -383,14 +678,18 @@ class SyncWorkSourceV1:
             source=_as_int(data.get("source"), 0),
             url=_as_str(data.get("url")),
             priority=_as_int(data.get("priority"), 1),
+            extra=_extract_extra(data, _WORK_SOURCE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "source": self.source,
-            "url": self.url,
-            "priority": self.priority,
-        }
+        return _apply_extra(
+            {
+                "source": self.source,
+                "url": self.url,
+                "priority": self.priority,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -401,6 +700,7 @@ class SyncUnifiedWorkV1:
     checkAllSources: bool = False
     updatedAt: int = 0
     sources: list[SyncWorkSourceV1] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncUnifiedWorkV1:
@@ -418,17 +718,21 @@ class SyncUnifiedWorkV1:
             ]
             if isinstance(raw_sources, list)
             else [],
+            extra=_extract_extra(data, _UNIFIED_WORK_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "primarySource": self.primarySource,
-            "primaryUrl": self.primaryUrl,
-            "downloadMode": self.downloadMode,
-            "checkAllSources": self.checkAllSources,
-            "updatedAt": self.updatedAt,
-            "sources": [s.to_dict() for s in self.sources],
-        }
+        return _apply_extra(
+            {
+                "primarySource": self.primarySource,
+                "primaryUrl": self.primaryUrl,
+                "downloadMode": self.downloadMode,
+                "checkAllSources": self.checkAllSources,
+                "updatedAt": self.updatedAt,
+                "sources": [s.to_dict() for s in self.sources],
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -436,6 +740,7 @@ class SyncWorkTombstoneV1:
     primarySource: int
     primaryUrl: str
     deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncWorkTombstoneV1:
@@ -443,14 +748,18 @@ class SyncWorkTombstoneV1:
             primarySource=_as_int(data.get("primarySource"), 0),
             primaryUrl=_as_str(data.get("primaryUrl")),
             deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _WORK_TOMBSTONE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "primarySource": self.primarySource,
-            "primaryUrl": self.primaryUrl,
-            "deletedAt": self.deletedAt,
-        }
+        return _apply_extra(
+            {
+                "primarySource": self.primarySource,
+                "primaryUrl": self.primaryUrl,
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -466,6 +775,7 @@ class SyncPanelBookmarkV1:
     createdAt: int = 0
     snapshotFileName: str | None = None
     snapshotSha256: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncPanelBookmarkV1:
@@ -492,41 +802,50 @@ class SyncPanelBookmarkV1:
             createdAt=created_at,
             snapshotFileName=_as_opt_str(data.get("snapshotFileName")),
             snapshotSha256=_as_opt_str(data.get("snapshotSha256")),
+            extra=_extract_extra(data, _PANEL_BOOKMARK_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "bookmarkKey": self.bookmarkKey,
-            "source": self.source,
-            "mangaUrl": self.mangaUrl,
-            "chapterUrl": self.chapterUrl,
-            "pageIndex": self.pageIndex,
-            "note": self.note,
-            "mangaTitle": self.mangaTitle,
-            "chapterTitle": self.chapterTitle,
-            "createdAt": self.createdAt,
-            "snapshotFileName": self.snapshotFileName,
-            "snapshotSha256": self.snapshotSha256,
-        }
+        return _apply_extra(
+            {
+                "bookmarkKey": self.bookmarkKey,
+                "source": self.source,
+                "mangaUrl": self.mangaUrl,
+                "chapterUrl": self.chapterUrl,
+                "pageIndex": self.pageIndex,
+                "note": self.note,
+                "mangaTitle": self.mangaTitle,
+                "chapterTitle": self.chapterTitle,
+                "createdAt": self.createdAt,
+                "snapshotFileName": self.snapshotFileName,
+                "snapshotSha256": self.snapshotSha256,
+            },
+            self.extra,
+        )
 
 
 @dataclass
 class SyncBookmarkTombstoneV1:
     bookmarkKey: str
     deletedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncBookmarkTombstoneV1:
         return cls(
             bookmarkKey=_as_str(data.get("bookmarkKey")),
             deletedAt=_as_int(data.get("deletedAt"), 0),
+            extra=_extract_extra(data, _BOOKMARK_TOMBSTONE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "bookmarkKey": self.bookmarkKey,
-            "deletedAt": self.deletedAt,
-        }
+        return _apply_extra(
+            {
+                "bookmarkKey": self.bookmarkKey,
+                "deletedAt": self.deletedAt,
+            },
+            self.extra,
+        )
 
 
 @dataclass
@@ -543,6 +862,13 @@ class SyncEnvelopeV1:
     deletedUnifiedWorks: list[SyncWorkTombstoneV1] = field(default_factory=list)
     panelBookmarks: list[SyncPanelBookmarkV1] = field(default_factory=list)
     deletedPanelBookmarks: list[SyncBookmarkTombstoneV1] = field(default_factory=list)
+    extensionRepos: list[SyncExtensionRepoV1] = field(default_factory=list)
+    deletedExtensionRepos: list[SyncExtensionRepoTombstoneV1] = field(default_factory=list)
+    extensions: list[SyncExtensionV1] = field(default_factory=list)
+    deletedExtensions: list[SyncExtensionTombstoneV1] = field(default_factory=list)
+    extensionStorePriority: list[str] = field(default_factory=list)
+    extensionStorePriorityUpdatedAt: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SyncEnvelopeV1:
@@ -556,7 +882,7 @@ class SyncEnvelopeV1:
             schemaVersion=_as_int(data.get("schemaVersion"), SCHEMA_VERSION),
             updatedAt=_as_int(data.get("updatedAt"), 0),
             lastWriterDeviceId=_as_str(data.get("lastWriterDeviceId")),
-            lastWriterPlatform=_as_str(data.get("lastWriterPlatform"), "android"),
+            lastWriterPlatform=_as_str(data.get("lastWriterPlatform"), "windows"),
             categories=_list_of("categories", SyncCategoryV1.from_dict),
             deletedCategories=_list_of("deletedCategories", SyncCategoryTombstoneV1.from_dict),
             manga=_list_of("manga", SyncMangaV1.from_dict),
@@ -565,23 +891,39 @@ class SyncEnvelopeV1:
             deletedUnifiedWorks=_list_of("deletedUnifiedWorks", SyncWorkTombstoneV1.from_dict),
             panelBookmarks=_list_of("panelBookmarks", SyncPanelBookmarkV1.from_dict),
             deletedPanelBookmarks=_list_of("deletedPanelBookmarks", SyncBookmarkTombstoneV1.from_dict),
+            extensionRepos=_list_of("extensionRepos", SyncExtensionRepoV1.from_dict),
+            deletedExtensionRepos=_list_of("deletedExtensionRepos", SyncExtensionRepoTombstoneV1.from_dict),
+            extensions=_list_of("extensions", SyncExtensionV1.from_dict),
+            deletedExtensions=_list_of("deletedExtensions", SyncExtensionTombstoneV1.from_dict),
+            extensionStorePriority=_as_str_list(data.get("extensionStorePriority")),
+            extensionStorePriorityUpdatedAt=_as_int(data.get("extensionStorePriorityUpdatedAt"), 0),
+            extra=_extract_extra(data, _ENVELOPE_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schemaVersion": self.schemaVersion,
-            "updatedAt": self.updatedAt,
-            "lastWriterDeviceId": self.lastWriterDeviceId,
-            "lastWriterPlatform": self.lastWriterPlatform,
-            "categories": [c.to_dict() for c in self.categories],
-            "deletedCategories": [c.to_dict() for c in self.deletedCategories],
-            "manga": [m.to_dict() for m in self.manga],
-            "deletedManga": [m.to_dict() for m in self.deletedManga],
-            "unifiedWorks": [w.to_dict() for w in self.unifiedWorks],
-            "deletedUnifiedWorks": [w.to_dict() for w in self.deletedUnifiedWorks],
-            "panelBookmarks": [b.to_dict() for b in self.panelBookmarks],
-            "deletedPanelBookmarks": [b.to_dict() for b in self.deletedPanelBookmarks],
-        }
+        return _apply_extra(
+            {
+                "schemaVersion": self.schemaVersion,
+                "updatedAt": self.updatedAt,
+                "lastWriterDeviceId": self.lastWriterDeviceId,
+                "lastWriterPlatform": self.lastWriterPlatform,
+                "categories": [c.to_dict() for c in self.categories],
+                "deletedCategories": [c.to_dict() for c in self.deletedCategories],
+                "manga": [m.to_dict() for m in self.manga],
+                "deletedManga": [m.to_dict() for m in self.deletedManga],
+                "unifiedWorks": [w.to_dict() for w in self.unifiedWorks],
+                "deletedUnifiedWorks": [w.to_dict() for w in self.deletedUnifiedWorks],
+                "panelBookmarks": [b.to_dict() for b in self.panelBookmarks],
+                "deletedPanelBookmarks": [b.to_dict() for b in self.deletedPanelBookmarks],
+                "extensionRepos": [r.to_dict() for r in self.extensionRepos],
+                "deletedExtensionRepos": [r.to_dict() for r in self.deletedExtensionRepos],
+                "extensions": [e.to_dict() for e in self.extensions],
+                "deletedExtensions": [e.to_dict() for e in self.deletedExtensions],
+                "extensionStorePriority": list(self.extensionStorePriority),
+                "extensionStorePriorityUpdatedAt": self.extensionStorePriorityUpdatedAt,
+            },
+            self.extra,
+        )
 
 
 def encode_gzip_json(envelope: SyncEnvelopeV1) -> bytes:
@@ -596,7 +938,7 @@ def encode_gzip_json(envelope: SyncEnvelopeV1) -> bytes:
 
 
 def decode_gzip_json(raw_bytes: bytes) -> SyncEnvelopeV1:
-    """Decompress gzip UTF-8 JSON into SyncEnvelopeV1, ignoring unknown keys."""
+    """Decompress gzip UTF-8 JSON into SyncEnvelopeV1, preserving unknown keys."""
     if raw_bytes.startswith(b"\x1f\x8b"):
         decoded = gzip.decompress(raw_bytes)
     else:
@@ -625,6 +967,63 @@ def merge_category(local: SyncCategoryV1, remote: SyncCategoryV1) -> SyncCategor
         shelfKind=shelf_kind,
         isHiddenVault=is_hidden_vault,
         updatedAt=max(local.updatedAt, remote.updatedAt),
+        extra=_merge_extra(loser.extra, winner.extra),
+    )
+
+
+def merge_extension_repo(local: SyncExtensionRepoV1, remote: SyncExtensionRepoV1) -> SyncExtensionRepoV1:
+    """Merge two extension repo records by updatedAt with deterministic metadata tie-break."""
+    if local.updatedAt > remote.updatedAt:
+        winner, loser = local, remote
+    elif remote.updatedAt > local.updatedAt:
+        winner, loser = remote, local
+    else:
+        winner, loser = remote, local
+
+    name = _pick_non_blank(winner.name, loser.name) or ""
+    signing_key = _pick_non_blank(winner.signingKey, loser.signingKey)
+    extension_list_url = _pick_non_blank(winner.extensionListUrl, loser.extensionListUrl)
+    is_legacy = winner.isLegacy if winner.isLegacy is not None else loser.isLegacy
+
+    return SyncExtensionRepoV1(
+        indexUrl=normalize_repo_url(winner.indexUrl or loser.indexUrl),
+        name=name,
+        signingKey=signing_key,
+        isLegacy=is_legacy,
+        extensionListUrl=extension_list_url,
+        updatedAt=max(local.updatedAt, remote.updatedAt),
+        extra=_merge_extra(loser.extra, winner.extra),
+    )
+
+
+def merge_extension(local: SyncExtensionV1, remote: SyncExtensionV1) -> SyncExtensionV1:
+    """Merge two installed extension records by updatedAt with deterministic tie-break."""
+    if local.updatedAt > remote.updatedAt:
+        winner, loser = local, remote
+        version_code = winner.versionCode if winner.versionCode > 0 else loser.versionCode
+    elif remote.updatedAt > local.updatedAt:
+        winner, loser = remote, local
+        version_code = winner.versionCode if winner.versionCode > 0 else loser.versionCode
+    else:
+        if local.versionCode > remote.versionCode:
+            winner, loser = local, remote
+        else:
+            winner, loser = remote, local
+        version_code = max(local.versionCode, remote.versionCode)
+
+    name = _pick_non_blank(winner.name, loser.name) or ""
+    lang = _pick_non_blank(winner.lang, loser.lang) or ""
+    raw_repo = _pick_non_blank(winner.repoUrl, loser.repoUrl)
+    repo_url = normalize_repo_url(raw_repo) if raw_repo is not None and raw_repo.strip() != "" else raw_repo
+
+    return SyncExtensionV1(
+        pkgName=normalize_pkg_name(winner.pkgName or loser.pkgName),
+        name=name,
+        lang=lang,
+        repoUrl=repo_url,
+        versionCode=version_code,
+        updatedAt=max(local.updatedAt, remote.updatedAt),
+        extra=_merge_extra(loser.extra, winner.extra),
     )
 
 
@@ -670,6 +1069,7 @@ def merge_chapter(local: SyncChapterV1, remote: SyncChapterV1) -> SyncChapterV1:
         dateFetch=date_fetch,
         dateUpload=date_upload,
         lastModifiedAt=max(local.lastModifiedAt, remote.lastModifiedAt),
+        extra=_merge_extra(meta_loser.extra, meta_winner.extra),
     )
 
 
@@ -678,17 +1078,30 @@ def merge_history(local: SyncHistoryV1, remote: SyncHistoryV1) -> SyncHistoryV1:
         chapterUrl=remote.chapterUrl or local.chapterUrl,
         lastRead=max(local.lastRead, remote.lastRead),
         readDuration=max(local.readDuration, remote.readDuration),
+        extra=_merge_extra(local.extra, remote.extra),
     )
 
 
 def merge_track(local: SyncTrackV1, remote: SyncTrackV1) -> SyncTrackV1:
     if local.updatedAt > remote.updatedAt:
-        return SyncTrackV1.from_dict(local.to_dict())
+        merged_extra = _merge_extra(remote.extra, local.extra)
+        res = SyncTrackV1.from_dict(local.to_dict())
+        res.extra = merged_extra
+        return res
     if remote.updatedAt > local.updatedAt:
-        return SyncTrackV1.from_dict(remote.to_dict())
+        merged_extra = _merge_extra(local.extra, remote.extra)
+        res = SyncTrackV1.from_dict(remote.to_dict())
+        res.extra = merged_extra
+        return res
     if local.lastChapterRead > remote.lastChapterRead:
-        return SyncTrackV1.from_dict(local.to_dict())
-    return SyncTrackV1.from_dict(remote.to_dict())
+        merged_extra = _merge_extra(remote.extra, local.extra)
+        res = SyncTrackV1.from_dict(local.to_dict())
+        res.extra = merged_extra
+        return res
+    merged_extra = _merge_extra(local.extra, remote.extra)
+    res = SyncTrackV1.from_dict(remote.to_dict())
+    res.extra = merged_extra
+    return res
 
 
 def merge_manga(
@@ -785,12 +1198,18 @@ def merge_manga(
         chapters=sorted(chapter_map.values(), key=lambda c: c.url),
         history=sorted(history_map.values(), key=lambda h: h.chapterUrl),
         tracks=sorted(track_map.values(), key=lambda t: t.trackerId),
+        extra=_merge_extra(loser.extra, winner.extra),
     )
 
 
 def merge_unified_work(local: SyncUnifiedWorkV1, remote: SyncUnifiedWorkV1) -> SyncUnifiedWorkV1:
-    winner = local if local.updatedAt > remote.updatedAt else remote
-    return SyncUnifiedWorkV1.from_dict(winner.to_dict())
+    if local.updatedAt > remote.updatedAt:
+        winner, loser = local, remote
+    else:
+        winner, loser = remote, local
+    res = SyncUnifiedWorkV1.from_dict(winner.to_dict())
+    res.extra = _merge_extra(loser.extra, winner.extra)
+    return res
 
 
 def merge_envelopes(
@@ -803,12 +1222,126 @@ def merge_envelopes(
     preserve_remote_android_only: bool = False,
 ) -> SyncEnvelopeV1:
     """Deterministically merge local and remote SyncEnvelopeV1 payloads."""
+    # Extension repos & tombstones (keyed by normalized indexUrl)
+    repo_tombstones: dict[str, int] = {}
+    repo_tb_extra: dict[str, dict[str, Any]] = {}
+    for tb in local.deletedExtensionRepos:
+        key = normalize_repo_url(tb.indexUrl)
+        if not key:
+            continue
+        if tb.deletedAt >= repo_tombstones.get(key, -1):
+            repo_tombstones[key] = tb.deletedAt
+            repo_tb_extra[key] = _merge_extra(repo_tb_extra.get(key, {}), tb.extra)
+    for tb in remote.deletedExtensionRepos:
+        key = normalize_repo_url(tb.indexUrl)
+        if not key:
+            continue
+        if tb.deletedAt >= repo_tombstones.get(key, -1):
+            repo_tombstones[key] = tb.deletedAt
+            repo_tb_extra[key] = _merge_extra(repo_tb_extra.get(key, {}), tb.extra)
+
+    repo_map: dict[str, SyncExtensionRepoV1] = {}
+    for repo in local.extensionRepos:
+        key = normalize_repo_url(repo.indexUrl)
+        if not key:
+            continue
+        existing = repo_map.get(key)
+        repo_map[key] = (
+            merge_extension_repo(existing, repo) if existing else SyncExtensionRepoV1.from_dict(repo.to_dict())
+        )
+    for repo in remote.extensionRepos:
+        key = normalize_repo_url(repo.indexUrl)
+        if not key:
+            continue
+        existing = repo_map.get(key)
+        repo_map[key] = (
+            merge_extension_repo(existing, repo) if existing else SyncExtensionRepoV1.from_dict(repo.to_dict())
+        )
+
+    surviving_repos: list[SyncExtensionRepoV1] = []
+    surviving_repo_tombstones: dict[str, int] = dict(repo_tombstones)
+    for key in sorted(repo_map.keys()):
+        repo = repo_map[key]
+        deleted_at = surviving_repo_tombstones.get(key)
+        if deleted_at is not None and deleted_at > repo.updatedAt:
+            continue
+        surviving_repo_tombstones.pop(key, None)
+        surviving_repos.append(repo)
+
+    # Installed extensions & tombstones (keyed by trimmed pkgName)
+    ext_tombstones: dict[str, int] = {}
+    ext_tb_extra: dict[str, dict[str, Any]] = {}
+    for tb in local.deletedExtensions:
+        key = normalize_pkg_name(tb.pkgName)
+        if not key:
+            continue
+        if tb.deletedAt >= ext_tombstones.get(key, -1):
+            ext_tombstones[key] = tb.deletedAt
+            ext_tb_extra[key] = _merge_extra(ext_tb_extra.get(key, {}), tb.extra)
+    for tb in remote.deletedExtensions:
+        key = normalize_pkg_name(tb.pkgName)
+        if not key:
+            continue
+        if tb.deletedAt >= ext_tombstones.get(key, -1):
+            ext_tombstones[key] = tb.deletedAt
+            ext_tb_extra[key] = _merge_extra(ext_tb_extra.get(key, {}), tb.extra)
+
+    ext_map: dict[str, SyncExtensionV1] = {}
+    for ext in local.extensions:
+        key = normalize_pkg_name(ext.pkgName)
+        if not key:
+            continue
+        existing = ext_map.get(key)
+        ext_map[key] = merge_extension(existing, ext) if existing else SyncExtensionV1.from_dict(ext.to_dict())
+    for ext in remote.extensions:
+        key = normalize_pkg_name(ext.pkgName)
+        if not key:
+            continue
+        existing = ext_map.get(key)
+        ext_map[key] = merge_extension(existing, ext) if existing else SyncExtensionV1.from_dict(ext.to_dict())
+
+    surviving_extensions: list[SyncExtensionV1] = []
+    surviving_ext_tombstones: dict[str, int] = dict(ext_tombstones)
+    for key in sorted(ext_map.keys()):
+        ext = ext_map[key]
+        deleted_at = surviving_ext_tombstones.get(key)
+        if deleted_at is not None and deleted_at > ext.updatedAt:
+            continue
+        surviving_ext_tombstones.pop(key, None)
+        surviving_extensions.append(ext)
+
+    # Extension store priority
+    if preserve_remote_android_only:
+        merged_priority = list(remote.extensionStorePriority)
+        merged_priority_updated_at = remote.extensionStorePriorityUpdatedAt
+    elif local.extensionStorePriorityUpdatedAt > remote.extensionStorePriorityUpdatedAt:
+        merged_priority = list(local.extensionStorePriority)
+        merged_priority_updated_at = local.extensionStorePriorityUpdatedAt
+    elif remote.extensionStorePriorityUpdatedAt > local.extensionStorePriorityUpdatedAt:
+        merged_priority = list(remote.extensionStorePriority)
+        merged_priority_updated_at = remote.extensionStorePriorityUpdatedAt
+    else:
+        merged_priority = (
+            list(remote.extensionStorePriority)
+            if remote.extensionStorePriority
+            else list(local.extensionStorePriority)
+        )
+        merged_priority_updated_at = max(
+            local.extensionStorePriorityUpdatedAt,
+            remote.extensionStorePriorityUpdatedAt,
+        )
+
     # Categories & tombstones
     cat_tombstones: dict[str, int] = {}
+    cat_tb_extra: dict[str, dict[str, Any]] = {}
     for tb in local.deletedCategories:
-        cat_tombstones[tb.name] = max(cat_tombstones.get(tb.name, 0), tb.deletedAt)
+        if tb.deletedAt >= cat_tombstones.get(tb.name, -1):
+            cat_tombstones[tb.name] = tb.deletedAt
+            cat_tb_extra[tb.name] = _merge_extra(cat_tb_extra.get(tb.name, {}), tb.extra)
     for tb in remote.deletedCategories:
-        cat_tombstones[tb.name] = max(cat_tombstones.get(tb.name, 0), tb.deletedAt)
+        if tb.deletedAt >= cat_tombstones.get(tb.name, -1):
+            cat_tombstones[tb.name] = tb.deletedAt
+            cat_tb_extra[tb.name] = _merge_extra(cat_tb_extra.get(tb.name, {}), tb.extra)
 
     cat_map: dict[str, SyncCategoryV1] = {}
     for cat in local.categories:
@@ -838,12 +1371,17 @@ def merge_envelopes(
 
     # Manga & tombstones
     manga_tombstones: dict[tuple[int, str], int] = {}
+    manga_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
     for tb in local.deletedManga:
         key = (tb.source, tb.url)
-        manga_tombstones[key] = max(manga_tombstones.get(key, 0), tb.deletedAt)
+        if tb.deletedAt >= manga_tombstones.get(key, -1):
+            manga_tombstones[key] = tb.deletedAt
+            manga_tb_extra[key] = _merge_extra(manga_tb_extra.get(key, {}), tb.extra)
     for tb in remote.deletedManga:
         key = (tb.source, tb.url)
-        manga_tombstones[key] = max(manga_tombstones.get(key, 0), tb.deletedAt)
+        if tb.deletedAt >= manga_tombstones.get(key, -1):
+            manga_tombstones[key] = tb.deletedAt
+            manga_tb_extra[key] = _merge_extra(manga_tb_extra.get(key, {}), tb.extra)
 
     manga_map: dict[tuple[int, str], SyncMangaV1] = {}
     for m in local.manga:
@@ -886,12 +1424,17 @@ def merge_envelopes(
         ]
     else:
         work_tombstones: dict[tuple[int, str], int] = {}
+        work_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
         for tb in local.deletedUnifiedWorks:
             key = (tb.primarySource, tb.primaryUrl)
-            work_tombstones[key] = max(work_tombstones.get(key, 0), tb.deletedAt)
+            if tb.deletedAt >= work_tombstones.get(key, -1):
+                work_tombstones[key] = tb.deletedAt
+                work_tb_extra[key] = _merge_extra(work_tb_extra.get(key, {}), tb.extra)
         for tb in remote.deletedUnifiedWorks:
             key = (tb.primarySource, tb.primaryUrl)
-            work_tombstones[key] = max(work_tombstones.get(key, 0), tb.deletedAt)
+            if tb.deletedAt >= work_tombstones.get(key, -1):
+                work_tombstones[key] = tb.deletedAt
+                work_tb_extra[key] = _merge_extra(work_tb_extra.get(key, {}), tb.extra)
 
         work_map: dict[tuple[int, str], SyncUnifiedWorkV1] = {}
         for w in local.unifiedWorks:
@@ -913,21 +1456,35 @@ def merge_envelopes(
             surviving_work_tombstones.pop(key, None)
             surviving_works.append(work)
         surviving_work_tombstones_list = [
-            SyncWorkTombstoneV1(primarySource=k[0], primaryUrl=k[1], deletedAt=surviving_work_tombstones[k])
+            SyncWorkTombstoneV1(
+                primarySource=k[0],
+                primaryUrl=k[1],
+                deletedAt=surviving_work_tombstones[k],
+                extra=work_tb_extra.get(k, {}),
+            )
             for k in sorted(surviving_work_tombstones.keys())
         ]
 
         bm_tombstones: dict[str, int] = {}
+        bm_tb_extra: dict[str, dict[str, Any]] = {}
         for tb in local.deletedPanelBookmarks:
-            bm_tombstones[tb.bookmarkKey] = max(bm_tombstones.get(tb.bookmarkKey, 0), tb.deletedAt)
+            if tb.deletedAt >= bm_tombstones.get(tb.bookmarkKey, -1):
+                bm_tombstones[tb.bookmarkKey] = tb.deletedAt
+                bm_tb_extra[tb.bookmarkKey] = _merge_extra(bm_tb_extra.get(tb.bookmarkKey, {}), tb.extra)
         for tb in remote.deletedPanelBookmarks:
-            bm_tombstones[tb.bookmarkKey] = max(bm_tombstones.get(tb.bookmarkKey, 0), tb.deletedAt)
+            if tb.deletedAt >= bm_tombstones.get(tb.bookmarkKey, -1):
+                bm_tombstones[tb.bookmarkKey] = tb.deletedAt
+                bm_tb_extra[tb.bookmarkKey] = _merge_extra(bm_tb_extra.get(tb.bookmarkKey, {}), tb.extra)
 
         bm_map: dict[str, SyncPanelBookmarkV1] = {}
         for bm in local.panelBookmarks:
             bm_map[bm.bookmarkKey] = SyncPanelBookmarkV1.from_dict(bm.to_dict())
         for bm in remote.panelBookmarks:
-            bm_map[bm.bookmarkKey] = SyncPanelBookmarkV1.from_dict(bm.to_dict())
+            existing = bm_map.get(bm.bookmarkKey)
+            merged_bm = SyncPanelBookmarkV1.from_dict(bm.to_dict())
+            if existing is not None:
+                merged_bm.extra = _merge_extra(existing.extra, merged_bm.extra)
+            bm_map[bm.bookmarkKey] = merged_bm
 
         surviving_bookmarks = []
         surviving_bm_tombstones: dict[str, int] = dict(bm_tombstones)
@@ -939,12 +1496,21 @@ def merge_envelopes(
             surviving_bm_tombstones.pop(key, None)
             surviving_bookmarks.append(bm)
         surviving_bookmark_tombstones_list = [
-            SyncBookmarkTombstoneV1(bookmarkKey=k, deletedAt=surviving_bm_tombstones[k])
+            SyncBookmarkTombstoneV1(
+                bookmarkKey=k,
+                deletedAt=surviving_bm_tombstones[k],
+                extra=bm_tb_extra.get(k, {}),
+            )
             for k in sorted(surviving_bm_tombstones.keys())
         ]
 
     resolved_now = _now_ms() if now_ms is None else now_ms
     resolved_device_id = local.lastWriterDeviceId if device_id is None else device_id
+
+    if preserve_remote_android_only or remote.updatedAt >= local.updatedAt:
+        merged_extra = _merge_extra(local.extra, remote.extra)
+    else:
+        merged_extra = _merge_extra(remote.extra, local.extra)
 
     return SyncEnvelopeV1(
         schemaVersion=SCHEMA_VERSION,
@@ -953,18 +1519,48 @@ def merge_envelopes(
         lastWriterPlatform=platform,
         categories=surviving_categories,
         deletedCategories=[
-            SyncCategoryTombstoneV1(name=k, deletedAt=surviving_cat_tombstones[k])
+            SyncCategoryTombstoneV1(
+                name=k,
+                deletedAt=surviving_cat_tombstones[k],
+                extra=cat_tb_extra.get(k, {}),
+            )
             for k in sorted(surviving_cat_tombstones.keys())
         ],
         manga=surviving_manga,
         deletedManga=[
-            SyncMangaTombstoneV1(source=k[0], url=k[1], deletedAt=surviving_manga_tombstones[k])
+            SyncMangaTombstoneV1(
+                source=k[0],
+                url=k[1],
+                deletedAt=surviving_manga_tombstones[k],
+                extra=manga_tb_extra.get(k, {}),
+            )
             for k in sorted(surviving_manga_tombstones.keys())
         ],
         unifiedWorks=surviving_works,
         deletedUnifiedWorks=surviving_work_tombstones_list,
         panelBookmarks=surviving_bookmarks,
         deletedPanelBookmarks=surviving_bookmark_tombstones_list,
+        extensionRepos=surviving_repos,
+        deletedExtensionRepos=[
+            SyncExtensionRepoTombstoneV1(
+                indexUrl=k,
+                deletedAt=surviving_repo_tombstones[k],
+                extra=repo_tb_extra.get(k, {}),
+            )
+            for k in sorted(surviving_repo_tombstones.keys())
+        ],
+        extensions=surviving_extensions,
+        deletedExtensions=[
+            SyncExtensionTombstoneV1(
+                pkgName=k,
+                deletedAt=surviving_ext_tombstones[k],
+                extra=ext_tb_extra.get(k, {}),
+            )
+            for k in sorted(surviving_ext_tombstones.keys())
+        ],
+        extensionStorePriority=merged_priority,
+        extensionStorePriorityUpdatedAt=merged_priority_updated_at,
+        extra=merged_extra,
     )
 
 
@@ -979,7 +1575,8 @@ def merge_windows_with_remote(
 
     Preserves Android-only structures verbatim: unifiedWorks,
     deletedUnifiedWorks, panelBookmarks, deletedPanelBookmarks, category
-    shelfKind/isHiddenVault, and manga viewerFlags/chapterFlags/tracks.
+    shelfKind/isHiddenVault, manga viewerFlags/chapterFlags,
+    extensionStorePriority, and unknown extra keys.
     """
     return merge_envelopes(
         local,

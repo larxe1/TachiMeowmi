@@ -16,12 +16,21 @@ using System.Windows.Forms;
 
 namespace TachiMeowmiLauncher
 {
+#if !HAS_APP_VERSION_INFO
+    internal static class BuiltInAppVersion
+    {
+        public const string Version = "1.0.3";
+        public const int Build = 8;
+    }
+#endif
+
     static class Program
     {
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
-        public const string AppVersion = "2.0.0";
+        public const string AppVersion = BuiltInAppVersion.Version;
+        public const int AppBuild = BuiltInAppVersion.Build;
         public const string SuwayomiVersion = "v2.4.2373";
         public const string SuwayomiUrl = "http://127.0.0.1:4567";
         public const string SyncApiBase = "http://127.0.0.1:4568";
@@ -60,10 +69,30 @@ namespace TachiMeowmiLauncher
                 return RunSelfTest();
             }
 
+            int waitPid = ParseWaitPidArg(args);
+            if (waitPid > 0)
+            {
+                UpdateHelper.WaitForPreviousProcess(waitPid, 15000);
+                UpdateHelper.CleanupUpdateArtifacts(Application.ExecutablePath, true);
+            }
+
             bool createdNew;
             using (Mutex singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
-                if (!createdNew)
+                bool ownsMutex = createdNew;
+                if (!ownsMutex && waitPid > 0)
+                {
+                    try
+                    {
+                        ownsMutex = singleInstanceMutex.WaitOne(10000);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        ownsMutex = true;
+                    }
+                }
+
+                if (!ownsMutex)
                 {
                     try
                     {
@@ -73,17 +102,81 @@ namespace TachiMeowmiLauncher
                     return 0;
                 }
 
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new LauncherAppContext());
-                GC.KeepAlive(singleInstanceMutex);
+                UpdateHelper.CleanupUpdateArtifacts(Application.ExecutablePath, false);
+
+                int ownerThreadId = Thread.CurrentThread.ManagedThreadId;
+                bool mutexReleased = false;
+                object mutexLock = new object();
+                Action releaseMutex = delegate
+                {
+                    lock (mutexLock)
+                    {
+                        if (mutexReleased) return;
+                        if (Thread.CurrentThread.ManagedThreadId != ownerThreadId)
+                        {
+                            BridgeHelper.Log(
+                                "Refused off-thread ReleaseMutex call from thread " +
+                                Thread.CurrentThread.ManagedThreadId +
+                                " (owner " + ownerThreadId + ").");
+                            return;
+                        }
+                        try
+                        {
+                            singleInstanceMutex.ReleaseMutex();
+                            mutexReleased = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            BridgeHelper.Log("ReleaseMutex failed: " + ex.Message);
+                        }
+                    }
+                };
+
+                try
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.Run(new LauncherAppContext(releaseMutex));
+                    GC.KeepAlive(singleInstanceMutex);
+                }
+                finally
+                {
+                    releaseMutex();
+                }
             }
             return 0;
+        }
+
+        private static int ParseWaitPidArg(string[] args)
+        {
+            if (args == null || args.Length == 0) return -1;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string arg = args[i] ?? "";
+                if (string.Equals(arg, "--wait-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    int pid;
+                    if (int.TryParse(args[i + 1], out pid) && pid > 0)
+                    {
+                        return pid;
+                    }
+                }
+                else if (arg.StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int pid;
+                    if (int.TryParse(arg.Substring("--wait-pid=".Length), out pid) && pid > 0)
+                    {
+                        return pid;
+                    }
+                }
+            }
+            return -1;
         }
 
         private static int RunSelfTest()
         {
             List<string> extracted = new List<string>();
+            List<string> selfTestErrors = new List<string>();
             bool webUiExtracted = false;
             string errorMessage = "";
             string suwayomiDir = BridgeHelper.GetSuwayomiDir();
@@ -100,12 +193,20 @@ namespace TachiMeowmiLauncher
                 errorMessage = ex.Message;
             }
 
+            RunUnitSelfChecks(selfTestErrors);
+
             bool suwayomiInstalled = BridgeHelper.IsSuwayomiInstalled(suwayomiDir);
             string pythonExe = BridgeHelper.ResolvePythonExe();
-            bool ok = (extracted.Count == BridgeFiles.Length) && webUiExtracted && string.IsNullOrEmpty(errorMessage);
+            bool selfTestsPassed = selfTestErrors.Count == 0;
+            bool ok = (extracted.Count == BridgeFiles.Length) &&
+                      webUiExtracted &&
+                      selfTestsPassed &&
+                      string.IsNullOrEmpty(errorMessage);
 
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["ok"] = ok;
+            result["appVersion"] = AppVersion;
+            result["appBuild"] = AppBuild;
             result["extractedBridgeCount"] = extracted.Count;
             result["extractedFiles"] = extracted;
             result["bridgeDir"] = BridgeHelper.GetBridgeDir();
@@ -117,6 +218,8 @@ namespace TachiMeowmiLauncher
             result["builtInOAuthEmbedded"] = !string.IsNullOrEmpty(BuiltInOAuthConfig.DesktopClientId);
             result["pythonExe"] = pythonExe ?? "";
             result["pythonFound"] = !string.IsNullOrEmpty(pythonExe);
+            result["selfTestsPassed"] = selfTestsPassed;
+            result["selfTestErrors"] = selfTestErrors;
             if (!string.IsNullOrEmpty(errorMessage))
             {
                 result["error"] = errorMessage;
@@ -131,6 +234,99 @@ namespace TachiMeowmiLauncher
 
             try { Console.WriteLine(json); } catch { }
             return ok ? 0 : 1;
+        }
+
+        private static void RunUnitSelfChecks(List<string> errors)
+        {
+            string appVer = AppVersion;
+            int appBuild = AppBuild;
+            if (string.IsNullOrWhiteSpace(appVer))
+                errors.Add("AppVersion is empty");
+            if (appBuild < 0)
+                errors.Add("AppBuild is negative");
+
+            // Version comparison checks
+            if (UpdateHelper.CompareSemver("1.0.3", "1.0.2") <= 0)
+                errors.Add("CompareSemver(1.0.3, 1.0.2) should be > 0");
+            if (UpdateHelper.CompareSemver("v1.10.0", "1.2.9") <= 0)
+                errors.Add("CompareSemver(v1.10.0, 1.2.9) should be > 0");
+            if (UpdateHelper.CompareSemver("1.0.0", "1.0.0-beta") != 0)
+                errors.Add("CompareSemver(1.0.0, 1.0.0-beta) should be 0");
+            if (UpdateHelper.CompareSemver("1.0.2", "1.0.3") >= 0)
+                errors.Add("CompareSemver(1.0.2, 1.0.3) should be < 0");
+
+            if (!UpdateHelper.IsNewerRelease(9, "1.0.0", 8, "1.0.9"))
+                errors.Add("IsNewerRelease should prefer higher build");
+            if (!UpdateHelper.IsNewerRelease(8, "1.0.4", 8, "1.0.3"))
+                errors.Add("IsNewerRelease should compare semver on equal build");
+            if (!UpdateHelper.IsNewerRelease(0, "1.0.4", 8, "1.0.3"))
+                errors.Add("IsNewerRelease should compare semver when remote build <= 0");
+            if (UpdateHelper.IsNewerRelease(8, "1.0.3", 8, "1.0.3"))
+                errors.Add("IsNewerRelease should be false for equal version/build");
+            if (UpdateHelper.IsNewerRelease(7, "1.0.9", 8, "1.0.3"))
+                errors.Add("IsNewerRelease should be false for lower positive build");
+
+            // Asset name & manifest validation checks
+            if (!UpdateHelper.IsValidAssetName("TachiMeowmi.exe"))
+                errors.Add("IsValidAssetName should accept TachiMeowmi.exe");
+            if (UpdateHelper.IsValidAssetName("Tachi Meowmi.exe"))
+                errors.Add("IsValidAssetName should reject spaces");
+            if (UpdateHelper.IsValidAssetName("../TachiMeowmi.exe"))
+                errors.Add("IsValidAssetName should reject parent traversal");
+            if (UpdateHelper.IsValidAssetName("sub/TachiMeowmi.exe"))
+                errors.Add("IsValidAssetName should reject slash");
+            if (UpdateHelper.IsValidAssetName("sub\\TachiMeowmi.exe"))
+                errors.Add("IsValidAssetName should reject backslash");
+            if (UpdateHelper.IsValidAssetName("TachiMeowmi.apk"))
+                errors.Add("IsValidAssetName should reject non-exe");
+
+            if (UpdateHelper.ParseVersionJson("") != null)
+                errors.Add("ParseVersionJson should reject empty body");
+            if (UpdateHelper.ParseVersionJson("<html>err</html>") != null)
+                errors.Add("ParseVersionJson should reject HTML");
+
+            string sampleSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            string sampleManifest =
+                "{\"version\":\"v1.2.3\",\"build\":12,\"releaseNotes\":\"Notes\"," +
+                "\"windowsAssetName\":\"TachiMeowmi.exe\",\"windowsSizeBytes\":12345," +
+                "\"windowsSha256\":\"" + sampleSha.ToUpperInvariant() + "\"}";
+            RemoteWindowsRelease parsed = UpdateHelper.ParseVersionJson(sampleManifest);
+            if (parsed == null || parsed.Version != "1.2.3" || parsed.Build != 12 ||
+                parsed.SizeBytes != 12345 || parsed.Sha256 != sampleSha || !parsed.FromManifest ||
+                parsed.DownloadUrl != "https://github.com/larxe1/TachiMeowmi/releases/download/v1.2.3/TachiMeowmi.exe")
+            {
+                errors.Add("ParseVersionJson valid manifest check failed");
+            }
+
+            // Token / CORS / tokens.json helpers
+            if (!BridgeHelper.FixedTimeEquals("abc123", "abc123"))
+                errors.Add("FixedTimeEquals equal failed");
+            if (BridgeHelper.FixedTimeEquals("abc123", "abc124"))
+                errors.Add("FixedTimeEquals unequal failed");
+            if (BridgeHelper.FixedTimeEquals("abc", "abcd"))
+                errors.Add("FixedTimeEquals length mismatch failed");
+            if (BridgeHelper.FixedTimeEquals(null, "abc"))
+                errors.Add("FixedTimeEquals null failed");
+
+            if (!SyncHttpServer.IsAllowedOrigin("http://127.0.0.1:4567"))
+                errors.Add("IsAllowedOrigin should allow 127.0.0.1:4567");
+            if (!SyncHttpServer.IsAllowedOrigin("http://localhost:4567"))
+                errors.Add("IsAllowedOrigin should allow localhost:4567");
+            if (SyncHttpServer.IsAllowedOrigin("http://127.0.0.1:4568"))
+                errors.Add("IsAllowedOrigin should reject port 4568");
+            if (SyncHttpServer.IsAllowedOrigin("https://evil.example"))
+                errors.Add("IsAllowedOrigin should reject external origin");
+            if (SyncHttpServer.IsAllowedOrigin(""))
+                errors.Add("IsAllowedOrigin should reject empty origin");
+
+            if (!BridgeHelper.ValidateTokensJson("{\"refresh_token\":\"rt_123\"}"))
+                errors.Add("ValidateTokensJson valid token failed");
+            if (BridgeHelper.ValidateTokensJson("{\"refresh_token\":\"   \"}"))
+                errors.Add("ValidateTokensJson blank token should fail");
+            if (BridgeHelper.ValidateTokensJson("{}"))
+                errors.Add("ValidateTokensJson missing refresh_token should fail");
+            if (BridgeHelper.ValidateTokensJson("not-json"))
+                errors.Add("ValidateTokensJson invalid JSON should fail");
         }
     }
 
@@ -176,9 +372,115 @@ namespace TachiMeowmiLauncher
             return Path.Combine(GetSyncStateDir(), "launcher-state.json");
         }
 
+        private static readonly object LogLock = new object();
+
+        public static void Log(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            try
+            {
+                lock (LogLock)
+                {
+                    string appDir = GetAppDir();
+                    Directory.CreateDirectory(appDir);
+                    string logPath = Path.Combine(appDir, "launcher.log");
+                    if (File.Exists(logPath))
+                    {
+                        FileInfo fi = new FileInfo(logPath);
+                        if (fi.Length > 1048576)
+                        {
+                            File.WriteAllText(logPath, "", new UTF8Encoding(false));
+                        }
+                    }
+                    string line = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + " " + message + Environment.NewLine;
+                    File.AppendAllText(logPath, line, new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+
         public static string GetTokensPath()
         {
             return Path.Combine(GetSyncStateDir(), "tokens.json");
+        }
+
+        public static string GetSyncSnapshotPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "sync_snapshot.json");
+        }
+
+        public static string GetLastSyncSummaryPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "last_sync_summary.json");
+        }
+
+        public static bool ValidateTokensJson(string rawJson)
+        {
+            if (string.IsNullOrWhiteSpace(rawJson)) return false;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> parsed = js.Deserialize<Dictionary<string, object>>(rawJson);
+                if (parsed == null || !parsed.ContainsKey("refresh_token") || parsed["refresh_token"] == null)
+                {
+                    return false;
+                }
+                string refreshToken = Convert.ToString(parsed["refresh_token"]).Trim();
+                return refreshToken.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool HasValidTokens()
+        {
+            string path = GetTokensPath();
+            if (!File.Exists(path)) return false;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                return ValidateTokensJson(raw);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static Dictionary<string, object> LoadLastSyncSummary()
+        {
+            string path = GetLastSyncSummaryPath();
+            if (!File.Exists(path)) return null;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                return js.Deserialize<Dictionary<string, object>>(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void DeleteSyncStateForLogout()
+        {
+            string[] files = new string[]
+            {
+                GetTokensPath(),
+                GetSyncSnapshotPath(),
+                GetLastSyncSummaryPath()
+            };
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (File.Exists(files[i]))
+                {
+                    File.Delete(files[i]);
+                }
+            }
         }
 
         public static string GetSuwayomiDir()
@@ -414,6 +716,7 @@ namespace TachiMeowmiLauncher
             syncCfg["apiBase"] = Program.SyncApiBase;
             syncCfg["token"] = sessionToken;
             syncCfg["version"] = Program.AppVersion;
+            syncCfg["build"] = Program.AppBuild;
             syncCfg["suwayomiVersion"] = Program.SuwayomiVersion;
 
             JavaScriptSerializer js = new JavaScriptSerializer();
@@ -885,6 +1188,7 @@ namespace TachiMeowmiLauncher
     {
         public bool Ok;
         public int HttpStatus;
+        public string Code;
         public string Error;
         public string Summary;
         public Dictionary<string, object> Status;
@@ -898,6 +1202,7 @@ namespace TachiMeowmiLauncher
         private bool disposed;
         private string statusText;
         private string lastSyncedAt;
+        private string lastError = "";
         private System.Threading.Timer autoSyncTimer;
 
         public SyncService()
@@ -915,7 +1220,7 @@ namespace TachiMeowmiLauncher
         {
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
             bool hasCreds = BridgeHelper.HasValidClientId(cfg);
-            bool signedIn = File.Exists(BridgeHelper.GetTokensPath());
+            bool signedIn = BridgeHelper.HasValidTokens();
             if (signedIn) return "Connected to Google Drive.";
             if (hasCreds) return "Credentials saved. Sign in to connect Google Drive.";
             return "Add Google Desktop credentials to enable Drive sync.";
@@ -926,8 +1231,9 @@ namespace TachiMeowmiLauncher
             BridgeHelper.EnsureDefaultCredentialsInConfig();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
             bool hasCreds = BridgeHelper.HasValidClientId(cfg);
-            bool signedIn = File.Exists(BridgeHelper.GetTokensPath());
+            bool signedIn = BridgeHelper.HasValidTokens();
             string masked = BridgeHelper.MaskClientId(cfg);
+            Dictionary<string, object> summary = BridgeHelper.LoadLastSyncSummary();
 
             lock (stateLock)
             {
@@ -941,6 +1247,8 @@ namespace TachiMeowmiLauncher
                 status["statusText"] = statusText ?? "";
                 status["lastSyncedAt"] = lastSyncedAt ?? "";
                 status["clientIdMasked"] = masked;
+                status["lastError"] = lastError ?? "";
+                status["summary"] = summary;
                 return status;
             }
         }
@@ -954,7 +1262,12 @@ namespace TachiMeowmiLauncher
             {
                 res.Ok = false;
                 res.HttpStatus = 400;
+                res.Code = "INVALID_CREDENTIALS";
                 res.Error = "Please enter a valid Google Desktop Client ID.";
+                lock (stateLock)
+                {
+                    lastError = res.Error;
+                }
                 res.Status = GetStatusSnapshot();
                 return res;
             }
@@ -964,12 +1277,14 @@ namespace TachiMeowmiLauncher
                 BridgeHelper.SaveConfig(trimmedId, clientSecret);
                 lock (stateLock)
                 {
-                    statusText = File.Exists(BridgeHelper.GetTokensPath())
+                    lastError = "";
+                    statusText = BridgeHelper.HasValidTokens()
                         ? "Credentials updated. Connected to Google Drive."
                         : "Credentials saved. Sign in with Google to connect Drive.";
                 }
                 res.Ok = true;
                 res.HttpStatus = 200;
+                res.Code = null;
                 res.Error = null;
                 res.Status = GetStatusSnapshot();
                 return res;
@@ -978,7 +1293,62 @@ namespace TachiMeowmiLauncher
             {
                 res.Ok = false;
                 res.HttpStatus = 500;
+                res.Code = "SAVE_CREDENTIALS_FAILED";
                 res.Error = "Could not save credentials: " + ex.Message;
+                lock (stateLock)
+                {
+                    lastError = res.Error;
+                }
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+        }
+
+        public SyncCommandResult Logout()
+        {
+            SyncCommandResult res = new SyncCommandResult();
+            bool currentAuto;
+            lock (stateLock)
+            {
+                if (isBusy)
+                {
+                    res.Ok = false;
+                    res.HttpStatus = 409;
+                    res.Code = "SYNC_BUSY";
+                    res.Error = "Cannot sign out while a sync operation is running.";
+                    res.Status = GetStatusSnapshotLocked();
+                    return res;
+                }
+                currentAuto = autoSync;
+            }
+
+            try
+            {
+                BridgeHelper.DeleteSyncStateForLogout();
+                BridgeHelper.SaveLauncherState(currentAuto, "");
+                lock (stateLock)
+                {
+                    lastSyncedAt = "";
+                    lastError = "";
+                    statusText = BuildIdleStatusText();
+                }
+                res.Ok = true;
+                res.HttpStatus = 200;
+                res.Code = null;
+                res.Error = null;
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Ok = false;
+                res.HttpStatus = 500;
+                res.Code = "LOGOUT_FAILED";
+                res.Error = "Could not sign out: " + ex.Message;
+                lock (stateLock)
+                {
+                    lastError = res.Error;
+                }
                 res.Status = GetStatusSnapshot();
                 return res;
             }
@@ -1007,20 +1377,30 @@ namespace TachiMeowmiLauncher
                 {
                     res.Ok = false;
                     res.HttpStatus = 400;
+                    res.Code = "MISSING_CREDENTIALS";
                     res.Error = "Save your Google Desktop credentials first.";
                     res.Summary = "";
+                    lock (stateLock)
+                    {
+                        lastError = res.Error;
+                    }
                     res.Status = GetStatusSnapshot();
                     return res;
                 }
             }
             else if (string.Equals(command, "sync", StringComparison.Ordinal))
             {
-                if (!File.Exists(BridgeHelper.GetTokensPath()))
+                if (!BridgeHelper.HasValidTokens())
                 {
                     res.Ok = false;
                     res.HttpStatus = 400;
+                    res.Code = "NOT_SIGNED_IN";
                     res.Error = "Sign in with Google first.";
                     res.Summary = "";
+                    lock (stateLock)
+                    {
+                        lastError = res.Error;
+                    }
                     res.Status = GetStatusSnapshot();
                     return res;
                 }
@@ -1029,6 +1409,7 @@ namespace TachiMeowmiLauncher
             {
                 res.Ok = false;
                 res.HttpStatus = 400;
+                res.Code = "INVALID_COMMAND";
                 res.Error = "Unsupported sync command.";
                 res.Summary = "";
                 res.Status = GetStatusSnapshot();
@@ -1041,12 +1422,14 @@ namespace TachiMeowmiLauncher
                 {
                     res.Ok = false;
                     res.HttpStatus = 409;
+                    res.Code = "SYNC_BUSY";
                     res.Error = "Another sync operation is already running.";
                     res.Summary = "";
                     res.Status = GetStatusSnapshotLocked();
                     return res;
                 }
                 isBusy = true;
+                lastError = "";
                 statusText = (command == "login")
                     ? "Sign-in window opened in your browser..."
                     : "Syncing library with Google Drive...";
@@ -1111,6 +1494,7 @@ namespace TachiMeowmiLauncher
                     string savedTime;
                     lock (stateLock)
                     {
+                        lastError = "";
                         statusText = okSummary;
                         if (command == "sync")
                         {
@@ -1126,18 +1510,22 @@ namespace TachiMeowmiLauncher
 
                     res.Ok = true;
                     res.HttpStatus = 200;
+                    res.Code = null;
                     res.Error = null;
                     res.Summary = okSummary;
                 }
             }
             catch (Exception ex)
             {
+                BridgeHelper.Log("Sync command '" + command + "' failed: " + ex.Message);
                 lock (stateLock)
                 {
+                    lastError = ex.Message;
                     statusText = ex.Message;
                 }
                 res.Ok = false;
                 res.HttpStatus = 500;
+                res.Code = "SYNC_FAILED";
                 res.Error = ex.Message;
                 res.Summary = "";
             }
@@ -1161,12 +1549,14 @@ namespace TachiMeowmiLauncher
             status["available"] = true;
             status["hasCredentials"] = BridgeHelper.HasValidClientId(cfg);
             status["usingBuiltInCredentials"] = BridgeHelper.IsUsingBuiltInCredentials(cfg);
-            status["isSignedIn"] = File.Exists(BridgeHelper.GetTokensPath());
+            status["isSignedIn"] = BridgeHelper.HasValidTokens();
             status["autoSync"] = autoSync;
             status["isBusy"] = isBusy;
             status["statusText"] = statusText ?? "";
             status["lastSyncedAt"] = lastSyncedAt ?? "";
             status["clientIdMasked"] = BridgeHelper.MaskClientId(cfg);
+            status["lastError"] = lastError ?? "";
+            status["summary"] = BridgeHelper.LoadLastSyncSummary();
             return status;
         }
 
@@ -1206,7 +1596,7 @@ namespace TachiMeowmiLauncher
                 shouldRun = !disposed && autoSync && !isBusy;
             }
             if (!shouldRun) return;
-            if (!File.Exists(BridgeHelper.GetTokensPath())) return;
+            if (!BridgeHelper.HasValidTokens()) return;
             if (!BridgeHelper.TestSuwayomiGraphQL(BridgeHelper.GetSuwayomiBaseUrl())) return;
             RunBridgeCommand("sync");
         }
@@ -1240,24 +1630,1078 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    class RemoteWindowsRelease
+    {
+        public string Version;
+        public int Build;
+        public string ReleaseNotes;
+        public string AssetName;
+        public long SizeBytes;
+        public string Sha256;
+        public string DownloadUrl;
+        public bool FromManifest;
+    }
+
+    class UpdateFetchResult
+    {
+        public string Kind; // "found", "not_found", "http_error", "invalid", "network_error"
+        public int HttpStatus;
+        public string Source;
+        public string Error;
+        public RemoteWindowsRelease Release;
+    }
+
+    static class UpdateHelper
+    {
+        public const string GithubOwner = "larxe1";
+        public const string GithubRepo = "TachiMeowmi";
+        public const string DefaultAssetName = "TachiMeowmi.exe";
+        public const string DriveVersionJsonFileId = "1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam";
+        public const string DriveVersionJsonUrl =
+            "https://drive.usercontent.google.com/download?id=1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam&export=download&confirm=t";
+        private const int MaxRedirects = 10;
+        private const int MaxManifestBytes = 2 * 1024 * 1024;
+
+        public static long GetUnixTimeMs()
+        {
+            DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            return (long)(DateTime.UtcNow - epoch).TotalMilliseconds;
+        }
+
+        public static int CompareSemver(string a, string b)
+        {
+            int[] pa = ParseSemverParts(a);
+            int[] pb = ParseSemverParts(b);
+            int maxLen = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < maxLen; i++)
+            {
+                int va = i < pa.Length ? pa[i] : 0;
+                int vb = i < pb.Length ? pb[i] : 0;
+                if (va != vb) return va.CompareTo(vb);
+            }
+            return 0;
+        }
+
+        private static int[] ParseSemverParts(string version)
+        {
+            if (string.IsNullOrWhiteSpace(version)) return new int[] { 0 };
+            string clean = version.Trim();
+            if (clean.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean.Substring(1);
+            }
+            int dashIdx = clean.IndexOf('-');
+            if (dashIdx >= 0) clean = clean.Substring(0, dashIdx);
+            int plusIdx = clean.IndexOf('+');
+            if (plusIdx >= 0) clean = clean.Substring(0, plusIdx);
+
+            string[] segments = clean.Split('.');
+            int[] parts = new int[segments.Length];
+            for (int i = 0; i < segments.Length; i++)
+            {
+                int val;
+                if (!int.TryParse(segments[i].Trim(), out val))
+                {
+                    val = 0;
+                }
+                parts[i] = val;
+            }
+            return parts;
+        }
+
+        public static bool IsNewerRelease(int remoteBuild, string remoteVersion, int currentBuild, string currentVersion)
+        {
+            return remoteBuild > currentBuild ||
+                (remoteBuild == currentBuild && CompareSemver(remoteVersion, currentVersion) > 0) ||
+                (remoteBuild <= 0 && CompareSemver(remoteVersion, currentVersion) > 0);
+        }
+
+        public static bool IsValidAssetName(string assetName)
+        {
+            if (string.IsNullOrWhiteSpace(assetName)) return false;
+            string name = assetName.Trim();
+            if (name.IndexOf(' ') >= 0) return false;
+            if (name.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
+            if (name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0) return false;
+            if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        public static bool IsValidSha256Hex(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length != 64) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        public static RemoteWindowsRelease ParseVersionJson(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return null;
+            if (body.TrimStart().StartsWith("<", StringComparison.Ordinal)) return null;
+
+            Dictionary<string, object> root;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                root = js.Deserialize<Dictionary<string, object>>(body);
+            }
+            catch
+            {
+                return null;
+            }
+            if (root == null) return null;
+
+            string rawVersion = GetString(root, "version");
+            if (string.IsNullOrWhiteSpace(rawVersion)) return null;
+            string version = rawVersion.Trim();
+            if (version.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                version = version.Substring(1).Trim();
+            }
+            if (version.Length == 0) return null;
+
+            int build = GetInt(root, "build", int.MinValue);
+            if (build == int.MinValue)
+            {
+                build = GetInt(root, "versionCode", 0);
+            }
+            if (build < 0) build = 0;
+
+            string notes = GetString(root, "releaseNotes").Trim();
+            string assetName = GetString(root, "windowsAssetName").Trim();
+            if (assetName.Length == 0)
+            {
+                assetName = DefaultAssetName;
+            }
+            if (!IsValidAssetName(assetName)) return null;
+
+            long sizeBytes = GetLong(root, "windowsSizeBytes", 0);
+            if (sizeBytes < 0) sizeBytes = 0;
+
+            string sha256 = GetString(root, "windowsSha256").Trim().ToLowerInvariant();
+            if (sha256.Length > 0 && !IsValidSha256Hex(sha256))
+            {
+                return null;
+            }
+
+            string downloadUrl = GetString(root, "windowsDownloadUrl").Trim();
+            if (downloadUrl.Length == 0)
+            {
+                downloadUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
+                    "/releases/download/v" + version + "/" + assetName;
+            }
+            if (!IsHttpsUrl(downloadUrl)) return null;
+
+            RemoteWindowsRelease rel = new RemoteWindowsRelease();
+            rel.Version = version;
+            rel.Build = build;
+            rel.ReleaseNotes = notes;
+            rel.AssetName = assetName;
+            rel.SizeBytes = sizeBytes;
+            rel.Sha256 = sha256;
+            rel.DownloadUrl = downloadUrl;
+            rel.FromManifest = true;
+            return rel;
+        }
+
+        public static RemoteWindowsRelease ParseLatestReleaseApi(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return null;
+            if (body.TrimStart().StartsWith("<", StringComparison.Ordinal)) return null;
+
+            Dictionary<string, object> root;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                root = js.Deserialize<Dictionary<string, object>>(body);
+            }
+            catch
+            {
+                return null;
+            }
+            if (root == null) return null;
+
+            string tag = GetString(root, "tag_name").Trim();
+            if (tag.Length == 0) return null;
+            string version = tag;
+            if (version.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                version = version.Substring(1).Trim();
+            }
+            if (version.Length == 0) return null;
+
+            string notes = GetString(root, "body").Trim();
+            if (!root.ContainsKey("assets") || root["assets"] == null) return null;
+            object[] assets = root["assets"] as object[];
+            if (assets == null)
+            {
+                System.Collections.ArrayList list = root["assets"] as System.Collections.ArrayList;
+                if (list != null) assets = list.ToArray();
+            }
+            if (assets == null) return null;
+
+            for (int i = 0; i < assets.Length; i++)
+            {
+                Dictionary<string, object> asset = assets[i] as Dictionary<string, object>;
+                if (asset == null) continue;
+                string name = GetString(asset, "name").Trim();
+                if (!string.Equals(name, DefaultAssetName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!IsValidAssetName(name)) return null;
+
+                long sizeBytes = GetLong(asset, "size", 0);
+                if (sizeBytes < 0) sizeBytes = 0;
+
+                string digest = GetString(asset, "digest").Trim().ToLowerInvariant();
+                string sha256 = "";
+                if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = digest.Substring(7).Trim();
+                    if (IsValidSha256Hex(candidate))
+                    {
+                        sha256 = candidate;
+                    }
+                }
+
+                string downloadUrl = GetString(asset, "browser_download_url").Trim();
+                if (downloadUrl.Length == 0)
+                {
+                    downloadUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
+                        "/releases/download/" + tag + "/" + name;
+                }
+                if (!IsHttpsUrl(downloadUrl)) return null;
+
+                RemoteWindowsRelease rel = new RemoteWindowsRelease();
+                rel.Version = version;
+                rel.Build = 0;
+                rel.ReleaseNotes = notes;
+                rel.AssetName = name;
+                rel.SizeBytes = sizeBytes;
+                rel.Sha256 = sha256;
+                rel.DownloadUrl = downloadUrl;
+                rel.FromManifest = false;
+                return rel;
+            }
+            return null;
+        }
+
+        public static bool IsHttpsUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            return string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static HttpWebResponse GetHttpsWithRedirects(string url, string acceptHeader, int timeoutMs)
+        {
+            string currentUrl = url;
+            for (int hop = 0; hop <= MaxRedirects; hop++)
+            {
+                if (!IsHttpsUrl(currentUrl))
+                {
+                    throw new InvalidOperationException("Refused non-HTTPS URL during update request.");
+                }
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(currentUrl);
+                req.Method = "GET";
+                req.AllowAutoRedirect = false;
+                req.UserAgent = "TachiMeowmi-Windows-Launcher/" + Program.AppVersion;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Headers["Cache-Control"] = "no-cache";
+                req.Headers["Pragma"] = "no-cache";
+                if (!string.IsNullOrEmpty(acceptHeader))
+                {
+                    req.Accept = acceptHeader;
+                }
+
+                HttpWebResponse resp = null;
+                try
+                {
+                    resp = (HttpWebResponse)req.GetResponse();
+                }
+                catch (WebException wex)
+                {
+                    resp = wex.Response as HttpWebResponse;
+                    if (resp == null) throw;
+                }
+
+                int code = (int)resp.StatusCode;
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                {
+                    string location = resp.Headers["Location"];
+                    resp.Close();
+                    if (string.IsNullOrWhiteSpace(location))
+                    {
+                        throw new InvalidOperationException("Redirect response missing Location header.");
+                    }
+                    Uri baseUri = new Uri(currentUrl);
+                    Uri nextUri = new Uri(baseUri, location.Trim());
+                    currentUrl = nextUri.AbsoluteUri;
+                    if (!IsHttpsUrl(currentUrl))
+                    {
+                        throw new InvalidOperationException("Refused non-HTTPS redirect (" + nextUri.Scheme + ").");
+                    }
+                    continue;
+                }
+
+                return resp;
+            }
+            throw new InvalidOperationException("Too many redirects while checking for updates.");
+        }
+
+        public static UpdateFetchResult CheckFeeds()
+        {
+            string primaryUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
+                "/releases/latest/download/version.json?t=" + GetUnixTimeMs();
+            UpdateFetchResult cdnResult = FetchManifest(primaryUrl, "version.json");
+            UpdateFetchResult primaryResult = cdnResult;
+            if (cdnResult.Kind == "not_found")
+            {
+                primaryResult = FetchGithubApi();
+            }
+
+            if (primaryResult.Kind == "found")
+            {
+                return primaryResult;
+            }
+
+            bool shouldFallback = primaryResult.Kind == "not_found" ||
+                                  primaryResult.Kind == "network_error" ||
+                                  (primaryResult.Kind == "http_error" &&
+                                   (primaryResult.HttpStatus == 403 ||
+                                    (primaryResult.HttpStatus >= 500 && primaryResult.HttpStatus <= 599)));
+            if (!shouldFallback)
+            {
+                return primaryResult;
+            }
+
+            string driveUrl = DriveVersionJsonUrl + "&t=" + GetUnixTimeMs();
+            UpdateFetchResult driveResult = FetchManifest(driveUrl, "Google Drive version.json");
+            if (driveResult.Kind == "found" || driveResult.Kind == "invalid")
+            {
+                return driveResult;
+            }
+            return primaryResult.Kind == "not_found" ? driveResult : primaryResult;
+        }
+
+        private static UpdateFetchResult FetchManifest(string url, string sourceLabel)
+        {
+            UpdateFetchResult res = new UpdateFetchResult();
+            res.Source = sourceLabel;
+            try
+            {
+                using (HttpWebResponse resp = GetHttpsWithRedirects(url, "application/json", 15000))
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code == 404)
+                    {
+                        res.Kind = "not_found";
+                        res.HttpStatus = 404;
+                        res.Error = "Could not find " + sourceLabel + " (HTTP 404).";
+                        return res;
+                    }
+                    if (code < 200 || code >= 300)
+                    {
+                        res.Kind = "http_error";
+                        res.HttpStatus = code;
+                        res.Error = FormatHttpError(code, sourceLabel);
+                        return res;
+                    }
+                    string body = ReadResponseStringLimited(resp, MaxManifestBytes);
+                    RemoteWindowsRelease parsed = ParseVersionJson(body);
+                    if (parsed == null)
+                    {
+                        res.Kind = "invalid";
+                        res.HttpStatus = code;
+                        res.Error = "Invalid release metadata from " + sourceLabel + ".";
+                        return res;
+                    }
+                    res.Kind = "found";
+                    res.HttpStatus = code;
+                    res.Release = parsed;
+                    return res;
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Kind = "network_error";
+                res.Error = ex.Message;
+                return res;
+            }
+        }
+
+        private static UpdateFetchResult FetchGithubApi()
+        {
+            string url = "https://api.github.com/repos/" + GithubOwner + "/" + GithubRepo + "/releases/latest";
+            UpdateFetchResult res = new UpdateFetchResult();
+            res.Source = "GitHub API";
+            try
+            {
+                using (HttpWebResponse resp = GetHttpsWithRedirects(url, "application/vnd.github+json", 15000))
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code == 404)
+                    {
+                        res.Kind = "not_found";
+                        res.HttpStatus = 404;
+                        res.Error = "No published release found.";
+                        return res;
+                    }
+                    if (code < 200 || code >= 300)
+                    {
+                        res.Kind = "http_error";
+                        res.HttpStatus = code;
+                        res.Error = FormatHttpError(code, "GitHub API");
+                        return res;
+                    }
+                    string body = ReadResponseStringLimited(resp, MaxManifestBytes);
+                    RemoteWindowsRelease parsed = ParseLatestReleaseApi(body);
+                    if (parsed == null)
+                    {
+                        res.Kind = "invalid";
+                        res.HttpStatus = code;
+                        res.Error = "Invalid release metadata from GitHub API.";
+                        return res;
+                    }
+                    res.Kind = "found";
+                    res.HttpStatus = code;
+                    res.Release = parsed;
+                    return res;
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Kind = "network_error";
+                res.Error = ex.Message;
+                return res;
+            }
+        }
+
+        private static string FormatHttpError(int code, string source)
+        {
+            if (code == 403)
+            {
+                return source.IndexOf("Drive", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? "Google Drive access denied (HTTP 403)."
+                    : "GitHub rate limit exceeded (HTTP 403).";
+            }
+            if (code == 404) return "Could not find " + source + " (HTTP 404).";
+            if (code >= 500 && code <= 599) return "Server error checking updates (HTTP " + code + ").";
+            return "Update check failed (HTTP " + code + ").";
+        }
+
+        private static string ReadResponseStringLimited(HttpWebResponse resp, int maxBytes)
+        {
+            using (Stream input = resp.GetResponseStream())
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buffer = new byte[8192];
+                int total = 0;
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += read;
+                    if (total > maxBytes)
+                    {
+                        throw new InvalidOperationException("Update manifest exceeded maximum allowed size.");
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+
+        public static bool HasPeHeader(string filePath)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length < 2) return false;
+                    int b0 = fs.ReadByte();
+                    int b1 = fs.ReadByte();
+                    return b0 == 0x4D && b1 == 0x5A;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void WaitForPreviousProcess(int pid, int timeoutMs)
+        {
+            if (pid <= 0) return;
+            try
+            {
+                using (Process prev = Process.GetProcessById(pid))
+                {
+                    prev.WaitForExit(timeoutMs);
+                }
+            }
+            catch
+            {
+                // Already exited or inaccessible.
+            }
+        }
+
+        public static void CleanupUpdateArtifacts(string exePath, bool retryOld)
+        {
+            if (string.IsNullOrWhiteSpace(exePath)) return;
+            string[] candidates = new string[]
+            {
+                exePath + ".old",
+                exePath + ".part",
+                exePath + ".new"
+            };
+            int attempts = retryOld ? 8 : 1;
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                string path = candidates[i];
+                for (int a = 0; a < attempts; a++)
+                {
+                    if (!File.Exists(path)) break;
+                    try
+                    {
+                        File.Delete(path);
+                        break;
+                    }
+                    catch
+                    {
+                        if (a + 1 < attempts)
+                        {
+                            Thread.Sleep(250);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static string GetString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]);
+        }
+
+        private static int GetInt(Dictionary<string, object> dict, string key, int defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            int val;
+            if (int.TryParse(Convert.ToString(dict[key]), out val))
+            {
+                return val;
+            }
+            return defaultValue;
+        }
+
+        private static long GetLong(Dictionary<string, object> dict, string key, long defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            long val;
+            if (long.TryParse(Convert.ToString(dict[key]), out val))
+            {
+                return val;
+            }
+            return defaultValue;
+        }
+    }
+
+    class AppUpdateService : IDisposable
+    {
+        private readonly object stateLock = new object();
+        private readonly string exePath;
+        private readonly Action<string> onRestartRequested;
+
+        private string state = "idle";
+        private string latestVersion = "";
+        private int latestBuild = 0;
+        private string releaseNotes = "";
+        private double downloadProgress = -1;
+        private long downloadedBytes = 0;
+        private long totalBytes = 0;
+        private string statusText = "Up to date check not run yet.";
+        private string error = "";
+        private string checkedAt = "";
+        private RemoteWindowsRelease pendingRelease;
+        private CancellationTokenSource activeCts;
+        private bool disposed;
+
+        public event Action<Dictionary<string, object>> StatusChanged;
+
+        public AppUpdateService(string exePath, Action<string> onRestartRequested)
+        {
+            this.exePath = exePath;
+            this.onRestartRequested = onRestartRequested;
+        }
+
+        public Dictionary<string, object> GetStatusSnapshot()
+        {
+            lock (stateLock)
+            {
+                return BuildSnapshotLocked();
+            }
+        }
+
+        private Dictionary<string, object> BuildSnapshotLocked()
+        {
+            Dictionary<string, object> snap = new Dictionary<string, object>();
+            snap["available"] = true;
+            snap["currentVersion"] = Program.AppVersion;
+            snap["currentBuild"] = Program.AppBuild;
+            snap["state"] = state;
+            snap["latestVersion"] = latestVersion ?? "";
+            snap["latestBuild"] = latestBuild;
+            snap["releaseNotes"] = releaseNotes ?? "";
+            snap["downloadProgress"] = downloadProgress;
+            snap["downloadedBytes"] = downloadedBytes;
+            snap["totalBytes"] = totalBytes;
+            snap["statusText"] = statusText ?? "";
+            snap["error"] = error ?? "";
+            snap["checkedAt"] = checkedAt ?? "";
+            return snap;
+        }
+
+        private void RaiseStatusChanged()
+        {
+            Action<Dictionary<string, object>> handler = StatusChanged;
+            if (handler != null)
+            {
+                try
+                {
+                    handler(GetStatusSnapshot());
+                }
+                catch { }
+            }
+        }
+
+        public Dictionary<string, object> CheckForUpdates()
+        {
+            lock (stateLock)
+            {
+                if (disposed || state == "checking" || state == "downloading" ||
+                    state == "verifying" || state == "installing" || state == "restarting")
+                {
+                    return BuildSnapshotLocked();
+                }
+                state = "checking";
+                error = "";
+                downloadProgress = -1;
+                downloadedBytes = 0;
+                totalBytes = 0;
+                statusText = "Checking for updates...";
+            }
+            RaiseStatusChanged();
+
+            UpdateFetchResult fetch = UpdateHelper.CheckFeeds();
+            string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+            lock (stateLock)
+            {
+                checkedAt = nowIso;
+                if (fetch.Kind == "found" && fetch.Release != null)
+                {
+                    RemoteWindowsRelease rel = fetch.Release;
+                    bool isNewer = UpdateHelper.IsNewerRelease(
+                        rel.Build, rel.Version, Program.AppBuild, Program.AppVersion);
+                    latestVersion = rel.Version;
+                    latestBuild = rel.Build;
+                    releaseNotes = rel.ReleaseNotes ?? "";
+                    totalBytes = rel.SizeBytes;
+                    if (isNewer)
+                    {
+                        pendingRelease = rel;
+                        state = "available";
+                        error = "";
+                        statusText = "TachiMeowmi v" + rel.Version + " is available.";
+                    }
+                    else
+                    {
+                        pendingRelease = null;
+                        state = "up_to_date";
+                        error = "";
+                        statusText = "You're up to date (v" + Program.AppVersion + ").";
+                    }
+                }
+                else if (fetch.Kind == "not_found")
+                {
+                    pendingRelease = null;
+                    state = "up_to_date";
+                    error = "";
+                    statusText = "No newer release published yet.";
+                }
+                else
+                {
+                    pendingRelease = null;
+                    state = "error";
+                    error = !string.IsNullOrEmpty(fetch.Error) ? fetch.Error : "Update check failed.";
+                    statusText = error;
+                }
+            }
+
+            RaiseStatusChanged();
+            return GetStatusSnapshot();
+        }
+
+        public bool StartInstall(out string code, out string errMsg)
+        {
+            RemoteWindowsRelease rel;
+            CancellationTokenSource cts;
+            lock (stateLock)
+            {
+                if (disposed)
+                {
+                    code = "SHUTTING_DOWN";
+                    errMsg = "Launcher is shutting down.";
+                    return false;
+                }
+                if (state == "downloading" || state == "verifying" ||
+                    state == "installing" || state == "restarting")
+                {
+                    code = "UPDATE_BUSY";
+                    errMsg = "An update is already in progress.";
+                    return false;
+                }
+                if (pendingRelease == null || state != "available")
+                {
+                    code = "NO_UPDATE";
+                    errMsg = "No update is currently available to install.";
+                    return false;
+                }
+
+                rel = pendingRelease;
+                if (rel.FromManifest && string.IsNullOrEmpty(rel.Sha256))
+                {
+                    state = "error";
+                    error = "Release manifest is missing required SHA-256 checksum.";
+                    statusText = error;
+                    code = "MISSING_CHECKSUM";
+                    errMsg = error;
+                    RaiseStatusChanged();
+                    return false;
+                }
+
+                cts = new CancellationTokenSource();
+                activeCts = cts;
+                state = "downloading";
+                error = "";
+                downloadedBytes = 0;
+                totalBytes = rel.SizeBytes > 0 ? rel.SizeBytes : 0;
+                downloadProgress = rel.SizeBytes > 0 ? 0.0 : -1.0;
+                statusText = "Downloading v" + rel.Version + "...";
+            }
+
+            code = null;
+            errMsg = null;
+            RaiseStatusChanged();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                RunInstallWorker(rel, cts);
+            });
+            return true;
+        }
+
+        public Dictionary<string, object> CancelInstall()
+        {
+            CancellationTokenSource toCancel = null;
+            lock (stateLock)
+            {
+                if (activeCts != null && (state == "downloading" || state == "verifying"))
+                {
+                    toCancel = activeCts;
+                    statusText = "Canceling update...";
+                }
+            }
+            if (toCancel != null)
+            {
+                try { toCancel.Cancel(); } catch { }
+            }
+            return GetStatusSnapshot();
+        }
+
+        private void RunInstallWorker(RemoteWindowsRelease rel, CancellationTokenSource cts)
+        {
+            string partPath = exePath + ".part";
+            string newPath = exePath + ".new";
+            string oldPath = exePath + ".old";
+            bool movedOld = false;
+            bool restarted = false;
+
+            try
+            {
+                if (!UpdateHelper.IsHttpsUrl(rel.DownloadUrl))
+                {
+                    throw new InvalidOperationException("Only HTTPS update downloads are allowed.");
+                }
+                if (rel.FromManifest && string.IsNullOrEmpty(rel.Sha256))
+                {
+                    throw new InvalidOperationException("Release manifest is missing required SHA-256 checksum.");
+                }
+
+                if (File.Exists(partPath))
+                {
+                    try { File.Delete(partPath); } catch { }
+                }
+
+                long totalRead = 0;
+                long contentLength = -1;
+                string computedSha;
+
+                using (HttpWebResponse resp = UpdateHelper.GetHttpsWithRedirects(rel.DownloadUrl, null, 60000))
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code < 200 || code >= 300)
+                    {
+                        throw new InvalidOperationException("Download failed with HTTP " + code + ".");
+                    }
+
+                    contentLength = resp.ContentLength;
+                    long expectedSize = rel.SizeBytes > 0 ? rel.SizeBytes : (contentLength > 0 ? contentLength : -1);
+
+                    using (SHA256 sha = SHA256.Create())
+                    using (Stream input = resp.GetResponseStream())
+                    using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] buffer = new byte[65536];
+                        int lastPct = -1;
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            cts.Token.ThrowIfCancellationRequested();
+                            output.Write(buffer, 0, read);
+                            sha.TransformBlock(buffer, 0, read, null, 0);
+                            totalRead += read;
+
+                            double progress = expectedSize > 0
+                                ? Math.Min(1.0, (double)totalRead / expectedSize)
+                                : -1.0;
+                            int pct = progress >= 0 ? (int)Math.Round(progress * 100.0) : -1;
+                            if (pct != lastPct || expectedSize <= 0)
+                            {
+                                lastPct = pct;
+                                lock (stateLock)
+                                {
+                                    downloadedBytes = totalRead;
+                                    totalBytes = expectedSize > 0 ? expectedSize : totalRead;
+                                    downloadProgress = progress;
+                                    statusText = pct >= 0
+                                        ? "Downloading v" + rel.Version + "... " + pct + "%"
+                                        : "Downloading v" + rel.Version + "...";
+                                }
+                                RaiseStatusChanged();
+                            }
+                        }
+                        output.Flush();
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        computedSha = BytesToLowerHex(sha.Hash);
+                    }
+                }
+
+                cts.Token.ThrowIfCancellationRequested();
+
+                lock (stateLock)
+                {
+                    state = "verifying";
+                    downloadProgress = 1.0;
+                    downloadedBytes = totalRead;
+                    if (totalBytes <= 0) totalBytes = totalRead;
+                    statusText = "Verifying update...";
+                }
+                RaiseStatusChanged();
+
+                if (totalRead <= 0)
+                {
+                    throw new InvalidOperationException("Downloaded update file is empty.");
+                }
+                if (contentLength > 0 && totalRead != contentLength)
+                {
+                    throw new InvalidOperationException(
+                        "Incomplete download (" + totalRead + " of " + contentLength + " bytes).");
+                }
+                if (rel.SizeBytes > 0 && totalRead != rel.SizeBytes)
+                {
+                    throw new InvalidOperationException(
+                        "Update size mismatch (" + totalRead + " vs " + rel.SizeBytes + " bytes).");
+                }
+                if (!UpdateHelper.HasPeHeader(partPath))
+                {
+                    throw new InvalidOperationException("Downloaded file is not a valid Windows executable.");
+                }
+                if (!string.IsNullOrEmpty(rel.Sha256) &&
+                    !string.Equals(computedSha, rel.Sha256, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Update SHA-256 verification failed.");
+                }
+
+                cts.Token.ThrowIfCancellationRequested();
+
+                lock (stateLock)
+                {
+                    state = "installing";
+                    statusText = "Installing v" + rel.Version + "...";
+                }
+                RaiseStatusChanged();
+
+                if (File.Exists(newPath)) File.Delete(newPath);
+                File.Move(partPath, newPath);
+
+                if (File.Exists(oldPath)) File.Delete(oldPath);
+                File.Move(exePath, oldPath);
+                movedOld = true;
+
+                try
+                {
+                    File.Move(newPath, exePath);
+                }
+                catch
+                {
+                    // Roll back running executable if swap fails.
+                    if (movedOld && File.Exists(oldPath) && !File.Exists(exePath))
+                    {
+                        try { File.Move(oldPath, exePath); } catch { }
+                    }
+                    try { if (File.Exists(newPath)) File.Delete(newPath); } catch { }
+                    throw;
+                }
+
+                lock (stateLock)
+                {
+                    state = "restarting";
+                    statusText = "Restarting TachiMeowmi...";
+                    error = "";
+                }
+                RaiseStatusChanged();
+
+                restarted = true;
+                if (onRestartRequested != null)
+                {
+                    onRestartRequested(exePath);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                CleanupTempFile(partPath);
+                CleanupTempFile(newPath);
+                lock (stateLock)
+                {
+                    state = pendingRelease != null ? "available" : "idle";
+                    downloadProgress = -1;
+                    downloadedBytes = 0;
+                    error = "";
+                    statusText = pendingRelease != null
+                        ? "Update canceled. v" + pendingRelease.Version + " is still available."
+                        : "Update canceled.";
+                }
+                RaiseStatusChanged();
+            }
+            catch (Exception ex)
+            {
+                BridgeHelper.Log("Update install failed: " + ex.Message);
+                CleanupTempFile(partPath);
+                if (!restarted)
+                {
+                    CleanupTempFile(newPath);
+                }
+                lock (stateLock)
+                {
+                    state = "error";
+                    downloadProgress = -1;
+                    error = ex.Message;
+                    statusText = ex.Message;
+                }
+                RaiseStatusChanged();
+            }
+            finally
+            {
+                lock (stateLock)
+                {
+                    if (ReferenceEquals(activeCts, cts))
+                    {
+                        activeCts = null;
+                    }
+                }
+                cts.Dispose();
+            }
+        }
+
+        private static void CleanupTempFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try { File.Delete(path); } catch { }
+        }
+
+        private static string BytesToLowerHex(byte[] bytes)
+        {
+            StringBuilder sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                sb.Append(bytes[i].ToString("x2"));
+            }
+            return sb.ToString();
+        }
+
+        public void Dispose()
+        {
+            CancellationTokenSource cts;
+            lock (stateLock)
+            {
+                disposed = true;
+                cts = activeCts;
+                activeCts = null;
+            }
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+    }
+
     class SyncHttpServer : IDisposable
     {
-        private const string AllowedOrigin = "http://127.0.0.1:4567";
+        private static readonly string[] AllowedOrigins = new string[]
+        {
+            "http://127.0.0.1:4567",
+            "http://localhost:4567"
+        };
         private const int MaxBodyBytes = 65536;
 
         private readonly string prefix;
         private readonly string sessionToken;
         private readonly SyncService syncService;
+        private readonly AppUpdateService updateService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private HttpListener listener;
         private Thread acceptThread;
         private volatile bool running;
 
-        public SyncHttpServer(string prefix, string sessionToken, SyncService syncService)
+        public SyncHttpServer(
+            string prefix,
+            string sessionToken,
+            SyncService syncService,
+            AppUpdateService updateService)
         {
             this.prefix = prefix;
             this.sessionToken = sessionToken;
             this.syncService = syncService;
+            this.updateService = updateService;
+        }
+
+        public static bool IsAllowedOrigin(string origin)
+        {
+            if (string.IsNullOrEmpty(origin)) return false;
+            for (int i = 0; i < AllowedOrigins.Length; i++)
+            {
+                if (string.Equals(origin, AllowedOrigins[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public void Start()
@@ -1304,10 +2748,7 @@ namespace TachiMeowmiLauncher
             {
                 try
                 {
-                    Dictionary<string, object> err = new Dictionary<string, object>();
-                    err["ok"] = false;
-                    err["error"] = ex.Message;
-                    WriteJson(ctx.Response, 500, err);
+                    WriteError(ctx.Response, 500, "INTERNAL_ERROR", ex.Message);
                 }
                 catch { }
             }
@@ -1320,11 +2761,11 @@ namespace TachiMeowmiLauncher
 
             string origin = req.Headers["Origin"];
             bool originPresent = !string.IsNullOrEmpty(origin);
-            bool originAllowed = originPresent && string.Equals(origin, AllowedOrigin, StringComparison.Ordinal);
+            bool originAllowed = originPresent && IsAllowedOrigin(origin);
 
             if (originAllowed)
             {
-                resp.Headers["Access-Control-Allow-Origin"] = AllowedOrigin;
+                resp.Headers["Access-Control-Allow-Origin"] = origin;
                 resp.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Meowmi-Token";
                 resp.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
                 resp.Headers["Vary"] = "Origin";
@@ -1338,7 +2779,7 @@ namespace TachiMeowmiLauncher
             {
                 if (!originAllowed)
                 {
-                    WriteError(resp, 403, "Origin not allowed.");
+                    WriteError(resp, 403, "ORIGIN_NOT_ALLOWED", "Origin not allowed.");
                     return;
                 }
                 resp.StatusCode = 204;
@@ -1348,21 +2789,24 @@ namespace TachiMeowmiLauncher
 
             if (originPresent && !originAllowed)
             {
-                WriteError(resp, 403, "Origin not allowed.");
+                WriteError(resp, 403, "ORIGIN_NOT_ALLOWED", "Origin not allowed.");
                 return;
             }
 
             string providedToken = req.Headers["X-Meowmi-Token"];
             if (!BridgeHelper.FixedTimeEquals(providedToken, sessionToken))
             {
-                WriteError(resp, 403, "Invalid or missing token.");
+                WriteError(resp, 403, "INVALID_TOKEN", "Invalid or missing token.");
                 return;
             }
 
             string path = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/').ToLowerInvariant();
             if (method == "GET" && path == "/sync/status")
             {
-                WriteJson(resp, 200, syncService.GetStatusSnapshot());
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["status"] = syncService.GetStatusSnapshot();
+                WriteJson(resp, 200, payload);
                 return;
             }
 
@@ -1373,6 +2817,7 @@ namespace TachiMeowmiLauncher
                 {
                     Dictionary<string, object> bad = new Dictionary<string, object>();
                     bad["ok"] = false;
+                    bad["code"] = "INVALID_JSON";
                     bad["error"] = "Invalid JSON payload.";
                     bad["status"] = syncService.GetStatusSnapshot();
                     WriteJson(resp, 400, bad);
@@ -1387,7 +2832,8 @@ namespace TachiMeowmiLauncher
                 SyncCommandResult res = syncService.SaveCredentials(clientId, clientSecret);
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = res.Ok;
-                payload["error"] = res.Error;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
                 payload["status"] = res.Status;
                 WriteJson(resp, res.HttpStatus, payload);
                 return;
@@ -1398,7 +2844,8 @@ namespace TachiMeowmiLauncher
                 SyncCommandResult res = syncService.RunBridgeCommand("login");
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = res.Ok;
-                payload["error"] = res.Error;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
                 payload["status"] = res.Status;
                 WriteJson(resp, res.HttpStatus, payload);
                 return;
@@ -1409,7 +2856,8 @@ namespace TachiMeowmiLauncher
                 SyncCommandResult res = syncService.RunBridgeCommand("sync");
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["ok"] = res.Ok;
-                payload["error"] = res.Error;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
                 payload["summary"] = res.Summary ?? "";
                 payload["status"] = res.Status;
                 WriteJson(resp, res.HttpStatus, payload);
@@ -1423,6 +2871,7 @@ namespace TachiMeowmiLauncher
                 {
                     Dictionary<string, object> bad = new Dictionary<string, object>();
                     bad["ok"] = false;
+                    bad["code"] = "INVALID_JSON";
                     bad["error"] = "Expected boolean field 'enabled'.";
                     bad["status"] = syncService.GetStatusSnapshot();
                     WriteJson(resp, 400, bad);
@@ -1437,7 +2886,64 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
-            WriteError(resp, 404, "Endpoint not found.");
+            if (method == "POST" && path == "/sync/logout")
+            {
+                SyncCommandResult res = syncService.Logout();
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
+            if (updateService != null && method == "GET" && path == "/update/status")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["update"] = updateService.GetStatusSnapshot();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (updateService != null && method == "POST" && path == "/update/check")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["update"] = updateService.CheckForUpdates();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (updateService != null && method == "POST" && path == "/update/install")
+            {
+                string code;
+                string errMsg;
+                bool started = updateService.StartInstall(out code, out errMsg);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = started;
+                if (!started)
+                {
+                    payload["code"] = code ?? "UPDATE_FAILED";
+                    payload["error"] = errMsg ?? "Could not start update.";
+                }
+                payload["update"] = updateService.GetStatusSnapshot();
+                int httpStatus = started ? 200 : (code == "UPDATE_BUSY" ? 409 : 400);
+                WriteJson(resp, httpStatus, payload);
+                return;
+            }
+
+            if (updateService != null && method == "POST" && path == "/update/cancel")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["update"] = updateService.CancelInstall();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            WriteError(resp, 404, "NOT_FOUND", "Endpoint not found.");
         }
 
         private Dictionary<string, object> ReadJsonBody(HttpListenerRequest req)
@@ -1473,10 +2979,11 @@ namespace TachiMeowmiLauncher
             }
         }
 
-        private void WriteError(HttpListenerResponse resp, int statusCode, string message)
+        private void WriteError(HttpListenerResponse resp, int statusCode, string code, string message)
         {
             Dictionary<string, object> err = new Dictionary<string, object>();
             err["ok"] = false;
+            err["code"] = code;
             err["error"] = message;
             WriteJson(resp, statusCode, err);
         }
@@ -1717,16 +3224,22 @@ namespace TachiMeowmiLauncher
         private readonly string suwayomiDir;
         private readonly string baseUrl;
         private readonly Icon appIcon;
+        private readonly Action releaseMutex;
 
+        private Control uiMarshal;
         private SplashForm splash;
         private NotifyIcon trayIcon;
+        private ToolStripMenuItem updateMenuItem;
         private SyncService syncService;
+        private AppUpdateService updateService;
         private SyncHttpServer httpServer;
+        private System.Threading.Timer startupUpdateTimer;
         private Process suwayomiProcess;
         private volatile bool isQuitting;
 
-        public LauncherAppContext()
+        public LauncherAppContext(Action releaseMutex)
         {
+            this.releaseMutex = releaseMutex;
             suwayomiDir = BridgeHelper.GetSuwayomiDir();
             baseUrl = BridgeHelper.GetSuwayomiBaseUrl();
             try
@@ -1736,6 +3249,14 @@ namespace TachiMeowmiLauncher
             catch
             {
                 appIcon = SystemIcons.Application;
+            }
+
+            // Force a persistent UI-thread HWND so PostToUi always marshals cleanly after splash closes.
+            uiMarshal = new Control();
+            IntPtr marshalHandle = uiMarshal.Handle;
+            if (marshalHandle == IntPtr.Zero)
+            {
+                BridgeHelper.Log("Warning: UI marshal handle was not created.");
             }
 
             InitializeTray();
@@ -1750,6 +3271,8 @@ namespace TachiMeowmiLauncher
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Open TachiMeowmi", null, delegate { OpenReader(); });
             menu.Items.Add("Sync Now", null, delegate { TriggerTraySync(); });
+            updateMenuItem = new ToolStripMenuItem("Check for Updates", null, delegate { TriggerTrayUpdate(); });
+            menu.Items.Add(updateMenuItem);
             menu.Items.Add("Quit TachiMeowmi", null, delegate { Quit(); });
 
             trayIcon = new NotifyIcon();
@@ -1783,14 +3306,12 @@ namespace TachiMeowmiLauncher
                 // 1. Extract embedded Python bridge scripts.
                 BridgeHelper.ExtractBridgeResources();
 
-                // 2. Extract embedded custom editorial WebUI and write per-session sync config.
+                // 2. Extract embedded custom editorial WebUI.
                 bool webUiReady = BridgeHelper.ExtractWebUiResource(suwayomiDir);
                 if (!webUiReady)
                 {
                     throw new InvalidOperationException("Embedded TachiMeowmi WebUI files could not be extracted.");
                 }
-                string sessionToken = BridgeHelper.GenerateSessionToken();
-                BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
 
                 // 3. Download and extract Suwayomi-Server v2.4.2373 on first run.
                 if (!BridgeHelper.IsSuwayomiInstalled(suwayomiDir))
@@ -1837,23 +3358,21 @@ namespace TachiMeowmiLauncher
                     }
                 }
 
-                // 5. Start locked-down loopback Sync Bridge HTTP API on 127.0.0.1:4568.
+                // 5. Start locked-down loopback Sync/Update HTTP API on 127.0.0.1:4568 BEFORE writing sync-config.json.
+                string sessionToken = BridgeHelper.GenerateSessionToken();
                 syncService = new SyncService();
-                try
-                {
-                    httpServer = new SyncHttpServer(Program.SyncApiPrefix, sessionToken, syncService);
-                    httpServer.Start();
-                }
-                catch
-                {
-                    if (httpServer != null)
-                    {
-                        httpServer.Dispose();
-                        httpServer = null;
-                    }
-                }
+                updateService = new AppUpdateService(Application.ExecutablePath, RestartWithNewExecutable);
+                updateService.StatusChanged += OnUpdateStatusChanged;
 
-                // 6. Open standalone Reader window, close splash, stay quietly in tray.
+                StartHttpServerWithRetry(sessionToken);
+
+                // Write sync-config.json ONLY after httpServer.Start() succeeded.
+                BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
+
+                // 6. Schedule non-blocking background update check ~15 seconds after startup.
+                startupUpdateTimer = new System.Threading.Timer(OnStartupUpdateTimer, null, 15000, Timeout.Infinite);
+
+                // 7. Open standalone Reader window, close splash, stay quietly in tray.
                 PostToUi(delegate
                 {
                     if (isQuitting) return;
@@ -1864,6 +3383,7 @@ namespace TachiMeowmiLauncher
             }
             catch (Exception ex)
             {
+                BridgeHelper.Log("Startup failed: " + ex.Message);
                 PostToUi(delegate
                 {
                     CloseSplash();
@@ -1875,6 +3395,173 @@ namespace TachiMeowmiLauncher
                     Quit();
                 });
             }
+        }
+
+        private void StartHttpServerWithRetry(string sessionToken)
+        {
+            Exception lastError = null;
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                SyncHttpServer server = new SyncHttpServer(
+                    Program.SyncApiPrefix, sessionToken, syncService, updateService);
+                try
+                {
+                    server.Start();
+                    httpServer = server;
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    BridgeHelper.Log(
+                        "Failed to bind local bridge API on " + Program.SyncApiPrefix +
+                        " (attempt " + attempt + "/2): " + ex.Message);
+                    server.Dispose();
+                    if (attempt < 2)
+                    {
+                        Thread.Sleep(750);
+                    }
+                }
+            }
+            throw new InvalidOperationException(
+                "Could not start the local bridge server on " + Program.SyncApiBase + ". " +
+                "Another TachiMeowmi instance may be using port 4568. Details: " +
+                (lastError != null ? lastError.Message : "Unknown error."));
+        }
+
+        private void OnStartupUpdateTimer(object state)
+        {
+            if (isQuitting || updateService == null) return;
+            try
+            {
+                Dictionary<string, object> snap = updateService.CheckForUpdates();
+                string st = snap.ContainsKey("state") ? Convert.ToString(snap["state"]) : "";
+                string ver = snap.ContainsKey("latestVersion") ? Convert.ToString(snap["latestVersion"]) : "";
+                if (string.Equals(st, "available", StringComparison.Ordinal) && !string.IsNullOrEmpty(ver))
+                {
+                    ShowTrayNotice(
+                        "TachiMeowmi v" + ver + " is available. Click 'Update to v" + ver + "' in the tray menu or More.",
+                        ToolTipIcon.Info);
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeHelper.Log("Background update check failed: " + ex.Message);
+            }
+        }
+
+        private void OnUpdateStatusChanged(Dictionary<string, object> snap)
+        {
+            if (isQuitting || updateMenuItem == null) return;
+            string st = snap.ContainsKey("state") ? Convert.ToString(snap["state"]) : "";
+            string ver = snap.ContainsKey("latestVersion") ? Convert.ToString(snap["latestVersion"]) : "";
+            string label;
+            if (string.Equals(st, "available", StringComparison.Ordinal) && !string.IsNullOrEmpty(ver))
+            {
+                label = "Update to v" + ver;
+            }
+            else if (string.Equals(st, "downloading", StringComparison.Ordinal) ||
+                     string.Equals(st, "verifying", StringComparison.Ordinal) ||
+                     string.Equals(st, "installing", StringComparison.Ordinal) ||
+                     string.Equals(st, "restarting", StringComparison.Ordinal))
+            {
+                label = "Updating...";
+            }
+            else
+            {
+                label = "Check for Updates";
+            }
+
+            PostToUi(delegate
+            {
+                if (updateMenuItem != null && !isQuitting)
+                {
+                    updateMenuItem.Text = label;
+                }
+            });
+        }
+
+        private void TriggerTrayUpdate()
+        {
+            if (updateService == null) return;
+            Dictionary<string, object> snap = updateService.GetStatusSnapshot();
+            string st = snap.ContainsKey("state") ? Convert.ToString(snap["state"]) : "";
+            string ver = snap.ContainsKey("latestVersion") ? Convert.ToString(snap["latestVersion"]) : "";
+
+            if (string.Equals(st, "available", StringComparison.Ordinal))
+            {
+                string code;
+                string err;
+                if (updateService.StartInstall(out code, out err))
+                {
+                    ShowTrayNotice("Downloading TachiMeowmi v" + ver + "...", ToolTipIcon.Info);
+                }
+                else
+                {
+                    ShowTrayNotice(err ?? "Could not start update.", ToolTipIcon.Warning);
+                }
+                return;
+            }
+
+            if (string.Equals(st, "checking", StringComparison.Ordinal) ||
+                string.Equals(st, "downloading", StringComparison.Ordinal) ||
+                string.Equals(st, "verifying", StringComparison.Ordinal) ||
+                string.Equals(st, "installing", StringComparison.Ordinal) ||
+                string.Equals(st, "restarting", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Dictionary<string, object> after = updateService.CheckForUpdates();
+                string afterState = after.ContainsKey("state") ? Convert.ToString(after["state"]) : "";
+                string afterVer = after.ContainsKey("latestVersion") ? Convert.ToString(after["latestVersion"]) : "";
+                string msg = after.ContainsKey("statusText") ? Convert.ToString(after["statusText"]) : "";
+                if (string.Equals(afterState, "available", StringComparison.Ordinal) && !string.IsNullOrEmpty(afterVer))
+                {
+                    ShowTrayNotice("Update available: v" + afterVer + ". Click 'Update to v" + afterVer + "' to install.", ToolTipIcon.Info);
+                }
+                else if (string.Equals(afterState, "error", StringComparison.Ordinal))
+                {
+                    ShowTrayNotice(!string.IsNullOrEmpty(msg) ? msg : "Update check failed.", ToolTipIcon.Warning);
+                }
+                else
+                {
+                    ShowTrayNotice(!string.IsNullOrEmpty(msg) ? msg : "You're up to date.", ToolTipIcon.Info);
+                }
+            });
+        }
+
+        private void RestartWithNewExecutable(string exePath)
+        {
+            PostToUi(delegate
+            {
+                if (isQuitting) return;
+
+                // Release single-instance mutex on the owning UI thread BEFORE launching the updated process.
+                if (releaseMutex != null)
+                {
+                    releaseMutex();
+                }
+
+                try
+                {
+                    int currentPid = Process.GetCurrentProcess().Id;
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = exePath;
+                    psi.Arguments = "--wait-pid " + currentPid;
+                    psi.WorkingDirectory = Path.GetDirectoryName(exePath);
+                    psi.UseShellExecute = false;
+                    Process.Start(psi);
+                }
+                catch (Exception ex)
+                {
+                    BridgeHelper.Log("Failed to launch updated executable: " + ex.Message);
+                }
+
+                Quit();
+            });
         }
 
         private void StartSuwayomiHeadless()
@@ -1914,7 +3601,7 @@ namespace TachiMeowmiLauncher
         private void TriggerTraySync()
         {
             if (syncService == null) return;
-            if (!File.Exists(BridgeHelper.GetTokensPath()))
+            if (!BridgeHelper.HasValidTokens())
             {
                 ShowTrayNotice("Sign in to Google Drive in TachiMeowmi Settings to sync.", ToolTipIcon.Info);
                 OpenReader();
@@ -1975,6 +3662,26 @@ namespace TachiMeowmiLauncher
 
         private void PostToUi(Action action)
         {
+            Control marshal = uiMarshal;
+            if (marshal != null && marshal.IsHandleCreated && !marshal.IsDisposed)
+            {
+                try
+                {
+                    if (!marshal.InvokeRequired)
+                    {
+                        action();
+                    }
+                    else
+                    {
+                        marshal.BeginInvoke(action);
+                    }
+                    return;
+                }
+                catch { }
+            }
+
+            if (isQuitting) return;
+
             SplashForm target = splash;
             if (target != null && target.IsHandleCreated && !target.IsDisposed)
             {
@@ -1986,31 +3693,38 @@ namespace TachiMeowmiLauncher
                 catch { }
             }
 
-            if (trayIcon != null && trayIcon.ContextMenuStrip != null &&
-                trayIcon.ContextMenuStrip.IsHandleCreated && !trayIcon.ContextMenuStrip.IsDisposed)
-            {
-                try
-                {
-                    trayIcon.ContextMenuStrip.BeginInvoke(action);
-                    return;
-                }
-                catch { }
-            }
-
             action();
         }
 
         private void Quit()
         {
+            Control marshal = uiMarshal;
+            if (marshal != null && marshal.IsHandleCreated && !marshal.IsDisposed && marshal.InvokeRequired)
+            {
+                PostToUi(delegate { Quit(); });
+                return;
+            }
+
             if (isQuitting) return;
             isQuitting = true;
 
             CloseSplash();
 
+            if (startupUpdateTimer != null)
+            {
+                startupUpdateTimer.Dispose();
+                startupUpdateTimer = null;
+            }
             if (httpServer != null)
             {
                 httpServer.Dispose();
                 httpServer = null;
+            }
+            if (updateService != null)
+            {
+                updateService.StatusChanged -= OnUpdateStatusChanged;
+                updateService.Dispose();
+                updateService = null;
             }
             if (syncService != null)
             {
@@ -2033,8 +3747,14 @@ namespace TachiMeowmiLauncher
                 catch { }
                 suwayomiProcess = null;
             }
+            if (uiMarshal != null)
+            {
+                try { uiMarshal.Dispose(); } catch { }
+                uiMarshal = null;
+            }
 
             ExitThread();
+            Application.Exit();
         }
     }
 }

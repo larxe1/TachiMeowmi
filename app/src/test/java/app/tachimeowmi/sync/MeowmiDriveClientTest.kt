@@ -304,6 +304,195 @@ class MeowmiDriveClientTest {
         uploadCalls.get() shouldBe 1
     }
 
+    @Test
+    fun `HTTP 403 rateLimitExceeded and quotaExceeded map to transient error instead of Unauthorized`() = runTest {
+        val rateLimitBody = """
+            {
+              "error": {
+                "code": 403,
+                "message": "Rate Limit Exceeded",
+                "errors": [{"domain": "usageLimits", "reason": "userRateLimitExceeded"}]
+              }
+            }
+        """.trimIndent()
+        val rateLimitClient = fakeOkHttpClient { request ->
+            jsonResponse(request, 403, rateLimitBody)
+        }
+        val drive = MeowmiDriveClient(rateLimitClient)
+
+        val profileResult = drive.fetchUserProfile("tok")
+        profileResult.isFailure shouldBe true
+        profileResult.exceptionOrNull().shouldBeInstanceOf<DriveRateLimitException>()
+
+        val syncResult = drive.syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+        syncResult.shouldBeInstanceOf<DriveSyncRetryResult.Failed>()
+
+        val forbiddenBody = """
+            {
+              "error": {
+                "code": 403,
+                "message": "Insufficient Permission",
+                "errors": [{"reason": "insufficientPermissions"}]
+              }
+            }
+        """.trimIndent()
+        val forbiddenClient = fakeOkHttpClient { request ->
+            jsonResponse(request, 403, forbiddenBody)
+        }
+        val forbiddenSync = MeowmiDriveClient(forbiddenClient).syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+        forbiddenSync shouldBe DriveSyncRetryResult.Unauthorized
+    }
+
+    @Test
+    fun `stale knownFileId returning 404 re-queries findAppDataFile before creating duplicate`() = runTest {
+        val remoteEnvelope = SyncEnvelopeV1(
+            updatedAt = 2_000L,
+            extensionRepos = listOf(
+                SyncExtensionRepoV1(
+                    indexUrl = "https://repo.example/index.min.json",
+                    name = "Main",
+                    updatedAt = 2_000L,
+                ),
+            ),
+        )
+        val remoteBytes = MeowmiSyncCodec.encodeEnvelopeGzip(remoteEnvelope)
+        val createCalls = AtomicInteger(0)
+        val patchTarget = AtomicReference<String?>()
+
+        val client = fakeOkHttpClient { request ->
+            when {
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files/stale-id" -> {
+                    jsonResponse(request, 404, """{"error":{"code":404,"message":"File not found"}}""")
+                }
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files" -> {
+                    val body = """{"files":[{"id":"fresh-id","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}]}"""
+                    jsonResponse(request, 200, body)
+                }
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files/fresh-id" -> {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("ETag", "\"etag-fresh\"")
+                        .body(remoteBytes.toResponseBody("application/gzip".toMediaType()))
+                        .build()
+                }
+                request.method == "PATCH" && request.url.encodedPath == "/upload/drive/v3/files/fresh-id" -> {
+                    patchTarget.set("fresh-id")
+                    request.header("If-Match") shouldBe "\"etag-fresh\""
+                    jsonResponse(request, 200, """{"id":"fresh-id","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}""")
+                        .newBuilder()
+                        .header("ETag", "\"etag-fresh-2\"")
+                        .build()
+                }
+                request.method == "POST" -> {
+                    createCalls.incrementAndGet()
+                    error("Should not create duplicate file when findAppDataFile finds fresh-id")
+                }
+                else -> error("Unexpected request: ${request.method} ${request.url}")
+            }
+        }
+
+        val result = MeowmiDriveClient(client).syncWithEtagRetry(
+            accessToken = "tok",
+            knownFileId = "stale-id",
+        ) { remote ->
+            remote.shouldNotBeNull()
+            remote
+        }
+
+        val success = result.shouldBeInstanceOf<DriveSyncRetryResult.Success>()
+        success.fileId shouldBe "fresh-id"
+        patchTarget.get() shouldBe "fresh-id"
+        createCalls.get() shouldBe 0
+    }
+
+    @Test
+    fun `missing ETag on media download queries metadata ETag or aborts safely without blind overwrite`() = runTest {
+        val payloadBytes = MeowmiSyncCodec.encodeEnvelopeGzip(SyncEnvelopeV1(updatedAt = 500L))
+        val patchIfMatch = AtomicReference<String?>()
+
+        // Case 1: media GET omits ETag, metadata GET provides ETag -> PATCH uses If-Match
+        val fallbackClient = fakeOkHttpClient { request ->
+            when {
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files" -> {
+                    jsonResponse(
+                        request,
+                        200,
+                        """{"files":[{"id":"f1","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}]}""",
+                    )
+                }
+                request.method == "GET" &&
+                    request.url.encodedPath == "/drive/v3/files/f1" &&
+                    request.url.queryParameter("alt") == "media" -> {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(payloadBytes.toResponseBody("application/gzip".toMediaType()))
+                        .build()
+                }
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files/f1" -> {
+                    jsonResponse(request, 200, """{"id":"f1","version":"7"}""")
+                        .newBuilder()
+                        .header("ETag", "\"meta-etag-7\"")
+                        .build()
+                }
+                request.method == "PATCH" && request.url.encodedPath == "/upload/drive/v3/files/f1" -> {
+                    patchIfMatch.set(request.header("If-Match"))
+                    jsonResponse(request, 200, """{"id":"f1","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}""")
+                        .newBuilder()
+                        .header("ETag", "\"meta-etag-8\"")
+                        .build()
+                }
+                else -> error("Unexpected request: ${request.method} ${request.url}")
+            }
+        }
+
+        val fallbackResult = MeowmiDriveClient(fallbackClient).syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+        fallbackResult.shouldBeInstanceOf<DriveSyncRetryResult.Success>()
+        patchIfMatch.get() shouldBe "\"meta-etag-7\""
+
+        // Case 2: both media GET and metadata GET omit ETag -> aborts safely with zero PATCH calls
+        val patchCalls = AtomicInteger(0)
+        val noEtagClient = fakeOkHttpClient { request ->
+            when {
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files" -> {
+                    jsonResponse(
+                        request,
+                        200,
+                        """{"files":[{"id":"f2","name":"${MeowmiSyncCodec.SYNC_FILE_NAME}"}]}""",
+                    )
+                }
+                request.method == "GET" &&
+                    request.url.encodedPath == "/drive/v3/files/f2" &&
+                    request.url.queryParameter("alt") == "media" -> {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(payloadBytes.toResponseBody("application/gzip".toMediaType()))
+                        .build()
+                }
+                request.method == "GET" && request.url.encodedPath == "/drive/v3/files/f2" -> {
+                    jsonResponse(request, 200, """{"id":"f2","version":"7"}""")
+                }
+                request.method == "PATCH" -> {
+                    patchCalls.incrementAndGet()
+                    error("Must never PATCH without If-Match ETag")
+                }
+                else -> error("Unexpected request: ${request.method} ${request.url}")
+            }
+        }
+
+        val failed = MeowmiDriveClient(noEtagClient).syncWithEtagRetry("tok") { it ?: SyncEnvelopeV1() }
+        failed.shouldBeInstanceOf<DriveSyncRetryResult.Failed>()
+        patchCalls.get() shouldBe 0
+    }
+
     private fun fakeOkHttpClient(handler: (Request) -> Response): OkHttpClient {
         return OkHttpClient.Builder()
             .addInterceptor { chain -> handler(chain.request()) }

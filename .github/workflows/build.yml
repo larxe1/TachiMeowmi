@@ -55,6 +55,14 @@ jobs:
       - name: Test Windows Sync Bridge
         run: python3 -m unittest discover -s tools/windows-sync-bridge/tests -v
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Test Desktop WebUI
+        run: node --test desktop-webui/tests/test_webui.mjs
+
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
@@ -97,3 +105,36 @@ jobs:
         with:
           name: mapping-${{ github.sha }}
           path: app/build/outputs/mapping/release
+
+  build-windows:
+    name: Build & Self-Test Windows Launcher
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Windows launcher EXE
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outExe = Join-Path $env:RUNNER_TEMP "TachiMeowmi-check.exe"
+          powershell -ExecutionPolicy Bypass -File tools\windows-launcher\build-exe.ps1 -OutputPath $outExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows launcher build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Self-test Windows launcher EXE
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outExe = Join-Path $env:RUNNER_TEMP "TachiMeowmi-check.exe"
+          $proc = Start-Process -FilePath $outExe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          $reportPath = Join-Path $env:LOCALAPPDATA "TachiMeowmi\app\self-test.json"
+          if (Test-Path $reportPath) {
+            Get-Content -Path $reportPath
+          }
+          Remove-Item -Path $outExe -Force -ErrorAction SilentlyContinue
+          if ($proc.ExitCode -ne 0) {
+            throw "TachiMeowmi.exe --self-test failed with exit code $($proc.ExitCode)"
+          }

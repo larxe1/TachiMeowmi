@@ -90,6 +90,8 @@ class MeowmiSyncPreferences(
             categoryCount = prefs.getInt(KEY_LAST_COUNT_CATEGORY, 0),
             unifiedWorkCount = prefs.getInt(KEY_LAST_COUNT_WORK, 0),
             panelBookmarkCount = prefs.getInt(KEY_LAST_COUNT_BOOKMARK, 0),
+            extensionRepoCount = prefs.getInt(KEY_LAST_COUNT_EXTENSION_REPO, 0),
+            extensionCount = prefs.getInt(KEY_LAST_COUNT_EXTENSION, 0),
         )
         set(value) {
             prefs.edit()
@@ -98,6 +100,8 @@ class MeowmiSyncPreferences(
                 .putInt(KEY_LAST_COUNT_CATEGORY, value.categoryCount)
                 .putInt(KEY_LAST_COUNT_WORK, value.unifiedWorkCount)
                 .putInt(KEY_LAST_COUNT_BOOKMARK, value.panelBookmarkCount)
+                .putInt(KEY_LAST_COUNT_EXTENSION_REPO, value.extensionRepoCount)
+                .putInt(KEY_LAST_COUNT_EXTENSION, value.extensionCount)
                 .apply()
         }
 
@@ -107,7 +111,16 @@ class MeowmiSyncPreferences(
             .remove(KEY_ACCOUNT_EMAIL)
             .remove(KEY_ACCOUNT_DISPLAY_NAME)
             .remove(KEY_LAST_DRIVE_FILE_ID)
+            .remove(KEY_LAST_SYNCED_AT)
+            .remove(KEY_LAST_COUNT_MANGA)
+            .remove(KEY_LAST_COUNT_CHAPTER)
+            .remove(KEY_LAST_COUNT_CATEGORY)
+            .remove(KEY_LAST_COUNT_WORK)
+            .remove(KEY_LAST_COUNT_BOOKMARK)
+            .remove(KEY_LAST_COUNT_EXTENSION_REPO)
+            .remove(KEY_LAST_COUNT_EXTENSION)
             .apply()
+        clearFingerprints()
     }
 
     internal fun getMangaMetaHashes(): Map<String, String> = readStringMap(KEY_FP_MANGA_META)
@@ -117,6 +130,31 @@ class MeowmiSyncPreferences(
     internal fun getCategoryMetaHashes(): Map<String, String> = readStringMap(KEY_FP_CATEGORY_META)
 
     internal fun setCategoryMetaHashes(hashes: Map<String, String>) = writeStringMap(KEY_FP_CATEGORY_META, hashes)
+
+    internal fun getExtensionRepoMetaHashes(): Map<String, String> = readStringMap(KEY_FP_EXTENSION_REPO_META)
+
+    internal fun setExtensionRepoMetaHashes(hashes: Map<String, String>) =
+        writeStringMap(KEY_FP_EXTENSION_REPO_META, hashes)
+
+    internal fun getExtensionMetaHashes(): Map<String, String> = readStringMap(KEY_FP_EXTENSION_META)
+
+    internal fun setExtensionMetaHashes(hashes: Map<String, String>) = writeStringMap(KEY_FP_EXTENSION_META, hashes)
+
+    internal var extensionStorePriorityHash: String?
+        get() = fingerprintPrefs.getString(KEY_FP_EXTENSION_STORE_PRIORITY_HASH, null)
+        set(value) {
+            val editor = fingerprintPrefs.edit()
+            if (value == null) {
+                editor.remove(KEY_FP_EXTENSION_STORE_PRIORITY_HASH)
+            } else {
+                editor.putString(KEY_FP_EXTENSION_STORE_PRIORITY_HASH, value)
+            }
+            editor.apply()
+        }
+
+    internal var extensionStorePriorityUpdatedAt: Long
+        get() = fingerprintPrefs.getLong(KEY_FP_EXTENSION_STORE_PRIORITY_UPDATED_AT, 0L)
+        set(value) = fingerprintPrefs.edit().putLong(KEY_FP_EXTENSION_STORE_PRIORITY_UPDATED_AT, value).apply()
 
     internal fun getChapterFingerprints(): Map<String, SyncStateFingerprint> = readFingerprintMap(KEY_FP_CHAPTERS)
 
@@ -180,9 +218,15 @@ class MeowmiSyncPreferences(
         private const val KEY_LAST_COUNT_CATEGORY = "last_count_category"
         private const val KEY_LAST_COUNT_WORK = "last_count_work"
         private const val KEY_LAST_COUNT_BOOKMARK = "last_count_bookmark"
+        private const val KEY_LAST_COUNT_EXTENSION_REPO = "last_count_extension_repo"
+        private const val KEY_LAST_COUNT_EXTENSION = "last_count_extension"
 
         private const val KEY_FP_MANGA_META = "fp_manga_meta"
         private const val KEY_FP_CATEGORY_META = "fp_category_meta"
+        private const val KEY_FP_EXTENSION_REPO_META = "fp_extension_repo_meta"
+        private const val KEY_FP_EXTENSION_META = "fp_extension_meta"
+        private const val KEY_FP_EXTENSION_STORE_PRIORITY_HASH = "fp_extension_store_priority_hash"
+        private const val KEY_FP_EXTENSION_STORE_PRIORITY_UPDATED_AT = "fp_extension_store_priority_updated_at"
         private const val KEY_FP_CHAPTERS = "fp_chapters"
         private const val KEY_FP_TRACKS = "fp_tracks"
 

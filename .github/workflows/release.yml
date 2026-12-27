@@ -14,9 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release:
-    name: Build, Verify & Publish Release
+  build-android:
+    name: Build & Verify Android APKs
     runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.version_check.outputs.tag_name }}
+      meta_version: ${{ steps.version_check.outputs.meta_version }}
 
     steps:
       - name: Checkout repository
@@ -32,6 +35,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Verify version.json and build.gradle.kts lockstep
+        id: version_check
         shell: bash
         run: |
           set -euo pipefail
@@ -48,8 +52,8 @@ jobs:
             echo "::error::Pushed tag ${GITHUB_REF_NAME} does not match v$META_VERSION"
             exit 1
           fi
-          echo "TAG_NAME=v$META_VERSION" >> "$GITHUB_ENV"
-          echo "META_VERSION=$META_VERSION" >> "$GITHUB_ENV"
+          echo "tag_name=v$META_VERSION" >> "$GITHUB_OUTPUT"
+          echo "meta_version=$META_VERSION" >> "$GITHUB_OUTPUT"
           echo "Lockstep OK: version=$META_VERSION build=$META_BUILD"
 
       - name: Validate Android signing secrets
@@ -122,21 +126,97 @@ jobs:
         shell: bash
         run: rm -f "${{ runner.temp }}/tachimeowmi-release.jks" "${PWD}/keystore.properties"
 
+      - name: Stage Android APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android-assets
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk android-assets/TachiMeowmi-arm64-v8a-release.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk android-assets/TachiMeowmi-universal-release.apk
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apks
+          path: android-assets/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & Self-Test Windows Launcher
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Windows launcher EXE
+        shell: powershell
+        env:
+          GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.GOOGLE_DESKTOP_CLIENT_ID }}
+          GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File tools\windows-launcher\build-exe.ps1 -OutputPath release-windows\TachiMeowmi.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows launcher build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Self-test Windows launcher EXE
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "release-windows\TachiMeowmi.exe").Path
+          $proc = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          $reportPath = Join-Path $env:LOCALAPPDATA "TachiMeowmi\app\self-test.json"
+          if (Test-Path $reportPath) {
+            Get-Content -Path $reportPath
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "TachiMeowmi.exe --self-test failed with exit code $($proc.ExitCode)"
+          }
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-exe
+          path: release-windows/TachiMeowmi.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android, build-windows]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-apks
+          path: release-assets
+
+      - name: Download Windows EXE artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-exe
+          path: release-assets
+
       - name: Prepare release assets and enrich version.json
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk release-assets/TachiMeowmi-arm64-v8a-release.apk
-          cp app/build/outputs/apk/release/app-universal-release.apk release-assets/TachiMeowmi-universal-release.apk
-
           ARM64_SIZE=$(stat -c%s release-assets/TachiMeowmi-arm64-v8a-release.apk)
           ARM64_SHA=$(sha256sum release-assets/TachiMeowmi-arm64-v8a-release.apk | awk '{print tolower($1)}')
           UNIV_SIZE=$(stat -c%s release-assets/TachiMeowmi-universal-release.apk)
           UNIV_SHA=$(sha256sum release-assets/TachiMeowmi-universal-release.apk | awk '{print tolower($1)}')
+          WIN_SIZE=$(stat -c%s release-assets/TachiMeowmi.exe)
+          WIN_SHA=$(sha256sum release-assets/TachiMeowmi.exe | awk '{print tolower($1)}')
 
           ARM64_SIZE="$ARM64_SIZE" ARM64_SHA="$ARM64_SHA" \
           UNIV_SIZE="$UNIV_SIZE" UNIV_SHA="$UNIV_SHA" \
+          WIN_SIZE="$WIN_SIZE" WIN_SHA="$WIN_SHA" \
           node -e '
             const fs = require("fs");
             const meta = JSON.parse(fs.readFileSync("version.json", "utf8"));
@@ -155,6 +235,9 @@ jobs:
                 sha256: process.env.UNIV_SHA.toLowerCase()
               }
             };
+            meta.windowsAssetName = "TachiMeowmi.exe";
+            meta.windowsSizeBytes = Number(process.env.WIN_SIZE);
+            meta.windowsSha256 = process.env.WIN_SHA.toLowerCase();
             fs.writeFileSync("release-assets/version.json", JSON.stringify(meta, null, 2) + "\n", "utf8");
             fs.writeFileSync("release-assets/notes.txt", String(meta.releaseNotes || "").trim() + "\n", "utf8");
           '
@@ -162,10 +245,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.TAG_NAME }}
-          name: TachiMeowmi ${{ env.TAG_NAME }}
+          tag_name: ${{ needs.build-android.outputs.tag_name }}
+          name: TachiMeowmi ${{ needs.build-android.outputs.tag_name }}
           body_path: release-assets/notes.txt
           files: |
             release-assets/TachiMeowmi-arm64-v8a-release.apk
             release-assets/TachiMeowmi-universal-release.apk
+            release-assets/TachiMeowmi.exe
             release-assets/version.json

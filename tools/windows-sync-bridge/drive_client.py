@@ -50,6 +50,10 @@ class ETagConflictError(DriveError):
     """Raised when Drive returns HTTP 412 Precondition Failed."""
 
 
+class DriveNotFoundError(DriveError):
+    """Raised when a Drive file no longer exists (HTTP 404)."""
+
+
 @dataclass
 class HttpResponse:
     status: int
@@ -431,6 +435,8 @@ class GoogleDriveClient:
         if resp.status == 401:
             self.refresh_access_token()
             resp = self.transport("GET", url, self._auth_headers(), None, 60)
+        if resp.status == 404:
+            raise DriveNotFoundError(f"Sync file {file_id} not found on Drive (HTTP 404).")
         if resp.status != 200:
             raise DriveError(f"Failed to download sync file {file_id} (HTTP {resp.status}).")
         etag = resp.header("ETag")
@@ -473,6 +479,8 @@ class GoogleDriveClient:
         if resp.status == 401:
             self.refresh_access_token()
             resp = self.transport("PATCH", url, self._auth_headers(extra), payload_bytes, 60)
+        if resp.status == 404:
+            raise DriveNotFoundError(f"Drive sync file {file_id} no longer exists (HTTP 404).")
         if resp.status == 412:
             raise ETagConflictError(
                 "Drive file changed on another device during upload (HTTP 412 Precondition Failed)."
@@ -490,23 +498,29 @@ class GoogleDriveClient:
         skip_if_unchanged: bool = True,
     ) -> SyncUploadResult:
         """Download, merge, and upload with If-Match optimistic concurrency retries."""
-        existing = self.find_app_data_file(filename)
-        if existing is None:
-            merged = merge_fn(None)
-            payload = encode_gzip_json(merged)
-            file_id, etag = self.create_app_data_file(filename, payload)
-            return SyncUploadResult(
-                envelope=merged,
-                file_id=file_id,
-                etag=etag,
-                created=True,
-                skipped=False,
-                retries=0,
-            )
-
-        file_id = str(existing["id"])
         for attempt in range(max_retries + 1):
-            raw_bytes, etag = self.download_with_etag(file_id)
+            existing = self.find_app_data_file(filename)
+            if existing is None:
+                merged = merge_fn(None)
+                payload = encode_gzip_json(merged)
+                file_id, etag = self.create_app_data_file(filename, payload)
+                return SyncUploadResult(
+                    envelope=merged,
+                    file_id=file_id,
+                    etag=etag,
+                    created=True,
+                    skipped=False,
+                    retries=attempt,
+                )
+
+            file_id = str(existing["id"])
+            try:
+                raw_bytes, etag = self.download_with_etag(file_id)
+            except DriveNotFoundError:
+                if attempt >= max_retries:
+                    raise
+                continue
+
             remote_env = decode_gzip_json(raw_bytes)
             merged = merge_fn(remote_env)
             if skip_if_unchanged and envelopes_content_equal(remote_env, merged):
@@ -529,7 +543,7 @@ class GoogleDriveClient:
                     skipped=False,
                     retries=attempt,
                 )
-            except ETagConflictError:
+            except (ETagConflictError, DriveNotFoundError):
                 if attempt >= max_retries:
                     raise
         raise ETagConflictError("Exceeded maximum ETag retry attempts.")

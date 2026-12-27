@@ -10,12 +10,33 @@ const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob):/i;
 const OFFLINE_SYNC_STATUS = {
     available: false,
     hasCredentials: false,
+    usingBuiltInCredentials: false,
     isSignedIn: false,
     autoSync: false,
     isBusy: false,
+    authError: false,
     statusText: 'Standalone mode',
     lastSyncedAt: '',
     clientIdMasked: '',
+    lastError: '',
+    summary: null,
+};
+
+const OFFLINE_UPDATE_STATUS = {
+    available: false,
+    currentVersion: '',
+    currentBuild: 0,
+    state: 'idle',
+    latestVersion: '',
+    latestBuild: 0,
+    releaseNotes: '',
+    downloadProgress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    statusText: '',
+    error: '',
+    checkedAt: '',
+    authError: false,
 };
 
 /**
@@ -792,7 +813,10 @@ let cachedSyncConfigPromise = null;
 
 async function fetchSyncConfig() {
     try {
-        const response = await fetch(SYNC_CONFIG_ENDPOINT, { cache: 'no-store' });
+        const separator = SYNC_CONFIG_ENDPOINT.includes('?') ? '&' : '?';
+        const response = await fetch(`${SYNC_CONFIG_ENDPOINT}${separator}_t=${Date.now()}`, {
+            cache: 'no-store',
+        });
         if (!response.ok) return null;
         const cfg = await response.json();
         if (!cfg || typeof cfg.apiBase !== 'string' || typeof cfg.token !== 'string') {
@@ -802,6 +826,7 @@ async function fetchSyncConfig() {
             apiBase: cfg.apiBase.replace(/\/+$/, ''),
             token: cfg.token,
             version: cfg.version || '',
+            build: Number.isFinite(Number(cfg.build)) ? Math.trunc(Number(cfg.build)) : 0,
             suwayomiVersion: cfg.suwayomiVersion || '',
         };
     } catch {
@@ -809,7 +834,7 @@ async function fetchSyncConfig() {
     }
 }
 
-async function syncRequest(path, { method = 'GET', body } = {}) {
+async function syncRequest(path, { method = 'GET', body } = {}, hasRetried = false) {
     const config = await syncBridge.loadConfig();
     if (!config) {
         return {
@@ -840,11 +865,39 @@ async function syncRequest(path, { method = 'GET', body } = {}) {
             data = null;
         }
         if (!response.ok) {
+            const isAuthStatus = response.status === 403 || response.status === 401;
+            if (isAuthStatus && !hasRetried) {
+                const refreshed = await syncBridge.loadConfig(true);
+                if (refreshed) {
+                    return syncRequest(path, { method, body }, true);
+                }
+            }
+            const message = data?.error || (isAuthStatus
+                ? 'Bridge authorization failed. Click Reconnect.'
+                : `Sync bridge returned HTTP ${response.status}`);
+            const code = data?.code || (isAuthStatus ? 'INVALID_TOKEN' : `HTTP_${response.status}`);
+            const fallbackStatus = {
+                ...OFFLINE_SYNC_STATUS,
+                available: true,
+                authError: isAuthStatus,
+                statusText: message,
+                lastError: message,
+            };
             return {
                 ok: false,
                 offline: false,
-                error: data?.error || `Sync bridge returned HTTP ${response.status}`,
-                status: data?.status || { ...OFFLINE_SYNC_STATUS, available: true },
+                httpStatus: response.status,
+                code,
+                authError: isAuthStatus,
+                error: message,
+                status: data?.status
+                    ? {
+                        ...data.status,
+                        available: true,
+                        authError: isAuthStatus || Boolean(data.status.authError),
+                        lastError: data.status.lastError || message,
+                    }
+                    : fallbackStatus,
             };
         }
         return data ?? { ok: true };
@@ -888,6 +941,10 @@ export const syncBridge = {
         return syncRequest('/sync/login', { method: 'POST' });
     },
 
+    async logout() {
+        return syncRequest('/sync/logout', { method: 'POST' });
+    },
+
     async runSync() {
         return syncRequest('/sync/run', { method: 'POST' });
     },
@@ -897,5 +954,43 @@ export const syncBridge = {
             method: 'POST',
             body: { enabled: Boolean(enabled) },
         });
+    },
+};
+
+export const updaterBridge = {
+    async getStatus() {
+        const result = await syncRequest('/update/status', { method: 'GET' });
+        if (result && result.update && typeof result.update === 'object') {
+            return { ...OFFLINE_UPDATE_STATUS, ...result.update, available: result.update.available !== false };
+        }
+        if (result && result.available === true && typeof result.state === 'string') {
+            return { ...OFFLINE_UPDATE_STATUS, ...result };
+        }
+        if (result && result.offline) {
+            return { ...OFFLINE_UPDATE_STATUS };
+        }
+        if (result && result.ok === false) {
+            return {
+                ...OFFLINE_UPDATE_STATUS,
+                available: true,
+                authError: Boolean(result.authError),
+                state: 'error',
+                statusText: result.error || 'Could not reach desktop updater.',
+                error: result.error || 'Could not reach desktop updater.',
+            };
+        }
+        return { ...OFFLINE_UPDATE_STATUS };
+    },
+
+    async checkForUpdates() {
+        return syncRequest('/update/check', { method: 'POST' });
+    },
+
+    async installUpdate() {
+        return syncRequest('/update/install', { method: 'POST' });
+    },
+
+    async cancelUpdate() {
+        return syncRequest('/update/cancel', { method: 'POST' });
     },
 };

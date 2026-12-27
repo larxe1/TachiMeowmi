@@ -37,6 +37,8 @@ data class DriveFileRef(
 
 class DriveUnauthorizedException(message: String) : IllegalStateException(message)
 
+class DriveRateLimitException(message: String) : IllegalStateException(message)
+
 sealed interface DriveDownloadResult {
     data class Success(val bytes: ByteArray, val etag: String?) : DriveDownloadResult {
         override fun equals(other: Any?): Boolean {
@@ -97,7 +99,14 @@ class MeowmiDriveClient(
 
             httpClient.newCall(request).execute().use { response ->
                 val body = response.body.string()
-                if (response.code == 401 || response.code == 403) {
+                if (isRateLimitOrQuotaError(response.code, body)) {
+                    return@withContext Result.failure(
+                        DriveRateLimitException(
+                            "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                        ),
+                    )
+                }
+                if (isUnauthorizedHttpError(response.code, body)) {
                     return@withContext Result.failure(
                         DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
                     )
@@ -152,7 +161,14 @@ class MeowmiDriveClient(
 
                 httpClient.newCall(request).execute().use { response ->
                     val body = response.body.string()
-                    if (response.code == 401 || response.code == 403) {
+                    if (isRateLimitOrQuotaError(response.code, body)) {
+                        return@withContext Result.failure(
+                            DriveRateLimitException(
+                                "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                            ),
+                        )
+                    }
+                    if (isUnauthorizedHttpError(response.code, body)) {
                         return@withContext Result.failure(
                             DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
                         )
@@ -212,12 +228,72 @@ class MeowmiDriveClient(
                         etag = response.header("ETag"),
                     )
                     404 -> DriveDownloadResult.NotFound
-                    401, 403 -> DriveDownloadResult.Unauthorized
+                    401 -> DriveDownloadResult.Unauthorized
+                    403 -> {
+                        val body = response.body.string()
+                        if (isRateLimitOrQuotaError(response.code, body)) {
+                            DriveDownloadResult.HttpError(code = 403, body = body.take(500))
+                        } else {
+                            DriveDownloadResult.Unauthorized
+                        }
+                    }
                     else -> DriveDownloadResult.HttpError(
                         code = response.code,
                         body = response.body.string().take(500),
                     )
                 }
+            }
+        }
+
+    suspend fun fetchFileMetadataEtag(accessToken: String, fileId: String): Result<String?> =
+        withContext(Dispatchers.IO) {
+            try {
+                val url = HttpUrl.Builder()
+                    .scheme("https")
+                    .host(DRIVE_API_HOST)
+                    .addPathSegments("drive/v3/files")
+                    .addPathSegment(fileId)
+                    .addQueryParameter("fields", "id,version,md5Checksum,modifiedTime")
+                    .build()
+
+                val request = Request.Builder()
+                    .url(url)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val body = response.body.string()
+                    if (response.code == 404) {
+                        return@withContext Result.success(null)
+                    }
+                    if (isRateLimitOrQuotaError(response.code, body)) {
+                        return@withContext Result.failure(
+                            DriveRateLimitException(
+                                "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                            ),
+                        )
+                    }
+                    if (isUnauthorizedHttpError(response.code, body)) {
+                        return@withContext Result.failure(
+                            DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
+                        )
+                    }
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            IllegalStateException(
+                                "Failed to fetch cloud sync file metadata (HTTP ${response.code}).",
+                            ),
+                        )
+                    }
+                    val etag = response.header("ETag")?.takeIf { it.isNotBlank() }
+                    Result.success(etag)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
             }
         }
 
@@ -273,7 +349,14 @@ class MeowmiDriveClient(
                     }
                 }
                 412 -> DriveUploadResult.PreconditionFailed
-                401, 403 -> DriveUploadResult.Unauthorized
+                401 -> DriveUploadResult.Unauthorized
+                403 -> {
+                    if (isRateLimitOrQuotaError(response.code, body)) {
+                        DriveUploadResult.HttpError(code = 403, body = body.take(500))
+                    } else {
+                        DriveUploadResult.Unauthorized
+                    }
+                }
                 else -> DriveUploadResult.HttpError(code = response.code, body = body.take(500))
             }
         }
@@ -286,6 +369,12 @@ class MeowmiDriveClient(
         bytes: ByteArray,
         etag: String?,
     ): DriveUploadResult = withContext(Dispatchers.IO) {
+        val requiredEtag = etag?.takeIf { it.isNotBlank() }
+            ?: return@withContext DriveUploadResult.HttpError(
+                code = 428,
+                body = "Missing ETag for conditional If-Match update.",
+            )
+
         val url = HttpUrl.Builder()
             .scheme("https")
             .host(DRIVE_API_HOST)
@@ -295,17 +384,15 @@ class MeowmiDriveClient(
             .addQueryParameter("fields", "id,name")
             .build()
 
-        val requestBuilder = Request.Builder()
+        val request = Request.Builder()
             .url(url)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("Authorization", "Bearer $accessToken")
+            .header("If-Match", requiredEtag)
             .patch(bytes.toRequestBody(mimeType.toMediaType()))
+            .build()
 
-        if (!etag.isNullOrBlank()) {
-            requestBuilder.header("If-Match", etag)
-        }
-
-        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             val body = response.body.string()
             when (response.code) {
                 in 200..299 -> {
@@ -315,7 +402,14 @@ class MeowmiDriveClient(
                     DriveUploadResult.Success(fileId = returnedId, etag = response.header("ETag"))
                 }
                 412 -> DriveUploadResult.PreconditionFailed
-                401, 403 -> DriveUploadResult.Unauthorized
+                401 -> DriveUploadResult.Unauthorized
+                403 -> {
+                    if (isRateLimitOrQuotaError(response.code, body)) {
+                        DriveUploadResult.HttpError(code = 403, body = body.take(500))
+                    } else {
+                        DriveUploadResult.Unauthorized
+                    }
+                }
                 else -> DriveUploadResult.HttpError(code = response.code, body = body.take(500))
             }
         }
@@ -332,7 +426,9 @@ class MeowmiDriveClient(
         var currentFileId = knownFileId?.takeIf { it.isNotBlank() }
 
         for (attempt in 1..attemptsLimit) {
+            var queriedLookupThisAttempt = false
             if (currentFileId == null || attempt > 1) {
+                currentFileId = null
                 val lookup = findAppDataFile(accessToken, fileName)
                 val lookupError = lookup.exceptionOrNull()
                 if (lookupError != null) {
@@ -345,16 +441,61 @@ class MeowmiDriveClient(
                     )
                 }
                 currentFileId = lookup.getOrNull()?.id
+                queriedLookupThisAttempt = true
             }
 
             var remoteEnvelope: SyncEnvelopeV1? = null
             var remoteEtag: String? = null
 
-            val resolvedId = currentFileId
+            var resolvedId = currentFileId
             if (resolvedId != null) {
-                when (val downloaded = downloadWithEtag(accessToken, resolvedId)) {
+                var downloaded = downloadWithEtag(accessToken, resolvedId)
+                if (downloaded is DriveDownloadResult.NotFound && !queriedLookupThisAttempt) {
+                    // Cached file id is stale; re-query Drive before assuming no file exists.
+                    currentFileId = null
+                    val lookup = findAppDataFile(accessToken, fileName)
+                    val lookupError = lookup.exceptionOrNull()
+                    if (lookupError != null) {
+                        if (lookupError is DriveUnauthorizedException) {
+                            return DriveSyncRetryResult.Unauthorized
+                        }
+                        return DriveSyncRetryResult.Failed(
+                            message = lookupError.message ?: "Failed to re-locate cloud sync file.",
+                            cause = lookupError,
+                        )
+                    }
+                    resolvedId = lookup.getOrNull()?.id
+                    currentFileId = resolvedId
+                    downloaded = if (resolvedId != null) {
+                        downloadWithEtag(accessToken, resolvedId)
+                    } else {
+                        DriveDownloadResult.NotFound
+                    }
+                }
+
+                when (downloaded) {
                     is DriveDownloadResult.Success -> {
-                        remoteEtag = downloaded.etag
+                        remoteEtag = downloaded.etag?.takeIf { it.isNotBlank() }
+                        if (remoteEtag == null && resolvedId != null) {
+                            val metaResult = fetchFileMetadataEtag(accessToken, resolvedId)
+                            val metaError = metaResult.exceptionOrNull()
+                            if (metaError != null) {
+                                if (metaError is DriveUnauthorizedException) {
+                                    return DriveSyncRetryResult.Unauthorized
+                                }
+                                return DriveSyncRetryResult.Failed(
+                                    message = metaError.message ?: "Failed to read cloud sync file ETag.",
+                                    cause = metaError,
+                                )
+                            }
+                            remoteEtag = metaResult.getOrNull()?.takeIf { it.isNotBlank() }
+                        }
+                        if (remoteEtag == null) {
+                            return DriveSyncRetryResult.Failed(
+                                message = "Google Drive did not return an ETag for cloud sync file; " +
+                                    "aborting update to avoid overwriting remote changes.",
+                            )
+                        }
                         remoteEnvelope = try {
                             if (downloaded.bytes.isEmpty()) {
                                 null
@@ -369,14 +510,16 @@ class MeowmiDriveClient(
                         }
                     }
                     DriveDownloadResult.NotFound -> {
-                        // Cached file id no longer exists; fall back to create on this attempt.
                         currentFileId = null
                     }
                     DriveDownloadResult.Unauthorized -> return DriveSyncRetryResult.Unauthorized
                     is DriveDownloadResult.HttpError -> {
-                        return DriveSyncRetryResult.Failed(
-                            message = "Failed to download cloud sync file (HTTP ${downloaded.code}).",
-                        )
+                        val message = if (isRateLimitOrQuotaError(downloaded.code, downloaded.body)) {
+                            "Google Drive rate limit or quota exceeded (HTTP ${downloaded.code}). Try again shortly."
+                        } else {
+                            "Failed to download cloud sync file (HTTP ${downloaded.code})."
+                        }
+                        return DriveSyncRetryResult.Failed(message = message)
                     }
                 }
             }
@@ -412,16 +555,24 @@ class MeowmiDriveClient(
                     )
                 }
                 DriveUploadResult.PreconditionFailed -> {
+                    currentFileId = null
                     if (attempt == attemptsLimit) {
                         return DriveSyncRetryResult.ConflictExhausted(attempts = attemptsLimit)
                     }
-                    // Continue loop: re-download latest payload + ETag, re-merge, and re-upload.
+                    // Continue loop: re-query file id, re-download latest payload + ETag, re-merge, and re-upload.
                 }
                 DriveUploadResult.Unauthorized -> return DriveSyncRetryResult.Unauthorized
                 is DriveUploadResult.HttpError -> {
-                    return DriveSyncRetryResult.Failed(
-                        message = "Failed to upload cloud sync file (HTTP ${uploadResult.code}).",
-                    )
+                    if (uploadResult.code == 404 && attempt < attemptsLimit) {
+                        currentFileId = null
+                        continue
+                    }
+                    val message = if (isRateLimitOrQuotaError(uploadResult.code, uploadResult.body)) {
+                        "Google Drive rate limit or quota exceeded (HTTP ${uploadResult.code}). Try again shortly."
+                    } else {
+                        "Failed to upload cloud sync file (HTTP ${uploadResult.code})."
+                    }
+                    return DriveSyncRetryResult.Failed(message = message)
                 }
             }
         }
@@ -496,6 +647,42 @@ class MeowmiDriveClient(
         const val GZIP_MIME_TYPE = "application/gzip"
         const val JPEG_MIME_TYPE = "image/jpeg"
         const val DEFAULT_MAX_ETAG_ATTEMPTS = 3
+
+        private val RATE_LIMIT_REASONS = setOf(
+            "ratelimitexceeded",
+            "userratelimitexceeded",
+            "quotaexceeded",
+            "dailylimitexceeded",
+            "sharingratelimitexceeded",
+            "backenderror",
+        )
+
+        internal fun isRateLimitOrQuotaError(code: Int, body: String): Boolean {
+            if (code == 429) return true
+            if (code != 403 || body.isBlank()) return false
+            val root = runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+                ?: return false
+            val errorObj = root["error"]?.jsonObject ?: return false
+            val errors = errorObj["errors"]?.jsonArray.orEmpty()
+            for (entry in errors) {
+                val reason = runCatching {
+                    entry.jsonObject["reason"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                if (!reason.isNullOrBlank() && reason.lowercase() in RATE_LIMIT_REASONS) {
+                    return true
+                }
+            }
+            val status = errorObj["status"]?.jsonPrimitive?.contentOrNull?.lowercase()
+            return status == "resource_exhausted"
+        }
+
+        internal fun isUnauthorizedHttpError(code: Int, body: String): Boolean {
+            return when (code) {
+                401 -> true
+                403 -> !isRateLimitOrQuotaError(code, body)
+                else -> false
+            }
+        }
 
         fun defaultHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()

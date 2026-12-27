@@ -4,10 +4,13 @@ import app.tachimeowmi.data.MeowmiMetaDatabase
 import app.tachimeowmi.data.SyncEntityType
 import app.tachimeowmi.data.SyncSnapshotRecord
 import app.tachimeowmi.data.SyncTombstoneRecord
+import eu.kanade.tachiyomi.extension.model.Extension
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
+import mihon.domain.extension.model.ContentWarning
+import mihon.domain.extension.model.ExtensionStore
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
@@ -448,6 +451,359 @@ class MeowmiSyncMergerTest {
 
         db.clearSyncMetadata()
         db.getSyncTombstones().shouldBeEmpty()
+        db.getSyncSnapshots().shouldBeEmpty()
+    }
+
+    @Test
+    fun `extension repos normalize URLs merge LWW with tie-breaks and honor tombstone delete and revival`() {
+        val local = SyncEnvelopeV1(
+            extensionRepos = listOf(
+                SyncExtensionRepoV1(
+                    indexUrl = "  https://repo.example.com/index.min.json/// ",
+                    name = "Keiyoushi",
+                    signingKey = "abc123",
+                    isLegacy = false,
+                    extensionListUrl = "https://repo.example.com/ext.json",
+                    updatedAt = 2_000L,
+                ),
+                SyncExtensionRepoV1(
+                    indexUrl = "https://tie.example.com/index.min.json",
+                    name = "Local Tie",
+                    signingKey = "local-key",
+                    isLegacy = true,
+                    extensionListUrl = null,
+                    updatedAt = 1_000L,
+                ),
+                SyncExtensionRepoV1(
+                    indexUrl = "https://removed.example.com/index.min.json/",
+                    name = "Removed Repo",
+                    updatedAt = 1_000L,
+                ),
+            ),
+        )
+        val remote = SyncEnvelopeV1(
+            extensionRepos = listOf(
+                SyncExtensionRepoV1(
+                    indexUrl = "https://repo.example.com/index.min.json",
+                    name = "Old Name",
+                    signingKey = null,
+                    isLegacy = null,
+                    updatedAt = 1_500L,
+                ),
+                SyncExtensionRepoV1(
+                    indexUrl = "https://tie.example.com/index.min.json/",
+                    name = "Remote Tie",
+                    signingKey = null,
+                    isLegacy = null,
+                    extensionListUrl = "https://tie.example.com/list.json",
+                    updatedAt = 1_000L,
+                ),
+            ),
+            deletedExtensionRepos = listOf(
+                SyncExtensionRepoTombstoneV1(
+                    indexUrl = "https://removed.example.com/index.min.json",
+                    deletedAt = 1_500L,
+                ),
+            ),
+        )
+
+        val merged = MeowmiSyncMerger.merge(local = local, remote = remote)
+        merged.extensionRepos.map { it.indexUrl } shouldContainExactly listOf(
+            "https://repo.example.com/index.min.json",
+            "https://tie.example.com/index.min.json",
+        )
+        merged.deletedExtensionRepos shouldContainExactly listOf(
+            SyncExtensionRepoTombstoneV1(
+                indexUrl = "https://removed.example.com/index.min.json",
+                deletedAt = 1_500L,
+            ),
+        )
+
+        val keiyoushi = merged.extensionRepos.first { it.indexUrl == "https://repo.example.com/index.min.json" }
+        keiyoushi.name shouldBe "Keiyoushi"
+        keiyoushi.signingKey shouldBe "abc123"
+        keiyoushi.isLegacy shouldBe false
+        keiyoushi.updatedAt shouldBe 2_000L
+
+        val tieRepo = merged.extensionRepos.first { it.indexUrl == "https://tie.example.com/index.min.json" }
+        tieRepo.name shouldBe "Remote Tie"
+        tieRepo.signingKey shouldBe "local-key"
+        tieRepo.isLegacy shouldBe true
+        tieRepo.extensionListUrl shouldBe "https://tie.example.com/list.json"
+
+        // Revival when updatedAt == deletedAt clears tombstone
+        val revived = MeowmiSyncMerger.merge(
+            local = SyncEnvelopeV1(
+                extensionRepos = listOf(
+                    SyncExtensionRepoV1(
+                        indexUrl = "https://removed.example.com/index.min.json/",
+                        name = "Revived Repo",
+                        updatedAt = 1_500L,
+                    ),
+                ),
+            ),
+            remote = merged,
+        )
+        revived.extensionRepos.any { it.indexUrl == "https://removed.example.com/index.min.json" } shouldBe true
+        revived.deletedExtensionRepos.shouldBeEmpty()
+    }
+
+    @Test
+    fun `installed extensions merge LWW tie-break by versionCode normalize repoUrl and honor tombstones`() {
+        val local = SyncEnvelopeV1(
+            extensions = listOf(
+                SyncExtensionV1(
+                    pkgName = " eu.kanade.tachiyomi.extension.en.mangadex ",
+                    name = "MangaDex",
+                    lang = "en",
+                    repoUrl = "https://repo.example.com/index.min.json/",
+                    versionCode = 140L,
+                    updatedAt = 2_000L,
+                ),
+                SyncExtensionV1(
+                    pkgName = "eu.kanade.tachiyomi.extension.en.removed",
+                    name = "Removed",
+                    lang = "en",
+                    versionCode = 10L,
+                    updatedAt = 1_000L,
+                ),
+            ),
+        )
+        val remote = SyncEnvelopeV1(
+            extensions = listOf(
+                SyncExtensionV1(
+                    pkgName = "eu.kanade.tachiyomi.extension.en.mangadex",
+                    name = "MangaDex",
+                    lang = "en",
+                    repoUrl = "https://repo.example.com/index.min.json",
+                    versionCode = 155L,
+                    updatedAt = 2_000L,
+                ),
+            ),
+            deletedExtensions = listOf(
+                SyncExtensionTombstoneV1(
+                    pkgName = "eu.kanade.tachiyomi.extension.en.removed",
+                    deletedAt = 1_200L,
+                ),
+            ),
+        )
+
+        val merged = MeowmiSyncMerger.merge(local = local, remote = remote)
+        merged.extensions shouldHaveSize 1
+        merged.extensions.single().apply {
+            pkgName shouldBe "eu.kanade.tachiyomi.extension.en.mangadex"
+            repoUrl shouldBe "https://repo.example.com/index.min.json"
+            versionCode shouldBe 155L
+        }
+        merged.deletedExtensions shouldContainExactly listOf(
+            SyncExtensionTombstoneV1(
+                pkgName = "eu.kanade.tachiyomi.extension.en.removed",
+                deletedAt = 1_200L,
+            ),
+        )
+
+        // Revival with updatedAt > deletedAt
+        val revived = MeowmiSyncMerger.merge(
+            local = SyncEnvelopeV1(
+                extensions = listOf(
+                    SyncExtensionV1(
+                        pkgName = "eu.kanade.tachiyomi.extension.en.removed",
+                        name = "Removed Revived",
+                        lang = "en",
+                        versionCode = 12L,
+                        updatedAt = 2_500L,
+                    ),
+                ),
+            ),
+            remote = merged,
+        )
+        revived.extensions.map { it.pkgName } shouldContainExactly listOf(
+            "eu.kanade.tachiyomi.extension.en.mangadex",
+            "eu.kanade.tachiyomi.extension.en.removed",
+        )
+        revived.deletedExtensions.shouldBeEmpty()
+    }
+
+    @Test
+    fun `extensionStorePriority merges by updatedAt and prefers non-empty on ties`() {
+        val localNewer = MeowmiSyncMerger.merge(
+            local = SyncEnvelopeV1(
+                extensionStorePriority = listOf("key-a", "key-b"),
+                extensionStorePriorityUpdatedAt = 5_000L,
+            ),
+            remote = SyncEnvelopeV1(
+                extensionStorePriority = listOf("key-b", "key-a"),
+                extensionStorePriorityUpdatedAt = 4_000L,
+            ),
+        )
+        localNewer.extensionStorePriority shouldContainExactly listOf("key-a", "key-b")
+        localNewer.extensionStorePriorityUpdatedAt shouldBe 5_000L
+
+        val tiePrefersNonEmpty = MeowmiSyncMerger.merge(
+            local = SyncEnvelopeV1(
+                extensionStorePriority = listOf("key-local"),
+                extensionStorePriorityUpdatedAt = 3_000L,
+            ),
+            remote = SyncEnvelopeV1(
+                extensionStorePriority = emptyList(),
+                extensionStorePriorityUpdatedAt = 3_000L,
+            ),
+        )
+        tiePrefersNonEmpty.extensionStorePriority shouldContainExactly listOf("key-local")
+
+        val tiePrefersRemoteWhenBothNonEmpty = MeowmiSyncMerger.merge(
+            local = SyncEnvelopeV1(
+                extensionStorePriority = listOf("key-local"),
+                extensionStorePriorityUpdatedAt = 3_000L,
+            ),
+            remote = SyncEnvelopeV1(
+                extensionStorePriority = listOf("key-remote"),
+                extensionStorePriorityUpdatedAt = 3_000L,
+            ),
+        )
+        tiePrefersRemoteWhenBothNonEmpty.extensionStorePriority shouldContainExactly listOf("key-remote")
+    }
+
+    @Test
+    fun `first-sync timestamp helpers assign now for real state and preserve unchanged fingerprints`() {
+        // Categories / repos / extensions assign now on first sync (prevUpdatedAt == null)
+        MeowmiCloudSyncManager.resolveEntityUpdatedAt(
+            prevUpdatedAt = null,
+            prevHash = null,
+            currentHash = "h1",
+            now = 9_000L,
+        ) shouldBe 9_000L
+        MeowmiCloudSyncManager.resolveEntityUpdatedAt(
+            prevUpdatedAt = 5_000L,
+            prevHash = "h1",
+            currentHash = "h1",
+            now = 9_000L,
+        ) shouldBe 5_000L
+        MeowmiCloudSyncManager.resolveEntityUpdatedAt(
+            prevUpdatedAt = 5_000L,
+            prevHash = "h1",
+            currentHash = "h2",
+            now = 9_000L,
+        ) shouldBe 9_000L
+
+        // Chapters: first-sync with real progress gets now; untouched chapter gets 0L
+        MeowmiCloudSyncManager.resolveChapterLastModifiedAt(
+            prevFp = null,
+            currentHash = "true|false|12",
+            hasProgress = true,
+            now = 9_000L,
+        ) shouldBe 9_000L
+        MeowmiCloudSyncManager.resolveChapterLastModifiedAt(
+            prevFp = null,
+            currentHash = "false|false|0",
+            hasProgress = false,
+            now = 9_000L,
+        ) shouldBe 0L
+        MeowmiCloudSyncManager.resolveChapterLastModifiedAt(
+            prevFp = SyncStateFingerprint(hash = "true|false|12", modifiedAt = 4_000L),
+            currentHash = "true|false|12",
+            hasProgress = true,
+            now = 9_000L,
+        ) shouldBe 4_000L
+
+        // Tracks: first-sync existing track gets now (not 0L)
+        MeowmiCloudSyncManager.resolveTrackUpdatedAt(
+            prevFp = null,
+            currentHash = "t1",
+            now = 9_000L,
+        ) shouldBe 9_000L
+        MeowmiCloudSyncManager.resolveTrackUpdatedAt(
+            prevFp = SyncStateFingerprint(hash = "t1", modifiedAt = 3_000L),
+            currentHash = "t1",
+            now = 9_000L,
+        ) shouldBe 3_000L
+    }
+
+    @Test
+    fun `selectAvailableExtensionOffer prefers matching normalized repoUrl then store priority then versionCode`() {
+        val storeA = ExtensionStore(
+            indexUrl = "https://store-a.example/index.min.json/",
+            name = "Store A",
+            badgeLabel = "A",
+            signingKey = "key-a",
+            contact = ExtensionStore.Contact(website = "https://store-a.example", discord = null),
+            isLegacy = false,
+            extensionListUrl = null,
+        )
+        val storeB = ExtensionStore(
+            indexUrl = "https://store-b.example/index.min.json",
+            name = "Store B",
+            badgeLabel = "B",
+            signingKey = "key-b",
+            contact = ExtensionStore.Contact(website = "https://store-b.example", discord = null),
+            isLegacy = false,
+            extensionListUrl = null,
+        )
+        val offerA = Extension.Available(
+            name = "Sample",
+            pkgName = "eu.kanade.tachiyomi.extension.en.sample",
+            versionName = "1.4.10",
+            versionCode = 10L,
+            libVersion = 1.4,
+            lang = "en",
+            contentWarning = ContentWarning.SAFE,
+            sources = emptyList(),
+            apkUrl = "https://store-a.example/sample.apk",
+            iconUrl = "",
+            store = storeA,
+        )
+        val offerB = offerA.copy(
+            versionName = "1.4.20",
+            versionCode = 20L,
+            apkUrl = "https://store-b.example/sample.apk",
+            store = storeB,
+        )
+
+        val repoMatched = MeowmiCloudSyncManager.selectAvailableExtensionOffer(
+            syncExt = SyncExtensionV1(
+                pkgName = "eu.kanade.tachiyomi.extension.en.sample",
+                repoUrl = "https://store-a.example/index.min.json",
+            ),
+            available = listOf(offerB, offerA),
+            priorityOrder = listOf("key-b", "key-a"),
+        )
+        repoMatched shouldBe offerA
+
+        val priorityMatched = MeowmiCloudSyncManager.selectAvailableExtensionOffer(
+            syncExt = SyncExtensionV1(
+                pkgName = "eu.kanade.tachiyomi.extension.en.sample",
+                repoUrl = null,
+            ),
+            available = listOf(offerA, offerB),
+            priorityOrder = listOf("key-a", "key-b"),
+        )
+        priorityMatched shouldBe offerA
+    }
+
+    @Test
+    fun `in-memory MeowmiMetaDatabase supports extension entity types and panel bookmark snapshot update`() {
+        val db = MeowmiMetaDatabase.createInMemory()
+        db.upsertSyncSnapshots(
+            listOf(
+                SyncSnapshotRecord(SyncEntityType.EXTENSION_REPO, "https://repo.example/index.min.json", 1_000L),
+                SyncSnapshotRecord(SyncEntityType.EXTENSION, "eu.kanade.tachiyomi.extension.en.sample", 2_000L),
+            ),
+        )
+        db.getSyncSnapshots(SyncEntityType.EXTENSION_REPO) shouldHaveSize 1
+        db.getSyncSnapshots(SyncEntityType.EXTENSION) shouldHaveSize 1
+
+        val bmId = db.insertPanelBookmark(
+            mangaId = 1L,
+            chapterId = 2L,
+            pageIndex = 3,
+            note = null,
+            createdAt = 5_000L,
+            snapshotPath = null,
+        )
+        db.updatePanelBookmarkSnapshotPath(bmId, "/files/panel_1_2_3_5000.jpg")
+        db.getAllPanelBookmarks().single().snapshotPath shouldBe "/files/panel_1_2_3_5000.jpg"
+
+        db.clearAllSyncMetadata()
         db.getSyncSnapshots().shouldBeEmpty()
     }
 }

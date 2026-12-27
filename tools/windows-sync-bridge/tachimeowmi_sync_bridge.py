@@ -33,11 +33,14 @@ from suwayomi_client import (
     SuwayomiClient,
     SuwayomiError,
     build_local_envelope,
-    build_snapshot_from_envelope,
+    build_snapshot_from_library,
+    encode_mihon_backup_gz,
     normalize_graphql_url,
     plan_suwayomi_updates,
 )
-from sync_merger import SYNC_FILENAME, SyncEnvelopeV1, merge_windows_with_remote
+from sync_merger import SYNC_FILENAME, SyncEnvelopeV1, merge_windows_with_remote, normalize_pkg_name
+
+LAST_SYNC_SUMMARY_FILENAME = "last_sync_summary.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "googleClientId": "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
@@ -71,6 +74,10 @@ def _format_ts(ms: int) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def _format_iso_utc(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _build_clients(cfg: dict[str, Any]) -> tuple[GoogleDriveClient, SuwayomiClient]:
     drive = GoogleDriveClient(
         client_id=str(cfg.get("googleClientId", "")),
@@ -85,16 +92,30 @@ def _build_clients(cfg: dict[str, Any]) -> tuple[GoogleDriveClient, SuwayomiClie
     return drive, suwayomi
 
 
-def run_sync_once(drive: GoogleDriveClient, suwayomi: SuwayomiClient) -> dict[str, Any]:
-    now_ms = int(time.time() * 1000)
+def run_sync_once(
+    drive: GoogleDriveClient,
+    suwayomi: SuwayomiClient,
+    *,
+    state_dir: Path | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    resolved_now = int(time.time() * 1000) if now_ms is None else now_ms
+    resolved_state_dir = state_dir or drive.state_dir
+    snapshot_path = resolved_state_dir / "sync_snapshot.json"
+    summary_path = resolved_state_dir / LAST_SYNC_SUMMARY_FILENAME
     device_id = f"windows-{socket.gethostname()}"
-    snapshot = load_snapshot()
+    snapshot = load_snapshot(snapshot_path)
+
+    warnings: list[str] = []
+    repos_added = 0
+    extensions_installed = 0
+    manga_imported = 0
 
     library = suwayomi.fetch_library()
     local_env = build_local_envelope(
         library,
         snapshot=snapshot,
-        now_ms=now_ms,
+        now_ms=resolved_now,
         device_id=device_id,
     )
 
@@ -103,25 +124,188 @@ def run_sync_once(drive: GoogleDriveClient, suwayomi: SuwayomiClient) -> dict[st
         return merge_windows_with_remote(
             local_env,
             base_remote,
-            now_ms=now_ms,
+            now_ms=resolved_now,
             device_id=device_id,
         )
 
     result = drive.sync_with_etag_retry(_merge, filename=SYNC_FILENAME, max_retries=3)
-    plan = plan_suwayomi_updates(library, result.envelope)
-    applied = suwayomi.apply_plan(library, plan)
-    save_snapshot(build_snapshot_from_envelope(result.envelope, now_ms))
+    merged = result.envelope
+    initial_plan = plan_suwayomi_updates(library, merged)
+
+    # Phase A: Sync extension repos (add missing, remove tombstoned).
+    current_settings_repos = list(library.settings_extension_repos)
+    for repo_url in initial_plan.repos_to_add:
+        ok, err = suwayomi.add_extension_repo(repo_url, current_settings_repos=current_settings_repos)
+        if ok:
+            repos_added += 1
+            if repo_url not in current_settings_repos:
+                current_settings_repos.append(repo_url)
+            if err:
+                warnings.append(err)
+        elif err:
+            warnings.append(err)
+
+    for repo_url in initial_plan.repos_to_remove:
+        ok, err = suwayomi.remove_extension_repo(repo_url, current_settings_repos=current_settings_repos)
+        if ok and repo_url in current_settings_repos:
+            current_settings_repos.remove(repo_url)
+        if err:
+            warnings.append(err)
+
+    # Phase B: Refresh extension index if needed and install/uninstall extensions.
+    if repos_added > 0 or initial_plan.extensions_to_install or initial_plan.extensions_to_uninstall:
+        try:
+            suwayomi.refresh_extensions_index()
+        except SuwayomiError as exc:
+            warnings.append(f"Could not refresh extension index: {exc}")
+
+        try:
+            available_exts = suwayomi.fetch_extensions()
+        except SuwayomiError as exc:
+            available_exts = list(library.extensions)
+            warnings.append(f"Could not query extensions after refresh: {exc}")
+
+        ext_by_pkg = {normalize_pkg_name(e.pkg_name): e for e in available_exts}
+
+        for pkg_name in initial_plan.extensions_to_install:
+            ext_info = ext_by_pkg.get(pkg_name)
+            if ext_info is None:
+                warnings.append(f"Extension not found in configured repos: {pkg_name}")
+                continue
+            if ext_info.is_installed:
+                continue
+            try:
+                suwayomi.install_extension(pkg_name)
+                extensions_installed += 1
+            except SuwayomiError as exc:
+                warnings.append(f"Failed to install extension {pkg_name}: {exc}")
+
+        for pkg_name in initial_plan.extensions_to_uninstall:
+            ext_info = ext_by_pkg.get(pkg_name)
+            if ext_info is not None and not ext_info.is_installed:
+                continue
+            try:
+                suwayomi.uninstall_extension(pkg_name)
+            except SuwayomiError as exc:
+                warnings.append(f"Failed to uninstall extension {pkg_name}: {exc}")
+
+    # Phase D (pre-patch): Import missing favorite manga into Suwayomi.
+    missing_manga = list(initial_plan.missing_manga_to_import)
+    if missing_manga:
+        existing_non_lib = suwayomi.find_existing_mangas([(m.source, m.url) for m in missing_manga])
+        truly_missing = []
+        for m in missing_manga:
+            existing = existing_non_lib.get((m.source, m.url))
+            if existing is not None:
+                if not existing.in_library:
+                    try:
+                        suwayomi.set_manga_in_library(existing.id, True)
+                        manga_imported += 1
+                    except SuwayomiError as exc:
+                        warnings.append(f"Failed to re-add manga '{m.title or m.url}': {exc}")
+            else:
+                truly_missing.append(m)
+
+        if truly_missing:
+            try:
+                backup_gz = encode_mihon_backup_gz(truly_missing, merged.categories)
+                suwayomi.import_backup_gz(backup_gz)
+                manga_imported += len(truly_missing)
+            except SuwayomiError as exc:
+                warnings.append(f"Failed to import {len(truly_missing)} missing manga backup: {exc}")
+
+    # Re-fetch library after repo/extension/import operations for authoritative patching.
+    current_library = suwayomi.fetch_library()
+    patch_plan = plan_suwayomi_updates(current_library, merged)
+
+    # Best-effort fetchChapters for existing library manga missing chapters from merged envelope.
+    fetched_any_chapters = False
+    for manga_id in patch_plan.manga_ids_needing_chapter_fetch:
+        if suwayomi.fetch_chapters(manga_id):
+            fetched_any_chapters = True
+    if fetched_any_chapters:
+        current_library = suwayomi.fetch_library()
+        patch_plan = plan_suwayomi_updates(current_library, merged)
+
+    # Phases C & E: Apply authoritative GraphQL updates (categories, membership, chapters, deletions).
+    applied = suwayomi.apply_plan(current_library, patch_plan)
+
+    # Best-effort tracker sync for trackers logged in on Suwayomi.
+    if patch_plan.track_updates:
+        try:
+            trackers = suwayomi.fetch_trackers()
+            logged_in_ids = {t.id for t in trackers if t.is_logged_in}
+        except SuwayomiError as exc:
+            logged_in_ids = set()
+            warnings.append(f"Could not query Suwayomi trackers: {exc}")
+
+        local_manga_by_id = {m.id: m for m in current_library.mangas}
+        for manga_id, st in patch_plan.track_updates:
+            if st.trackerId not in logged_in_ids:
+                continue
+            lm = local_manga_by_id.get(manga_id)
+            if lm is None:
+                continue
+            existing_tr = next((t for t in lm.tracks if t.tracker_id == st.trackerId), None)
+            try:
+                record_id = existing_tr.id if existing_tr is not None else None
+                if record_id is None:
+                    record_id = suwayomi.bind_track(manga_id, st.trackerId, st.remoteId)
+                if record_id is not None:
+                    suwayomi.update_track(
+                        record_id,
+                        status=st.status,
+                        last_chapter_read=st.lastChapterRead,
+                        start_date=st.startDate if st.startDate > 0 else None,
+                        finish_date=st.finishDate if st.finishDate > 0 else None,
+                    )
+            except SuwayomiError as exc:
+                warnings.append(f"Tracker sync skipped for manga {manga_id} (tracker {st.trackerId}): {exc}")
+
+    # CRITICAL SNAPSHOT SAFETY: Build snapshot strictly from ACTUAL post-sync local Suwayomi state.
+    # Unapplied remote entities are NEVER written to sync_snapshot.json.
+    post_library = suwayomi.fetch_library()
+    save_snapshot(
+        build_snapshot_from_library(
+            post_library,
+            resolved_now,
+            merged_envelope=merged,
+            prev_snapshot=snapshot,
+        ),
+        snapshot_path,
+    )
+
+    actual_ext_count = sum(1 for e in post_library.extensions if e.is_installed)
+    actual_cat_count = sum(1 for c in post_library.categories if not c.is_default)
+    actual_manga_count = sum(1 for m in post_library.mangas if m.in_library)
+
+    last_sync_summary: dict[str, Any] = {
+        "syncedAt": _format_iso_utc(resolved_now),
+        "extensionRepos": len(post_library.extension_repos),
+        "extensionReposAdded": repos_added,
+        "extensions": actual_ext_count,
+        "extensionsInstalled": extensions_installed,
+        "manga": actual_manga_count,
+        "mangaImported": manga_imported,
+        "categories": actual_cat_count,
+        "chaptersUpdated": applied["chaptersUpdated"],
+        "warnings": warnings,
+    }
+    atomic_write_json(summary_path, last_sync_summary)
 
     return {
-        "syncedAtMs": now_ms,
+        "syncedAtMs": resolved_now,
         "created": result.created,
         "skippedUpload": result.skipped,
         "retries": result.retries,
-        "mangaCount": len(result.envelope.manga),
-        "categoryCount": len(result.envelope.categories),
-        "unifiedWorkCount": len(result.envelope.unifiedWorks),
-        "panelBookmarkCount": len(result.envelope.panelBookmarks),
+        "mangaCount": len(merged.manga),
+        "categoryCount": len(merged.categories),
+        "unifiedWorkCount": len(merged.unifiedWorks),
+        "panelBookmarkCount": len(merged.panelBookmarks),
+        "extensionRepoCount": len(merged.extensionRepos),
+        "extensionCount": len(merged.extensions),
         "applied": applied,
+        "summary": last_sync_summary,
     }
 
 
@@ -135,25 +319,47 @@ def cmd_login(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_logout(_args: argparse.Namespace) -> int:
+    state_dir = get_state_dir()
+    removed: list[str] = []
+    for filename in ("tokens.json", "sync_snapshot.json", LAST_SYNC_SUMMARY_FILENAME):
+        path = state_dir / filename
+        if path.is_file():
+            path.unlink()
+            removed.append(filename)
+    if removed:
+        print(f"Signed out and cleared local sync state: {', '.join(removed)}")
+    else:
+        print("Already signed out (no local tokens or sync state found).")
+    return 0
+
+
 def cmd_sync(_args: argparse.Namespace) -> int:
     cfg = _load_config()
     drive, suwayomi = _build_clients(cfg)
-    summary = run_sync_once(drive, suwayomi)
-    applied = summary["applied"]
-    action = "created" if summary["created"] else ("unchanged" if summary["skippedUpload"] else "updated")
+    result = run_sync_once(drive, suwayomi)
+    applied = result["applied"]
+    summary = result["summary"]
+    action = "created" if result["created"] else ("unchanged" if result["skippedUpload"] else "updated")
     print(
-        f"Sync complete ({action}, retries={summary['retries']}): "
-        f"manga={summary['mangaCount']}, categories={summary['categoryCount']}, "
-        f"unifiedWorks={summary['unifiedWorkCount']}, panelBookmarks={summary['panelBookmarkCount']}"
+        f"Sync complete ({action}, retries={result['retries']}): "
+        f"manga={summary['manga']}, categories={summary['categories']}, "
+        f"repos={summary['extensionRepos']}, extensions={summary['extensions']}, "
+        f"unifiedWorks={result['unifiedWorkCount']}, panelBookmarks={result['panelBookmarkCount']}"
     )
     print(
         "Applied to Suwayomi: "
+        f"reposAdded={summary['extensionReposAdded']}, "
+        f"extensionsInstalled={summary['extensionsInstalled']}, "
+        f"mangaImported={summary['mangaImported']}, "
         f"categoriesCreated={applied['categoriesCreated']}, "
         f"categoriesDeleted={applied['categoriesDeleted']}, "
         f"mangaUpdated={applied['mangaUpdated']}, "
         f"mangaCategoriesUpdated={applied['mangaCategoriesUpdated']}, "
         f"chaptersUpdated={applied['chaptersUpdated']}"
     )
+    for warning in summary["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
     return 0
 
 
@@ -168,11 +374,13 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     try:
         while True:
             try:
-                summary = run_sync_once(drive, suwayomi)
+                result = run_sync_once(drive, suwayomi)
+                summary = result["summary"]
                 print(
-                    f"[{_format_ts(summary['syncedAtMs'])}] Sync OK: "
-                    f"manga={summary['mangaCount']}, categories={summary['categoryCount']}, "
-                    f"chaptersUpdated={summary['applied']['chaptersUpdated']}"
+                    f"[{_format_ts(result['syncedAtMs'])}] Sync OK: "
+                    f"manga={summary['manga']}, categories={summary['categories']}, "
+                    f"repos={summary['extensionRepos']}, extensions={summary['extensions']}, "
+                    f"chaptersUpdated={summary['chaptersUpdated']}"
                 )
             except (DriveError, SuwayomiError, ValueError) as exc:
                 print(f"[{_format_ts(int(time.time() * 1000))}] Sync warning: {exc}", file=sys.stderr)
@@ -262,6 +470,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Sign in to Google Drive appDataFolder in your browser.")
     p_login.set_defaults(func=cmd_login)
+
+    p_logout = sub.add_parser("logout", help="Sign out and delete local tokens, snapshot, and summary.")
+    p_logout.set_defaults(func=cmd_logout)
 
     p_sync = sub.add_parser("sync", help="Run one bidirectional ETag-safe sync cycle.")
     p_sync.set_defaults(func=cmd_sync)

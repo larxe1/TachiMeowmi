@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { gql, resolveAssetUrl, syncBridge } from '../js/graphql.js';
+import { gql, resolveAssetUrl, syncBridge, updaterBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -92,17 +92,18 @@ test('gql sends query + variables and throws clean error on GraphQL errors', asy
     );
 });
 
-test('syncBridge attaches X-Meowmi-Token header and degrades cleanly offline', async () => {
+test('syncBridge attaches X-Meowmi-Token header, cache-busts config, and degrades cleanly offline', async () => {
     const calls = [];
     await withMockFetch(
         async (url, init) => {
             calls.push({ url, init });
-            if (url === '/sync-config.json') {
+            if (url.startsWith('/sync-config.json')) {
                 return new Response(
                     JSON.stringify({
                         apiBase: 'http://127.0.0.1:4568',
                         token: 'deadbeef1234',
-                        version: '2.0.0',
+                        version: '1.0.3',
+                        build: 8,
                     }),
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
@@ -127,6 +128,8 @@ test('syncBridge attaches X-Meowmi-Token header and degrades cleanly offline', a
             assert.equal(status.available, true);
             assert.equal(status.isSignedIn, true);
             assert.equal(calls.length, 2);
+            assert.match(calls[0].url, /^\/sync-config\.json\?_t=\d+$/);
+            assert.equal(calls[0].init.cache, 'no-store');
             assert.equal(calls[1].url, 'http://127.0.0.1:4568/sync/status');
             assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'deadbeef1234');
         },
@@ -139,6 +142,231 @@ test('syncBridge attaches X-Meowmi-Token header and degrades cleanly offline', a
             const offline = await syncBridge.getStatus();
             assert.equal(offline.available, false);
             assert.equal(offline.isSignedIn, false);
+            assert.equal(offline.statusText, 'Standalone mode');
+        },
+    );
+});
+
+test('syncBridge refreshes token once on 403 INVALID_TOKEN and retries cleanly', async () => {
+    const calls = [];
+    let configReads = 0;
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                configReads += 1;
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: configReads === 1 ? 'stale-token' : 'fresh-token',
+                        version: '1.0.3',
+                        build: 8,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (init.headers['X-Meowmi-Token'] === 'stale-token') {
+                return new Response(
+                    JSON.stringify({ ok: false, code: 'INVALID_TOKEN', error: 'Invalid or missing token.' }),
+                    { status: 403, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    status: {
+                        available: true,
+                        hasCredentials: true,
+                        usingBuiltInCredentials: true,
+                        isSignedIn: false,
+                        autoSync: true,
+                        isBusy: false,
+                        statusText: 'Credentials saved. Sign in to connect Google Drive.',
+                        lastSyncedAt: '',
+                        clientIdMasked: '239834...nt.com',
+                        lastError: '',
+                        summary: null,
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            const status = await syncBridge.getStatus();
+            assert.equal(configReads, 2);
+            assert.equal(status.available, true);
+            assert.equal(status.hasCredentials, true);
+            assert.equal(status.usingBuiltInCredentials, true);
+            assert.equal(Boolean(status.authError), false);
+            assert.equal(calls.length, 4);
+            assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'stale-token');
+            assert.equal(calls[3].init.headers['X-Meowmi-Token'], 'fresh-token');
+        },
+    );
+});
+
+test('syncBridge does not fabricate Standalone mode on persistent 403', async () => {
+    let configReads = 0;
+    let statusCalls = 0;
+    await withMockFetch(
+        async (url) => {
+            if (url.startsWith('/sync-config.json')) {
+                configReads += 1;
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'bad-token',
+                        version: '1.0.3',
+                        build: 8,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            statusCalls += 1;
+            return new Response(
+                JSON.stringify({ ok: false, code: 'INVALID_TOKEN', error: 'Invalid or missing token.' }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            const status = await syncBridge.getStatus();
+            assert.equal(configReads, 2);
+            assert.equal(statusCalls, 2);
+            assert.equal(status.available, true);
+            assert.equal(status.authError, true);
+            assert.equal(status.statusText, 'Invalid or missing token.');
+            assert.equal(status.lastError, 'Invalid or missing token.');
+            assert.notEqual(status.statusText, 'Standalone mode');
+        },
+    );
+});
+
+test('syncBridge.logout posts to /sync/logout with X-Meowmi-Token', async () => {
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'logout-token',
+                        version: '1.0.3',
+                        build: 8,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    status: {
+                        available: true,
+                        hasCredentials: true,
+                        isSignedIn: false,
+                        autoSync: false,
+                        isBusy: false,
+                        statusText: 'Signed out.',
+                        lastSyncedAt: '',
+                        clientIdMasked: '1234...abcd',
+                        lastError: '',
+                        summary: null,
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            const res = await syncBridge.logout();
+            assert.equal(res.ok, true);
+            assert.equal(res.status.isSignedIn, false);
+            assert.equal(calls[1].url, 'http://127.0.0.1:4568/sync/logout');
+            assert.equal(calls[1].init.method, 'POST');
+            assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'logout-token');
+        },
+    );
+});
+
+test('updaterBridge calls update endpoints with X-Meowmi-Token and retries once on 403', async () => {
+    const calls = [];
+    let configReads = 0;
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                configReads += 1;
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: configReads === 1 ? 'old-tok' : 'new-tok',
+                        version: '1.0.3',
+                        build: 8,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (init.headers['X-Meowmi-Token'] === 'old-tok') {
+                return new Response(
+                    JSON.stringify({ ok: false, code: 'INVALID_TOKEN', error: 'Invalid or missing token.' }),
+                    { status: 403, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    update: {
+                        available: true,
+                        currentVersion: '1.0.2',
+                        currentBuild: 7,
+                        state: 'available',
+                        latestVersion: '1.0.3',
+                        latestBuild: 8,
+                        releaseNotes: 'Bug fixes',
+                        downloadProgress: 0,
+                        downloadedBytes: 0,
+                        totalBytes: 1024,
+                        statusText: 'Update v1.0.3 available',
+                        error: '',
+                        checkedAt: '2026-12-27T07:00:00Z',
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            const status = await updaterBridge.getStatus();
+            assert.equal(status.available, true);
+            assert.equal(status.state, 'available');
+            assert.equal(status.latestVersion, '1.0.3');
+            assert.equal(configReads, 2);
+
+            const checked = await updaterBridge.checkForUpdates();
+            assert.equal(checked.ok, true);
+            const installed = await updaterBridge.installUpdate();
+            assert.equal(installed.ok, true);
+            const cancelled = await updaterBridge.cancelUpdate();
+            assert.equal(cancelled.ok, true);
+
+            const apiCalls = calls.filter((c) => c.url.startsWith('http://127.0.0.1:4568/update/'));
+            assert.deepEqual(
+                apiCalls.map((c) => `${c.init.method} ${new URL(c.url).pathname}`),
+                [
+                    'GET /update/status',
+                    'GET /update/status',
+                    'POST /update/check',
+                    'POST /update/install',
+                    'POST /update/cancel',
+                ],
+            );
+            assert.equal(apiCalls[0].init.headers['X-Meowmi-Token'], 'old-tok');
+            assert.equal(apiCalls[1].init.headers['X-Meowmi-Token'], 'new-tok');
+            assert.equal(apiCalls[2].init.headers['X-Meowmi-Token'], 'new-tok');
+            assert.equal(apiCalls[3].init.headers['X-Meowmi-Token'], 'new-tok');
+            assert.equal(apiCalls[4].init.headers['X-Meowmi-Token'], 'new-tok');
         },
     );
 });
@@ -171,10 +399,12 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     const appJs = fs.readFileSync(path.join(webuiRoot, 'js', 'app.js'), 'utf8');
     const graphqlJs = fs.readFileSync(path.join(webuiRoot, 'js', 'graphql.js'), 'utf8');
     const stateJs = fs.readFileSync(path.join(webuiRoot, 'js', 'state.js'), 'utf8');
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
     assert.equal(emojiRe.test(indexHtml), false, 'index.html must not contain emojis');
     assert.equal(emojiRe.test(stylesCss), false, 'styles.css must not contain emojis');
     assert.equal(emojiRe.test(appJs), false, 'app.js must not contain emojis');
     assert.equal(emojiRe.test(graphqlJs), false, 'graphql.js must not contain emojis');
     assert.equal(emojiRe.test(stateJs), false, 'state.js must not contain emojis');
+    assert.equal(emojiRe.test(moreJs), false, 'more.js must not contain emojis');
     assert.match(appJs, /handleGlobalSearchShortcut/);
 });

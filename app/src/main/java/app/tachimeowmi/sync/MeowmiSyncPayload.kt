@@ -22,6 +22,12 @@ data class SyncEnvelopeV1(
     val deletedUnifiedWorks: List<SyncWorkTombstoneV1> = emptyList(),
     val panelBookmarks: List<SyncPanelBookmarkV1> = emptyList(),
     val deletedPanelBookmarks: List<SyncBookmarkTombstoneV1> = emptyList(),
+    val extensionRepos: List<SyncExtensionRepoV1> = emptyList(),
+    val deletedExtensionRepos: List<SyncExtensionRepoTombstoneV1> = emptyList(),
+    val extensions: List<SyncExtensionV1> = emptyList(),
+    val deletedExtensions: List<SyncExtensionTombstoneV1> = emptyList(),
+    val extensionStorePriority: List<String> = emptyList(),
+    val extensionStorePriorityUpdatedAt: Long = 0L,
 )
 
 @Serializable
@@ -151,6 +157,38 @@ data class SyncBookmarkTombstoneV1(
     val deletedAt: Long = 0L,
 )
 
+@Serializable
+data class SyncExtensionRepoV1(
+    val indexUrl: String,
+    val name: String = "",
+    val signingKey: String? = null,
+    val isLegacy: Boolean? = null,
+    val extensionListUrl: String? = null,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncExtensionRepoTombstoneV1(
+    val indexUrl: String,
+    val deletedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncExtensionV1(
+    val pkgName: String,
+    val name: String = "",
+    val lang: String = "",
+    val repoUrl: String? = null,
+    val versionCode: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncExtensionTombstoneV1(
+    val pkgName: String,
+    val deletedAt: Long = 0L,
+)
+
 val MeowmiSyncJson: Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
@@ -226,4 +264,8 @@ object MeowmiSyncCodec {
     ): String = "$source|$mangaUrl|$chapterUrl|$pageIndex|$createdAt"
 
     fun panelBlobFileName(sha256: String): String = "$PANEL_FILE_PREFIX${sha256.lowercase()}$PANEL_FILE_SUFFIX"
+
+    fun normalizeRepoUrl(indexUrl: String): String = indexUrl.trim().trimEnd('/')
+
+    fun normalizePkgName(pkgName: String): String = pkgName.trim()
 }

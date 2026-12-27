@@ -10,6 +10,7 @@ import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.PanelBookmarkRecord
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.data.SyncEntityType
 import app.tachimeowmi.data.SyncSnapshotRecord
@@ -17,7 +18,12 @@ import app.tachimeowmi.data.SyncTombstoneRecord
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.manga.interactor.UpdateManga
+import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.extension.ExtensionManager
+import eu.kanade.tachiyomi.extension.model.Extension
+import eu.kanade.tachiyomi.extension.model.InstallStep
 import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -25,15 +31,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import logcat.LogPriority
 import mihon.core.common.extensions.EMPTY
 import mihon.core.metro.AppCoroutineScope
+import mihon.domain.extension.repository.ExtensionStoreRepository
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.DeleteCategory
 import tachiyomi.domain.category.interactor.GetCategories
@@ -41,6 +50,7 @@ import tachiyomi.domain.category.interactor.SetMangaCategories
 import tachiyomi.domain.category.model.NewCategory
 import tachiyomi.domain.category.repository.CategoryRepository
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.chapter.model.ChapterRemoteUpdate
 import tachiyomi.domain.chapter.model.ChapterUpdate
 import tachiyomi.domain.chapter.repository.ChapterRepository
 import tachiyomi.domain.history.interactor.UpsertHistory
@@ -57,6 +67,7 @@ import tachiyomi.domain.track.repository.TrackRepository
 import tachiyomi.source.local.LocalSource
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Instant
 
@@ -75,6 +86,17 @@ data class SyncCounts(
     val categoryCount: Int = 0,
     val unifiedWorkCount: Int = 0,
     val panelBookmarkCount: Int = 0,
+    val extensionRepoCount: Int = 0,
+    val extensionCount: Int = 0,
+)
+
+data class PendingMissingExtension(
+    val pkgName: String,
+    val name: String,
+    val lang: String = "",
+    val repoUrl: String? = null,
+    val versionCode: Long = 0L,
+    val reason: String? = null,
 )
 
 data class CloudSyncUiState(
@@ -93,6 +115,8 @@ data class CloudSyncUiState(
     val syncMultiSourceLinks: Boolean = true,
     val syncPanelBookmarks: Boolean = true,
     val lastCounts: SyncCounts = SyncCounts(),
+    val pendingMissingExtensions: List<PendingMissingExtension> = emptyList(),
+    val isInstallingPendingExtensions: Boolean = false,
     val pendingResolution: PendingIntent? = null,
 )
 
@@ -120,6 +144,10 @@ class MeowmiCloudSyncManager(
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiMultiSourceRepository: MeowmiMultiSourceRepository,
     private val meowmiPanelBookmarkRepository: MeowmiPanelBookmarkRepository,
+    private val extensionStoreRepository: ExtensionStoreRepository,
+    private val extensionManager: ExtensionManager,
+    private val sourcePreferences: SourcePreferences,
+    private val basePreferences: BasePreferences,
 ) {
     private val appContext = context.applicationContext
     private val syncMutex = Mutex()
@@ -208,16 +236,150 @@ class MeowmiCloudSyncManager(
         syncMutex.withLock {
             MeowmiSyncWorker.cancel(appContext)
             preferences.clearAccountSession()
+            metaDatabase.clearAllSyncMetadata()
             _state.update {
                 it.copy(
                     phase = SyncPhase.SIGNED_OUT,
                     isSignedIn = false,
                     accountEmail = null,
                     accountDisplayName = null,
+                    lastSyncedAt = 0L,
+                    lastCounts = SyncCounts(),
                     lastError = null,
                     statusDetail = null,
+                    pendingMissingExtensions = emptyList(),
+                    isInstallingPendingExtensions = false,
                     pendingResolution = null,
                 )
+            }
+        }
+    }
+
+    suspend fun installPendingExtensions(): Result<Int> = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            val pendingList = _state.value.pendingMissingExtensions
+            if (pendingList.isEmpty()) {
+                return@withContext Result.success(0)
+            }
+
+            _state.update {
+                it.copy(
+                    isInstallingPendingExtensions = true,
+                    lastError = null,
+                    statusDetail = "Checking available extensions",
+                )
+            }
+
+            try {
+                runCatching { extensionManager.findAvailableExtensions() }
+                    .onFailure { e ->
+                        if (e is CancellationException) throw e
+                        logcat(LogPriority.WARN, e) { "Failed to refresh extension listings before install" }
+                    }
+                val available = runCatching { extensionStoreRepository.fetchExtensions() }
+                    .onFailure { e -> if (e is CancellationException) throw e }
+                    .getOrDefault(emptyList())
+                val priorityOrder = sourcePreferences.extensionStorePriority.get()
+
+                val installedNow = (extensionManager.getLoadedExtensions() + extensionManager.getNotLoadedExtensions())
+                    .mapTo(HashSet()) { MeowmiSyncCodec.normalizePkgName(it.pkgName) }
+
+                val remaining = mutableListOf<PendingMissingExtension>()
+                val newlyInstalled = mutableListOf<SyncExtensionV1>()
+                var installedCount = 0
+
+                for (pending in pendingList) {
+                    val normalizedPkg = MeowmiSyncCodec.normalizePkgName(pending.pkgName)
+                    if (normalizedPkg in installedNow) {
+                        installedCount++
+                        continue
+                    }
+                    val syncExt = SyncExtensionV1(
+                        pkgName = normalizedPkg,
+                        name = pending.name,
+                        lang = pending.lang,
+                        repoUrl = pending.repoUrl,
+                        versionCode = pending.versionCode,
+                    )
+                    val offer = selectAvailableExtensionOffer(syncExt, available, priorityOrder)
+                    if (offer == null) {
+                        remaining.add(pending.copy(reason = "Not found in configured extension stores"))
+                        continue
+                    }
+
+                    _state.update {
+                        it.copy(statusDetail = "Installing ${pending.name.ifBlank { pending.pkgName }}")
+                    }
+                    val installedOk = installExtensionWithTimeout(
+                        offer = offer,
+                        timeoutMs = INTERACTIVE_EXTENSION_INSTALL_TIMEOUT_MS,
+                    )
+                    if (installedOk) {
+                        installedNow.add(normalizedPkg)
+                        newlyInstalled.add(
+                            syncExt.copy(
+                                name = offer.name,
+                                lang = offer.lang,
+                                repoUrl = MeowmiSyncCodec.normalizeRepoUrl(offer.store.indexUrl),
+                                versionCode = offer.versionCode,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                        installedCount++
+                    } else {
+                        remaining.add(pending.copy(reason = "Installation did not complete"))
+                    }
+                }
+
+                if (newlyInstalled.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    metaDatabase.upsertSyncSnapshots(
+                        newlyInstalled.map {
+                            SyncSnapshotRecord(
+                                entityType = SyncEntityType.EXTENSION,
+                                entityKey = it.pkgName,
+                                updatedAt = now,
+                            )
+                        },
+                    )
+                    val updatedHashes = preferences.getExtensionMetaHashes().toMutableMap()
+                    for (ext in newlyInstalled) {
+                        updatedHashes[ext.pkgName] = computeExtensionHash(
+                            name = ext.name,
+                            lang = ext.lang,
+                            repoUrl = ext.repoUrl,
+                            versionCode = ext.versionCode,
+                        )
+                    }
+                    preferences.setExtensionMetaHashes(updatedHashes)
+                }
+
+                _state.update {
+                    it.copy(
+                        pendingMissingExtensions = remaining,
+                        isInstallingPendingExtensions = false,
+                        statusDetail = null,
+                    )
+                }
+                Result.success(installedCount)
+            } catch (e: CancellationException) {
+                _state.update {
+                    it.copy(
+                        isInstallingPendingExtensions = false,
+                        statusDetail = null,
+                    )
+                }
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Failed installing pending synced extensions" }
+                _state.update {
+                    it.copy(
+                        isInstallingPendingExtensions = false,
+                        lastError = e.message ?: "Failed to install missing extensions.",
+                        statusDetail = null,
+                    )
+                }
+                Result.failure(e)
             }
         }
     }
@@ -473,7 +635,7 @@ class MeowmiCloudSyncManager(
             when (retryResult) {
                 is DriveSyncRetryResult.Success -> {
                     _state.update { it.copy(statusDetail = "Applying merged changes locally") }
-                    applyMergedToLocal(
+                    val pendingMissing = applyMergedToLocal(
                         merged = retryResult.mergedEnvelope,
                         accessToken = accessToken,
                         now = now,
@@ -495,13 +657,15 @@ class MeowmiCloudSyncManager(
                             isSignedIn = true,
                             lastSyncedAt = completedAt,
                             lastCounts = counts,
+                            pendingMissingExtensions = pendingMissing,
                             lastError = null,
                             statusDetail = null,
                             pendingResolution = null,
                         )
                     }
                     logcat(LogPriority.INFO) {
-                        "Cloud sync ($reason) succeeded in ${retryResult.attempts} attempt(s): $counts"
+                        "Cloud sync ($reason) succeeded in ${retryResult.attempts} attempt(s): " +
+                            "$counts, pendingMissingExtensions=${pendingMissing.size}"
                     }
                     Result.success(counts)
                 }
@@ -581,8 +745,122 @@ class MeowmiCloudSyncManager(
 
         val mangaMetaHashes = preferences.getMangaMetaHashes()
         val categoryMetaHashes = preferences.getCategoryMetaHashes()
+        val extensionRepoMetaHashes = preferences.getExtensionRepoMetaHashes()
+        val extensionMetaHashes = preferences.getExtensionMetaHashes()
         val chapterFingerprints = preferences.getChapterFingerprints()
         val trackFingerprints = preferences.getTrackFingerprints()
+
+        // 0. Extension Repos, Store Priority & Installed Extensions
+        val syncExtensionRepos = mutableListOf<SyncExtensionRepoV1>()
+        val localStores = extensionStoreRepository.getAll()
+        val prevRepoSnapshots = snapshotByType[SyncEntityType.EXTENSION_REPO].orEmpty()
+        val currentRepoUrls = HashSet<String>(localStores.size)
+
+        for (store in localStores) {
+            val normalizedUrl = MeowmiSyncCodec.normalizeRepoUrl(store.indexUrl)
+            if (normalizedUrl.isEmpty()) continue
+            if (!currentRepoUrls.add(normalizedUrl)) continue
+            val signingKey = store.signingKey.takeIf { it.isNotBlank() }
+            val currentHash = computeExtensionRepoHash(
+                name = store.name,
+                signingKey = signingKey,
+                isLegacy = store.isLegacy,
+                extensionListUrl = store.extensionListUrl,
+            )
+            val updatedAt = resolveEntityUpdatedAt(
+                prevUpdatedAt = prevRepoSnapshots[normalizedUrl],
+                prevHash = extensionRepoMetaHashes[normalizedUrl],
+                currentHash = currentHash,
+                now = now,
+            )
+            syncExtensionRepos.add(
+                SyncExtensionRepoV1(
+                    indexUrl = normalizedUrl,
+                    name = store.name,
+                    signingKey = signingKey,
+                    isLegacy = store.isLegacy,
+                    extensionListUrl = store.extensionListUrl,
+                    updatedAt = updatedAt,
+                ),
+            )
+        }
+
+        if (!isApplyingSync) {
+            for (prevKey in prevRepoSnapshots.keys) {
+                if (prevKey !in currentRepoUrls) {
+                    newlyDetectedTombstones.add(
+                        SyncTombstoneRecord(
+                            entityType = SyncEntityType.EXTENSION_REPO,
+                            entityKey = prevKey,
+                            deletedAt = now,
+                        ),
+                    )
+                }
+            }
+        }
+
+        val localStorePriority = sourcePreferences.extensionStorePriority.get()
+        val localStorePriorityHash = MeowmiSyncCodec.sha256Hex(localStorePriority.joinToString(","))
+        val prevPriorityHash = preferences.extensionStorePriorityHash
+        val prevPriorityUpdatedAt = preferences.extensionStorePriorityUpdatedAt
+        val storePriorityUpdatedAt = when {
+            prevPriorityHash != null && prevPriorityHash == localStorePriorityHash -> prevPriorityUpdatedAt
+            localStorePriority.isNotEmpty() || prevPriorityHash != null -> now
+            else -> 0L
+        }
+
+        val syncExtensions = mutableListOf<SyncExtensionV1>()
+        val installedExtensions = LinkedHashMap<String, Extension.Installed>()
+        for (ext in extensionManager.getLoadedExtensions()) {
+            val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+            if (key.isNotEmpty()) installedExtensions[key] = ext
+        }
+        for (ext in extensionManager.getNotLoadedExtensions()) {
+            val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+            if (key.isNotEmpty()) installedExtensions.putIfAbsent(key, ext)
+        }
+
+        val prevExtSnapshots = snapshotByType[SyncEntityType.EXTENSION].orEmpty()
+        for ((pkgName, ext) in installedExtensions) {
+            val repoUrl = ext.store?.indexUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
+            val lang = ext.lang.orEmpty()
+            val currentHash = computeExtensionHash(
+                name = ext.name,
+                lang = lang,
+                repoUrl = repoUrl,
+                versionCode = ext.versionCode,
+            )
+            val updatedAt = resolveEntityUpdatedAt(
+                prevUpdatedAt = prevExtSnapshots[pkgName],
+                prevHash = extensionMetaHashes[pkgName],
+                currentHash = currentHash,
+                now = now,
+            )
+            syncExtensions.add(
+                SyncExtensionV1(
+                    pkgName = pkgName,
+                    name = ext.name,
+                    lang = lang,
+                    repoUrl = repoUrl,
+                    versionCode = ext.versionCode,
+                    updatedAt = updatedAt,
+                ),
+            )
+        }
+
+        if (!isApplyingSync) {
+            for (prevKey in prevExtSnapshots.keys) {
+                if (prevKey !in installedExtensions.keys) {
+                    newlyDetectedTombstones.add(
+                        SyncTombstoneRecord(
+                            entityType = SyncEntityType.EXTENSION,
+                            entityKey = prevKey,
+                            deletedAt = now,
+                        ),
+                    )
+                }
+            }
+        }
 
         // 1. Categories + Shelves/Vault
         val syncCategories = mutableListOf<SyncCategoryV1>()
@@ -603,13 +881,12 @@ class MeowmiCloudSyncManager(
                     shelfKind = shelfKindName,
                     isHiddenVault = isHiddenVault,
                 )
-                val prevUpdatedAt = prevCatSnapshots[category.name]
-                val prevHash = categoryMetaHashes[category.name]
-                val updatedAt = when {
-                    prevUpdatedAt != null && prevHash == currentHash -> prevUpdatedAt
-                    prevCatSnapshots.isEmpty() -> 0L
-                    else -> now
-                }
+                val updatedAt = resolveEntityUpdatedAt(
+                    prevUpdatedAt = prevCatSnapshots[category.name],
+                    prevHash = categoryMetaHashes[category.name],
+                    currentHash = currentHash,
+                    now = now,
+                )
                 syncCategories.add(
                     SyncCategoryV1(
                         name = category.name,
@@ -714,11 +991,12 @@ class MeowmiCloudSyncManager(
                         lastPageRead = ch.lastPageRead.toLong(),
                     )
                     val prevFp = chapterFingerprints[chFpKey]
-                    val lastModifiedAt = when {
-                        prevFp == null -> 0L
-                        prevFp.hash == chHash -> prevFp.modifiedAt
-                        else -> now
-                    }
+                    val lastModifiedAt = resolveChapterLastModifiedAt(
+                        prevFp = prevFp,
+                        currentHash = chHash,
+                        hasProgress = ch.read || ch.bookmark || ch.lastPageRead > 0,
+                        now = now,
+                    )
                     SyncChapterV1(
                         url = ch.url,
                         name = ch.name,
@@ -752,11 +1030,11 @@ class MeowmiCloudSyncManager(
                         val trackKey = "$mangaKey|${tr.trackerId}"
                         val trackHash = computeTrackHash(tr)
                         val prevFp = trackFingerprints[trackKey]
-                        val trackUpdatedAt = when {
-                            prevFp == null -> 0L
-                            prevFp.hash == trackHash -> prevFp.modifiedAt
-                            else -> now
-                        }
+                        val trackUpdatedAt = resolveTrackUpdatedAt(
+                            prevFp = prevFp,
+                            currentHash = trackHash,
+                            now = now,
+                        )
                         SyncTrackV1(
                             trackerId = tr.trackerId,
                             remoteId = tr.remoteId,
@@ -951,6 +1229,8 @@ class MeowmiCloudSyncManager(
         val deletedManga = mutableListOf<SyncMangaTombstoneV1>()
         val deletedWorks = mutableListOf<SyncWorkTombstoneV1>()
         val deletedBookmarks = mutableListOf<SyncBookmarkTombstoneV1>()
+        val deletedExtensionRepos = mutableListOf<SyncExtensionRepoTombstoneV1>()
+        val deletedExtensions = mutableListOf<SyncExtensionTombstoneV1>()
 
         for ((typedKey, deletedAt) in allTombstones) {
             val (type, rawKey) = typedKey
@@ -981,6 +1261,16 @@ class MeowmiCloudSyncManager(
                 SyncEntityType.PANEL_BOOKMARK -> if (syncBookmarks) {
                     deletedBookmarks.add(SyncBookmarkTombstoneV1(bookmarkKey = rawKey, deletedAt = deletedAt))
                 }
+                SyncEntityType.EXTENSION_REPO -> {
+                    deletedExtensionRepos.add(
+                        SyncExtensionRepoTombstoneV1(indexUrl = rawKey, deletedAt = deletedAt),
+                    )
+                }
+                SyncEntityType.EXTENSION -> {
+                    deletedExtensions.add(
+                        SyncExtensionTombstoneV1(pkgName = rawKey, deletedAt = deletedAt),
+                    )
+                }
             }
         }
 
@@ -997,6 +1287,12 @@ class MeowmiCloudSyncManager(
             deletedUnifiedWorks = deletedWorks,
             panelBookmarks = syncBookmarksList,
             deletedPanelBookmarks = deletedBookmarks,
+            extensionRepos = syncExtensionRepos,
+            deletedExtensionRepos = deletedExtensionRepos,
+            extensions = syncExtensions,
+            deletedExtensions = deletedExtensions,
+            extensionStorePriority = localStorePriority,
+            extensionStorePriorityUpdatedAt = storePriorityUpdatedAt,
         )
 
         return CollectedLocalState(
@@ -1033,9 +1329,13 @@ class MeowmiCloudSyncManager(
         syncShelves: Boolean,
         syncWorks: Boolean,
         syncBookmarks: Boolean,
-    ) {
+    ): List<PendingMissingExtension> {
         isApplyingSync = true
         try {
+            // 0. Apply Extension Repos, Store Priority, and Installed Extensions
+            applyExtensionReposAndPriority(merged)
+            val extensionApplyResult = applyExtensions(merged)
+
             // 1. Apply Categories + Shelves/Vault
             if (syncShelves) {
                 applyCategories(merged)
@@ -1056,16 +1356,205 @@ class MeowmiCloudSyncManager(
                 applyPanelBookmarks(merged, accessToken)
             }
 
-            // 5. Persist merged snapshots, tombstones, and fingerprints for future diffs
+            // 5. Persist snapshots ONLY for entities actually present locally after apply
             persistPostSyncMetadata(
                 merged = merged,
+                newlyInstalledPkgNames = extensionApplyResult.newlyInstalledPkgNames,
                 syncLibrary = syncLibrary,
                 syncShelves = syncShelves,
                 syncWorks = syncWorks,
                 syncBookmarks = syncBookmarks,
             )
+
+            return extensionApplyResult.pendingMissing
         } finally {
             isApplyingSync = false
+        }
+    }
+
+    private suspend fun applyExtensionReposAndPriority(merged: SyncEnvelopeV1) {
+        val deletedNormalized = merged.deletedExtensionRepos
+            .map { MeowmiSyncCodec.normalizeRepoUrl(it.indexUrl) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        if (deletedNormalized.isNotEmpty()) {
+            val currentStores = extensionStoreRepository.getAll()
+            for (store in currentStores) {
+                if (MeowmiSyncCodec.normalizeRepoUrl(store.indexUrl) in deletedNormalized) {
+                    runCatching { extensionStoreRepository.remove(store.indexUrl) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            logcat(LogPriority.WARN, e) {
+                                "Failed to remove tombstoned extension repo: ${store.indexUrl}"
+                            }
+                        }
+                }
+            }
+        }
+
+        val existingNormalized = extensionStoreRepository.getAll()
+            .mapTo(HashSet()) { MeowmiSyncCodec.normalizeRepoUrl(it.indexUrl) }
+
+        for (repo in merged.extensionRepos) {
+            val normalizedUrl = MeowmiSyncCodec.normalizeRepoUrl(repo.indexUrl)
+            if (normalizedUrl.isEmpty() || normalizedUrl in existingNormalized) continue
+            runCatching {
+                extensionStoreRepository.insert(repo.indexUrl).getOrThrow()
+                existingNormalized.add(normalizedUrl)
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to add synced extension repo: ${repo.indexUrl}" }
+            }
+        }
+
+        if (merged.extensionStorePriority.isNotEmpty()) {
+            val currentPriority = sourcePreferences.extensionStorePriority.get()
+            val shouldApplyPriority = merged.extensionStorePriorityUpdatedAt >
+                preferences.extensionStorePriorityUpdatedAt ||
+                (currentPriority.isEmpty() && merged.extensionStorePriority.isNotEmpty())
+            if (shouldApplyPriority) {
+                val normalizedPriority = merged.extensionStorePriority
+                    .map { it.trim().lowercase(Locale.ROOT) }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                if (normalizedPriority.isNotEmpty() && normalizedPriority != currentPriority) {
+                    sourcePreferences.extensionStorePriority.set(normalizedPriority)
+                    sourcePreferences.extensionStorePriorityCustomized.set(true)
+                }
+            }
+        }
+    }
+
+    private suspend fun applyExtensions(merged: SyncEnvelopeV1): ExtensionApplyResult {
+        val deletedPkgNames = merged.deletedExtensions
+            .map { MeowmiSyncCodec.normalizePkgName(it.pkgName) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        if (deletedPkgNames.isNotEmpty()) {
+            val installed = extensionManager.getLoadedExtensions() + extensionManager.getNotLoadedExtensions()
+            for (ext in installed) {
+                val pkg = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+                if (pkg in deletedPkgNames && !ext.isShared) {
+                    runCatching { extensionManager.uninstallExtension(ext) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            logcat(LogPriority.WARN, e) {
+                                "Failed to uninstall tombstoned private extension: $pkg"
+                            }
+                        }
+                }
+            }
+        }
+
+        val installedPkgNames = (extensionManager.getLoadedExtensions() + extensionManager.getNotLoadedExtensions())
+            .mapTo(HashSet()) { MeowmiSyncCodec.normalizePkgName(it.pkgName) }
+
+        val missing = merged.extensions.filter { ext ->
+            val pkg = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+            pkg.isNotEmpty() && pkg !in installedPkgNames
+        }
+
+        if (missing.isEmpty()) {
+            return ExtensionApplyResult(
+                newlyInstalledPkgNames = emptySet(),
+                pendingMissing = emptyList(),
+            )
+        }
+
+        _state.update { it.copy(statusDetail = "Refreshing extension listings") }
+        runCatching { extensionManager.findAvailableExtensions() }
+            .onFailure { e ->
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to refresh available extensions during cloud sync" }
+            }
+        val available = runCatching { extensionStoreRepository.fetchExtensions() }
+            .onFailure { e -> if (e is CancellationException) throw e }
+            .getOrDefault(emptyList())
+
+        val isPrivateInstaller = basePreferences.extensionInstaller.get() == BasePreferences.ExtensionInstaller.PRIVATE
+        val priorityOrder = sourcePreferences.extensionStorePriority.get()
+        val newlyInstalled = HashSet<String>()
+        val pendingMissing = mutableListOf<PendingMissingExtension>()
+
+        for (syncExt in missing) {
+            val normalizedPkg = MeowmiSyncCodec.normalizePkgName(syncExt.pkgName)
+            val offer = selectAvailableExtensionOffer(syncExt, available, priorityOrder)
+            if (offer == null) {
+                pendingMissing.add(
+                    PendingMissingExtension(
+                        pkgName = normalizedPkg,
+                        name = syncExt.name.ifBlank { normalizedPkg },
+                        lang = syncExt.lang,
+                        repoUrl = syncExt.repoUrl,
+                        versionCode = syncExt.versionCode,
+                        reason = "Not found in configured extension stores",
+                    ),
+                )
+                continue
+            }
+
+            if (!isPrivateInstaller) {
+                pendingMissing.add(
+                    PendingMissingExtension(
+                        pkgName = normalizedPkg,
+                        name = syncExt.name.ifBlank { offer.name },
+                        lang = syncExt.lang.ifBlank { offer.lang },
+                        repoUrl = syncExt.repoUrl ?: MeowmiSyncCodec.normalizeRepoUrl(offer.store.indexUrl),
+                        versionCode = maxOf(syncExt.versionCode, offer.versionCode),
+                        reason = "Requires confirmation with current installer",
+                    ),
+                )
+                continue
+            }
+
+            _state.update {
+                it.copy(statusDetail = "Installing ${syncExt.name.ifBlank { offer.name }}")
+            }
+            val installedOk = installExtensionWithTimeout(offer)
+            if (installedOk) {
+                newlyInstalled.add(normalizedPkg)
+            } else {
+                pendingMissing.add(
+                    PendingMissingExtension(
+                        pkgName = normalizedPkg,
+                        name = syncExt.name.ifBlank { offer.name },
+                        lang = syncExt.lang.ifBlank { offer.lang },
+                        repoUrl = syncExt.repoUrl ?: MeowmiSyncCodec.normalizeRepoUrl(offer.store.indexUrl),
+                        versionCode = maxOf(syncExt.versionCode, offer.versionCode),
+                        reason = "Automatic install failed",
+                    ),
+                )
+            }
+        }
+
+        return ExtensionApplyResult(
+            newlyInstalledPkgNames = newlyInstalled,
+            pendingMissing = pendingMissing,
+        )
+    }
+
+    private suspend fun installExtensionWithTimeout(
+        offer: Extension.Available,
+        timeoutMs: Long = EXTENSION_INSTALL_TIMEOUT_MS,
+    ): Boolean {
+        return try {
+            val terminalStep = withTimeoutOrNull(timeoutMs) {
+                extensionManager.installExtension(offer)
+                    .firstOrNull { step ->
+                        step == InstallStep.Installed || step == InstallStep.Error
+                    }
+            }
+            if (terminalStep == null) {
+                logcat(LogPriority.WARN) { "Timed out installing synced extension ${offer.pkgName}" }
+            }
+            terminalStep == InstallStep.Installed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Failed installing synced extension ${offer.pkgName}" }
+            false
         }
     }
 
@@ -1148,6 +1637,9 @@ class MeowmiCloudSyncManager(
             }
 
             val existing = mangaRepository.getMangaByUrlAndSourceId(syncManga.url, syncManga.source)
+            if (existing == null && !syncManga.favorite) {
+                continue
+            }
             val localManga = if (existing == null) {
                 val inserted = networkToLocalManga(
                     Manga(
@@ -1259,6 +1751,7 @@ class MeowmiCloudSyncManager(
             val existingChapters = chapterRepository.getChapterByMangaId(localManga.id)
             val existingChaptersByUrl = existingChapters.associateBy { it.url }
             val chapterUpdates = mutableListOf<ChapterUpdate>()
+            val chapterRemoteUpdates = mutableListOf<ChapterRemoteUpdate>()
             val chaptersToInsert = mutableListOf<Chapter>()
 
             for (syncCh in syncManga.chapters) {
@@ -1275,6 +1768,39 @@ class MeowmiCloudSyncManager(
                                 bookmark = syncCh.bookmark
                                 lastPageRead = targetLastPage
                             },
+                        )
+                    }
+                    val desiredName = syncCh.name.ifBlank { existingCh.name }
+                    val desiredScanlator = syncCh.scanlator?.takeIf { it.isNotBlank() } ?: existingCh.scanlator
+                    val desiredChapterNumber = if (syncCh.chapterNumber >= 0.0) {
+                        syncCh.chapterNumber
+                    } else {
+                        existingCh.chapterNumber
+                    }
+                    val desiredSourceOrder = if (syncCh.sourceOrder != 0L) {
+                        syncCh.sourceOrder
+                    } else {
+                        existingCh.sourceOrder
+                    }
+                    val desiredDateUpload = syncCh.dateUpload.takeIf { it > 0L }
+                        ?.let { Instant.fromEpochMilliseconds(it) }
+                        ?: existingCh.dateUpload
+                    if (desiredName != existingCh.name ||
+                        desiredScanlator != existingCh.scanlator ||
+                        desiredChapterNumber != existingCh.chapterNumber ||
+                        desiredSourceOrder != existingCh.sourceOrder ||
+                        desiredDateUpload != existingCh.dateUpload
+                    ) {
+                        chapterRemoteUpdates.add(
+                            ChapterRemoteUpdate(
+                                id = existingCh.id,
+                                name = desiredName,
+                                scanlator = desiredScanlator,
+                                chapterNumber = desiredChapterNumber,
+                                dateUpload = desiredDateUpload,
+                                sourceOrder = desiredSourceOrder,
+                                memo = existingCh.memo,
+                            ),
                         )
                     }
                 } else {
@@ -1302,11 +1828,11 @@ class MeowmiCloudSyncManager(
             if (chapterUpdates.isNotEmpty()) {
                 chapterRepository.updateAll(chapterUpdates)
             }
-            val insertedChapters = if (chaptersToInsert.isNotEmpty()) {
+            val insertedChapters = if (chaptersToInsert.isNotEmpty() || chapterRemoteUpdates.isNotEmpty()) {
                 chapterRepository.updateFromRemote(
                     removedIds = emptyList(),
                     added = chaptersToInsert,
-                    updated = emptyList(),
+                    updated = chapterRemoteUpdates,
                 )
             } else {
                 emptyList()
@@ -1440,7 +1966,7 @@ class MeowmiCloudSyncManager(
         accessToken: String,
     ) {
         val localBookmarks = metaDatabase.getAllPanelBookmarks()
-        val localByKey = HashMap<String, Long>(localBookmarks.size)
+        val localByKey = HashMap<String, PanelBookmarkRecord>(localBookmarks.size)
         for (record in localBookmarks) {
             val manga = getMangaOrNull(record.mangaId) ?: continue
             val chapter = chapterRepository.getChapterById(record.chapterId) ?: continue
@@ -1451,46 +1977,59 @@ class MeowmiCloudSyncManager(
                 pageIndex = record.pageIndex,
                 createdAt = record.createdAt,
             )
-            localByKey[key] = record.bookmarkId
+            localByKey[key] = record
         }
 
         // Delete tombstoned bookmarks
         for (tomb in merged.deletedPanelBookmarks) {
-            val existingId = localByKey[tomb.bookmarkKey] ?: continue
-            meowmiPanelBookmarkRepository.deleteBookmark(existingId)
+            val existingRecord = localByKey[tomb.bookmarkKey] ?: continue
+            meowmiPanelBookmarkRepository.deleteBookmark(existingRecord.bookmarkId)
             localByKey.remove(tomb.bookmarkKey)
         }
 
-        // Insert missing remote bookmarks
-        var insertedAny = false
+        // Insert missing remote bookmarks or retry downloading missing snapshot blobs
+        var mutatedAny = false
         for (syncBookmark in merged.panelBookmarks) {
-            if (syncBookmark.bookmarkKey in localByKey) continue
             if (isSampleKey(syncBookmark.source, syncBookmark.mangaUrl)) continue
+
+            val existingRecord = localByKey[syncBookmark.bookmarkKey]
+            if (existingRecord != null) {
+                val localPath = existingRecord.snapshotPath
+                val missingLocalBlob = localPath.isNullOrBlank() || !File(localPath).exists()
+                val remoteFileName = syncBookmark.snapshotFileName
+                if (missingLocalBlob && !remoteFileName.isNullOrBlank()) {
+                    val savedPath = downloadAndSavePanelSnapshot(
+                        accessToken = accessToken,
+                        remoteFileName = remoteFileName,
+                        expectedSha256 = syncBookmark.snapshotSha256,
+                        mangaId = existingRecord.mangaId,
+                        chapterId = existingRecord.chapterId,
+                        pageIndex = existingRecord.pageIndex,
+                        createdAt = existingRecord.createdAt,
+                    )
+                    if (savedPath != null) {
+                        metaDatabase.updatePanelBookmarkSnapshotPath(existingRecord.bookmarkId, savedPath)
+                        mutatedAny = true
+                    }
+                }
+                continue
+            }
 
             val manga = mangaRepository.getMangaByUrlAndSourceId(syncBookmark.mangaUrl, syncBookmark.source)
                 ?: continue
             val chapter = chapterRepository.getChapterByUrlAndMangaId(syncBookmark.chapterUrl, manga.id)
                 ?: continue
 
-            var savedSnapshotPath: String? = null
-            val remoteFileName = syncBookmark.snapshotFileName
-            if (!remoteFileName.isNullOrBlank()) {
-                val blobResult = runCatching {
-                    driveClient.downloadPanelBlob(accessToken, remoteFileName).getOrNull()
-                }.getOrNull()
-                if (blobResult != null && blobResult.isNotEmpty()) {
-                    val expectedSha = syncBookmark.snapshotSha256?.lowercase()
-                    val actualSha = MeowmiSyncCodec.sha256Hex(blobResult)
-                    if (expectedSha.isNullOrBlank() || actualSha == expectedSha) {
-                        savedSnapshotPath = writeSyncedPanelSnapshot(
-                            mangaId = manga.id,
-                            chapterId = chapter.id,
-                            pageIndex = syncBookmark.pageIndex,
-                            createdAt = syncBookmark.createdAt,
-                            bytes = blobResult,
-                        )
-                    }
-                }
+            val savedSnapshotPath = syncBookmark.snapshotFileName?.takeIf { it.isNotBlank() }?.let { remoteFileName ->
+                downloadAndSavePanelSnapshot(
+                    accessToken = accessToken,
+                    remoteFileName = remoteFileName,
+                    expectedSha256 = syncBookmark.snapshotSha256,
+                    mangaId = manga.id,
+                    chapterId = chapter.id,
+                    pageIndex = syncBookmark.pageIndex,
+                    createdAt = syncBookmark.createdAt,
+                )
             }
 
             metaDatabase.insertPanelBookmark(
@@ -1503,13 +2042,40 @@ class MeowmiCloudSyncManager(
                 mangaTitle = syncBookmark.mangaTitle ?: manga.title,
                 chapterTitle = syncBookmark.chapterTitle ?: chapter.name,
             )
-            insertedAny = true
+            mutatedAny = true
         }
 
-        if (insertedAny) {
-            // Triggers MeowmiPanelBookmarkRepository to reload its StateFlow cleanly.
+        if (mutatedAny) {
+            // Reloads MeowmiPanelBookmarkRepository StateFlow after direct DB mutations.
             meowmiPanelBookmarkRepository.deleteBookmark(-1L)
         }
+    }
+
+    private suspend fun downloadAndSavePanelSnapshot(
+        accessToken: String,
+        remoteFileName: String,
+        expectedSha256: String?,
+        mangaId: Long,
+        chapterId: Long,
+        pageIndex: Int,
+        createdAt: Long,
+    ): String? {
+        val blobResult = runCatching {
+            driveClient.downloadPanelBlob(accessToken, remoteFileName).getOrNull()
+        }.getOrNull()
+        if (blobResult == null || blobResult.isEmpty()) return null
+        val normalizedExpected = expectedSha256?.lowercase()
+        val actualSha = MeowmiSyncCodec.sha256Hex(blobResult)
+        if (!normalizedExpected.isNullOrBlank() && actualSha != normalizedExpected) {
+            return null
+        }
+        return writeSyncedPanelSnapshot(
+            mangaId = mangaId,
+            chapterId = chapterId,
+            pageIndex = pageIndex,
+            createdAt = createdAt,
+            bytes = blobResult,
+        )
     }
 
     private fun writeSyncedPanelSnapshot(
@@ -1531,8 +2097,9 @@ class MeowmiCloudSyncManager(
         }.getOrNull()
     }
 
-    private fun persistPostSyncMetadata(
+    private suspend fun persistPostSyncMetadata(
         merged: SyncEnvelopeV1,
+        newlyInstalledPkgNames: Set<String>,
         syncLibrary: Boolean,
         syncShelves: Boolean,
         syncWorks: Boolean,
@@ -1541,21 +2108,107 @@ class MeowmiCloudSyncManager(
         val existingTombstones = metaDatabase.getSyncTombstones()
         val finalTombstones = mutableListOf<SyncTombstoneRecord>()
 
+        // Extension Repos — snapshot ONLY repos actually stored locally
+        merged.deletedExtensionRepos.forEach {
+            val key = MeowmiSyncCodec.normalizeRepoUrl(it.indexUrl)
+            if (key.isNotEmpty()) {
+                finalTombstones.add(SyncTombstoneRecord(SyncEntityType.EXTENSION_REPO, key, it.deletedAt))
+            }
+        }
+        val mergedRepoUpdatedAt = merged.extensionRepos.associate {
+            MeowmiSyncCodec.normalizeRepoUrl(it.indexUrl) to it.updatedAt
+        }
+        val actualLocalStores = extensionStoreRepository.getAll()
+        val repoSnapshots = mutableListOf<SyncSnapshotRecord>()
+        val repoHashes = HashMap<String, String>(actualLocalStores.size)
+        val seenRepos = HashSet<String>(actualLocalStores.size)
+        for (store in actualLocalStores) {
+            val key = MeowmiSyncCodec.normalizeRepoUrl(store.indexUrl)
+            if (key.isEmpty() || !seenRepos.add(key)) continue
+            val updatedAt = mergedRepoUpdatedAt[key] ?: merged.updatedAt
+            repoSnapshots.add(SyncSnapshotRecord(SyncEntityType.EXTENSION_REPO, key, updatedAt))
+            repoHashes[key] = computeExtensionRepoHash(
+                name = store.name,
+                signingKey = store.signingKey.takeIf { it.isNotBlank() },
+                isLegacy = store.isLegacy,
+                extensionListUrl = store.extensionListUrl,
+            )
+        }
+        metaDatabase.replaceSyncSnapshots(SyncEntityType.EXTENSION_REPO, repoSnapshots)
+        preferences.setExtensionRepoMetaHashes(repoHashes)
+
+        val actualPriority = sourcePreferences.extensionStorePriority.get()
+        preferences.extensionStorePriorityHash = MeowmiSyncCodec.sha256Hex(actualPriority.joinToString(","))
+        if (actualPriority == merged.extensionStorePriority) {
+            preferences.extensionStorePriorityUpdatedAt = merged.extensionStorePriorityUpdatedAt
+        }
+
+        // Installed Extensions — snapshot ONLY extensions actually installed locally
+        merged.deletedExtensions.forEach {
+            val key = MeowmiSyncCodec.normalizePkgName(it.pkgName)
+            if (key.isNotEmpty()) {
+                finalTombstones.add(SyncTombstoneRecord(SyncEntityType.EXTENSION, key, it.deletedAt))
+            }
+        }
+        val mergedExtByPkg = merged.extensions.associateBy { MeowmiSyncCodec.normalizePkgName(it.pkgName) }
+        val actualInstalled = LinkedHashMap<String, Extension.Installed>()
+        for (ext in extensionManager.getLoadedExtensions()) {
+            val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+            if (key.isNotEmpty()) actualInstalled[key] = ext
+        }
+        for (ext in extensionManager.getNotLoadedExtensions()) {
+            val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
+            if (key.isNotEmpty()) actualInstalled.putIfAbsent(key, ext)
+        }
+        val extSnapshots = mutableListOf<SyncSnapshotRecord>()
+        val extHashes = HashMap<String, String>(actualInstalled.size + newlyInstalledPkgNames.size)
+        for ((pkg, ext) in actualInstalled) {
+            val mergedExt = mergedExtByPkg[pkg]
+            val updatedAt = mergedExt?.updatedAt ?: merged.updatedAt
+            extSnapshots.add(SyncSnapshotRecord(SyncEntityType.EXTENSION, pkg, updatedAt))
+            extHashes[pkg] = computeExtensionHash(
+                name = ext.name,
+                lang = ext.lang.orEmpty(),
+                repoUrl = ext.store?.indexUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() },
+                versionCode = ext.versionCode,
+            )
+        }
+        for (pkg in newlyInstalledPkgNames) {
+            if (pkg in actualInstalled) continue
+            val mergedExt = mergedExtByPkg[pkg] ?: continue
+            extSnapshots.add(SyncSnapshotRecord(SyncEntityType.EXTENSION, pkg, mergedExt.updatedAt))
+            extHashes[pkg] = computeExtensionHash(
+                name = mergedExt.name,
+                lang = mergedExt.lang,
+                repoUrl = mergedExt.repoUrl,
+                versionCode = mergedExt.versionCode,
+            )
+        }
+        metaDatabase.replaceSyncSnapshots(SyncEntityType.EXTENSION, extSnapshots)
+        preferences.setExtensionMetaHashes(extHashes)
+
         if (syncShelves) {
             merged.deletedCategories.forEach {
                 finalTombstones.add(SyncTombstoneRecord(SyncEntityType.CATEGORY, it.name, it.deletedAt))
             }
-            metaDatabase.replaceSyncSnapshots(
-                SyncEntityType.CATEGORY,
-                merged.categories.map {
-                    SyncSnapshotRecord(SyncEntityType.CATEGORY, it.name, it.updatedAt)
-                },
-            )
-            preferences.setCategoryMetaHashes(
-                merged.categories.associate { cat ->
-                    cat.name to computeCategoryHash(cat.order, cat.flags, cat.shelfKind, cat.isHiddenVault)
-                },
-            )
+            val mergedCatUpdatedAt = merged.categories.associate { it.name to it.updatedAt }
+            val actualCategories = getCategories.await().filterNot { it.isSystemCategory }
+            val actualShelfMeta = metaDatabase.getAllShelfCategoryMeta()
+            val catSnapshots = mutableListOf<SyncSnapshotRecord>()
+            val catHashes = HashMap<String, String>(actualCategories.size)
+            for (cat in actualCategories) {
+                val shelfMeta = actualShelfMeta[cat.id]
+                val updatedAt = mergedCatUpdatedAt[cat.name] ?: merged.updatedAt
+                catSnapshots.add(SyncSnapshotRecord(SyncEntityType.CATEGORY, cat.name, updatedAt))
+                catHashes[cat.name] = computeCategoryHash(
+                    order = cat.order,
+                    flags = cat.flags,
+                    shelfKind = shelfMeta?.shelfKind?.name,
+                    isHiddenVault = shelfMeta?.isHiddenVault,
+                )
+            }
+            metaDatabase.replaceSyncSnapshots(SyncEntityType.CATEGORY, catSnapshots)
+            preferences.setCategoryMetaHashes(catHashes)
         } else {
             finalTombstones.addAll(existingTombstones.filter { it.entityType == SyncEntityType.CATEGORY })
         }
@@ -1570,48 +2223,81 @@ class MeowmiCloudSyncManager(
                     ),
                 )
             }
-            metaDatabase.replaceSyncSnapshots(
-                SyncEntityType.MANGA,
-                merged.manga.map {
-                    SyncSnapshotRecord(
-                        SyncEntityType.MANGA,
-                        MeowmiSyncCodec.mangaSyncKey(it.source, it.url),
-                        it.updatedAt,
-                    )
-                },
-            )
+            val mergedMangaByKey = merged.manga.associateBy {
+                MeowmiSyncCodec.mangaSyncKey(it.source, it.url)
+            }
+            val actualFavorites = getFavorites.await()
+                .filterNot { MeowmiSampleDataManager.isSampleManga(it) }
+            val actualMangaIds = actualFavorites.map { it.id }
+            val actualCategoriesByManga = if (actualMangaIds.isNotEmpty()) {
+                categoryRepository.getCategoriesByMangaIds(actualMangaIds)
+            } else {
+                emptyMap()
+            }
+            val actualChaptersByManga = if (actualMangaIds.isNotEmpty()) {
+                chapterRepository.getChaptersByMangaIds(actualMangaIds)
+            } else {
+                emptyMap()
+            }
+            val actualTracksByManga = if (actualMangaIds.isNotEmpty()) {
+                trackRepository.getTracksByMangaIds(actualMangaIds)
+            } else {
+                emptyMap()
+            }
 
-            val newMangaHashes = HashMap<String, String>(merged.manga.size)
+            val mangaSnapshots = mutableListOf<SyncSnapshotRecord>()
+            val newMangaHashes = HashMap<String, String>(actualFavorites.size)
             val newChapterFps = HashMap<String, SyncStateFingerprint>()
             val newTrackFps = HashMap<String, SyncStateFingerprint>()
-            for (manga in merged.manga) {
+            for (manga in actualFavorites) {
                 val mangaKey = MeowmiSyncCodec.mangaSyncKey(manga.source, manga.url)
+                val mergedManga = mergedMangaByKey[mangaKey]
+                mangaSnapshots.add(
+                    SyncSnapshotRecord(
+                        SyncEntityType.MANGA,
+                        mangaKey,
+                        mergedManga?.updatedAt ?: merged.updatedAt,
+                    ),
+                )
+                val categoryNames = actualCategoriesByManga[manga.id]
+                    .orEmpty()
+                    .filterNot { it.isSystemCategory }
+                    .map { it.name }
+                    .distinct()
+                    .sorted()
                 newMangaHashes[mangaKey] = computeMangaMetaHash(
                     title = manga.title,
                     artist = manga.artist,
                     author = manga.author,
                     description = manga.description,
-                    genre = manga.genre,
+                    genre = manga.genre.orEmpty(),
                     status = manga.status,
                     thumbnailUrl = manga.thumbnailUrl,
                     favorite = manga.favorite,
                     viewerFlags = manga.viewerFlags,
                     chapterFlags = manga.chapterFlags,
-                    categories = manga.categories.distinct().sorted(),
+                    categories = categoryNames,
                 )
-                for (ch in manga.chapters) {
+                val mergedChapterModifiedByUrl = mergedManga?.chapters
+                    ?.associate { it.url to it.lastModifiedAt }
+                    .orEmpty()
+                for (ch in actualChaptersByManga[manga.id].orEmpty()) {
                     newChapterFps["$mangaKey|${ch.url}"] = SyncStateFingerprint(
-                        hash = computeChapterStateHash(ch.read, ch.bookmark, ch.lastPageRead),
-                        modifiedAt = ch.lastModifiedAt,
+                        hash = computeChapterStateHash(ch.read, ch.bookmark, ch.lastPageRead.toLong()),
+                        modifiedAt = mergedChapterModifiedByUrl[ch.url] ?: 0L,
                     )
                 }
-                for (tr in manga.tracks) {
+                val mergedTrackUpdatedById = mergedManga?.tracks
+                    ?.associate { it.trackerId to it.updatedAt }
+                    .orEmpty()
+                for (tr in actualTracksByManga[manga.id].orEmpty()) {
                     newTrackFps["$mangaKey|${tr.trackerId}"] = SyncStateFingerprint(
-                        hash = computeSyncTrackHash(tr),
-                        modifiedAt = tr.updatedAt,
+                        hash = computeTrackHash(tr),
+                        modifiedAt = mergedTrackUpdatedById[tr.trackerId] ?: 0L,
                     )
                 }
             }
+            metaDatabase.replaceSyncSnapshots(SyncEntityType.MANGA, mangaSnapshots)
             preferences.setMangaMetaHashes(newMangaHashes)
             preferences.setChapterFingerprints(newChapterFps)
             preferences.setTrackFingerprints(newTrackFps)
@@ -1629,16 +2315,23 @@ class MeowmiCloudSyncManager(
                     ),
                 )
             }
-            metaDatabase.replaceSyncSnapshots(
-                SyncEntityType.UNIFIED_WORK,
-                merged.unifiedWorks.map {
+            val mergedWorkUpdatedAt = merged.unifiedWorks.associate {
+                MeowmiSyncCodec.workSyncKey(it.primarySource, it.primaryUrl) to it.updatedAt
+            }
+            val actualWorkSnapshots = mutableListOf<SyncSnapshotRecord>()
+            for (work in metaDatabase.getAllWorks().values) {
+                val primaryManga = getMangaOrNull(work.primaryMangaId) ?: continue
+                if (MeowmiSampleDataManager.isSampleManga(primaryManga)) continue
+                val key = MeowmiSyncCodec.workSyncKey(primaryManga.source, primaryManga.url)
+                actualWorkSnapshots.add(
                     SyncSnapshotRecord(
                         SyncEntityType.UNIFIED_WORK,
-                        MeowmiSyncCodec.workSyncKey(it.primarySource, it.primaryUrl),
-                        it.updatedAt,
-                    )
-                },
-            )
+                        key,
+                        mergedWorkUpdatedAt[key] ?: merged.updatedAt,
+                    ),
+                )
+            }
+            metaDatabase.replaceSyncSnapshots(SyncEntityType.UNIFIED_WORK, actualWorkSnapshots)
         } else {
             finalTombstones.addAll(existingTombstones.filter { it.entityType == SyncEntityType.UNIFIED_WORK })
         }
@@ -1649,12 +2342,23 @@ class MeowmiCloudSyncManager(
                     SyncTombstoneRecord(SyncEntityType.PANEL_BOOKMARK, it.bookmarkKey, it.deletedAt),
                 )
             }
-            metaDatabase.replaceSyncSnapshots(
-                SyncEntityType.PANEL_BOOKMARK,
-                merged.panelBookmarks.map {
-                    SyncSnapshotRecord(SyncEntityType.PANEL_BOOKMARK, it.bookmarkKey, it.createdAt)
-                },
-            )
+            val actualBookmarkSnapshots = mutableListOf<SyncSnapshotRecord>()
+            for (record in metaDatabase.getAllPanelBookmarks()) {
+                val manga = getMangaOrNull(record.mangaId) ?: continue
+                if (MeowmiSampleDataManager.isSampleManga(manga)) continue
+                val chapter = chapterRepository.getChapterById(record.chapterId) ?: continue
+                val key = MeowmiSyncCodec.bookmarkSyncKey(
+                    source = manga.source,
+                    mangaUrl = manga.url,
+                    chapterUrl = chapter.url,
+                    pageIndex = record.pageIndex,
+                    createdAt = record.createdAt,
+                )
+                actualBookmarkSnapshots.add(
+                    SyncSnapshotRecord(SyncEntityType.PANEL_BOOKMARK, key, record.createdAt),
+                )
+            }
+            metaDatabase.replaceSyncSnapshots(SyncEntityType.PANEL_BOOKMARK, actualBookmarkSnapshots)
         } else {
             finalTombstones.addAll(existingTombstones.filter { it.entityType == SyncEntityType.PANEL_BOOKMARK })
         }
@@ -1677,7 +2381,29 @@ class MeowmiCloudSyncManager(
             categoryCount = envelope.categories.size,
             unifiedWorkCount = envelope.unifiedWorks.size,
             panelBookmarkCount = envelope.panelBookmarks.size,
+            extensionRepoCount = envelope.extensionRepos.size,
+            extensionCount = envelope.extensions.size,
         )
+    }
+
+    private fun computeExtensionRepoHash(
+        name: String,
+        signingKey: String?,
+        isLegacy: Boolean?,
+        extensionListUrl: String?,
+    ): String {
+        return MeowmiSyncCodec.sha256Hex(
+            "$name|${signingKey.orEmpty()}|${isLegacy ?: ""}|${extensionListUrl.orEmpty()}",
+        )
+    }
+
+    private fun computeExtensionHash(
+        name: String,
+        lang: String,
+        repoUrl: String?,
+        versionCode: Long,
+    ): String {
+        return MeowmiSyncCodec.sha256Hex("$name|$lang|${repoUrl.orEmpty()}|$versionCode")
     }
 
     private fun computeCategoryHash(
@@ -1731,13 +2457,6 @@ class MeowmiCloudSyncManager(
         )
     }
 
-    private fun computeSyncTrackHash(track: SyncTrackV1): String {
-        return MeowmiSyncCodec.sha256Hex(
-            "${track.remoteId}|${track.title}|${track.lastChapterRead}|${track.totalChapters}|" +
-                "${track.status}|${track.score}|${track.remoteUrl}|${track.startDate}|${track.finishDate}",
-        )
-    }
-
     private fun setAuthFailure(message: String) {
         val signedIn = preferences.isSignedIn
         _state.update {
@@ -1783,6 +2502,11 @@ class MeowmiCloudSyncManager(
         )
     }
 
+    private data class ExtensionApplyResult(
+        val newlyInstalledPkgNames: Set<String>,
+        val pendingMissing: List<PendingMissingExtension>,
+    )
+
     private class PanelBlobUpload(
         val sha256: String,
         val bytes: ByteArray,
@@ -1796,5 +2520,78 @@ class MeowmiCloudSyncManager(
     companion object {
         private const val PLATFORM_ANDROID = "android"
         const val STALE_SYNC_THRESHOLD_MS = 15L * 60L * 1000L
+        private const val EXTENSION_INSTALL_TIMEOUT_MS = 60_000L
+        private const val INTERACTIVE_EXTENSION_INSTALL_TIMEOUT_MS = 90_000L
+
+        internal fun resolveEntityUpdatedAt(
+            prevUpdatedAt: Long?,
+            prevHash: String?,
+            currentHash: String,
+            now: Long,
+        ): Long {
+            return if (prevUpdatedAt != null && prevHash == currentHash) prevUpdatedAt else now
+        }
+
+        internal fun resolveChapterLastModifiedAt(
+            prevFp: SyncStateFingerprint?,
+            currentHash: String,
+            hasProgress: Boolean,
+            now: Long,
+        ): Long {
+            return when {
+                prevFp == null -> if (hasProgress) now else 0L
+                prevFp.hash == currentHash -> prevFp.modifiedAt
+                else -> now
+            }
+        }
+
+        internal fun resolveTrackUpdatedAt(
+            prevFp: SyncStateFingerprint?,
+            currentHash: String,
+            now: Long,
+        ): Long {
+            return when {
+                prevFp == null -> now
+                prevFp.hash == currentHash -> prevFp.modifiedAt
+                else -> now
+            }
+        }
+
+        internal fun selectAvailableExtensionOffer(
+            syncExt: SyncExtensionV1,
+            available: List<Extension.Available>,
+            priorityOrder: List<String> = emptyList(),
+        ): Extension.Available? {
+            val targetPkg = MeowmiSyncCodec.normalizePkgName(syncExt.pkgName)
+            if (targetPkg.isEmpty()) return null
+            val candidates = available.filter { MeowmiSyncCodec.normalizePkgName(it.pkgName) == targetPkg }
+            if (candidates.isEmpty()) return null
+
+            val targetRepo = syncExt.repoUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
+            if (targetRepo != null) {
+                val repoMatches = candidates.filter {
+                    MeowmiSyncCodec.normalizeRepoUrl(it.store.indexUrl) == targetRepo
+                }
+                if (repoMatches.isNotEmpty()) {
+                    return repoMatches.maxWith(
+                        compareBy<Extension.Available> { it.versionCode }.thenBy { it.libVersion },
+                    )
+                }
+            }
+
+            val rankByKey = priorityOrder
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .withIndex()
+                .associate { (idx, key) -> key to idx }
+
+            return candidates.minWith(
+                compareBy<Extension.Available> { offer ->
+                    rankByKey[offer.store.signingKey.trim().lowercase(Locale.ROOT)] ?: Int.MAX_VALUE
+                }.thenByDescending { it.versionCode }
+                    .thenByDescending { it.libVersion },
+            )
+        }
     }
 }
