@@ -1,6 +1,7 @@
 package eu.kanade.presentation.more.settings.screen.browse.components
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,8 +14,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.tachimeowmi.extension.MeowmiKnownStores
 import mihon.domain.extension.model.ExtensionStore
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.Label
@@ -45,7 +50,7 @@ fun ExtensionStoresContent(
         modifier = modifier,
     ) {
         repos.forEach {
-            item {
+            item(key = it.indexUrl) {
                 ExtensionStoresListItem(
                     modifier = Modifier.animateItem(),
                     store = it,
@@ -68,6 +73,8 @@ private fun ExtensionStoresListItem(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val storeDescription = remember(store.signingKey) { MeowmiKnownStores.descriptionFor(store.signingKey) }
+
     ElevatedCard(
         modifier = modifier,
     ) {
@@ -79,14 +86,31 @@ private fun ExtensionStoresListItem(
                     top = MaterialTheme.padding.medium,
                     end = MaterialTheme.padding.medium,
                 ),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
-            Icon(imageVector = MaterialSymbols.AutoMirroredRounded.Label, contentDescription = null)
-            Text(
-                text = store.name,
-                modifier = Modifier.padding(start = MaterialTheme.padding.medium),
-                style = MaterialTheme.typography.titleMedium,
+            Icon(
+                imageVector = MaterialSymbols.AutoMirroredRounded.Label,
+                contentDescription = null,
+                modifier = Modifier.padding(top = 2.dp),
             )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = MaterialTheme.padding.medium),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = store.name,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = stringResource(storeDescription.shortDescription),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         Row(

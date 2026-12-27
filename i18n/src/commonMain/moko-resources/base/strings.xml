@@ -403,6 +403,22 @@
     <string name="extensionStoresScreen.addStoreDeeplink.bodyText">Do you wish to add the extension store below?</string>
     <string name="extensionStoresScreen.deleteStore.title">Remove extension store</string>
     <string name="extensionStoresScreen.deleteStore.body">Do you wish to remove the extension store \"%1$s\" (%2$s)?</string>
+    <string name="extensionStoresScreen.storeDescription.keiyoushi">Main community catalogue. Largest selection, actively updated.</string>
+    <string name="extensionStoresScreen.storeDescription.keiyoushi.detail">The general-purpose store most people start with: about 1,800 extensions for manga, manhwa and webtoon sites in many languages.</string>
+    <string name="extensionStoresScreen.storeDescription.cursedYuzono">Small 18+ only store. Its extensions are not in Keiyoushi.</string>
+    <string name="extensionStoresScreen.storeDescription.cursedYuzono.detail">Six adult-only extensions that Keiyoushi does not carry. Nothing from this store appears unless 18+ content is allowed in Browse settings.</string>
+    <string name="extensionStoresScreen.storeDescription.felipegfa">pt-BR focused copy of Keiyoushi. Mostly the same extensions, older builds.</string>
+    <string name="extensionStoresScreen.storeDescription.felipegfa.detail">A broad store derived from Keiyoushi with a Brazilian Portuguese focus. About 9 in 10 of its extensions are also in Keiyoushi, where they are newer. It keeps about 150 that Keiyoushi does not list, including older builds of four 18+ extensions that are also in Cursed Yūzōnō. Its index was about three months behind Keiyoushi when reviewed in December 2026.</string>
+    <string name="extensionStoresScreen.storeDescription.mantiX">Connectors for official manga apps and e-book libraries. Not in Keiyoushi.</string>
+    <string name="extensionStoresScreen.storeDescription.mantiX.detail">Fourteen extensions for official publisher apps and e-book stores. The e-book entries only show a library you already have. Check each service\'s account requirements. No overlap with other stores.</string>
+    <string name="extensionStoresScreen.storeDescription.suwayomi">Connector for your own Suwayomi server. Adds no websites.</string>
+    <string name="extensionStoresScreen.storeDescription.suwayomi.detail">One extension that reads manga from a Suwayomi server you run yourself. It is of no use without that server.</string>
+    <string name="extensionStoresScreen.storeDescription.kavita">Connector for your own Kavita server. Adds no websites.</string>
+    <string name="extensionStoresScreen.storeDescription.kavita.detail">One extension with three slots for Kavita servers you run or can sign in to. It is of no use without a Kavita server.</string>
+    <string name="extensionStoresScreen.storeDescription.uchiyomi">Connector for your own Uchiyomi library. Read-only.</string>
+    <string name="extensionStoresScreen.storeDescription.uchiyomi.detail">One extension that opens a self-hosted Uchiyomi library with an API token. Reading progress is not sent back to the server.</string>
+    <string name="extensionStoresScreen.storeDescription.unknown">Custom store. No description available.</string>
+    <string name="extensionStoresScreen.storeDescription.unknown.detail">This store is not in TachiMeowmi\'s reviewed list. Check who publishes it before installing anything from it.</string>
 
       <!-- Reader section -->
     <string name="pref_fullscreen">Fullscreen</string>
