@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -10,6 +11,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -337,6 +339,83 @@ namespace TachiMeowmiLauncher
                 errors.Add("ValidateTokensJson missing refresh_token should fail");
             if (BridgeHelper.ValidateTokensJson("not-json"))
                 errors.Add("ValidateTokensJson invalid JSON should fail");
+
+            // Drive Library helper checks (offline)
+            if (!BridgeHelper.HasDriveFileScope("https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file"))
+                errors.Add("HasDriveFileScope should accept drive.file among multiple scopes");
+            if (!BridgeHelper.HasDriveFileScope("https://www.googleapis.com/auth/DRIVE.FILE"))
+                errors.Add("HasDriveFileScope should be case-insensitive");
+            if (BridgeHelper.HasDriveFileScope("https://www.googleapis.com/auth/drive.appdata"))
+                errors.Add("HasDriveFileScope should reject drive.appdata only");
+            if (BridgeHelper.HasDriveFileScope("") || BridgeHelper.HasDriveFileScope(null))
+                errors.Add("HasDriveFileScope should reject empty/null scope");
+
+            if (DriveLibraryService.SanitizeDriveName("  ..Foo:Bar/Baz?*\"<>|..  ", 100) != "Foo_Bar_Baz______")
+                errors.Add("SanitizeDriveName forbidden char / trim check failed: " + DriveLibraryService.SanitizeDriveName("  ..Foo:Bar/Baz?*\"<>|..  ", 100));
+            if (DriveLibraryService.SanitizeDriveName("A\u0001\t\n   B", 100) != "A B")
+                errors.Add("SanitizeDriveName control char / whitespace collapse check failed: " + DriveLibraryService.SanitizeDriveName("A\u0001\t\n   B", 100));
+            if (DriveLibraryService.SanitizeDriveName("   ...   ", 100) != "Untitled")
+                errors.Add("SanitizeDriveName blank fallback failed");
+            if (DriveLibraryService.SanitizeDriveName("abcdefghij", 5) != "abcde")
+                errors.Add("SanitizeDriveName truncation failed");
+            if (DriveLibraryService.SanitizeDriveName("abc.def", 4) != "abc")
+                errors.Add("SanitizeDriveName trailing dot after truncation failed");
+
+            string expectedHashPrefix = "2cf24dba5fb0a30e26e83b2ac5b9e29e"; // sha256("hello")[:32]
+            if (DriveLibraryService.ComputeChapterHash("hel", "lo") == expectedHashPrefix)
+                errors.Add("ComputeChapterHash should not match without pipe separator");
+            string expectedPipeHash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hb = sha.ComputeHash(Encoding.UTF8.GetBytes("src|/manga|/ch1"));
+                StringBuilder hsb = new StringBuilder(64);
+                for (int i = 0; i < hb.Length; i++) hsb.Append(hb[i].ToString("x2"));
+                expectedPipeHash = hsb.ToString().Substring(0, 32);
+            }
+            string actualPipeHash = DriveLibraryService.ComputeChapterHash("src|/manga", "/ch1");
+            if (actualPipeHash != expectedPipeHash || actualPipeHash.Length != 32)
+                errors.Add("ComputeChapterHash deterministic SHA-256 prefix check failed");
+
+            string shortKey = "src|/manga/1";
+            if (DriveLibraryService.ComputeMangaKeyProp(shortKey) != shortKey)
+                errors.Add("ComputeMangaKeyProp should keep keys <= 90 UTF-8 bytes raw");
+            string longKey = "src|/" + new string('a', 100);
+            string longKeyProp = DriveLibraryService.ComputeMangaKeyProp(longKey);
+            if (longKeyProp.Length != 32 || longKeyProp == longKey)
+                errors.Add("ComputeMangaKeyProp should hash keys > 90 UTF-8 bytes to 32 hex chars");
+
+            if (DriveLibraryService.NaturalCompare("1.jpg", "2.jpg") >= 0)
+                errors.Add("NaturalCompare(1.jpg, 2.jpg) should be < 0");
+            if (DriveLibraryService.NaturalCompare("2.jpg", "10.jpg") >= 0)
+                errors.Add("NaturalCompare(2.jpg, 10.jpg) should be < 0");
+            if (DriveLibraryService.NaturalCompare("Ch. 2.cbz", "Ch. 10.cbz") >= 0)
+                errors.Add("NaturalCompare(Ch. 2.cbz, Ch. 10.cbz) should be < 0");
+            if (DriveLibraryService.NaturalCompare("page_9999999999999999999991.png", "page_9999999999999999999992.png") >= 0)
+                errors.Add("NaturalCompare huge integer comparison failed");
+            if (DriveLibraryService.NaturalCompare("page_01.png", "page_01.png") != 0)
+                errors.Add("NaturalCompare equal strings should return 0");
+
+            if (!DriveLibraryService.IsValidDriveFileId("1AbCdEfGh_1234-5678"))
+                errors.Add("IsValidDriveFileId should accept valid Drive ID");
+            if (DriveLibraryService.IsValidDriveFileId("short"))
+                errors.Add("IsValidDriveFileId should reject short ID");
+            if (DriveLibraryService.IsValidDriveFileId(new string('a', 129)))
+                errors.Add("IsValidDriveFileId should reject ID > 128 chars");
+            if (DriveLibraryService.IsValidDriveFileId("../abcd1234"))
+                errors.Add("IsValidDriveFileId should reject path traversal");
+            if (DriveLibraryService.IsValidDriveFileId("abcd1234\n"))
+                errors.Add("IsValidDriveFileId should reject trailing newline");
+            if (DriveLibraryService.IsValidDriveFileId("abcd/1234"))
+                errors.Add("IsValidDriveFileId should reject slash");
+            if (DriveLibraryService.IsValidDriveFileId(""))
+                errors.Add("IsValidDriveFileId should reject empty");
+
+            if (!DriveLibraryService.IsImageEntryName("001.jpg") || !DriveLibraryService.IsImageEntryName("dir/002.WEBP"))
+                errors.Add("IsImageEntryName should accept valid image entries");
+            if (DriveLibraryService.IsImageEntryName("__MACOSX/._001.jpg") ||
+                DriveLibraryService.IsImageEntryName("ComicInfo.xml") ||
+                DriveLibraryService.IsImageEntryName("dir/"))
+                errors.Add("IsImageEntryName should skip metadata and folders");
         }
     }
 
@@ -412,6 +491,74 @@ namespace TachiMeowmiLauncher
         public static string GetTokensPath()
         {
             return Path.Combine(GetSyncStateDir(), "tokens.json");
+        }
+
+        public static string GetDriveCacheDir()
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(local, "TachiMeowmi", "drive-cache");
+        }
+
+        public static string GetDriveBackupsIndexPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "drive_chapter_backups.json");
+        }
+
+        public static Dictionary<string, object> LoadTokensDict()
+        {
+            string path = GetTokensPath();
+            if (!File.Exists(path)) return null;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                return js.Deserialize<Dictionary<string, object>>(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool HasDriveFileScope(string scope)
+        {
+            if (string.IsNullOrEmpty(scope)) return false;
+            return scope.IndexOf("drive.file", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool HasDriveFileScope()
+        {
+            Dictionary<string, object> tokens = LoadTokensDict();
+            if (tokens == null || !tokens.ContainsKey("scope") || tokens["scope"] == null)
+            {
+                return false;
+            }
+            return HasDriveFileScope(Convert.ToString(tokens["scope"]));
+        }
+
+        public static void AtomicWriteText(string destPath, string content)
+        {
+            string parent = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+            string tmpPath = destPath + ".tmp";
+            File.WriteAllText(tmpPath, content, new UTF8Encoding(false));
+            if (File.Exists(destPath))
+            {
+                try
+                {
+                    File.Replace(tmpPath, destPath, null);
+                    return;
+                }
+                catch
+                {
+                    File.Delete(destPath);
+                }
+            }
+            File.Move(tmpPath, destPath);
         }
 
         public static string GetSyncSnapshotPath()
@@ -845,6 +992,8 @@ namespace TachiMeowmiLauncher
             cfg["suwayomiUsername"] = "";
             cfg["suwayomiPassword"] = "";
             cfg["syncIntervalMinutes"] = 15;
+            cfg["backupDownloadedChapters"] = false;
+            cfg["deleteDriveBackupOnLocalDelete"] = true;
 
             string path = GetConfigPath();
             if (!File.Exists(path))
@@ -866,6 +1015,66 @@ namespace TachiMeowmiLauncher
             }
             catch { }
             return cfg;
+        }
+
+        public static bool GetConfigBool(Dictionary<string, object> cfg, string key, bool defaultValue)
+        {
+            if (cfg == null || !cfg.ContainsKey(key) || cfg[key] == null)
+            {
+                return defaultValue;
+            }
+            object val = cfg[key];
+            if (val is bool)
+            {
+                return (bool)val;
+            }
+            bool parsed;
+            if (bool.TryParse(Convert.ToString(val), out parsed))
+            {
+                return parsed;
+            }
+            return defaultValue;
+        }
+
+        public static void SaveConfigDict(Dictionary<string, object> cfg)
+        {
+            if (!cfg.ContainsKey("suwayomiUrl") || string.IsNullOrWhiteSpace(Convert.ToString(cfg["suwayomiUrl"])))
+            {
+                cfg["suwayomiUrl"] = Program.SuwayomiUrl;
+            }
+            if (!cfg.ContainsKey("suwayomiAuthMode"))
+            {
+                cfg["suwayomiAuthMode"] = "NONE";
+            }
+            if (!cfg.ContainsKey("syncIntervalMinutes"))
+            {
+                cfg["syncIntervalMinutes"] = 15;
+            }
+            if (!cfg.ContainsKey("backupDownloadedChapters"))
+            {
+                cfg["backupDownloadedChapters"] = false;
+            }
+            if (!cfg.ContainsKey("deleteDriveBackupOnLocalDelete"))
+            {
+                cfg["deleteDriveBackupOnLocalDelete"] = true;
+            }
+
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            AtomicWriteText(GetConfigPath(), js.Serialize(cfg));
+        }
+
+        public static void SaveSyncSettings(bool? backupDownloadedChapters, bool? deleteDriveBackupOnLocalDelete)
+        {
+            Dictionary<string, object> cfg = LoadConfig();
+            if (backupDownloadedChapters.HasValue)
+            {
+                cfg["backupDownloadedChapters"] = backupDownloadedChapters.Value;
+            }
+            if (deleteDriveBackupOnLocalDelete.HasValue)
+            {
+                cfg["deleteDriveBackupOnLocalDelete"] = deleteDriveBackupOnLocalDelete.Value;
+            }
+            SaveConfigDict(cfg);
         }
 
         public static void EnsureDefaultCredentialsInConfig()
@@ -920,22 +1129,7 @@ namespace TachiMeowmiLauncher
                 cfg["googleClientSecret"] = "";
             }
 
-            if (!cfg.ContainsKey("suwayomiUrl") || string.IsNullOrWhiteSpace(Convert.ToString(cfg["suwayomiUrl"])))
-            {
-                cfg["suwayomiUrl"] = Program.SuwayomiUrl;
-            }
-            if (!cfg.ContainsKey("suwayomiAuthMode"))
-            {
-                cfg["suwayomiAuthMode"] = "NONE";
-            }
-            if (!cfg.ContainsKey("syncIntervalMinutes"))
-            {
-                cfg["syncIntervalMinutes"] = 15;
-            }
-
-            JavaScriptSerializer js = new JavaScriptSerializer();
-            string json = js.Serialize(cfg);
-            File.WriteAllText(GetConfigPath(), json, new UTF8Encoding(false));
+            SaveConfigDict(cfg);
         }
 
         public static Dictionary<string, object> LoadLauncherState()
@@ -1240,26 +1434,9 @@ namespace TachiMeowmiLauncher
         {
             BridgeHelper.EnsureDefaultCredentialsInConfig();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
-            bool hasCreds = BridgeHelper.HasValidClientId(cfg);
-            bool signedIn = BridgeHelper.HasValidTokens();
-            string masked = BridgeHelper.MaskClientId(cfg);
-            Dictionary<string, object> summary = BridgeHelper.LoadLastSyncSummary();
-
             lock (stateLock)
             {
-                Dictionary<string, object> status = new Dictionary<string, object>();
-                status["available"] = true;
-                status["hasCredentials"] = hasCreds;
-                status["usingBuiltInCredentials"] = BridgeHelper.IsUsingBuiltInCredentials(cfg);
-                status["isSignedIn"] = signedIn;
-                status["autoSync"] = autoSync;
-                status["isBusy"] = isBusy;
-                status["statusText"] = statusText ?? "";
-                status["lastSyncedAt"] = lastSyncedAt ?? "";
-                status["clientIdMasked"] = masked;
-                status["lastError"] = lastError ?? "";
-                status["summary"] = summary;
-                return status;
+                return BuildStatusSnapshotLocked(cfg);
             }
         }
 
@@ -1374,6 +1551,164 @@ namespace TachiMeowmiLauncher
             }
             BridgeHelper.SaveLauncherState(enabled, savedTime);
             return GetStatusSnapshot();
+        }
+
+        public SyncCommandResult UpdateSyncSettings(bool? backupDownloadedChapters, bool? deleteDriveBackupOnLocalDelete)
+        {
+            SyncCommandResult res = new SyncCommandResult();
+            try
+            {
+                BridgeHelper.SaveSyncSettings(backupDownloadedChapters, deleteDriveBackupOnLocalDelete);
+                res.Ok = true;
+                res.HttpStatus = 200;
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Ok = false;
+                res.HttpStatus = 500;
+                res.Code = "SAVE_SETTINGS_FAILED";
+                res.Error = "Could not save sync settings: " + ex.Message;
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+        }
+
+        public SyncCommandResult RunDriveBackupChapter(int chapterId)
+        {
+            SyncCommandResult res = new SyncCommandResult();
+            if (chapterId <= 0)
+            {
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Code = "INVALID_CHAPTER_ID";
+                res.Error = "Invalid chapterId.";
+                res.Summary = "";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+            if (!BridgeHelper.HasValidTokens())
+            {
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Code = "NOT_SIGNED_IN";
+                res.Error = "Sign in with Google first.";
+                res.Summary = "";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                res.Ok = false;
+                res.HttpStatus = 403;
+                res.Code = "MISSING_DRIVE_SCOPE";
+                res.Error = "Sign in again to grant Google Drive file access for chapter backups.";
+                res.Summary = "";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
+
+            lock (stateLock)
+            {
+                if (isBusy)
+                {
+                    res.Ok = false;
+                    res.HttpStatus = 409;
+                    res.Code = "SYNC_BUSY";
+                    res.Error = "Another sync operation is already running.";
+                    res.Summary = "";
+                    res.Status = GetStatusSnapshotLocked();
+                    return res;
+                }
+                isBusy = true;
+                lastError = "";
+                statusText = "Backing up chapter to Google Drive...";
+            }
+
+            try
+            {
+                BridgeHelper.ExtractBridgeResources();
+                string pythonExe = EnsurePythonEmbeddedOrSystem();
+                string entry = Path.Combine(BridgeHelper.GetBridgeDir(), "tachimeowmi_sync_bridge.py");
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = pythonExe;
+                psi.Arguments = "\"" + entry + "\" backup-chapter --chapter-id " + chapterId.ToString(CultureInfo.InvariantCulture);
+                psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                StringBuilder stdout = new StringBuilder();
+                StringBuilder stderr = new StringBuilder();
+                using (Process p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                    {
+                        if (ev.Data != null) stdout.AppendLine(ev.Data);
+                    };
+                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                    {
+                        if (ev.Data != null) stderr.AppendLine(ev.Data);
+                    };
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    if (!p.WaitForExit(180000))
+                    {
+                        try { p.Kill(); } catch { }
+                        throw new TimeoutException("Chapter backup timed out. Please try again.");
+                    }
+                    p.WaitForExit();
+
+                    string summary = PickLastMeaningfulLine(stdout.ToString());
+                    string errText = PickLastMeaningfulLine(stderr.ToString());
+                    if (p.ExitCode != 0)
+                    {
+                        string msg = !string.IsNullOrEmpty(errText) ? errText :
+                            (!string.IsNullOrEmpty(summary) ? summary : "Chapter backup failed.");
+                        throw new InvalidOperationException(msg);
+                    }
+
+                    string okSummary = !string.IsNullOrEmpty(summary) ? summary : "Chapter backed up to Google Drive.";
+                    lock (stateLock)
+                    {
+                        lastError = "";
+                        statusText = okSummary;
+                    }
+                    res.Ok = true;
+                    res.HttpStatus = 200;
+                    res.Summary = okSummary;
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeHelper.Log("Drive chapter backup failed for chapter " + chapterId + ": " + ex.Message);
+                lock (stateLock)
+                {
+                    lastError = ex.Message;
+                    statusText = ex.Message;
+                }
+                res.Ok = false;
+                res.HttpStatus = 500;
+                res.Code = "BACKUP_FAILED";
+                res.Error = ex.Message;
+                res.Summary = "";
+            }
+            finally
+            {
+                lock (stateLock)
+                {
+                    isBusy = false;
+                }
+                res.Status = GetStatusSnapshot();
+            }
+
+            return res;
         }
 
         public SyncCommandResult RunBridgeCommand(string command)
@@ -1555,11 +1890,19 @@ namespace TachiMeowmiLauncher
         {
             BridgeHelper.EnsureDefaultCredentialsInConfig();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            return BuildStatusSnapshotLocked(cfg);
+        }
+
+        private Dictionary<string, object> BuildStatusSnapshotLocked(Dictionary<string, object> cfg)
+        {
             Dictionary<string, object> status = new Dictionary<string, object>();
             status["available"] = true;
             status["hasCredentials"] = BridgeHelper.HasValidClientId(cfg);
             status["usingBuiltInCredentials"] = BridgeHelper.IsUsingBuiltInCredentials(cfg);
             status["isSignedIn"] = BridgeHelper.HasValidTokens();
+            status["hasDriveFileScope"] = BridgeHelper.HasDriveFileScope();
+            status["backupDownloadedChapters"] = BridgeHelper.GetConfigBool(cfg, "backupDownloadedChapters", false);
+            status["deleteDriveBackupOnLocalDelete"] = BridgeHelper.GetConfigBool(cfg, "deleteDriveBackupOnLocalDelete", true);
             status["autoSync"] = autoSync;
             status["isBusy"] = isBusy;
             status["statusText"] = statusText ?? "";
@@ -2671,6 +3014,1404 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    class DriveLibraryService
+    {
+        public const string DriveApiBase = "https://www.googleapis.com/drive/v3";
+        public const string GoogleTokenUrl = "https://oauth2.googleapis.com/token";
+        public const string LibraryFolderName = "TachiMeowmi Library";
+        public const string FolderMimeType = "application/vnd.google-apps.folder";
+        public const int MaxCachedCbzFiles = 15;
+
+        private readonly object tokenLock = new object();
+        private readonly object fileLocksGuard = new object();
+        private readonly Dictionary<string, object> fileLocks = new Dictionary<string, object>(StringComparer.Ordinal);
+        private readonly object entryCacheLock = new object();
+        private readonly Dictionary<string, string[]> entryListCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        private readonly object cacheEvictLock = new object();
+        private readonly object backupsFileLock = new object();
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        public DriveLibraryService()
+        {
+            serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        public static string SanitizeDriveName(string raw, int maxLen)
+        {
+            if (maxLen <= 0) maxLen = 100;
+            if (string.IsNullOrEmpty(raw)) return "Untitled";
+            StringBuilder sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c < 0x20) continue;
+                if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' ||
+                    c == '\\' || c == '|' || c == '?' || c == '*')
+                {
+                    sb.Append('_');
+                }
+                else if (char.IsWhiteSpace(c))
+                {
+                    sb.Append(' ');
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            string collapsed = Regex.Replace(sb.ToString(), " +", " ").Trim(' ', '.');
+            if (collapsed.Length == 0) return "Untitled";
+            if (collapsed.Length > maxLen)
+            {
+                collapsed = collapsed.Substring(0, maxLen).Trim(' ', '.');
+                if (collapsed.Length == 0) return "Untitled";
+            }
+            return collapsed;
+        }
+
+        public static string ComputeSha256HexPrefix(string input, int hexLen)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(input ?? ""));
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                string hex = sb.ToString();
+                return hex.Length > hexLen ? hex.Substring(0, hexLen) : hex;
+            }
+        }
+
+        public static string ComputeChapterHash(string mangaKey, string chapterUrl)
+        {
+            return ComputeSha256HexPrefix((mangaKey ?? "") + "|" + (chapterUrl ?? ""), 32);
+        }
+
+        public static string ComputeMangaKeyProp(string mangaKey)
+        {
+            string key = mangaKey ?? "";
+            if (Encoding.UTF8.GetByteCount(key) <= 90)
+            {
+                return key;
+            }
+            return ComputeSha256HexPrefix(key, 32);
+        }
+
+        public static int NaturalCompare(string a, string b)
+        {
+            if (ReferenceEquals(a, b)) return 0;
+            if (a == null) return -1;
+            if (b == null) return 1;
+
+            int ia = 0;
+            int ib = 0;
+            int la = a.Length;
+            int lb = b.Length;
+
+            while (ia < la && ib < lb)
+            {
+                char ca = a[ia];
+                char cb = b[ib];
+                bool da = ca >= '0' && ca <= '9';
+                bool db = cb >= '0' && cb <= '9';
+
+                if (da && db)
+                {
+                    int startA = ia;
+                    int startB = ib;
+                    while (ia < la && a[ia] >= '0' && a[ia] <= '9') ia++;
+                    while (ib < lb && b[ib] >= '0' && b[ib] <= '9') ib++;
+
+                    int sigA = startA;
+                    while (sigA < ia && a[sigA] == '0') sigA++;
+                    int sigB = startB;
+                    while (sigB < ib && b[sigB] == '0') sigB++;
+
+                    int sigLenA = ia - sigA;
+                    int sigLenB = ib - sigB;
+                    if (sigLenA != sigLenB) return sigLenA.CompareTo(sigLenB);
+
+                    for (int k = 0; k < sigLenA; k++)
+                    {
+                        int cmpDigit = a[sigA + k].CompareTo(b[sigB + k]);
+                        if (cmpDigit != 0) return cmpDigit;
+                    }
+
+                    int rawLenA = ia - startA;
+                    int rawLenB = ib - startB;
+                    if (rawLenA != rawLenB) return rawLenA.CompareTo(rawLenB);
+                }
+                else
+                {
+                    char laChar = char.ToLowerInvariant(ca);
+                    char lbChar = char.ToLowerInvariant(cb);
+                    if (laChar != lbChar) return laChar.CompareTo(lbChar);
+                    ia++;
+                    ib++;
+                }
+            }
+
+            if (ia < la) return 1;
+            if (ib < lb) return -1;
+            return string.CompareOrdinal(a, b);
+        }
+
+        public static bool IsValidDriveFileId(string fileId)
+        {
+            if (string.IsNullOrEmpty(fileId)) return false;
+            if (fileId.Length < 8 || fileId.Length > 128) return false;
+            for (int i = 0; i < fileId.Length; i++)
+            {
+                char c = fileId[i];
+                bool ok = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        public static bool IsImageEntryName(string entryFullName)
+        {
+            if (string.IsNullOrEmpty(entryFullName)) return false;
+            string norm = entryFullName.Replace('\\', '/');
+            if (norm.EndsWith("/")) return false;
+            if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) ||
+                norm.IndexOf("/__MACOSX/", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+            string fileName = Path.GetFileName(norm);
+            if (string.IsNullOrEmpty(fileName)) return false;
+            if (string.Equals(fileName, "ComicInfo.xml", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string ext = Path.GetExtension(fileName).ToLowerInvariant();
+            switch (ext)
+            {
+                case ".jpg":
+                case ".jpeg":
+                case ".png":
+                case ".webp":
+                case ".gif":
+                case ".avif":
+                case ".bmp":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public static string GetContentTypeForEntry(string entryFullName)
+        {
+            string ext = Path.GetExtension(entryFullName ?? "").ToLowerInvariant();
+            switch (ext)
+            {
+                case ".jpg":
+                case ".jpeg":
+                    return "image/jpeg";
+                case ".png":
+                    return "image/png";
+                case ".webp":
+                    return "image/webp";
+                case ".gif":
+                    return "image/gif";
+                case ".avif":
+                    return "image/avif";
+                case ".bmp":
+                    return "image/bmp";
+                default:
+                    return "application/octet-stream";
+            }
+        }
+
+        private static long GetUnixSecondsNow()
+        {
+            DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            return (long)(DateTime.UtcNow - epoch).TotalSeconds;
+        }
+
+        private static long TryGetLong(object val, long defaultValue)
+        {
+            if (val == null) return defaultValue;
+            try
+            {
+                if (val is long) return (long)val;
+                if (val is int) return (int)val;
+                if (val is double) return (long)(double)val;
+                if (val is decimal) return (long)(decimal)val;
+                long parsed;
+                if (long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Any, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+                double dParsed;
+                if (double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Any, CultureInfo.InvariantCulture, out dParsed))
+                {
+                    return (long)dParsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+
+        private static double TryGetDouble(object val, double defaultValue)
+        {
+            if (val == null) return defaultValue;
+            try
+            {
+                if (val is double) return (double)val;
+                if (val is float) return (float)val;
+                if (val is int) return (int)val;
+                if (val is long) return (long)val;
+                if (val is decimal) return (double)(decimal)val;
+                double parsed;
+                if (double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Any, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+
+        private static string GetString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key], CultureInfo.InvariantCulture);
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
+            return dict[key] as Dictionary<string, object>;
+        }
+
+        private static string EscapeDriveQueryLiteral(string s)
+        {
+            return (s ?? "").Replace("\\", "\\\\").Replace("'", "\\'");
+        }
+
+        private static string ExtractGoogleError(string body, int statusCode)
+        {
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                try
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(body);
+                    if (root != null)
+                    {
+                        Dictionary<string, object> errObj = GetDict(root, "error");
+                        if (errObj != null)
+                        {
+                            string msg = GetString(errObj, "message").Trim();
+                            if (msg.Length > 0) return msg + " (HTTP " + statusCode + ")";
+                        }
+                        string desc = GetString(root, "error_description").Trim();
+                        if (desc.Length > 0) return desc + " (HTTP " + statusCode + ")";
+                        string errStr = GetString(root, "error").Trim();
+                        if (errStr.Length > 0) return errStr + " (HTTP " + statusCode + ")";
+                    }
+                }
+                catch { }
+            }
+            return "Google Drive API request failed (HTTP " + statusCode + ").";
+        }
+
+        private string GetValidAccessToken(bool forceRefresh)
+        {
+            lock (tokenLock)
+            {
+                Dictionary<string, object> tokens = BridgeHelper.LoadTokensDict();
+                if (tokens == null)
+                {
+                    throw new InvalidOperationException("Not signed in to Google Drive.");
+                }
+
+                long nowSec = GetUnixSecondsNow();
+                string accessToken = GetString(tokens, "access_token").Trim();
+                long expiresAt = TryGetLong(tokens.ContainsKey("expires_at") ? tokens["expires_at"] : null, 0);
+
+                if (!forceRefresh && accessToken.Length > 0 && expiresAt > nowSec + 60)
+                {
+                    return accessToken;
+                }
+
+                string refreshToken = GetString(tokens, "refresh_token").Trim();
+                if (refreshToken.Length == 0)
+                {
+                    throw new InvalidOperationException("Missing Google refresh token. Please sign in again.");
+                }
+
+                Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+                string clientId = GetString(cfg, "googleClientId").Trim();
+                string clientSecret = GetString(cfg, "googleClientSecret").Trim();
+                if (clientId.Length == 0)
+                {
+                    throw new InvalidOperationException("Google Desktop Client ID is not configured.");
+                }
+
+                StringBuilder form = new StringBuilder();
+                form.Append("client_id=").Append(Uri.EscapeDataString(clientId));
+                if (clientSecret.Length > 0)
+                {
+                    form.Append("&client_secret=").Append(Uri.EscapeDataString(clientSecret));
+                }
+                form.Append("&refresh_token=").Append(Uri.EscapeDataString(refreshToken));
+                form.Append("&grant_type=refresh_token");
+
+                byte[] formBytes = Encoding.UTF8.GetBytes(form.ToString());
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GoogleTokenUrl);
+                req.Method = "POST";
+                req.ContentType = "application/x-www-form-urlencoded";
+                req.UserAgent = "TachiMeowmi-Windows-Launcher/2.0";
+                req.Timeout = 30000;
+                req.ReadWriteTimeout = 30000;
+                req.ContentLength = formBytes.Length;
+
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(formBytes, 0, formBytes.Length);
+                }
+
+                int respStatus = 0;
+                string respBody = "";
+                try
+                {
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        respStatus = (int)resp.StatusCode;
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            respBody = sr.ReadToEnd();
+                        }
+                    }
+                }
+                catch (WebException wex)
+                {
+                    HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                    if (errResp != null)
+                    {
+                        using (errResp)
+                        {
+                            respStatus = (int)errResp.StatusCode;
+                            using (StreamReader sr = new StreamReader(errResp.GetResponseStream(), Encoding.UTF8))
+                            {
+                                respBody = sr.ReadToEnd();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException("Could not refresh Google token: " + wex.Message);
+                    }
+                }
+
+                if (respStatus < 200 || respStatus >= 300)
+                {
+                    throw new InvalidOperationException("Google token refresh failed: " + ExtractGoogleError(respBody, respStatus));
+                }
+
+                Dictionary<string, object> data = serializer.Deserialize<Dictionary<string, object>>(respBody);
+                string newAccess = GetString(data, "access_token").Trim();
+                if (newAccess.Length == 0)
+                {
+                    throw new InvalidOperationException("Google token refresh returned no access_token.");
+                }
+
+                long expiresIn = TryGetLong(data != null && data.ContainsKey("expires_in") ? data["expires_in"] : null, 3600);
+                tokens["access_token"] = newAccess;
+                tokens["expires_at"] = GetUnixSecondsNow() + expiresIn;
+                string newRefresh = GetString(data, "refresh_token").Trim();
+                if (newRefresh.Length > 0)
+                {
+                    tokens["refresh_token"] = newRefresh;
+                }
+                string newScope = GetString(data, "scope").Trim();
+                if (newScope.Length > 0)
+                {
+                    tokens["scope"] = newScope;
+                }
+                string newType = GetString(data, "token_type").Trim();
+                if (newType.Length > 0)
+                {
+                    tokens["token_type"] = newType;
+                }
+
+                BridgeHelper.AtomicWriteText(BridgeHelper.GetTokensPath(), serializer.Serialize(tokens));
+                return newAccess;
+            }
+        }
+
+        private string DriveRequestText(string method, string url, bool allowRetry401, out int statusCode)
+        {
+            string token = GetValidAccessToken(false);
+            string body = ExecuteDriveTextRequest(method, url, token, out statusCode);
+            if (statusCode == 401 && allowRetry401)
+            {
+                token = GetValidAccessToken(true);
+                body = ExecuteDriveTextRequest(method, url, token, out statusCode);
+            }
+            return body;
+        }
+
+        private static string ExecuteDriveTextRequest(string method, string url, string bearerToken, out int statusCode)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.UserAgent = "TachiMeowmi-Windows-Launcher/2.0";
+            req.Headers["Authorization"] = "Bearer " + bearerToken;
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 30000;
+
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    statusCode = (int)resp.StatusCode;
+                    Stream s = resp.GetResponseStream();
+                    if (s == null) return "";
+                    using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (errResp != null)
+                {
+                    using (errResp)
+                    {
+                        statusCode = (int)errResp.StatusCode;
+                        Stream s = errResp.GetResponseStream();
+                        if (s == null) return "";
+                        using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                        {
+                            return sr.ReadToEnd();
+                        }
+                    }
+                }
+                throw new InvalidOperationException("Network error contacting Google Drive: " + wex.Message);
+            }
+        }
+
+        private List<Dictionary<string, object>> DriveListFiles(string q, string fields, int pageSize)
+        {
+            List<Dictionary<string, object>> results = new List<Dictionary<string, object>>();
+            string pageToken = null;
+            int safetyPages = 0;
+
+            do
+            {
+                StringBuilder url = new StringBuilder();
+                url.Append(DriveApiBase).Append("/files?spaces=drive");
+                url.Append("&pageSize=").Append(pageSize.ToString(CultureInfo.InvariantCulture));
+                url.Append("&fields=").Append(Uri.EscapeDataString("nextPageToken," + fields));
+                url.Append("&q=").Append(Uri.EscapeDataString(q));
+                if (!string.IsNullOrEmpty(pageToken))
+                {
+                    url.Append("&pageToken=").Append(Uri.EscapeDataString(pageToken));
+                }
+
+                int status;
+                string body = DriveRequestText("GET", url.ToString(), true, out status);
+                if (status < 200 || status >= 300)
+                {
+                    throw new InvalidOperationException(ExtractGoogleError(body, status));
+                }
+
+                Dictionary<string, object> data = serializer.Deserialize<Dictionary<string, object>>(body);
+                if (data != null && data.ContainsKey("files") && data["files"] is System.Collections.ArrayList)
+                {
+                    System.Collections.ArrayList arr = (System.Collections.ArrayList)data["files"];
+                    for (int i = 0; i < arr.Count; i++)
+                    {
+                        Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
+                        if (item != null) results.Add(item);
+                    }
+                }
+                else if (data != null && data.ContainsKey("files") && data["files"] is object[])
+                {
+                    object[] arr = (object[])data["files"];
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
+                        if (item != null) results.Add(item);
+                    }
+                }
+
+                pageToken = data != null ? GetString(data, "nextPageToken").Trim() : "";
+                safetyPages++;
+            } while (!string.IsNullOrEmpty(pageToken) && safetyPages < 20);
+
+            return results;
+        }
+
+        private Dictionary<string, object> DriveGetFileMetadata(string fileId)
+        {
+            string url = DriveApiBase + "/files/" + Uri.EscapeDataString(fileId) +
+                "?fields=" + Uri.EscapeDataString("id,name,mimeType,size,modifiedTime,parents,trashed,appProperties");
+            int status;
+            string body = DriveRequestText("GET", url, true, out status);
+            if (status == 404) return null;
+            if (status < 200 || status >= 300)
+            {
+                throw new InvalidOperationException(ExtractGoogleError(body, status));
+            }
+            Dictionary<string, object> data = serializer.Deserialize<Dictionary<string, object>>(body);
+            if (data == null) return null;
+            if (data.ContainsKey("trashed") && data["trashed"] is bool && (bool)data["trashed"])
+            {
+                return null;
+            }
+            return data;
+        }
+
+        private string FindRootFolderId()
+        {
+            string fields = "files(id,name,modifiedTime,appProperties)";
+            string qRole = "mimeType = '" + FolderMimeType + "' and trashed = false and " +
+                "appProperties has { key='tachimeowmiRole' and value='library_root' }";
+            List<Dictionary<string, object>> found = DriveListFiles(qRole, fields, 10);
+            if (found.Count > 0)
+            {
+                return GetString(found[0], "id");
+            }
+
+            string qName = "mimeType = '" + FolderMimeType + "' and trashed = false and " +
+                "name = '" + EscapeDriveQueryLiteral(LibraryFolderName) + "'";
+            found = DriveListFiles(qName, fields, 10);
+            if (found.Count > 0)
+            {
+                return GetString(found[0], "id");
+            }
+            return "";
+        }
+
+        private string FindMangaFolderId(string rootFolderId, string mangaKey, string title)
+        {
+            if (string.IsNullOrEmpty(rootFolderId)) return "";
+            string fields = "files(id,name,modifiedTime,appProperties)";
+            string escRoot = EscapeDriveQueryLiteral(rootFolderId);
+
+            if (!string.IsNullOrWhiteSpace(mangaKey))
+            {
+                string keyProp = ComputeMangaKeyProp(mangaKey.Trim());
+                string qKey = "'" + escRoot + "' in parents and mimeType = '" + FolderMimeType + "' and trashed = false and " +
+                    "appProperties has { key='tachimeowmiMangaKey' and value='" + EscapeDriveQueryLiteral(keyProp) + "' }";
+                List<Dictionary<string, object>> byKey = DriveListFiles(qKey, fields, 10);
+                if (byKey.Count > 0)
+                {
+                    return GetString(byKey[0], "id");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                string sanitized = SanitizeDriveName(title, 100);
+                string qTitle = "'" + escRoot + "' in parents and mimeType = '" + FolderMimeType + "' and trashed = false and " +
+                    "name = '" + EscapeDriveQueryLiteral(sanitized) + "'";
+                List<Dictionary<string, object>> byTitle = DriveListFiles(qTitle, fields, 10);
+                if (byTitle.Count > 0)
+                {
+                    return GetString(byTitle[0], "id");
+                }
+            }
+
+            return "";
+        }
+
+        private static bool IsCbzFile(Dictionary<string, object> file)
+        {
+            if (file == null) return false;
+            string mime = GetString(file, "mimeType");
+            if (string.Equals(mime, FolderMimeType, StringComparison.OrdinalIgnoreCase)) return false;
+            string name = GetString(file, "name");
+            return name.EndsWith(".cbz", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(mime, "application/vnd.comicbook+zip", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static Dictionary<string, object> MapFolder(Dictionary<string, object> file)
+        {
+            Dictionary<string, object> appProps = GetDict(file, "appProperties");
+            Dictionary<string, object> dto = new Dictionary<string, object>();
+            dto["id"] = GetString(file, "id");
+            dto["name"] = GetString(file, "name");
+            dto["mangaKey"] = GetString(appProps, "tachimeowmiMangaKey");
+            dto["modifiedTime"] = GetString(file, "modifiedTime");
+            return dto;
+        }
+
+        private static Dictionary<string, object> MapChapter(Dictionary<string, object> file)
+        {
+            Dictionary<string, object> appProps = GetDict(file, "appProperties");
+            Dictionary<string, object> dto = new Dictionary<string, object>();
+            dto["id"] = GetString(file, "id");
+            dto["name"] = GetString(file, "name");
+            dto["size"] = TryGetLong(file.ContainsKey("size") ? file["size"] : null, 0);
+            dto["modifiedTime"] = GetString(file, "modifiedTime");
+            dto["mangaKey"] = GetString(appProps, "tachimeowmiMangaKey");
+            dto["chapterHash"] = GetString(appProps, "tachimeowmiChapterHash");
+            dto["chapterNumber"] = TryGetDouble(
+                appProps != null && appProps.ContainsKey("tachimeowmiChapterNum") ? appProps["tachimeowmiChapterNum"] : null,
+                -1);
+            return dto;
+        }
+
+        private static string GetFirstParent(Dictionary<string, object> file)
+        {
+            if (file == null || !file.ContainsKey("parents") || file["parents"] == null) return "";
+            if (file["parents"] is System.Collections.ArrayList)
+            {
+                System.Collections.ArrayList arr = (System.Collections.ArrayList)file["parents"];
+                if (arr.Count > 0 && arr[0] != null) return Convert.ToString(arr[0], CultureInfo.InvariantCulture);
+            }
+            else if (file["parents"] is object[])
+            {
+                object[] arr = (object[])file["parents"];
+                if (arr.Length > 0 && arr[0] != null) return Convert.ToString(arr[0], CultureInfo.InvariantCulture);
+            }
+            return "";
+        }
+
+        public Dictionary<string, object> ListLibrary(string folderId)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            List<Dictionary<string, object>> folders = new List<Dictionary<string, object>>();
+            List<Dictionary<string, object>> chapters = new List<Dictionary<string, object>>();
+
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                result["ok"] = true;
+                result["hasDriveFileScope"] = false;
+                result["rootFolderId"] = "";
+                result["folders"] = folders;
+                result["chapters"] = chapters;
+                return result;
+            }
+
+            string rootId = FindRootFolderId();
+            if (string.IsNullOrEmpty(rootId))
+            {
+                result["ok"] = true;
+                result["hasDriveFileScope"] = true;
+                result["rootFolderId"] = "";
+                result["folders"] = folders;
+                result["chapters"] = chapters;
+                return result;
+            }
+
+            string targetId = string.IsNullOrWhiteSpace(folderId) ? rootId : folderId.Trim();
+            if (!IsValidDriveFileId(targetId))
+            {
+                throw new ArgumentException("Invalid Drive folderId.");
+            }
+
+            string fields = "files(id,name,mimeType,size,modifiedTime,appProperties)";
+            string q = "'" + EscapeDriveQueryLiteral(targetId) + "' in parents and trashed = false";
+            List<Dictionary<string, object>> items = DriveListFiles(q, fields, 1000);
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                Dictionary<string, object> item = items[i];
+                string mime = GetString(item, "mimeType");
+                if (string.Equals(mime, FolderMimeType, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrWhiteSpace(folderId))
+                    {
+                        folders.Add(MapFolder(item));
+                    }
+                }
+                else if (IsCbzFile(item))
+                {
+                    chapters.Add(MapChapter(item));
+                }
+            }
+
+            folders.Sort(delegate(Dictionary<string, object> x, Dictionary<string, object> y)
+            {
+                return NaturalCompare(GetString(x, "name"), GetString(y, "name"));
+            });
+            chapters.Sort(delegate(Dictionary<string, object> x, Dictionary<string, object> y)
+            {
+                return NaturalCompare(GetString(x, "name"), GetString(y, "name"));
+            });
+
+            result["ok"] = true;
+            result["hasDriveFileScope"] = true;
+            result["rootFolderId"] = rootId;
+            result["folders"] = folders;
+            result["chapters"] = chapters;
+            return result;
+        }
+
+        public Dictionary<string, object> GetMangaChapters(string mangaKey, string title)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            List<Dictionary<string, object>> chapters = new List<Dictionary<string, object>>();
+
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                result["ok"] = true;
+                result["hasDriveFileScope"] = false;
+                result["folderId"] = "";
+                result["chapters"] = chapters;
+                return result;
+            }
+
+            string rootId = FindRootFolderId();
+            string folderId = FindMangaFolderId(rootId, mangaKey, title);
+            if (string.IsNullOrEmpty(folderId))
+            {
+                result["ok"] = true;
+                result["hasDriveFileScope"] = true;
+                result["folderId"] = "";
+                result["chapters"] = chapters;
+                return result;
+            }
+
+            string fields = "files(id,name,mimeType,size,modifiedTime,appProperties)";
+            string q = "'" + EscapeDriveQueryLiteral(folderId) + "' in parents and trashed = false";
+            List<Dictionary<string, object>> items = DriveListFiles(q, fields, 1000);
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (IsCbzFile(items[i]))
+                {
+                    chapters.Add(MapChapter(items[i]));
+                }
+            }
+
+            chapters.Sort(delegate(Dictionary<string, object> x, Dictionary<string, object> y)
+            {
+                return NaturalCompare(GetString(x, "name"), GetString(y, "name"));
+            });
+
+            result["ok"] = true;
+            result["hasDriveFileScope"] = true;
+            result["folderId"] = folderId;
+            result["chapters"] = chapters;
+            return result;
+        }
+
+        private object GetFileLock(string fileId)
+        {
+            lock (fileLocksGuard)
+            {
+                object lockObj;
+                if (!fileLocks.TryGetValue(fileId, out lockObj))
+                {
+                    lockObj = new object();
+                    fileLocks[fileId] = lockObj;
+                }
+                return lockObj;
+            }
+        }
+
+        private static string GetCachedCbzPath(string fileId)
+        {
+            return Path.Combine(BridgeHelper.GetDriveCacheDir(), fileId + ".cbz");
+        }
+
+        private string EnsureCbzCached(string fileId)
+        {
+            if (!IsValidDriveFileId(fileId))
+            {
+                throw new ArgumentException("Invalid Drive fileId.");
+            }
+
+            string cacheDir = BridgeHelper.GetDriveCacheDir();
+            Directory.CreateDirectory(cacheDir);
+            string destPath = GetCachedCbzPath(fileId);
+
+            lock (GetFileLock(fileId))
+            {
+                if (File.Exists(destPath))
+                {
+                    try
+                    {
+                        FileInfo fi = new FileInfo(destPath);
+                        if (fi.Length > 0)
+                        {
+                            File.SetLastWriteTimeUtc(destPath, DateTime.UtcNow);
+                            return destPath;
+                        }
+                    }
+                    catch { }
+                }
+
+                string partPath = Path.Combine(cacheDir, fileId + "." + Guid.NewGuid().ToString("N") + ".part");
+                try
+                {
+                    DownloadDriveMedia(fileId, partPath, true);
+                    FileInfo pfi = new FileInfo(partPath);
+                    if (!pfi.Exists || pfi.Length == 0)
+                    {
+                        throw new InvalidOperationException("Downloaded chapter archive is empty.");
+                    }
+
+                    if (File.Exists(destPath))
+                    {
+                        try
+                        {
+                            File.Replace(partPath, destPath, null);
+                        }
+                        catch
+                        {
+                            File.Delete(destPath);
+                            File.Move(partPath, destPath);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(partPath, destPath);
+                    }
+
+                    try { File.SetLastWriteTimeUtc(destPath, DateTime.UtcNow); } catch { }
+                    lock (entryCacheLock)
+                    {
+                        entryListCache.Remove(fileId);
+                    }
+                }
+                finally
+                {
+                    if (File.Exists(partPath))
+                    {
+                        try { File.Delete(partPath); } catch { }
+                    }
+                }
+            }
+
+            EvictCacheIfNeeded();
+            return destPath;
+        }
+
+        private void DownloadDriveMedia(string fileId, string partPath, bool allowRetry401)
+        {
+            string url = DriveApiBase + "/files/" + Uri.EscapeDataString(fileId) + "?alt=media";
+            string token = GetValidAccessToken(false);
+            int status = ExecuteDriveMediaDownload(url, token, partPath);
+            if (status == 401 && allowRetry401)
+            {
+                token = GetValidAccessToken(true);
+                status = ExecuteDriveMediaDownload(url, token, partPath);
+            }
+            if (status < 200 || status >= 300)
+            {
+                throw new InvalidOperationException("Failed to download chapter from Google Drive (HTTP " + status + ").");
+            }
+        }
+
+        private static int ExecuteDriveMediaDownload(string url, string bearerToken, string destPath)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "TachiMeowmi-Windows-Launcher/2.0";
+            req.Headers["Authorization"] = "Bearer " + bearerToken;
+            req.Timeout = 60000;
+            req.ReadWriteTimeout = 60000;
+
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    using (Stream input = resp.GetResponseStream())
+                    using (FileStream output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] buffer = new byte[65536];
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            output.Write(buffer, 0, read);
+                        }
+                    }
+                    return code;
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (errResp != null)
+                {
+                    using (errResp)
+                    {
+                        return (int)errResp.StatusCode;
+                    }
+                }
+                throw new InvalidOperationException("Network error downloading chapter from Google Drive: " + wex.Message);
+            }
+        }
+
+        private void EvictCacheIfNeeded()
+        {
+            lock (cacheEvictLock)
+            {
+                try
+                {
+                    string cacheDir = BridgeHelper.GetDriveCacheDir();
+                    if (!Directory.Exists(cacheDir)) return;
+                    DirectoryInfo di = new DirectoryInfo(cacheDir);
+                    FileInfo[] files = di.GetFiles("*.cbz");
+                    if (files.Length <= MaxCachedCbzFiles) return;
+
+                    Array.Sort(files, delegate(FileInfo x, FileInfo y)
+                    {
+                        return y.LastWriteTimeUtc.CompareTo(x.LastWriteTimeUtc);
+                    });
+
+                    for (int i = MaxCachedCbzFiles; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            string id = Path.GetFileNameWithoutExtension(files[i].Name);
+                            files[i].Delete();
+                            lock (entryCacheLock)
+                            {
+                                entryListCache.Remove(id);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private string[] GetSortedImageEntries(string fileId, string cbzPath)
+        {
+            lock (entryCacheLock)
+            {
+                string[] cached;
+                if (entryListCache.TryGetValue(fileId, out cached))
+                {
+                    return cached;
+                }
+            }
+
+            List<string> entries = new List<string>();
+            using (ZipArchive archive = ZipFile.OpenRead(cbzPath))
+            {
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    if (IsImageEntryName(entry.FullName))
+                    {
+                        entries.Add(entry.FullName);
+                    }
+                }
+            }
+
+            entries.Sort(NaturalCompare);
+            string[] arr = entries.ToArray();
+            lock (entryCacheLock)
+            {
+                entryListCache[fileId] = arr;
+            }
+            return arr;
+        }
+
+        public Dictionary<string, object> ResolveChapterPages(
+            string fileId,
+            string mangaKey,
+            string chapterUrl,
+            string title,
+            string chapterName,
+            string chapterNumStr,
+            string sessionToken)
+        {
+            Dictionary<string, object> notFound = new Dictionary<string, object>();
+            notFound["ok"] = true;
+            notFound["found"] = false;
+            notFound["pages"] = new string[0];
+
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                return notFound;
+            }
+
+            Dictionary<string, object> meta = null;
+            if (!string.IsNullOrWhiteSpace(fileId))
+            {
+                string trimmedId = fileId.Trim();
+                if (!IsValidDriveFileId(trimmedId))
+                {
+                    throw new ArgumentException("Invalid Drive fileId.");
+                }
+                meta = DriveGetFileMetadata(trimmedId);
+            }
+            else
+            {
+                string chapterHash = "";
+                if (!string.IsNullOrWhiteSpace(mangaKey) && !string.IsNullOrWhiteSpace(chapterUrl))
+                {
+                    chapterHash = ComputeChapterHash(mangaKey.Trim(), chapterUrl.Trim());
+                    string fields = "files(id,name,mimeType,size,modifiedTime,parents,appProperties)";
+                    string qHash = "trashed = false and appProperties has { key='tachimeowmiChapterHash' and value='" +
+                        EscapeDriveQueryLiteral(chapterHash) + "' }";
+                    List<Dictionary<string, object>> byHash = DriveListFiles(qHash, fields, 10);
+                    for (int i = 0; i < byHash.Count; i++)
+                    {
+                        if (IsCbzFile(byHash[i]))
+                        {
+                            meta = byHash[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (meta == null && (!string.IsNullOrWhiteSpace(title) || !string.IsNullOrWhiteSpace(mangaKey)))
+                {
+                    string rootId = FindRootFolderId();
+                    string folderId = FindMangaFolderId(rootId, mangaKey, title);
+                    if (!string.IsNullOrEmpty(folderId))
+                    {
+                        string fields = "files(id,name,mimeType,size,modifiedTime,parents,appProperties)";
+                        string q = "'" + EscapeDriveQueryLiteral(folderId) + "' in parents and trashed = false";
+                        List<Dictionary<string, object>> items = DriveListFiles(q, fields, 1000);
+
+                        double targetNum = TryGetDouble(chapterNumStr, -1);
+                        string sanitizedName = !string.IsNullOrWhiteSpace(chapterName)
+                            ? SanitizeDriveName(chapterName, 115)
+                            : "";
+
+                        // 1. Match by chapterHash
+                        if (!string.IsNullOrEmpty(chapterHash))
+                        {
+                            for (int i = 0; i < items.Count; i++)
+                            {
+                                if (!IsCbzFile(items[i])) continue;
+                                Dictionary<string, object> ap = GetDict(items[i], "appProperties");
+                                if (string.Equals(GetString(ap, "tachimeowmiChapterHash"), chapterHash, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    meta = items[i];
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 2. Fallback match by chapter number
+                        if (meta == null && targetNum >= 0)
+                        {
+                            for (int i = 0; i < items.Count; i++)
+                            {
+                                if (!IsCbzFile(items[i])) continue;
+                                Dictionary<string, object> ap = GetDict(items[i], "appProperties");
+                                double itemNum = TryGetDouble(
+                                    ap != null && ap.ContainsKey("tachimeowmiChapterNum") ? ap["tachimeowmiChapterNum"] : null,
+                                    -1);
+                                if (itemNum >= 0 && Math.Abs(itemNum - targetNum) < 0.0001)
+                                {
+                                    meta = items[i];
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 3. Fallback match by sanitized chapter filename stem
+                        if (meta == null && !string.IsNullOrEmpty(sanitizedName))
+                        {
+                            for (int i = 0; i < items.Count; i++)
+                            {
+                                if (!IsCbzFile(items[i])) continue;
+                                string stem = Path.GetFileNameWithoutExtension(GetString(items[i], "name"));
+                                if (string.Equals(stem, sanitizedName, StringComparison.OrdinalIgnoreCase) ||
+                                    stem.EndsWith(" - " + sanitizedName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    meta = items[i];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (meta == null)
+            {
+                return notFound;
+            }
+
+            string resolvedId = GetString(meta, "id");
+            if (!IsValidDriveFileId(resolvedId))
+            {
+                return notFound;
+            }
+
+            string cbzPath = EnsureCbzCached(resolvedId);
+            string[] entries;
+            try
+            {
+                entries = GetSortedImageEntries(resolvedId, cbzPath);
+            }
+            catch (InvalidDataException)
+            {
+                EvictCachedFile(resolvedId);
+                cbzPath = EnsureCbzCached(resolvedId);
+                entries = GetSortedImageEntries(resolvedId, cbzPath);
+            }
+
+            string escapedToken = Uri.EscapeDataString(sessionToken ?? "");
+            string[] pageUrls = new string[entries.Length];
+            for (int i = 0; i < entries.Length; i++)
+            {
+                pageUrls[i] = Program.SyncApiBase + "/drive/chapter/page/" + resolvedId + "/" +
+                    i.ToString(CultureInfo.InvariantCulture) + "?token=" + escapedToken;
+            }
+
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["ok"] = true;
+            result["found"] = true;
+            result["fileId"] = resolvedId;
+            result["name"] = GetString(meta, "name");
+            result["parentFolderId"] = GetFirstParent(meta);
+            result["pageCount"] = pageUrls.Length;
+            result["pages"] = pageUrls;
+            return result;
+        }
+
+        public bool ReadPageBytes(
+            string fileId,
+            int pageIndex,
+            out byte[] data,
+            out string contentType,
+            out int httpStatus,
+            out string errorCode,
+            out string errorMessage)
+        {
+            data = null;
+            contentType = "application/octet-stream";
+            httpStatus = 500;
+            errorCode = "INTERNAL_ERROR";
+            errorMessage = "Could not read chapter page.";
+
+            if (!IsValidDriveFileId(fileId))
+            {
+                httpStatus = 400;
+                errorCode = "INVALID_FILE_ID";
+                errorMessage = "Invalid Drive fileId.";
+                return false;
+            }
+            if (pageIndex < 0)
+            {
+                httpStatus = 400;
+                errorCode = "INVALID_PAGE_INDEX";
+                errorMessage = "Invalid page index.";
+                return false;
+            }
+
+            string cbzPath = EnsureCbzCached(fileId);
+            string[] entries;
+            try
+            {
+                entries = GetSortedImageEntries(fileId, cbzPath);
+            }
+            catch (InvalidDataException)
+            {
+                EvictCachedFile(fileId);
+                cbzPath = EnsureCbzCached(fileId);
+                entries = GetSortedImageEntries(fileId, cbzPath);
+            }
+
+            if (pageIndex >= entries.Length)
+            {
+                httpStatus = 404;
+                errorCode = "PAGE_NOT_FOUND";
+                errorMessage = "Page index out of range.";
+                return false;
+            }
+
+            string targetName = entries[pageIndex];
+            try
+            {
+                File.SetLastWriteTimeUtc(cbzPath, DateTime.UtcNow);
+            }
+            catch { }
+
+            using (ZipArchive archive = ZipFile.OpenRead(cbzPath))
+            {
+                ZipArchiveEntry entry = archive.GetEntry(targetName);
+                if (entry == null)
+                {
+                    lock (entryCacheLock)
+                    {
+                        entryListCache.Remove(fileId);
+                    }
+                    httpStatus = 404;
+                    errorCode = "PAGE_NOT_FOUND";
+                    errorMessage = "Page entry not found in archive.";
+                    return false;
+                }
+
+                using (Stream s = entry.Open())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = s.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        ms.Write(buffer, 0, read);
+                    }
+                    data = ms.ToArray();
+                }
+            }
+
+            contentType = GetContentTypeForEntry(targetName);
+            httpStatus = 200;
+            errorCode = null;
+            errorMessage = null;
+            return true;
+        }
+
+        private void EvictCachedFile(string fileId)
+        {
+            if (!IsValidDriveFileId(fileId)) return;
+            lock (entryCacheLock)
+            {
+                entryListCache.Remove(fileId);
+            }
+            string path = GetCachedCbzPath(fileId);
+            if (File.Exists(path))
+            {
+                try { File.Delete(path); } catch { }
+            }
+        }
+
+        public bool DeleteChapter(string fileId, string chapterHash)
+        {
+            string targetId = (fileId ?? "").Trim();
+            string targetHash = (chapterHash ?? "").Trim();
+
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                throw new InvalidOperationException("Google Drive file access scope is not granted.");
+            }
+
+            if (targetId.Length == 0 && targetHash.Length > 0)
+            {
+                string fields = "files(id,name,mimeType)";
+                string q = "trashed = false and appProperties has { key='tachimeowmiChapterHash' and value='" +
+                    EscapeDriveQueryLiteral(targetHash) + "' }";
+                List<Dictionary<string, object>> found = DriveListFiles(q, fields, 10);
+                if (found.Count > 0)
+                {
+                    targetId = GetString(found[0], "id");
+                }
+                else
+                {
+                    targetId = LookupFileIdInBackupsIndex(targetHash);
+                }
+            }
+
+            if (targetId.Length == 0)
+            {
+                return false;
+            }
+            if (!IsValidDriveFileId(targetId))
+            {
+                throw new ArgumentException("Invalid Drive fileId.");
+            }
+
+            string url = DriveApiBase + "/files/" + Uri.EscapeDataString(targetId);
+            int status;
+            string body = DriveRequestText("DELETE", url, true, out status);
+            if (status != 200 && status != 204 && status != 404)
+            {
+                throw new InvalidOperationException(ExtractGoogleError(body, status));
+            }
+
+            EvictCachedFile(targetId);
+            RemoveFromBackupsIndex(targetId, targetHash);
+            return status != 404;
+        }
+
+        private string LookupFileIdInBackupsIndex(string chapterHash)
+        {
+            lock (backupsFileLock)
+            {
+                string path = BridgeHelper.GetDriveBackupsIndexPath();
+                if (!File.Exists(path)) return "";
+                try
+                {
+                    string raw = File.ReadAllText(path, Encoding.UTF8);
+                    Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                    if (root == null) return "";
+                    foreach (KeyValuePair<string, object> kv in root)
+                    {
+                        Dictionary<string, object> entry = kv.Value as Dictionary<string, object>;
+                        if (entry == null) continue;
+                        string hash = GetString(entry, "chapterHash");
+                        if (string.Equals(kv.Key, chapterHash, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(hash, chapterHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return GetString(entry, "driveFileId");
+                        }
+                    }
+                }
+                catch { }
+                return "";
+            }
+        }
+
+        private void RemoveFromBackupsIndex(string fileId, string chapterHash)
+        {
+            lock (backupsFileLock)
+            {
+                string path = BridgeHelper.GetDriveBackupsIndexPath();
+                if (!File.Exists(path)) return;
+                try
+                {
+                    string raw = File.ReadAllText(path, Encoding.UTF8);
+                    Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                    if (root == null) return;
+
+                    bool modified = false;
+                    Dictionary<string, object> targetMap = root;
+                    Dictionary<string, object> nested = GetDict(root, "entries");
+                    if (nested != null)
+                    {
+                        targetMap = nested;
+                    }
+
+                    List<string> toRemove = new List<string>();
+                    foreach (KeyValuePair<string, object> kv in targetMap)
+                    {
+                        Dictionary<string, object> entry = kv.Value as Dictionary<string, object>;
+                        if (entry == null) continue;
+                        string entryFileId = GetString(entry, "driveFileId");
+                        string entryHash = GetString(entry, "chapterHash");
+                        bool matchId = !string.IsNullOrEmpty(fileId) &&
+                            string.Equals(entryFileId, fileId, StringComparison.Ordinal);
+                        bool matchHash = !string.IsNullOrEmpty(chapterHash) &&
+                            (string.Equals(kv.Key, chapterHash, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(entryHash, chapterHash, StringComparison.OrdinalIgnoreCase));
+                        if (matchId || matchHash)
+                        {
+                            toRemove.Add(kv.Key);
+                        }
+                    }
+
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        targetMap.Remove(toRemove[i]);
+                        modified = true;
+                    }
+
+                    if (modified)
+                    {
+                        BridgeHelper.AtomicWriteText(path, serializer.Serialize(root));
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
     class SyncHttpServer : IDisposable
     {
         private static readonly string[] AllowedOrigins = new string[]
@@ -2684,6 +4425,7 @@ namespace TachiMeowmiLauncher
         private readonly string sessionToken;
         private readonly SyncService syncService;
         private readonly AppUpdateService updateService;
+        private readonly DriveLibraryService driveService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private HttpListener listener;
         private Thread acceptThread;
@@ -2693,12 +4435,14 @@ namespace TachiMeowmiLauncher
             string prefix,
             string sessionToken,
             SyncService syncService,
-            AppUpdateService updateService)
+            AppUpdateService updateService,
+            DriveLibraryService driveService)
         {
             this.prefix = prefix;
             this.sessionToken = sessionToken;
             this.syncService = syncService;
             this.updateService = updateService;
+            this.driveService = driveService;
         }
 
         public static bool IsAllowedOrigin(string origin)
@@ -2809,7 +4553,80 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
-            string path = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/').ToLowerInvariant();
+            string rawPath = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/');
+            string path = rawPath.ToLowerInvariant();
+            Dictionary<string, string> query = ParseQueryString(req.Url != null ? req.Url.Query : "");
+
+            if (method == "GET" && path.StartsWith("/drive/chapter/page/", StringComparison.Ordinal))
+            {
+                string queryToken;
+                if (!query.TryGetValue("token", out queryToken) || !BridgeHelper.FixedTimeEquals(queryToken, sessionToken))
+                {
+                    WriteError(resp, 403, "INVALID_TOKEN", "Invalid or missing token.");
+                    return;
+                }
+                if (driveService == null)
+                {
+                    WriteError(resp, 503, "DRIVE_UNAVAILABLE", "Drive library service is not available.");
+                    return;
+                }
+
+                string tail = rawPath.Substring("/drive/chapter/page/".Length);
+                int slashIdx = tail.IndexOf('/');
+                if (slashIdx <= 0 || slashIdx >= tail.Length - 1)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Expected /drive/chapter/page/<fileId>/<pageIndex>.");
+                    return;
+                }
+
+                string fileId = tail.Substring(0, slashIdx);
+                string pageIdxStr = tail.Substring(slashIdx + 1);
+                int pageIndex;
+                if (!DriveLibraryService.IsValidDriveFileId(fileId) ||
+                    !int.TryParse(pageIdxStr, NumberStyles.None, CultureInfo.InvariantCulture, out pageIndex) ||
+                    pageIndex < 0)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Invalid fileId or pageIndex.");
+                    return;
+                }
+
+                try
+                {
+                    byte[] imgBytes;
+                    string contentType;
+                    int imgStatus;
+                    string errCode;
+                    string errMsg;
+                    if (!driveService.ReadPageBytes(fileId, pageIndex, out imgBytes, out contentType, out imgStatus, out errCode, out errMsg))
+                    {
+                        WriteError(resp, imgStatus, errCode ?? "PAGE_ERROR", errMsg ?? "Could not load page.");
+                        return;
+                    }
+
+                    resp.Headers["Cache-Control"] = "private, max-age=3600";
+                    resp.Headers.Remove("Pragma");
+                    resp.StatusCode = 200;
+                    resp.ContentType = contentType;
+                    resp.ContentLength64 = imgBytes.Length;
+                    using (Stream output = resp.OutputStream)
+                    {
+                        output.Write(imgBytes, 0, imgBytes.Length);
+                    }
+                    resp.Close();
+                    return;
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    WriteError(resp, 502, "DRIVE_ERROR", ex.Message);
+                    return;
+                }
+            }
+
             if (method == "GET" && path == "/sync/handshake")
             {
                 if (!IsHandshakeOriginAllowed(origin))
@@ -2921,6 +4738,192 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
+            if (method == "POST" && path == "/sync/settings")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    Dictionary<string, object> bad = new Dictionary<string, object>();
+                    bad["ok"] = false;
+                    bad["code"] = "INVALID_JSON";
+                    bad["error"] = "Invalid JSON payload.";
+                    bad["status"] = syncService.GetStatusSnapshot();
+                    WriteJson(resp, 400, bad);
+                    return;
+                }
+
+                bool? backupChapters = null;
+                bool? deleteOnLocalDelete = null;
+                if (body.ContainsKey("backupDownloadedChapters") && body["backupDownloadedChapters"] != null)
+                {
+                    if (!(body["backupDownloadedChapters"] is bool))
+                    {
+                        Dictionary<string, object> bad = new Dictionary<string, object>();
+                        bad["ok"] = false;
+                        bad["code"] = "INVALID_JSON";
+                        bad["error"] = "Expected boolean field 'backupDownloadedChapters'.";
+                        bad["status"] = syncService.GetStatusSnapshot();
+                        WriteJson(resp, 400, bad);
+                        return;
+                    }
+                    backupChapters = (bool)body["backupDownloadedChapters"];
+                }
+                if (body.ContainsKey("deleteDriveBackupOnLocalDelete") && body["deleteDriveBackupOnLocalDelete"] != null)
+                {
+                    if (!(body["deleteDriveBackupOnLocalDelete"] is bool))
+                    {
+                        Dictionary<string, object> bad = new Dictionary<string, object>();
+                        bad["ok"] = false;
+                        bad["code"] = "INVALID_JSON";
+                        bad["error"] = "Expected boolean field 'deleteDriveBackupOnLocalDelete'.";
+                        bad["status"] = syncService.GetStatusSnapshot();
+                        WriteJson(resp, 400, bad);
+                        return;
+                    }
+                    deleteOnLocalDelete = (bool)body["deleteDriveBackupOnLocalDelete"];
+                }
+
+                SyncCommandResult res = syncService.UpdateSyncSettings(backupChapters, deleteOnLocalDelete);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
+            if (driveService != null && method == "GET" && path == "/drive/library")
+            {
+                try
+                {
+                    string folderId = GetQueryValue(query, "folderId");
+                    Dictionary<string, object> payload = driveService.ListLibrary(folderId);
+                    WriteJson(resp, 200, payload);
+                    return;
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    WriteError(resp, 502, "DRIVE_ERROR", ex.Message);
+                    return;
+                }
+            }
+
+            if (driveService != null && method == "GET" && path == "/drive/manga")
+            {
+                try
+                {
+                    string mangaKey = GetQueryValue(query, "mangaKey");
+                    string title = GetQueryValue(query, "title");
+                    Dictionary<string, object> payload = driveService.GetMangaChapters(mangaKey, title);
+                    WriteJson(resp, 200, payload);
+                    return;
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    WriteError(resp, 502, "DRIVE_ERROR", ex.Message);
+                    return;
+                }
+            }
+
+            if (driveService != null && method == "GET" && path == "/drive/chapter/pages")
+            {
+                try
+                {
+                    Dictionary<string, object> payload = driveService.ResolveChapterPages(
+                        GetQueryValue(query, "fileId"),
+                        GetQueryValue(query, "mangaKey"),
+                        GetQueryValue(query, "chapterUrl"),
+                        GetQueryValue(query, "title"),
+                        GetQueryValue(query, "chapterName"),
+                        GetQueryValue(query, "chapterNum"),
+                        sessionToken);
+                    WriteJson(resp, 200, payload);
+                    return;
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    WriteError(resp, 502, "DRIVE_ERROR", ex.Message);
+                    return;
+                }
+            }
+
+            if (driveService != null && method == "POST" && path == "/drive/chapter/delete")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string fileId = body.ContainsKey("fileId") && body["fileId"] != null
+                    ? Convert.ToString(body["fileId"]) : "";
+                string chapterHash = body.ContainsKey("chapterHash") && body["chapterHash"] != null
+                    ? Convert.ToString(body["chapterHash"]) : "";
+
+                if (string.IsNullOrWhiteSpace(fileId) && string.IsNullOrWhiteSpace(chapterHash))
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Expected 'fileId' or 'chapterHash'.");
+                    return;
+                }
+
+                try
+                {
+                    bool deleted = driveService.DeleteChapter(fileId, chapterHash);
+                    Dictionary<string, object> payload = new Dictionary<string, object>();
+                    payload["ok"] = true;
+                    payload["deleted"] = deleted;
+                    WriteJson(resp, 200, payload);
+                    return;
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", ex.Message);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    WriteError(resp, 502, "DRIVE_ERROR", ex.Message);
+                    return;
+                }
+            }
+
+            if (method == "POST" && path == "/drive/chapter/backup")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                int chapterId;
+                if (body == null || !body.ContainsKey("chapterId") || !TryGetPositiveInt(body["chapterId"], out chapterId))
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Expected positive integer field 'chapterId'.");
+                    return;
+                }
+
+                SyncCommandResult res = syncService.RunDriveBackupChapter(chapterId);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                if (!res.Ok && !string.IsNullOrEmpty(res.Code)) payload["code"] = res.Code;
+                if (!res.Ok) payload["error"] = res.Error;
+                payload["summary"] = res.Summary ?? "";
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
             if (method == "POST" && path == "/sync/logout")
             {
                 SyncCommandResult res = syncService.Logout();
@@ -2979,6 +4982,80 @@ namespace TachiMeowmiLauncher
             }
 
             WriteError(resp, 404, "NOT_FOUND", "Endpoint not found.");
+        }
+
+        private static Dictionary<string, string> ParseQueryString(string query)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(query)) return map;
+            string trimmed = query.StartsWith("?") ? query.Substring(1) : query;
+            if (trimmed.Length == 0) return map;
+
+            string[] parts = trimmed.Split(new char[] { '&' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                int eq = part.IndexOf('=');
+                string rawKey = eq >= 0 ? part.Substring(0, eq) : part;
+                string rawVal = eq >= 0 ? part.Substring(eq + 1) : "";
+                try
+                {
+                    string key = Uri.UnescapeDataString(rawKey.Replace('+', ' '));
+                    string val = Uri.UnescapeDataString(rawVal.Replace('+', ' '));
+                    if (key.Length > 0) map[key] = val;
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        private static string GetQueryValue(Dictionary<string, string> query, string key)
+        {
+            string val;
+            if (query != null && query.TryGetValue(key, out val))
+            {
+                return val ?? "";
+            }
+            return "";
+        }
+
+        private static bool TryGetPositiveInt(object value, out int result)
+        {
+            result = 0;
+            if (value == null) return false;
+            try
+            {
+                if (value is int)
+                {
+                    int v = (int)value;
+                    if (v > 0) { result = v; return true; }
+                    return false;
+                }
+                if (value is long)
+                {
+                    long v = (long)value;
+                    if (v > 0 && v <= int.MaxValue) { result = (int)v; return true; }
+                    return false;
+                }
+                if (value is double)
+                {
+                    double v = (double)value;
+                    if (v > 0 && v <= int.MaxValue && Math.Abs(v - Math.Round(v)) < 0.00001)
+                    {
+                        result = (int)Math.Round(v);
+                        return true;
+                    }
+                    return false;
+                }
+                int parsed;
+                if (int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed > 0)
+                {
+                    result = parsed;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         private Dictionary<string, object> ReadJsonBody(HttpListenerRequest req)
@@ -3267,6 +5344,7 @@ namespace TachiMeowmiLauncher
         private ToolStripMenuItem updateMenuItem;
         private SyncService syncService;
         private AppUpdateService updateService;
+        private DriveLibraryService driveService;
         private SyncHttpServer httpServer;
         private System.Threading.Timer startupUpdateTimer;
         private Process suwayomiProcess;
@@ -3370,6 +5448,7 @@ namespace TachiMeowmiLauncher
                 syncService = new SyncService();
                 updateService = new AppUpdateService(Application.ExecutablePath, RestartWithNewExecutable);
                 updateService.StatusChanged += OnUpdateStatusChanged;
+                driveService = new DriveLibraryService();
 
                 StartHttpServerWithRetry(sessionToken);
 
@@ -3439,7 +5518,7 @@ namespace TachiMeowmiLauncher
             for (int attempt = 1; attempt <= 2; attempt++)
             {
                 SyncHttpServer server = new SyncHttpServer(
-                    Program.SyncApiPrefix, sessionToken, syncService, updateService);
+                    Program.SyncApiPrefix, sessionToken, syncService, updateService, driveService);
                 try
                 {
                     server.Start();

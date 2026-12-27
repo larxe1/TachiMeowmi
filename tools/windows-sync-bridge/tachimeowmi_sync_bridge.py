@@ -21,17 +21,26 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from drive_client import (
+    DRIVE_LIBRARY_ROOT_NAME,
     DriveError,
     GoogleDriveClient,
     atomic_write_json,
+    build_chapter_app_properties,
+    compute_chapter_hash,
+    compute_manga_key_prop,
+    format_chapter_cbz_name,
     get_state_dir,
     load_snapshot,
     read_json_file,
+    sanitize_drive_name,
     save_snapshot,
 )
 from suwayomi_client import (
+    SuwayomiChapter,
     SuwayomiClient,
     SuwayomiError,
+    SuwayomiLibraryData,
+    SuwayomiManga,
     build_local_envelope,
     build_snapshot_from_library,
     encode_mihon_backup_gz,
@@ -41,6 +50,7 @@ from suwayomi_client import (
 from sync_merger import SYNC_FILENAME, SyncEnvelopeV1, merge_windows_with_remote, normalize_pkg_name
 
 LAST_SYNC_SUMMARY_FILENAME = "last_sync_summary.json"
+DRIVE_CHAPTER_BACKUPS_FILENAME = "drive_chapter_backups.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "googleClientId": "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
@@ -50,6 +60,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "suwayomiUsername": "",
     "suwayomiPassword": "",
     "syncIntervalMinutes": 15,
+    "backupDownloadedChapters": False,
+    "deleteDriveBackupOnLocalDelete": True,
 }
 
 
@@ -92,15 +104,268 @@ def _build_clients(cfg: dict[str, Any]) -> tuple[GoogleDriveClient, SuwayomiClie
     return drive, suwayomi
 
 
+def _load_chapter_backups(state_dir: Path) -> dict[str, Any]:
+    path = state_dir / DRIVE_CHAPTER_BACKUPS_FILENAME
+    data = read_json_file(path)
+    return data if isinstance(data, dict) else {}
+
+
+def _save_chapter_backups(state_dir: Path, backups: dict[str, Any]) -> None:
+    atomic_write_json(state_dir / DRIVE_CHAPTER_BACKUPS_FILENAME, backups)
+
+
+def _record_chapter_backup(
+    backups: dict[str, Any],
+    *,
+    chapter_hash: str,
+    drive_file_id: str,
+    folder_id: str,
+    manga_key: str,
+    chapter_url: str,
+    file_name: str,
+    size_bytes: int,
+    uploaded_at_ms: int,
+) -> None:
+    backups[chapter_hash] = {
+        "driveFileId": drive_file_id,
+        "folderId": folder_id,
+        "mangaKey": manga_key,
+        "chapterUrl": chapter_url,
+        "fileName": file_name,
+        "sizeBytes": int(size_bytes),
+        "uploadedAtMs": int(uploaded_at_ms),
+    }
+
+
+def _upload_or_link_chapter_backup(
+    drive: GoogleDriveClient,
+    suwayomi: SuwayomiClient,
+    manga: SuwayomiManga,
+    chapter: SuwayomiChapter,
+    backups: dict[str, Any],
+    *,
+    now_ms: int,
+    root_folder_id_box: list[str | None],
+    manga_folder_cache: dict[str, str],
+) -> tuple[str, dict[str, Any]]:
+    """Link an existing Drive backup by hash or upload chapter .cbz. Returns ('uploaded'|'linked', entry)."""
+    chapter_hash = compute_chapter_hash(manga.source_id, manga.url, chapter.url)
+    manga_key = compute_manga_key_prop(manga.source_id, manga.url)
+    file_name = format_chapter_cbz_name(chapter.chapter_number, chapter.name)
+
+    existing = drive.find_chapter_backup_by_hash(chapter_hash)
+    if existing is not None and existing.get("id"):
+        parents = existing.get("parents")
+        folder_id = str(parents[0]) if isinstance(parents, list) and parents else ""
+        try:
+            size_bytes = int(existing.get("size") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        _record_chapter_backup(
+            backups,
+            chapter_hash=chapter_hash,
+            drive_file_id=str(existing["id"]),
+            folder_id=folder_id,
+            manga_key=manga_key,
+            chapter_url=chapter.url,
+            file_name=str(existing.get("name") or file_name),
+            size_bytes=size_bytes,
+            uploaded_at_ms=now_ms,
+        )
+        return "linked", backups[chapter_hash]
+
+    cbz_bytes = suwayomi.download_chapter_cbz(chapter.id)
+    if root_folder_id_box[0] is None:
+        root_folder_id_box[0] = drive.find_or_create_folder(
+            DRIVE_LIBRARY_ROOT_NAME,
+            parent_id=None,
+            app_properties={"tachimeowmiRole": "library_root"},
+        )
+    folder_id = manga_folder_cache.get(manga_key)
+    if not folder_id:
+        folder_id = drive.find_or_create_folder(
+            sanitize_drive_name(manga.title, 100),
+            parent_id=root_folder_id_box[0],
+            app_properties={
+                "tachimeowmiRole": "manga_folder",
+                "tachimeowmiMangaKey": manga_key,
+            },
+        )
+        manga_folder_cache[manga_key] = folder_id
+
+    app_props = build_chapter_app_properties(
+        manga.source_id,
+        manga.url,
+        chapter.url,
+        chapter.chapter_number,
+    )
+    uploaded_meta = drive.upload_cbz_resumable(
+        folder_id,
+        file_name,
+        cbz_bytes,
+        app_props,
+    )
+    _record_chapter_backup(
+        backups,
+        chapter_hash=chapter_hash,
+        drive_file_id=str(uploaded_meta["id"]),
+        folder_id=folder_id,
+        manga_key=manga_key,
+        chapter_url=chapter.url,
+        file_name=str(uploaded_meta.get("name") or file_name),
+        size_bytes=len(cbz_bytes),
+        uploaded_at_ms=now_ms,
+    )
+    return "uploaded", backups[chapter_hash]
+
+
+def sync_downloaded_chapters_to_drive(
+    drive: GoogleDriveClient,
+    suwayomi: SuwayomiClient,
+    library: SuwayomiLibraryData,
+    cfg: dict[str, Any],
+    state_dir: Path,
+    *,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Back up newly downloaded Suwayomi chapters and optionally propagate local deletes."""
+    resolved_now = int(time.time() * 1000) if now_ms is None else now_ms
+    warnings: list[str] = []
+    uploaded = 0
+    linked_existing = 0
+    deleted = 0
+
+    if not drive.has_drive_file_scope():
+        warnings.append(
+            "Drive Library permission not granted yet. Reconnect Google to enable chapter backup."
+        )
+        return {
+            "uploaded": uploaded,
+            "linkedExisting": linked_existing,
+            "deleted": deleted,
+            "warnings": warnings,
+        }
+
+    backups = _load_chapter_backups(state_dir)
+    dirty = False
+    root_folder_id_box: list[str | None] = [None]
+    manga_folder_cache: dict[str, str] = {}
+
+    library_mangas_by_key: dict[str, SuwayomiManga] = {}
+    chapters_by_manga_key: dict[str, dict[str, SuwayomiChapter]] = {}
+
+    for manga in library.mangas:
+        manga_key = compute_manga_key_prop(manga.source_id, manga.url)
+        library_mangas_by_key[manga_key] = manga
+        ch_map: dict[str, SuwayomiChapter] = {}
+        for ch in manga.chapters:
+            ch_hash = compute_chapter_hash(manga.source_id, manga.url, ch.url)
+            ch_map[ch_hash] = ch
+            if not ch.is_downloaded or ch_hash in backups:
+                continue
+            try:
+                status, _entry = _upload_or_link_chapter_backup(
+                    drive,
+                    suwayomi,
+                    manga,
+                    ch,
+                    backups,
+                    now_ms=resolved_now,
+                    root_folder_id_box=root_folder_id_box,
+                    manga_folder_cache=manga_folder_cache,
+                )
+                dirty = True
+                if status == "linked":
+                    linked_existing += 1
+                else:
+                    uploaded += 1
+            except (DriveError, SuwayomiError) as exc:
+                warnings.append(f"Failed to back up chapter '{ch.name or ch.url}' of '{manga.title}': {exc}")
+        chapters_by_manga_key[manga_key] = ch_map
+
+    if cfg.get("deleteDriveBackupOnLocalDelete", True):
+        for ch_hash, entry in list(backups.items()):
+            if not isinstance(entry, dict):
+                continue
+            manga_key = str(entry.get("mangaKey") or "")
+            if manga_key not in library_mangas_by_key:
+                continue
+            ch_obj = chapters_by_manga_key[manga_key].get(ch_hash)
+            if ch_obj is not None and ch_obj.is_downloaded:
+                continue
+            drive_file_id = str(entry.get("driveFileId") or "")
+            if not drive_file_id:
+                del backups[ch_hash]
+                dirty = True
+                continue
+            try:
+                if drive.delete_drive_file(drive_file_id):
+                    del backups[ch_hash]
+                    deleted += 1
+                    dirty = True
+            except DriveError as exc:
+                warnings.append(
+                    f"Failed to delete Drive backup '{entry.get('fileName') or drive_file_id}': {exc}"
+                )
+
+    if dirty:
+        _save_chapter_backups(state_dir, backups)
+
+    return {
+        "uploaded": uploaded,
+        "linkedExisting": linked_existing,
+        "deleted": deleted,
+        "warnings": warnings,
+    }
+
+
+def backup_single_chapter(
+    drive: GoogleDriveClient,
+    suwayomi: SuwayomiClient,
+    chapter_id: int,
+    *,
+    state_dir: Path | None = None,
+    now_ms: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Upload (or link if already on Drive) a single downloaded Suwayomi chapter .cbz."""
+    if not drive.has_drive_file_scope():
+        raise DriveError(
+            "Drive Library permission not granted yet. Reconnect Google to enable chapter backup."
+        )
+    resolved_state_dir = state_dir or drive.state_dir
+    resolved_now = int(time.time() * 1000) if now_ms is None else now_ms
+    manga, chapter = suwayomi.fetch_chapter_with_manga(chapter_id)
+    if not chapter.is_downloaded:
+        raise SuwayomiError(f"Chapter {chapter_id} ('{chapter.name or chapter.url}') is not downloaded in Suwayomi.")
+
+    backups = _load_chapter_backups(resolved_state_dir)
+    status, entry = _upload_or_link_chapter_backup(
+        drive,
+        suwayomi,
+        manga,
+        chapter,
+        backups,
+        now_ms=resolved_now,
+        root_folder_id_box=[None],
+        manga_folder_cache={},
+    )
+    _save_chapter_backups(resolved_state_dir, backups)
+    return status, entry
+
+
 def run_sync_once(
     drive: GoogleDriveClient,
     suwayomi: SuwayomiClient,
     *,
     state_dir: Path | None = None,
     now_ms: int | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resolved_now = int(time.time() * 1000) if now_ms is None else now_ms
     resolved_state_dir = state_dir or drive.state_dir
+    resolved_cfg = dict(DEFAULT_CONFIG)
+    if config is not None:
+        resolved_cfg.update(config)
     snapshot_path = resolved_state_dir / "sync_snapshot.json"
     summary_path = resolved_state_dir / LAST_SYNC_SUMMARY_FILENAME
     device_id = f"windows-{socket.gethostname()}"
@@ -280,6 +545,18 @@ def run_sync_once(
         snapshot_path,
     )
 
+    backup_result: dict[str, Any] = {"uploaded": 0, "linkedExisting": 0, "deleted": 0, "warnings": []}
+    if bool(resolved_cfg.get("backupDownloadedChapters", False)):
+        backup_result = sync_downloaded_chapters_to_drive(
+            drive,
+            suwayomi,
+            post_library,
+            resolved_cfg,
+            resolved_state_dir,
+            now_ms=resolved_now,
+        )
+        warnings.extend(backup_result["warnings"])
+
     actual_ext_count = sum(1 for e in post_library.extensions if e.is_installed)
     actual_cat_count = sum(1 for c in post_library.categories if not c.is_default)
     actual_manga_count = sum(1 for m in post_library.mangas if m.in_library)
@@ -294,6 +571,9 @@ def run_sync_once(
         "mangaImported": manga_imported,
         "categories": actual_cat_count,
         "chaptersUpdated": applied["chaptersUpdated"],
+        "chaptersBackedUp": backup_result["uploaded"],
+        "chaptersBackupLinked": backup_result["linkedExisting"],
+        "chaptersBackupDeleted": backup_result["deleted"],
         "warnings": warnings,
     }
     atomic_write_json(summary_path, last_sync_summary)
@@ -327,7 +607,7 @@ def cmd_login(_args: argparse.Namespace) -> int:
 def cmd_logout(_args: argparse.Namespace) -> int:
     state_dir = get_state_dir()
     removed: list[str] = []
-    for filename in ("tokens.json", "sync_snapshot.json", LAST_SYNC_SUMMARY_FILENAME):
+    for filename in ("tokens.json", "sync_snapshot.json", LAST_SYNC_SUMMARY_FILENAME, DRIVE_CHAPTER_BACKUPS_FILENAME):
         path = state_dir / filename
         if path.is_file():
             path.unlink()
@@ -342,7 +622,7 @@ def cmd_logout(_args: argparse.Namespace) -> int:
 def cmd_sync(_args: argparse.Namespace) -> int:
     cfg = _load_config()
     drive, suwayomi = _build_clients(cfg)
-    result = run_sync_once(drive, suwayomi)
+    result = run_sync_once(drive, suwayomi, config=cfg)
     applied = result["applied"]
     summary = result["summary"]
     action = "created" if result["created"] else ("unchanged" if result["skippedUpload"] else "updated")
@@ -368,6 +648,15 @@ def cmd_sync(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup_chapter(args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    drive, suwayomi = _build_clients(cfg)
+    status, entry = backup_single_chapter(drive, suwayomi, int(args.chapter_id))
+    action = "Linked existing Drive backup" if status == "linked" else "Backed up chapter to Drive"
+    print(f"{action}: {entry['fileName']} (fileId={entry['driveFileId']}, size={entry['sizeBytes']} bytes)")
+    return 0
+
+
 def cmd_daemon(args: argparse.Namespace) -> int:
     cfg = _load_config()
     interval_min = int(args.interval if args.interval is not None else cfg.get("syncIntervalMinutes", 15))
@@ -379,7 +668,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     try:
         while True:
             try:
-                result = run_sync_once(drive, suwayomi)
+                result = run_sync_once(drive, suwayomi, config=cfg)
                 summary = result["summary"]
                 print(
                     f"[{_format_ts(result['syncedAtMs'])}] Sync OK: "
@@ -481,6 +770,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="Run one bidirectional ETag-safe sync cycle.")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_backup = sub.add_parser(
+        "backup-chapter",
+        help="Upload a single downloaded Suwayomi chapter .cbz to Google Drive.",
+    )
+    p_backup.add_argument(
+        "--chapter-id",
+        type=int,
+        required=True,
+        help="Suwayomi chapter ID to back up.",
+    )
+    p_backup.set_defaults(func=cmd_backup_chapter)
 
     p_daemon = sub.add_parser("daemon", help="Run periodic sync every N minutes.")
     p_daemon.add_argument("--interval", type=int, default=None, help="Sync interval in minutes (default: 15).")

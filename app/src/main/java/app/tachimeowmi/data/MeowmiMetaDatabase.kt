@@ -38,6 +38,17 @@ data class SyncSnapshotRecord(
     val updatedAt: Long,
 )
 
+data class DriveChapterBackupRecord(
+    val chapterHash: String,
+    val mangaKey: String,
+    val chapterUrl: String,
+    val driveFileId: String,
+    val folderId: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val uploadedAt: Long,
+)
+
 internal interface MeowmiMetaStore {
     fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta>
     fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta)
@@ -94,6 +105,12 @@ internal interface MeowmiMetaStore {
     fun upsertSyncSnapshots(records: List<SyncSnapshotRecord>)
     fun replaceSyncSnapshots(entityType: SyncEntityType, records: List<SyncSnapshotRecord>)
     fun clearSyncMetadata()
+
+    fun upsertDriveChapterBackup(record: DriveChapterBackupRecord)
+    fun getDriveChapterBackup(chapterHash: String): DriveChapterBackupRecord?
+    fun getAllDriveChapterBackups(): List<DriveChapterBackupRecord>
+    fun deleteDriveChapterBackup(chapterHash: String)
+    fun countDriveChapterBackups(): Int
 }
 
 /**
@@ -278,9 +295,29 @@ class MeowmiMetaDatabase internal constructor(
 
     fun clearAllSyncMetadata() = clearSyncMetadata()
 
+    fun upsertDriveChapterBackup(record: DriveChapterBackupRecord) = synchronized(lock) {
+        store.upsertDriveChapterBackup(record)
+    }
+
+    fun getDriveChapterBackup(chapterHash: String): DriveChapterBackupRecord? = synchronized(lock) {
+        store.getDriveChapterBackup(chapterHash)
+    }
+
+    fun getAllDriveChapterBackups(): List<DriveChapterBackupRecord> = synchronized(lock) {
+        store.getAllDriveChapterBackups()
+    }
+
+    fun deleteDriveChapterBackup(chapterHash: String) = synchronized(lock) {
+        store.deleteDriveChapterBackup(chapterHash)
+    }
+
+    fun countDriveChapterBackups(): Int = synchronized(lock) {
+        store.countDriveChapterBackups()
+    }
+
     companion object {
         const val DATABASE_NAME = "meowmi_meta.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 4
 
         internal fun createInMemory(): MeowmiMetaDatabase = MeowmiMetaDatabase(InMemoryMeowmiMetaStore())
     }
@@ -377,6 +414,7 @@ private class SqliteMeowmiMetaStore(
             """.trimIndent(),
         )
         createSyncTablesV3(db)
+        createDriveChapterBackupTableV4(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -388,6 +426,32 @@ private class SqliteMeowmiMetaStore(
         if (oldVersion < 3) {
             createSyncTablesV3(db)
         }
+        if (oldVersion < 4) {
+            createDriveChapterBackupTableV4(db)
+        }
+    }
+
+    private fun createDriveChapterBackupTableV4(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS drive_chapter_backups (
+                chapter_hash TEXT PRIMARY KEY,
+                manga_key TEXT NOT NULL,
+                chapter_url TEXT NOT NULL,
+                drive_file_id TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                uploaded_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_chapter_backups_manga_key
+            ON drive_chapter_backups(manga_key)
+            """.trimIndent(),
+        )
     }
 
     private fun createSyncTablesV3(db: SQLiteDatabase) {
@@ -1055,10 +1119,99 @@ private class SqliteMeowmiMetaStore(
         try {
             db.delete("meowmi_sync_tombstone", null, null)
             db.delete("meowmi_sync_snapshot", null, null)
+            db.delete("drive_chapter_backups", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    override fun upsertDriveChapterBackup(record: DriveChapterBackupRecord) {
+        val values = ContentValues().apply {
+            put("chapter_hash", record.chapterHash)
+            put("manga_key", record.mangaKey)
+            put("chapter_url", record.chapterUrl)
+            put("drive_file_id", record.driveFileId)
+            put("folder_id", record.folderId)
+            put("file_name", record.fileName)
+            put("size_bytes", record.sizeBytes)
+            put("uploaded_at", record.uploadedAt)
+        }
+        writableDatabase.insertWithOnConflict(
+            "drive_chapter_backups",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun getDriveChapterBackup(chapterHash: String): DriveChapterBackupRecord? {
+        readableDatabase.rawQuery(
+            """
+            SELECT chapter_hash, manga_key, chapter_url, drive_file_id,
+                   folder_id, file_name, size_bytes, uploaded_at
+            FROM drive_chapter_backups
+            WHERE chapter_hash = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(chapterHash),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return readDriveChapterBackup(cursor)
+            }
+        }
+        return null
+    }
+
+    override fun getAllDriveChapterBackups(): List<DriveChapterBackupRecord> {
+        val result = mutableListOf<DriveChapterBackupRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT chapter_hash, manga_key, chapter_url, drive_file_id,
+                   folder_id, file_name, size_bytes, uploaded_at
+            FROM drive_chapter_backups
+            ORDER BY uploaded_at DESC
+            """.trimIndent(),
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(readDriveChapterBackup(cursor))
+            }
+        }
+        return result
+    }
+
+    override fun deleteDriveChapterBackup(chapterHash: String) {
+        writableDatabase.delete(
+            "drive_chapter_backups",
+            "chapter_hash = ?",
+            arrayOf(chapterHash),
+        )
+    }
+
+    override fun countDriveChapterBackups(): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM drive_chapter_backups",
+            null,
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return cursor.getInt(0)
+            }
+        }
+        return 0
+    }
+
+    private fun readDriveChapterBackup(cursor: android.database.Cursor): DriveChapterBackupRecord {
+        return DriveChapterBackupRecord(
+            chapterHash = cursor.getString(0),
+            mangaKey = cursor.getString(1),
+            chapterUrl = cursor.getString(2),
+            driveFileId = cursor.getString(3),
+            folderId = cursor.getString(4),
+            fileName = cursor.getString(5),
+            sizeBytes = cursor.getLong(6),
+            uploadedAt = cursor.getLong(7),
+        )
     }
 
     private fun parseSyncEntityType(raw: String): SyncEntityType? {
@@ -1086,6 +1239,7 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     private val panelBookmarks = LinkedHashMap<Long, PanelBookmarkRecord>()
     private val syncTombstones = LinkedHashMap<Pair<SyncEntityType, String>, SyncTombstoneRecord>()
     private val syncSnapshots = LinkedHashMap<Pair<SyncEntityType, String>, SyncSnapshotRecord>()
+    private val driveChapterBackups = LinkedHashMap<String, DriveChapterBackupRecord>()
     private var nextWorkId = 1L
     private var nextBookmarkId = 1L
 
@@ -1296,5 +1450,24 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     override fun clearSyncMetadata() {
         syncTombstones.clear()
         syncSnapshots.clear()
+        driveChapterBackups.clear()
     }
+
+    override fun upsertDriveChapterBackup(record: DriveChapterBackupRecord) {
+        driveChapterBackups[record.chapterHash] = record
+    }
+
+    override fun getDriveChapterBackup(chapterHash: String): DriveChapterBackupRecord? {
+        return driveChapterBackups[chapterHash]
+    }
+
+    override fun getAllDriveChapterBackups(): List<DriveChapterBackupRecord> {
+        return driveChapterBackups.values.sortedByDescending { it.uploadedAt }
+    }
+
+    override fun deleteDriveChapterBackup(chapterHash: String) {
+        driveChapterBackups.remove(chapterHash)
+    }
+
+    override fun countDriveChapterBackups(): Int = driveChapterBackups.size
 }

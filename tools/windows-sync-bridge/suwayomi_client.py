@@ -442,6 +442,7 @@ class SuwayomiChapter:
     scanlator: str | None = None
     is_read: bool = False
     is_bookmarked: bool = False
+    is_downloaded: bool = False
     last_page_read: int = 0
     chapter_number: float = -1.0
     source_order: int = 0
@@ -502,6 +503,7 @@ class SuwayomiApplyPlan:
 
 GraphQLCaller = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 MultipartCaller = Callable[[str, dict[str, str], bytes, int], tuple[int, bytes]]
+BinaryGetCaller = Callable[[str, dict[str, str], int], tuple[int, bytes]]
 
 
 def _manga_key_str(source: int, url: str) -> str:
@@ -680,6 +682,7 @@ def parse_library_response(
                     scanlator=str(ch["scanlator"]) if ch.get("scanlator") is not None else None,
                     is_read=bool(ch.get("isRead", False)),
                     is_bookmarked=bool(ch.get("isBookmarked", False)),
+                    is_downloaded=bool(ch.get("isDownloaded", False)),
                     last_page_read=_to_int64(ch.get("lastPageRead")),
                     chapter_number=float(ch.get("chapterNumber", -1.0)),
                     source_order=_to_int64(ch.get("sourceOrder")),
@@ -1370,6 +1373,7 @@ class SuwayomiClient:
         timeout: int = 30,
         graphql_caller: GraphQLCaller | None = None,
         multipart_caller: MultipartCaller | None = None,
+        binary_get_caller: BinaryGetCaller | None = None,
     ) -> None:
         self.base_url = normalize_base_url(base_url)
         self.graphql_url = normalize_graphql_url(base_url)
@@ -1381,6 +1385,7 @@ class SuwayomiClient:
         self._refresh_token: str | None = None
         self._custom_caller = graphql_caller
         self._custom_multipart_caller = multipart_caller
+        self._custom_binary_get_caller = binary_get_caller
 
     def _build_headers(self, content_type: str = "application/json") -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -1788,6 +1793,7 @@ class SuwayomiClient:
                   scanlator
                   isRead
                   isBookmarked
+                  isDownloaded
                   lastPageRead
                   chapterNumber
                   sourceOrder
@@ -1911,6 +1917,113 @@ class SuwayomiClient:
         if status not in {200, 201, 202, 204}:
             detail = resp_body.decode("utf-8", errors="replace")[:300]
             raise SuwayomiError(f"Suwayomi backup import failed (HTTP {status}): {detail}")
+
+    def fetch_chapter_with_manga(self, chapter_id: int) -> tuple[SuwayomiManga, SuwayomiChapter]:
+        """Fetch a single chapter and its parent manga metadata via GraphQL."""
+        self._ensure_ui_login()
+        query = """
+        query TachiMeowmiChapterWithManga($id: Int!) {
+          chapter(id: $id) {
+            id
+            url
+            name
+            scanlator
+            isRead
+            isBookmarked
+            isDownloaded
+            lastPageRead
+            chapterNumber
+            sourceOrder
+            fetchedAt
+            uploadDate
+            lastReadAt
+            manga {
+              id
+              sourceId
+              url
+              title
+              source {
+                id
+                name
+              }
+            }
+          }
+        }
+        """
+        data = self._post_graphql(query, {"id": int(chapter_id)})
+        ch = data.get("chapter")
+        if not isinstance(ch, dict) or not str(ch.get("url") or ""):
+            raise SuwayomiError(f"Chapter {chapter_id} not found in Suwayomi.")
+        m = ch.get("manga")
+        if not isinstance(m, dict) or not str(m.get("url") or ""):
+            raise SuwayomiError(f"Parent manga for chapter {chapter_id} not found in Suwayomi.")
+        raw_source = m.get("source")
+        source_obj = raw_source if isinstance(raw_source, dict) else {}
+        source_id = _to_int64(m.get("sourceId"))
+        if source_id == 0 and source_obj.get("id") is not None:
+            source_id = _to_int64(source_obj.get("id"))
+        manga = SuwayomiManga(
+            id=_to_int64(m.get("id")),
+            source_id=source_id,
+            url=str(m.get("url") or ""),
+            title=str(m.get("title") or ""),
+            source_name=str(source_obj.get("name") or ""),
+        )
+        chapter = SuwayomiChapter(
+            id=_to_int64(ch.get("id"), int(chapter_id)),
+            url=str(ch.get("url") or ""),
+            name=str(ch.get("name") or ""),
+            scanlator=str(ch["scanlator"]) if ch.get("scanlator") is not None else None,
+            is_read=bool(ch.get("isRead", False)),
+            is_bookmarked=bool(ch.get("isBookmarked", False)),
+            is_downloaded=bool(ch.get("isDownloaded", False)),
+            last_page_read=_to_int64(ch.get("lastPageRead")),
+            chapter_number=float(ch.get("chapterNumber", -1.0)),
+            source_order=_to_int64(ch.get("sourceOrder")),
+            fetched_at_ms=to_epoch_ms(ch.get("fetchedAt")),
+            upload_date_ms=to_epoch_ms(ch.get("uploadDate")),
+            last_read_at_ms=to_epoch_ms(ch.get("lastReadAt")),
+        )
+        return manga, chapter
+
+    def _get_binary(self, path: str, timeout: int = 120) -> tuple[int, bytes]:
+        url = f"{self.base_url}{path}"
+        headers = self._build_headers(content_type="")
+        headers["Accept"] = "application/vnd.comicbook+zip, application/octet-stream, */*"
+        if self._custom_binary_get_caller is not None:
+            return self._custom_binary_get_caller(url, headers, timeout)
+
+        req = urllib.request.Request(url=url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and self.auth_mode == "UI_LOGIN" and self._refresh_token:
+                self._refresh_ui_login()
+                retry_headers = self._build_headers(content_type="")
+                retry_headers["Accept"] = "application/vnd.comicbook+zip, application/octet-stream, */*"
+                retry_req = urllib.request.Request(url=url, headers=retry_headers, method="GET")
+                with urllib.request.urlopen(retry_req, timeout=timeout) as resp:
+                    return resp.status, resp.read()
+            err_body = exc.read() if exc.fp is not None else b""
+            return exc.code, err_body
+        except urllib.error.URLError as exc:
+            raise SuwayomiError(f"Could not reach Suwayomi-Server at {url}: {exc.reason}") from exc
+
+    def download_chapter_cbz(self, chapter_id: int) -> bytes:
+        """Download a Suwayomi chapter as a .cbz archive via native REST endpoint."""
+        self._ensure_ui_login()
+        status, data = self._get_binary(f"/api/v1/chapter/{int(chapter_id)}/download", timeout=max(self.timeout, 120))
+        if status != 200:
+            detail = data.decode("utf-8", errors="replace")[:300]
+            raise SuwayomiError(
+                f"Failed to download chapter {chapter_id} CBZ from Suwayomi (HTTP {status}): {detail}"
+            )
+        if not data.startswith(b"PK\x03\x04"):
+            raise SuwayomiError(
+                f"Suwayomi returned invalid CBZ data for chapter {chapter_id} (missing ZIP magic header)."
+            )
+        return data
 
     def fetch_chapters(self, manga_id: int) -> bool:
         """Best-effort fetchChapters mutation for an existing manga."""

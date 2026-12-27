@@ -12,8 +12,10 @@ import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -32,6 +34,10 @@ from sync_merger import (
 )
 
 DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
+DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_LIBRARY_ROOT_NAME = "TachiMeowmi Library"
+FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+CBZ_MIME_TYPE = "application/vnd.comicbook+zip"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -188,6 +194,92 @@ class SyncUploadResult:
     retries: int
 
 
+def _escape_drive_query_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _sanitize_raw_drive_name(raw: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f]", "", raw or "")
+    cleaned = re.sub(r'[<>:"/\\|?*]', "_", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip(" .")
+
+
+def sanitize_drive_name(raw: str, max_len: int = 100) -> str:
+    """Sanitize a manga folder or chapter filename for Google Drive and Windows."""
+    cleaned = _sanitize_raw_drive_name(raw)
+    if not cleaned:
+        return "Untitled"
+    truncated = cleaned[:max_len].strip(" .")
+    return truncated or "Untitled"
+
+
+def format_chapter_num_prop(chapter_number: float) -> str:
+    """Format chapter number cleanly for Drive appProperties (e.g. '12.5' or '-1')."""
+    try:
+        num = float(chapter_number)
+    except (TypeError, ValueError):
+        return "-1"
+    if not math.isfinite(num) or num < 0:
+        return "-1"
+    formatted = f"{num:.6f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def format_chapter_cbz_name(chapter_number: float, chapter_name: str) -> str:
+    """Format a chapter backup filename per shared Drive Library naming spec."""
+    try:
+        num = float(chapter_number)
+    except (TypeError, ValueError):
+        num = -1.0
+
+    if math.isfinite(num) and num >= 0:
+        formatted = f"{num:.6f}".rstrip("0").rstrip(".") or "0"
+        if "." in formatted:
+            whole, frac = formatted.split(".", 1)
+            num_str = f"{int(whole):03d}.{frac}"
+        else:
+            num_str = f"{int(formatted):03d}"
+        prefix = f"Ch. {num_str}"
+        sanitized_name = _sanitize_raw_drive_name(chapter_name)
+        starts_with_ch = bool(
+            re.match(r"^(?:chapter|ch)(?:[\s._:\-#0-9]|$)", sanitized_name, re.IGNORECASE)
+        )
+        base = f"{prefix} - {sanitized_name}" if (sanitized_name and not starts_with_ch) else prefix
+        return f"{sanitize_drive_name(base, 115)}.cbz"
+
+    return f"{sanitize_drive_name(chapter_name, 115)}.cbz"
+
+
+def compute_chapter_hash(source_id: int, manga_url: str, chapter_url: str) -> str:
+    """Compute canonical 32-char lowercase SHA-256 chapter hash."""
+    raw = f"{int(source_id)}|{manga_url}|{chapter_url}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_manga_key_prop(source_id: int, manga_url: str) -> str:
+    """Compute Drive appProperty manga key (raw if <= 90 UTF-8 bytes, else SHA-256[:32])."""
+    raw = f"{int(source_id)}|{manga_url}"
+    if len(raw.encode("utf-8")) <= 90:
+        return raw
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def build_chapter_app_properties(
+    source_id: int,
+    manga_url: str,
+    chapter_url: str,
+    chapter_number: float,
+) -> dict[str, str]:
+    """Build Google Drive appProperties metadata dict for a backed-up chapter .cbz."""
+    return {
+        "tachimeowmiRole": "chapter_cbz",
+        "tachimeowmiMangaKey": compute_manga_key_prop(source_id, manga_url),
+        "tachimeowmiChapterHash": compute_chapter_hash(source_id, manga_url, chapter_url),
+        "tachimeowmiChapterNum": format_chapter_num_prop(chapter_number),
+    }
+
+
 def _multipart_related(
     metadata: dict[str, Any],
     payload_bytes: bytes,
@@ -243,7 +335,20 @@ class GoogleDriveClient:
         if self.tokens_path.is_file():
             self.tokens_path.unlink()
 
-    def login_interactive(self, timeout_seconds: int = 180, open_browser: bool = True) -> dict[str, str]:
+    def has_drive_file_scope(self) -> bool:
+        """Return True if saved OAuth tokens include Google Drive drive.file scope."""
+        tokens = self.load_tokens()
+        if not tokens:
+            return False
+        scope_str = str(tokens.get("scope") or "")
+        return "drive.file" in scope_str
+
+    def login_interactive(
+        self,
+        timeout_seconds: int = 180,
+        open_browser: bool = True,
+        include_drive_file: bool = True,
+    ) -> dict[str, str]:
         """Run Google Desktop OAuth 2.0 loopback login with PKCE (S256)."""
         if not self.client_id or self.client_id.startswith("YOUR_"):
             raise DriveAuthError(
@@ -291,11 +396,12 @@ class GoogleDriveClient:
         port = server.server_address[1]
         redirect_uri = f"http://127.0.0.1:{port}"
 
+        requested_scope = f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}" if include_drive_file else DRIVE_APPDATA_SCOPE
         auth_params = {
             "client_id": self.client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": DRIVE_APPDATA_SCOPE,
+            "scope": requested_scope,
             "access_type": "offline",
             "prompt": "consent",
             "code_challenge": challenge,
@@ -352,7 +458,7 @@ class GoogleDriveClient:
             "access_token": data["access_token"],
             "refresh_token": data.get("refresh_token", ""),
             "expires_at": int(self._clock()) + int(data.get("expires_in", 3600)),
-            "scope": data.get("scope", DRIVE_APPDATA_SCOPE),
+            "scope": data.get("scope", requested_scope),
             "token_type": data.get("token_type", "Bearer"),
         }
         self.save_tokens(tokens)
@@ -398,6 +504,8 @@ class GoogleDriveClient:
         tokens["expires_at"] = int(self._clock()) + int(data.get("expires_in", 3600))
         if data.get("refresh_token"):
             tokens["refresh_token"] = data["refresh_token"]
+        if data.get("scope"):
+            tokens["scope"] = data["scope"]
         self.save_tokens(tokens)
         return str(tokens["access_token"])
 
@@ -535,6 +643,200 @@ class GoogleDriveClient:
         if resp.status != 200:
             raise DriveError(_drive_http_error_message("Failed to update Drive sync file", resp))
         return resp.header("ETag")
+
+    def _request_with_auth_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: int = 30,
+    ) -> HttpResponse:
+        resp = self.transport(method, url, self._auth_headers(extra_headers), body, timeout)
+        if resp.status == 401:
+            self.refresh_access_token()
+            resp = self.transport(method, url, self._auth_headers(extra_headers), body, timeout)
+        return resp
+
+    def find_or_create_folder(
+        self,
+        name: str,
+        parent_id: str | None = None,
+        app_properties: dict[str, str] | None = None,
+    ) -> str:
+        """Find or create a folder in Google Drive (spaces=drive)."""
+        parent_clause = (
+            f" and '{_escape_drive_query_value(parent_id)}' in parents" if parent_id else ""
+        )
+
+        # Match appProperties first when supplied.
+        if app_properties:
+            prop_clauses = " and ".join(
+                f"appProperties has {{ key='{_escape_drive_query_value(k)}' and "
+                f"value='{_escape_drive_query_value(v)}' }}"
+                for k, v in app_properties.items()
+            )
+            q = f"{prop_clauses} and mimeType = '{FOLDER_MIME_TYPE}' and trashed = false{parent_clause}"
+            query = urllib.parse.urlencode(
+                {
+                    "spaces": "drive",
+                    "q": q,
+                    "fields": "files(id,name,appProperties)",
+                    "pageSize": "10",
+                }
+            )
+            resp = self._request_with_auth_retry("GET", f"{DRIVE_API_BASE}/files?{query}")
+            if resp.status != 200:
+                raise DriveError(_drive_http_error_message("Failed to search Drive folders", resp))
+            files = self._parse_json(resp, "find_or_create_folder(appProperties)").get("files")
+            if isinstance(files, list) and files and isinstance(files[0], dict) and files[0].get("id"):
+                return str(files[0]["id"])
+
+        # Fallback to exact folder name under parent.
+        safe_name = _escape_drive_query_value(name)
+        q = f"name = '{safe_name}' and mimeType = '{FOLDER_MIME_TYPE}' and trashed = false{parent_clause}"
+        query = urllib.parse.urlencode(
+            {
+                "spaces": "drive",
+                "q": q,
+                "fields": "files(id,name,appProperties)",
+                "pageSize": "10",
+            }
+        )
+        resp = self._request_with_auth_retry("GET", f"{DRIVE_API_BASE}/files?{query}")
+        if resp.status != 200:
+            raise DriveError(_drive_http_error_message("Failed to search Drive folders", resp))
+        files = self._parse_json(resp, "find_or_create_folder(name)").get("files")
+        if isinstance(files, list) and files and isinstance(files[0], dict) and files[0].get("id"):
+            return str(files[0]["id"])
+
+        # Create folder.
+        metadata: dict[str, Any] = {
+            "name": name,
+            "mimeType": FOLDER_MIME_TYPE,
+        }
+        if parent_id:
+            metadata["parents"] = [parent_id]
+        if app_properties:
+            metadata["appProperties"] = dict(app_properties)
+        resp = self._request_with_auth_retry(
+            "POST",
+            f"{DRIVE_API_BASE}/files?fields=id,name",
+            extra_headers={"Content-Type": "application/json; charset=UTF-8"},
+            body=json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        )
+        if resp.status not in {200, 201}:
+            raise DriveError(_drive_http_error_message(f"Failed to create Drive folder '{name}'", resp))
+        data = self._parse_json(resp, "create_folder")
+        folder_id = str(data.get("id", ""))
+        if not folder_id:
+            raise DriveError(f"Drive create folder response for '{name}' did not include a file ID.")
+        return folder_id
+
+    def find_chapter_backup_by_hash(self, chapter_hash: str) -> dict[str, Any] | None:
+        """Find an existing chapter .cbz backup on Drive by tachimeowmiChapterHash."""
+        safe_hash = _escape_drive_query_value(chapter_hash)
+        q = (
+            f"appProperties has {{ key='tachimeowmiChapterHash' and value='{safe_hash}' }} "
+            "and trashed = false"
+        )
+        query = urllib.parse.urlencode(
+            {
+                "spaces": "drive",
+                "q": q,
+                "fields": "files(id,name,size,parents,modifiedTime,appProperties)",
+                "pageSize": "10",
+            }
+        )
+        resp = self._request_with_auth_retry("GET", f"{DRIVE_API_BASE}/files?{query}")
+        if resp.status != 200:
+            raise DriveError(_drive_http_error_message("Failed to search Drive chapter backups", resp))
+        files = self._parse_json(resp, "find_chapter_backup_by_hash").get("files")
+        if isinstance(files, list):
+            for item in files:
+                if isinstance(item, dict) and item.get("id"):
+                    return item
+        return None
+
+    def upload_cbz_resumable(
+        self,
+        parent_folder_id: str,
+        file_name: str,
+        cbz_bytes: bytes,
+        app_properties: dict[str, str],
+        existing_file_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload or update a .cbz archive in Google Drive using uploadType=resumable."""
+        fields = "id,name,size,parents,modifiedTime,appProperties"
+        if existing_file_id:
+            init_method = "PATCH"
+            init_url = (
+                f"{DRIVE_UPLOAD_BASE}/files/{urllib.parse.quote(existing_file_id)}"
+                f"?uploadType=resumable&fields={fields}"
+            )
+            metadata: dict[str, Any] = {
+                "name": file_name,
+                "appProperties": dict(app_properties),
+            }
+        else:
+            init_method = "POST"
+            init_url = f"{DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields={fields}"
+            metadata = {
+                "name": file_name,
+                "mimeType": CBZ_MIME_TYPE,
+                "parents": [parent_folder_id],
+                "appProperties": dict(app_properties),
+            }
+
+        init_headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": CBZ_MIME_TYPE,
+            "X-Upload-Content-Length": str(len(cbz_bytes)),
+        }
+        init_resp = self._request_with_auth_retry(
+            init_method,
+            init_url,
+            extra_headers=init_headers,
+            body=json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+            timeout=60,
+        )
+        if init_resp.status not in {200, 201}:
+            raise DriveError(
+                _drive_http_error_message(f"Failed to initiate resumable upload for '{file_name}'", init_resp)
+            )
+        upload_url = init_resp.header("Location")
+        if not upload_url:
+            raise DriveError(
+                f"Drive resumable upload initiation for '{file_name}' did not return a Location header."
+            )
+
+        put_resp = self._request_with_auth_retry(
+            "PUT",
+            upload_url,
+            extra_headers={
+                "Content-Type": CBZ_MIME_TYPE,
+                "Content-Length": str(len(cbz_bytes)),
+            },
+            body=cbz_bytes,
+            timeout=300,
+        )
+        if put_resp.status not in {200, 201}:
+            raise DriveError(
+                _drive_http_error_message(f"Failed to upload '{file_name}' to Google Drive", put_resp)
+            )
+        data = self._parse_json(put_resp, "upload_cbz_resumable")
+        if not data.get("id"):
+            raise DriveError(f"Drive upload response for '{file_name}' did not include a file ID.")
+        return data
+
+    def delete_drive_file(self, file_id: str) -> bool:
+        """Delete a file from Google Drive. Returns True on HTTP 200, 204, or 404."""
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}"
+        resp = self._request_with_auth_retry("DELETE", url, timeout=30)
+        if resp.status in {200, 204, 404}:
+            return True
+        raise DriveError(_drive_http_error_message(f"Failed to delete Drive file {file_id}", resp))
 
     def sync_with_etag_retry(
         self,

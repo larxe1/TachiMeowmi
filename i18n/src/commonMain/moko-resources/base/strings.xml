@@ -1146,4 +1146,17 @@
     <string name="meowmi_sync_pending_extensions_body">These extensions are synced from another device and are not installed locally yet.</string>
     <string name="meowmi_sync_action_install_missing_extensions">Install Missing Extensions</string>
     <string name="meowmi_sync_installing_extensions">Installing extensions&#8230;</string>
+    <string name="meowmi_sync_section_chapter_backup">Chapter Download Backup (.cbz)</string>
+    <string name="meowmi_sync_chapter_backup_toggle_title">Back up downloaded chapters to Google Drive (.cbz)</string>
+    <string name="meowmi_sync_chapter_backup_toggle_subtitle">Saves chapters under My Drive / TachiMeowmi Library / &lt;Manga&gt; / &lt;Chapter&gt;.cbz</string>
+    <string name="meowmi_sync_chapter_backup_delete_title">Delete from Google Drive when deleted locally</string>
+    <string name="meowmi_sync_chapter_backup_delete_subtitle">Automatically removes the Drive .cbz copy when you delete a local chapter download</string>
+    <string name="meowmi_sync_chapter_backup_wifi_title">Back up on Wi-Fi only</string>
+    <string name="meowmi_sync_chapter_backup_wifi_subtitle">Waits for an unmetered Wi-Fi connection before uploading chapters</string>
+    <string name="meowmi_sync_chapter_backup_count">%1$d chapters backed up</string>
+    <string name="meowmi_sync_chapter_backup_grant_access">Grant Google Drive File Access</string>
+    <string name="meowmi_sync_chapter_backup_permission_hint">Google Drive file access is needed to upload or restore .cbz chapters.</string>
+    <string name="meowmi_sync_chapter_backup_action_backup_all">Back Up Existing Downloads</string>
+    <string name="meowmi_sync_chapter_backup_action_restore">Restore Chapters from Drive</string>
+    <string name="meowmi_sync_chapter_backup_sign_in_hint">Sign in with Google Drive above to back up or restore chapter archives.</string>
 </resources>

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5",
-  "build": 10,
+  "version": "1.0.6",
+  "build": 11,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.5: surface Google Drive API disabled errors verbatim on Android and PC, refresh the desktop login error card immediately on failure, and auto-sync .tachibk backup restores with source, extension store, notes, excluded scanlators, update strategy, and initialized field transfer between Android and PC."
+  "releaseNotes": "TachiMeowmi v1.0.6: add opt-in Google Drive .cbz chapter backup under TachiMeowmi Library, toggleable local-delete Drive removal, Android Wi-Fi-only backup and Drive restore, and Desktop dynamic Local/Drive/Online reader with an extension-free Drive Library."
 }

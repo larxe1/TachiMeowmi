@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { gql, resolveAssetUrl, syncBridge, updaterBridge } from '../js/graphql.js';
+import { driveBridge, gql, resolveAssetUrl, syncBridge, updaterBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -24,6 +24,18 @@ function withMockFetch(mockImpl, fn) {
 test('resolveAssetUrl keeps relative proxy paths and blocks unsafe schemes', () => {
     assert.equal(resolveAssetUrl('/api/v1/manga/42/thumbnail'), '/api/v1/manga/42/thumbnail');
     assert.equal(resolveAssetUrl('  /api/v1/chapter/9/page/0  '), '/api/v1/chapter/9/page/0');
+    assert.equal(
+        resolveAssetUrl('http://127.0.0.1:4568/drive/chapter/page/file123/0?token=tok1'),
+        'http://127.0.0.1:4568/drive/chapter/page/file123/0?token=tok1',
+    );
+    assert.equal(
+        resolveAssetUrl('http://localhost:4568/drive/chapter/page/file123/2?token=tok2'),
+        'http://localhost:4568/drive/chapter/page/file123/2?token=tok2',
+    );
+    assert.equal(resolveAssetUrl('http://127.0.0.1:9999/drive/chapter/page/file123/0?token=bad'), '');
+    assert.equal(resolveAssetUrl('https://evil.example/drive/chapter/page/file123/0?token=bad'), '');
+    assert.equal(resolveAssetUrl('http://evil.example:4568/drive/chapter/page/file123/0?token=bad'), '');
+    assert.equal(resolveAssetUrl('http://127.0.0.1:4568/sync/status'), '');
     assert.equal(resolveAssetUrl('javascript:alert(1)'), '');
     assert.equal(resolveAssetUrl('JaVaScRiPt:alert(1)'), '');
     assert.equal(resolveAssetUrl('data:image/svg+xml,<svg/>'), '');
@@ -560,7 +572,9 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     assert.match(indexHtml, /href="#home"/);
     assert.match(indexHtml, /href="#updates"/);
     assert.match(indexHtml, /href="#browse"/);
+    assert.match(indexHtml, /href="#drive"/);
     assert.match(indexHtml, /href="#more"/);
+    assert.equal((indexHtml.match(/href="#drive"/g) || []).length, 2, 'Drive nav item must appear in both rail and bottom nav');
 
     assert.match(stylesCss, /html\[data-theme="charcoal"\]/);
     assert.match(stylesCss, /html\[data-theme="oled"\]/);
@@ -575,14 +589,131 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     const appJs = fs.readFileSync(path.join(webuiRoot, 'js', 'app.js'), 'utf8');
     const graphqlJs = fs.readFileSync(path.join(webuiRoot, 'js', 'graphql.js'), 'utf8');
     const stateJs = fs.readFileSync(path.join(webuiRoot, 'js', 'state.js'), 'utf8');
+    const driveJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'drive.js'), 'utf8');
+    const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
+    const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
     const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
     assert.equal(emojiRe.test(indexHtml), false, 'index.html must not contain emojis');
     assert.equal(emojiRe.test(stylesCss), false, 'styles.css must not contain emojis');
     assert.equal(emojiRe.test(appJs), false, 'app.js must not contain emojis');
     assert.equal(emojiRe.test(graphqlJs), false, 'graphql.js must not contain emojis');
     assert.equal(emojiRe.test(stateJs), false, 'state.js must not contain emojis');
+    assert.equal(emojiRe.test(driveJs), false, 'drive.js must not contain emojis');
+    assert.equal(emojiRe.test(readerJs), false, 'reader.js must not contain emojis');
+    assert.equal(emojiRe.test(mangaJs), false, 'manga.js must not contain emojis');
     assert.equal(emojiRe.test(moreJs), false, 'more.js must not contain emojis');
     assert.match(appJs, /handleGlobalSearchShortcut/);
+});
+
+test('syncBridge.updateSettings and driveBridge hit exact contract endpoints with X-Meowmi-Token', async () => {
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'drive-tok-1',
+                        version: '1.0.6',
+                        build: 11,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true, found: true, pages: [], folders: [], chapters: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            calls.length = 0;
+
+            await syncBridge.updateSettings({
+                backupDownloadedChapters: true,
+                deleteDriveBackupOnLocalDelete: false,
+            });
+            await driveBridge.listLibrary();
+            await driveBridge.listLibrary('folder 1');
+            await driveBridge.getMangaBackups('123|/manga/foo', 'Foo Title');
+            await driveBridge.getChapterPages({ fileId: 'file-99' });
+            await driveBridge.getChapterPages({
+                mangaKey: '123|/manga/foo',
+                chapterUrl: '/ch/1',
+                title: 'Foo Title',
+                chapterName: 'Ch. 1',
+                chapterNum: 1,
+            });
+            await driveBridge.backupChapter(42);
+            await driveBridge.deleteChapterBackup({ fileId: 'file-99', chapterHash: 'abc123' });
+
+            assert.equal(calls.length, 8);
+            for (const c of calls) {
+                assert.equal(c.init.headers['X-Meowmi-Token'], 'drive-tok-1');
+            }
+
+            assert.equal(calls[0].init.method, 'POST');
+            assert.equal(calls[0].url, 'http://127.0.0.1:4568/sync/settings');
+            assert.deepEqual(JSON.parse(calls[0].init.body), {
+                backupDownloadedChapters: true,
+                deleteDriveBackupOnLocalDelete: false,
+            });
+
+            assert.equal(calls[1].init.method, 'GET');
+            assert.equal(calls[1].url, 'http://127.0.0.1:4568/drive/library');
+
+            assert.equal(calls[2].init.method, 'GET');
+            assert.equal(calls[2].url, 'http://127.0.0.1:4568/drive/library?folderId=folder%201');
+
+            const mangaUrl = new URL(calls[3].url);
+            assert.equal(calls[3].init.method, 'GET');
+            assert.equal(mangaUrl.pathname, '/drive/manga');
+            assert.equal(mangaUrl.searchParams.get('mangaKey'), '123|/manga/foo');
+            assert.equal(mangaUrl.searchParams.get('title'), 'Foo Title');
+
+            const byFileUrl = new URL(calls[4].url);
+            assert.equal(calls[4].init.method, 'GET');
+            assert.equal(byFileUrl.pathname, '/drive/chapter/pages');
+            assert.equal(byFileUrl.searchParams.get('fileId'), 'file-99');
+
+            const byMetaUrl = new URL(calls[5].url);
+            assert.equal(calls[5].init.method, 'GET');
+            assert.equal(byMetaUrl.pathname, '/drive/chapter/pages');
+            assert.equal(byMetaUrl.searchParams.get('mangaKey'), '123|/manga/foo');
+            assert.equal(byMetaUrl.searchParams.get('chapterUrl'), '/ch/1');
+            assert.equal(byMetaUrl.searchParams.get('title'), 'Foo Title');
+            assert.equal(byMetaUrl.searchParams.get('chapterName'), 'Ch. 1');
+            assert.equal(byMetaUrl.searchParams.get('chapterNum'), '1');
+
+            assert.equal(calls[6].init.method, 'POST');
+            assert.equal(calls[6].url, 'http://127.0.0.1:4568/drive/chapter/backup');
+            assert.deepEqual(JSON.parse(calls[6].init.body), { chapterId: 42 });
+
+            assert.equal(calls[7].init.method, 'POST');
+            assert.equal(calls[7].url, 'http://127.0.0.1:4568/drive/chapter/delete');
+            assert.deepEqual(JSON.parse(calls[7].init.body), { fileId: 'file-99', chapterHash: 'abc123' });
+        },
+    );
+});
+
+test('more.js exposes Drive chapter backup toggles and reader/manga expose Drive controls', () => {
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+    const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
+    const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
+
+    assert.match(moreJs, /id="sync-backup-chapters-toggle"/);
+    assert.match(moreJs, /id="sync-delete-drive-toggle"/);
+    assert.match(moreJs, /Back up downloaded chapters to Google Drive \(\.cbz\)/);
+    assert.match(moreJs, /Delete chapter from Google Drive when deleted locally/);
+    assert.match(readerJs, /data-source-pill/);
+    assert.match(readerJs, /tachimeowmi:driveProgress:/);
+    assert.match(mangaJs, /data-cf="drive"/);
+    assert.match(mangaJs, /Read from Drive/);
+    assert.match(mangaJs, /Back up to Drive/);
 });
 
 test('more.js refreshes sync status on login error, escapes console URLs, and auto-syncs after backup restore', () => {

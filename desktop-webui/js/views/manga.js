@@ -1,4 +1,4 @@
-import { api, resolveAssetUrl } from '../graphql.js';
+import { api, driveBridge, resolveAssetUrl, syncBridge } from '../graphql.js';
 import { store } from '../state.js';
 
 const PLAY_ICON = `
@@ -47,6 +47,92 @@ function getChapters(manga) {
     return Array.isArray(raw) ? [...raw] : [];
 }
 
+function normalizeChapterLabel(name) {
+    return String(name || '')
+        .replace(/\.cbz$/i, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+async function computeChapterHash(sourceId, mangaUrl, chapterUrl) {
+    if (!chapterUrl || !globalThis.crypto?.subtle?.digest) return '';
+    try {
+        const input = `${sourceId || ''}|${mangaUrl || ''}|${chapterUrl}`;
+        const encoded = new TextEncoder().encode(input);
+        const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+        const bytes = new Uint8Array(digest);
+        let hex = '';
+        for (let i = 0; i < bytes.length; i += 1) {
+            hex += bytes[i].toString(16).padStart(2, '0');
+        }
+        return hex.slice(0, 32);
+    } catch {
+        return '';
+    }
+}
+
+async function buildDriveBackupMap(manga, driveChapters) {
+    const map = new Map();
+    if (!manga || !Array.isArray(driveChapters) || driveChapters.length === 0) {
+        return map;
+    }
+    const chapters = getChapters(manga);
+    if (chapters.length === 0) return map;
+
+    const byHash = new Map();
+    const byNum = new Map();
+    const byName = new Map();
+    for (const entry of driveChapters) {
+        if (!entry || !entry.id) continue;
+        if (entry.chapterHash) {
+            byHash.set(String(entry.chapterHash).toLowerCase(), entry);
+        }
+        const num = Number(entry.chapterNumber);
+        if (Number.isFinite(num) && num >= 0) {
+            const key = num.toFixed(3);
+            if (!byNum.has(key)) byNum.set(key, entry);
+        }
+        const normName = normalizeChapterLabel(entry.name);
+        if (normName && !byName.has(normName)) {
+            byName.set(normName, entry);
+        }
+    }
+
+    const hashPromises = chapters.map(async (ch) => {
+        if (!ch?.url) return '';
+        return computeChapterHash(manga.sourceId, manga.url, ch.url);
+    });
+    const hashes = await Promise.all(hashPromises);
+
+    chapters.forEach((ch, idx) => {
+        const chId = Number(ch.id);
+        let matched = null;
+        const hash = hashes[idx];
+        if (hash && byHash.has(hash)) {
+            matched = byHash.get(hash);
+        }
+        if (!matched) {
+            const chNum = Number(ch.chapterNumber);
+            if (Number.isFinite(chNum) && chNum >= 0) {
+                const key = chNum.toFixed(3);
+                if (byNum.has(key)) matched = byNum.get(key);
+            }
+        }
+        if (!matched) {
+            const normChName = normalizeChapterLabel(ch.name);
+            if (normChName && byName.has(normChName)) {
+                matched = byName.get(normChName);
+            }
+        }
+        if (matched) {
+            map.set(chId, matched);
+        }
+    });
+
+    return map;
+}
+
 export async function renderMangaView(container, params = {}) {
     const mangaId = Number(params?.id);
     if (!Number.isFinite(mangaId) || mangaId <= 0) {
@@ -60,6 +146,27 @@ export async function renderMangaView(container, params = {}) {
     let descExpanded = false;
     let chapterFilter = 'all';
     let sortNewestFirst = true;
+    let syncStatus = null;
+    let driveBackupMap = new Map();
+
+    async function refreshDriveBackups() {
+        if (!manga || destroyed) return;
+        const mangaKey = `${manga.sourceId || ''}|${manga.url || ''}`;
+        const [sRes, dRes] = await Promise.all([
+            syncBridge.getStatus().catch(() => null),
+            driveBridge.getMangaBackups(mangaKey, manga.title || '').catch(() => null),
+        ]);
+        if (destroyed) return;
+        if (sRes) syncStatus = sRes;
+        if (dRes?.ok && Array.isArray(dRes.chapters)) {
+            const nextMap = await buildDriveBackupMap(manga, dRes.chapters);
+            if (destroyed) return;
+            driveBackupMap = nextMap;
+        } else {
+            driveBackupMap = new Map();
+        }
+        renderChapterList();
+    }
 
     container.innerHTML = `<div class="section-card" style="padding:36px;text-align:center;color:var(--ink-muted);">Loading series...</div>`;
 
@@ -97,6 +204,7 @@ export async function renderMangaView(container, params = {}) {
             if (chapterFilter === 'unread') return !ch.isRead;
             if (chapterFilter === 'downloaded') return Boolean(ch.isDownloaded);
             if (chapterFilter === 'bookmarked') return Boolean(ch.isBookmarked);
+            if (chapterFilter === 'drive') return driveBackupMap.has(Number(ch.id));
             return true;
         });
         list.sort((a, b) => {
@@ -132,6 +240,14 @@ export async function renderMangaView(container, params = {}) {
             const pageProgress = (!ch.isRead && Number(ch.lastPageRead) > 0)
                 ? `Page ${Number(ch.lastPageRead) + 1}${ch.pageCount > 0 ? ` / ${ch.pageCount}` : ''}`
                 : '';
+            const driveEntry = driveBackupMap.get(Number(ch.id)) || null;
+            const canBackupToDrive = Boolean(
+                ch.isDownloaded
+                && !driveEntry
+                && syncStatus?.available
+                && syncStatus?.isSignedIn
+                && syncStatus?.hasDriveFileScope !== false,
+            );
 
             return `
               <div class="chapter-row" data-chapter-row="${ch.id}" style="display:flex;align-items:center;gap:12px;padding:12px 16px;cursor:pointer;${ch.isRead ? 'opacity:0.58;' : ''}">
@@ -140,12 +256,15 @@ export async function renderMangaView(container, params = {}) {
                     <span style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${chTitle}</span>
                     ${ch.isBookmarked ? `<span style="color:var(--primary);display:inline-flex;flex:0 0 auto;" aria-label="Bookmarked">${BOOKMARK_FILLED_ICON}</span>` : ''}
                     ${ch.isDownloaded ? `<span style="color:var(--tertiary);display:inline-flex;flex:0 0 auto;" title="Downloaded" aria-label="Downloaded">${CHECK_ICON}</span>` : ''}
+                    ${driveEntry ? `<span class="badge-drive-inline" data-drive-badge="${ch.id}">In Drive</span>` : ''}
                   </div>
                   <div class="tnum" style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                     ${store.escapeHtml(metaParts.join(' · '))}${pageProgress ? `${metaParts.length ? ' · ' : ''}${store.escapeHtml(pageProgress)}` : ''}
                   </div>
                 </div>
                 <div style="flex:0 0 auto;display:flex;align-items:center;gap:4px;" data-stop-row="1">
+                  ${driveEntry ? `<button type="button" class="btn-secondary chapter-drive-btn" data-read-drive="${ch.id}" title="Read from Google Drive">Read from Drive</button>` : ''}
+                  ${canBackupToDrive ? `<button type="button" class="btn-ghost chapter-drive-btn" data-backup-drive="${ch.id}" title="Back up chapter to Google Drive">Back up to Drive</button>` : ''}
                   <button type="button" class="btn-ghost" data-toggle-read="${ch.id}" title="${ch.isRead ? 'Mark unread' : 'Mark read'}" aria-label="${ch.isRead ? 'Mark unread' : 'Mark read'}" style="width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${ch.isRead ? 'var(--primary)' : 'inherit'};">${CHECK_ICON}</button>
                   <button type="button" class="btn-ghost" data-toggle-bookmark="${ch.id}" title="${ch.isBookmarked ? 'Remove bookmark' : 'Bookmark'}" aria-label="${ch.isBookmarked ? 'Remove bookmark' : 'Bookmark'}" style="width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${ch.isBookmarked ? 'var(--primary)' : 'inherit'};">${ch.isBookmarked ? BOOKMARK_FILLED_ICON : BOOKMARK_ICON}</button>
                   <button type="button" class="btn-ghost" data-toggle-dl="${ch.id}" title="${ch.isDownloaded ? 'Delete download' : 'Download'}" aria-label="${ch.isDownloaded ? 'Delete download' : 'Download'}" style="width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${ch.isDownloaded ? 'var(--tertiary)' : 'inherit'};">${ch.isDownloaded ? TRASH_ICON : DOWNLOAD_ICON}</button>
@@ -153,10 +272,41 @@ export async function renderMangaView(container, params = {}) {
               </div>`;
         }).join('');
 
+        const driveChip = container.querySelector('#manga-ch-filters [data-cf="drive"]');
+        if (driveChip) {
+            driveChip.textContent = driveBackupMap.size > 0
+                ? `In Drive (${driveBackupMap.size})`
+                : 'In Drive';
+        }
+
         listEl.querySelectorAll('[data-chapter-row]').forEach((row) => {
             row.addEventListener('click', (e) => {
                 if (e.target.closest('[data-stop-row]')) return;
                 store.navigate(`#reader/${mangaId}/${row.dataset.chapterRow}`);
+            });
+        });
+
+        listEl.querySelectorAll('[data-read-drive]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                store.navigate(`#reader/${mangaId}/${btn.dataset.readDrive}?source=drive`);
+            });
+        });
+
+        listEl.querySelectorAll('[data-backup-drive]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const chId = Number(btn.dataset.backupDrive);
+                btn.disabled = true;
+                btn.textContent = 'Backing up...';
+                try {
+                    const res = await driveBridge.backupChapter(chId);
+                    if (!res?.ok) throw new Error(res?.error || 'Could not back up chapter to Google Drive.');
+                    store.showToast(res.summary || 'Chapter backed up to Google Drive.', 'success');
+                    await refreshDriveBackups();
+                } catch (err) {
+                    store.showToast(err?.message || 'Drive backup failed.', 'error');
+                    btn.disabled = false;
+                    btn.textContent = 'Back up to Drive';
+                }
             });
         });
 
@@ -200,7 +350,22 @@ export async function renderMangaView(container, params = {}) {
                     if (ch.isDownloaded) {
                         await api.deleteDownloads([chId]);
                         ch.isDownloaded = false;
-                        store.showToast('Download deleted.', 'info');
+                        const driveEntry = driveBackupMap.get(chId);
+                        if (
+                            driveEntry
+                            && syncStatus?.backupDownloadedChapters
+                            && syncStatus?.deleteDriveBackupOnLocalDelete
+                        ) {
+                            const delRes = await driveBridge.deleteChapterBackup({ fileId: driveEntry.id }).catch(() => null);
+                            if (delRes?.ok) {
+                                driveBackupMap.delete(chId);
+                                store.showToast('Download and Google Drive backup deleted.', 'info');
+                            } else {
+                                store.showToast('Download deleted, but could not remove Google Drive backup.', 'warning');
+                            }
+                        } else {
+                            store.showToast('Download deleted.', 'info');
+                        }
                     } else {
                         await api.enqueueDownloads([chId]);
                         store.showToast('Added to download queue.', 'success');
@@ -310,6 +475,7 @@ export async function renderMangaView(container, params = {}) {
                   <button type="button" class="chip${chapterFilter === 'unread' ? ' active' : ''}" data-cf="unread">Unread</button>
                   <button type="button" class="chip${chapterFilter === 'downloaded' ? ' active' : ''}" data-cf="downloaded">Downloaded</button>
                   <button type="button" class="chip${chapterFilter === 'bookmarked' ? ' active' : ''}" data-cf="bookmarked">Bookmarked</button>
+                  <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveBackupMap.size > 0 ? `In Drive (${driveBackupMap.size})` : 'In Drive'}</button>
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -413,6 +579,7 @@ export async function renderMangaView(container, params = {}) {
     }
 
     render();
+    void refreshDriveBackups();
 
     return () => {
         destroyed = true;

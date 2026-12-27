@@ -9,6 +9,7 @@ import app.tachimeowmi.data.MeowmiSourceHealthTracker
 import app.tachimeowmi.data.MeowmiTrackerOAuthConfig
 import app.tachimeowmi.data.MeowmiUpdateStateStore
 import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.sync.MeowmiChapterBackupManager
 import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.DependencyGraph
@@ -143,6 +144,7 @@ interface AppGraph : ViewModelGraph {
     val meowmiPanelBookmarkRepository: MeowmiPanelBookmarkRepository
     val meowmiTrackerOAuthConfig: MeowmiTrackerOAuthConfig
     val meowmiCloudSyncManager: MeowmiCloudSyncManager
+    val meowmiChapterBackupManager: MeowmiChapterBackupManager
 
     @DependencyGraph.Factory
     fun interface Factory {

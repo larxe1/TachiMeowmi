@@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
+import mihon.app.di.appGraph
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.util.system.ImageUtil
@@ -279,6 +281,13 @@ class DownloadManager(
             chapterDirs.forEach { it.delete() }
             cache.removeChapters(filteredChapters, manga)
 
+            try {
+                context.appGraph.meowmiChapterBackupManager.onChaptersDeletedLocally(manga, filteredChapters)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to enqueue chapter Drive backup deletion" }
+            }
+
             // Delete manga directory if empty
             if (mangaDir?.listFiles()?.isEmpty() == true) {
                 deleteManga(manga, source, removeQueued = false)
@@ -300,6 +309,13 @@ class DownloadManager(
             }
             provider.findMangaDir(manga.title, source)?.delete()
             cache.removeManga(manga)
+
+            try {
+                context.appGraph.meowmiChapterBackupManager.onMangaDeletedLocally(manga)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to enqueue manga Drive backup deletion" }
+            }
 
             // Delete source directory if empty
             val sourceDir = provider.findSourceDir(source)

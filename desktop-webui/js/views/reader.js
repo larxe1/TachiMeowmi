@@ -1,4 +1,4 @@
-import { api, resolveAssetUrl } from '../graphql.js';
+import { api, driveBridge, resolveAssetUrl } from '../graphql.js';
 import { store } from '../state.js';
 
 const BACK_ICON = `
@@ -44,11 +44,63 @@ function computeWarmTintColor(warmTintPct) {
     return `rgb(${r}, ${g}, ${b})`;
 }
 
-export async function renderReaderView(container, params = {}) {
-    const mangaId = Number(params?.mangaId);
-    const chapterId = Number(params?.chapterId);
+function getSourcePillMeta(source) {
+    if (source === 'local') return { label: 'Local', cls: 'is-local' };
+    if (source === 'drive') return { label: 'Google Drive', cls: 'is-drive' };
+    return { label: 'Online', cls: 'is-online' };
+}
 
-    if (!Number.isFinite(mangaId) || !Number.isFinite(chapterId) || mangaId <= 0 || chapterId <= 0) {
+function stripCbzExtension(name) {
+    return String(name || '').replace(/\.cbz$/i, '');
+}
+
+function buildDriveReadHash(folderId, fileId) {
+    return folderId
+        ? `#drive/read/${encodeURIComponent(folderId)}/${encodeURIComponent(fileId)}`
+        : `#drive/read/${encodeURIComponent(fileId)}`;
+}
+
+function loadDriveProgress(fileId) {
+    try {
+        const raw = localStorage.getItem(`tachimeowmi:driveProgress:${fileId}`);
+        const num = Number.parseInt(String(raw ?? ''), 10);
+        return Number.isFinite(num) && num >= 0 ? num : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function saveDriveProgress(fileId, pageIdx) {
+    try {
+        localStorage.setItem(`tachimeowmi:driveProgress:${fileId}`, String(Math.max(0, Math.trunc(pageIdx))));
+    } catch {
+        // Ignore storage errors in restricted contexts.
+    }
+}
+
+function sortDriveSiblings(list) {
+    return [...list].sort((a, b) => {
+        const na = Number(a?.chapterNumber);
+        const nb = Number(b?.chapterNumber);
+        const hasA = Number.isFinite(na) && na >= 0;
+        const hasB = Number.isFinite(nb) && nb >= 0;
+        if (hasA && hasB && na !== nb) return na - nb;
+        return String(a?.name || '').localeCompare(String(b?.name || ''), undefined, {
+            numeric: true,
+            sensitivity: 'base',
+        });
+    });
+}
+
+export async function renderReaderView(container, params = {}) {
+    const driveFileId = String(params?.driveFileId || '').trim();
+    const initialDriveFolderId = String(params?.driveFolderId || '').trim();
+    const isDriveOnlyMode = Boolean(driveFileId);
+    const mangaId = isDriveOnlyMode ? 0 : Number(params?.mangaId);
+    const chapterId = isDriveOnlyMode ? 0 : Number(params?.chapterId);
+    const requestedSource = String(params?.source || '').toLowerCase();
+
+    if (!isDriveOnlyMode && (!Number.isFinite(mangaId) || !Number.isFinite(chapterId) || mangaId <= 0 || chapterId <= 0)) {
         container.innerHTML = `<div class="empty-state"><h2>Invalid chapter</h2><a class="btn-secondary" href="#home" style="text-decoration:none;margin-top:12px;">Back to Home</a></div>`;
         return () => {};
     }
@@ -57,6 +109,8 @@ export async function renderReaderView(container, params = {}) {
     let manga = null;
     let chaptersAsc = [];
     let currentChapter = null;
+    let activeDriveFolderId = initialDriveFolderId;
+    let pageSource = isDriveOnlyMode ? 'drive' : 'online';
     let pages = [];
     let currentPage = 0;
     let hudVisible = true;
@@ -66,6 +120,22 @@ export async function renderReaderView(container, params = {}) {
     let lastRafTime = 0;
     let autoScrolling = false;
     let intersectionObserver = null;
+
+    function getBackHash() {
+        if (isDriveOnlyMode) {
+            return activeDriveFolderId
+                ? `#drive/${encodeURIComponent(activeDriveFolderId)}`
+                : '#drive';
+        }
+        return `#manga/${mangaId}`;
+    }
+
+    function getChapterHash(targetId) {
+        if (isDriveOnlyMode) {
+            return buildDriveReadHash(activeDriveFolderId, targetId);
+        }
+        return `#reader/${mangaId}/${targetId}`;
+    }
 
     let prefs = {
         mode: 'webtoon',
@@ -141,6 +211,10 @@ export async function renderReaderView(container, params = {}) {
     async function persistProgress(pageIdx, forceRead = false) {
         if (!currentChapter || pages.length === 0) return;
         const effectivePage = getEffectivePage(pageIdx);
+        if (isDriveOnlyMode) {
+            saveDriveProgress(driveFileId, effectivePage);
+            return;
+        }
         const patch = { lastPageRead: effectivePage };
         if (forceRead || effectivePage >= pages.length - 1) {
             patch.isRead = true;
@@ -162,7 +236,8 @@ export async function renderReaderView(container, params = {}) {
     }
 
     function getAdjacentChapters() {
-        const idx = chaptersAsc.findIndex((c) => Number(c.id) === chapterId);
+        const activeId = isDriveOnlyMode ? String(driveFileId) : String(chapterId);
+        const idx = chaptersAsc.findIndex((c) => String(c.id) === activeId);
         return {
             prev: idx > 0 ? chaptersAsc[idx - 1] : null,
             next: idx >= 0 && idx < chaptersAsc.length - 1 ? chaptersAsc[idx + 1] : null,
@@ -313,13 +388,13 @@ export async function renderReaderView(container, params = {}) {
                 clearPersistTimer();
                 void persistProgress(currentPage);
             }
-            store.navigate(`#reader/${mangaId}/${prev.id}`);
+            store.navigate(getChapterHash(prev.id));
             return;
         }
         if (target >= pages.length && next) {
             clearPersistTimer();
             void persistProgress(pages.length - 1, true).finally(() => {
-                if (!destroyed) store.navigate(`#reader/${mangaId}/${next.id}`);
+                if (!destroyed) store.navigate(getChapterHash(next.id));
             });
             return;
         }
@@ -456,12 +531,15 @@ export async function renderReaderView(container, params = {}) {
                 </div>
                 <div style="overflow-y:auto;max-height:calc(100vh - 100px);display:flex;flex-direction:column;gap:2px;">
                   ${listDesc.map((ch) => {
-                      const active = Number(ch.id) === chapterId;
+                      const active = isDriveOnlyMode
+                          ? String(ch.id) === String(driveFileId)
+                          : Number(ch.id) === chapterId;
                       const label = ch.name || (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
                       return `
-                        <button type="button" data-jump-chapter="${ch.id}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:none;text-align:left;cursor:pointer;background:${active ? 'var(--primary-container)' : 'transparent'};color:${active ? 'var(--on-primary-container)' : 'inherit'};opacity:${ch.isRead && !active ? '0.6' : '1'};">
+                        <button type="button" data-jump-chapter="${store.escapeHtml(ch.id)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:none;text-align:left;cursor:pointer;background:${active ? 'var(--primary-container)' : 'transparent'};color:${active ? 'var(--on-primary-container)' : 'inherit'};opacity:${ch.isRead && !active ? '0.6' : '1'};">
                           <span style="font-size:13px;font-weight:${active ? '600' : '500'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(label)}</span>
                           ${ch.isDownloaded ? `<span style="font-size:11px;color:var(--tertiary);flex:0 0 auto;">DL</span>` : ''}
+                          ${isDriveOnlyMode ? `<span style="font-size:11px;color:var(--primary);flex:0 0 auto;">Drive</span>` : ''}
                         </button>`;
                   }).join('')}
                 </div>
@@ -471,7 +549,7 @@ export async function renderReaderView(container, params = {}) {
                 btn.addEventListener('click', () => {
                     const nextId = btn.dataset.jumpChapter;
                     openDrawer = null;
-                    store.navigate(`#reader/${mangaId}/${nextId}`);
+                    store.navigate(getChapterHash(nextId));
                 });
             });
         }
@@ -489,7 +567,7 @@ export async function renderReaderView(container, params = {}) {
             } else if (document.fullscreenElement) {
                 document.exitFullscreen().catch(() => {});
             } else {
-                store.navigate(`#manga/${mangaId}`);
+                store.navigate(getBackHash());
             }
             return;
         }
@@ -528,33 +606,112 @@ export async function renderReaderView(container, params = {}) {
       </div>`;
 
     try {
-        const [mRes, pRes] = await Promise.all([
-            api.getManga(mangaId),
-            api.fetchChapterPages(chapterId),
-        ]);
-        if (destroyed) return () => {};
-        manga = mRes;
-        const rawChapters = manga?.chapters?.nodes || manga?.chapters || [];
-        chaptersAsc = [...rawChapters].sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
-        currentChapter = chaptersAsc.find((c) => Number(c.id) === chapterId) || pRes?.chapter || null;
-        pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
-        const savedPage = Number(currentChapter?.lastPageRead) || 0;
-        currentPage = pages.length > 0 ? Math.max(0, Math.min(pages.length - 1, savedPage)) : 0;
+        if (isDriveOnlyMode) {
+            const dRes = await driveBridge.getChapterPages({ fileId: driveFileId });
+            if (destroyed) return () => {};
+            if (!dRes?.ok || !dRes?.found || !Array.isArray(dRes.pages) || dRes.pages.length === 0) {
+                throw new Error(dRes?.error || 'This chapter could not be found in Google Drive.');
+            }
+            activeDriveFolderId = initialDriveFolderId || String(dRes.parentFolderId || '').trim();
+            pageSource = 'drive';
+            pages = dRes.pages;
+
+            const libRes = activeDriveFolderId
+                ? await driveBridge.listLibrary(activeDriveFolderId).catch(() => null)
+                : null;
+            if (destroyed) return () => {};
+
+            const siblingsRaw = Array.isArray(libRes?.chapters) ? libRes.chapters : [];
+            const siblingsSorted = sortDriveSiblings(siblingsRaw).map((ch) => ({
+                id: String(ch.id),
+                name: stripCbzExtension(ch.name || 'Chapter'),
+                chapterNumber: ch.chapterNumber,
+                isRead: false,
+                isDownloaded: false,
+            }));
+            const currentName = stripCbzExtension(dRes.name || 'Chapter');
+            currentChapter = siblingsSorted.find((c) => c.id === driveFileId) || {
+                id: driveFileId,
+                name: currentName,
+                chapterNumber: -1,
+                isRead: false,
+                isDownloaded: false,
+            };
+            chaptersAsc = siblingsSorted.length > 0 ? siblingsSorted : [currentChapter];
+            manga = {
+                title: String(dRes.folderName || dRes.parentFolderName || libRes?.folderName || 'Google Drive Library'),
+            };
+            const savedPage = loadDriveProgress(driveFileId);
+            currentPage = pages.length > 0 ? Math.max(0, Math.min(pages.length - 1, savedPage)) : 0;
+        } else {
+            manga = await api.getManga(mangaId);
+            if (destroyed) return () => {};
+            const rawChapters = manga?.chapters?.nodes || manga?.chapters || [];
+            chaptersAsc = [...rawChapters].sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
+            currentChapter = chaptersAsc.find((c) => Number(c.id) === chapterId) || null;
+
+            const lookupDrivePages = () => driveBridge.getChapterPages({
+                mangaKey: `${manga?.sourceId || ''}|${manga?.url || ''}`,
+                chapterUrl: currentChapter?.url || '',
+                title: manga?.title || '',
+                chapterName: currentChapter?.name || '',
+                chapterNum: currentChapter?.chapterNumber,
+            }).catch(() => null);
+
+            let pRes = null;
+            if (requestedSource === 'drive') {
+                const dRes = await lookupDrivePages();
+                if (destroyed) return () => {};
+                if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
+                    pages = dRes.pages;
+                    pageSource = 'drive';
+                } else {
+                    pRes = await api.fetchChapterPages(chapterId);
+                    if (destroyed) return () => {};
+                    pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
+                    pageSource = currentChapter?.isDownloaded === true ? 'local' : 'online';
+                }
+            } else if (currentChapter?.isDownloaded === true) {
+                pRes = await api.fetchChapterPages(chapterId);
+                if (destroyed) return () => {};
+                pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
+                pageSource = 'local';
+            } else {
+                const dRes = await lookupDrivePages();
+                if (destroyed) return () => {};
+                if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
+                    pages = dRes.pages;
+                    pageSource = 'drive';
+                } else {
+                    pRes = await api.fetchChapterPages(chapterId);
+                    if (destroyed) return () => {};
+                    pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
+                    pageSource = 'online';
+                }
+            }
+
+            if (!currentChapter && pRes?.chapter) {
+                currentChapter = pRes.chapter;
+            }
+            const savedPage = Number(currentChapter?.lastPageRead) || 0;
+            currentPage = pages.length > 0 ? Math.max(0, Math.min(pages.length - 1, savedPage)) : 0;
+        }
     } catch (err) {
         if (destroyed) return () => {};
         container.innerHTML = `
           <div class="reader-shell" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
             <h2 style="margin:0;">Could not load chapter</h2>
             <p style="margin:0;color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Unable to load pages.')}</p>
-            <button type="button" class="btn-secondary" id="reader-error-back">Back to Series</button>
+            <button type="button" class="btn-secondary" id="reader-error-back">${isDriveOnlyMode ? 'Back to Drive Library' : 'Back to Series'}</button>
           </div>`;
-        container.querySelector('#reader-error-back')?.addEventListener('click', () => store.navigate(`#manga/${mangaId}`));
+        container.querySelector('#reader-error-back')?.addEventListener('click', () => store.navigate(getBackHash()));
         return () => { destroyed = true; };
     }
 
     const { prev, next } = getAdjacentChapters();
     const mangaTitle = store.escapeHtml(manga?.title || 'Reader');
     const chapterTitle = store.escapeHtml(currentChapter?.name || (currentChapter?.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(currentChapter.chapterNumber)}` : 'Chapter'));
+    const pillMeta = getSourcePillMeta(pageSource);
 
     container.innerHTML = `
       <div class="reader-shell">
@@ -563,13 +720,14 @@ export async function renderReaderView(container, params = {}) {
 
         <header class="reader-hud-top" id="reader-hud-top">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-            <button type="button" class="btn-ghost" id="reader-back-btn" aria-label="Back to series" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;">${BACK_ICON}</button>
+            <button type="button" class="btn-ghost" id="reader-back-btn" aria-label="${isDriveOnlyMode ? 'Back to Drive Library' : 'Back to series'}" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;">${BACK_ICON}</button>
             <div style="min-width:0;">
               <div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${mangaTitle}</div>
               <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${chapterTitle}</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex:0 0 auto;">
+            <span class="chip reader-source-pill ${pillMeta.cls}" data-source-pill="${pageSource}">${pillMeta.label}</span>
             <button type="button" class="btn-ghost" id="reader-chapters-btn" aria-label="Chapters" title="Chapters" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${LIST_ICON}</button>
             <button type="button" class="btn-ghost" id="reader-controls-btn" aria-label="Quick controls" title="Quick controls" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${SLIDERS_ICON}</button>
           </div>
@@ -614,12 +772,12 @@ export async function renderReaderView(container, params = {}) {
         }
     });
 
-    container.querySelector('#reader-back-btn')?.addEventListener('click', () => store.navigate(`#manga/${mangaId}`));
+    container.querySelector('#reader-back-btn')?.addEventListener('click', () => store.navigate(getBackHash()));
     container.querySelector('#reader-prev-ch')?.addEventListener('click', () => {
-        if (prev) store.navigate(`#reader/${mangaId}/${prev.id}`);
+        if (prev) store.navigate(getChapterHash(prev.id));
     });
     container.querySelector('#reader-next-ch')?.addEventListener('click', () => {
-        if (next) store.navigate(`#reader/${mangaId}/${next.id}`);
+        if (next) store.navigate(getChapterHash(next.id));
     });
     container.querySelector('#reader-scrubber')?.addEventListener('input', (e) => {
         goToPage(Number(e.target.value) - 1);

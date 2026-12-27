@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.sync.ChapterBackupUiState
 import app.tachimeowmi.sync.CloudSyncUiState
 import app.tachimeowmi.sync.PendingMissingExtension
 import app.tachimeowmi.sync.SyncPhase
@@ -100,7 +101,13 @@ data object MeowmiCloudSyncScreen : Screen() {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val syncManager = remember(context) { context.appGraph.meowmiCloudSyncManager }
+        val chapterBackupManager = remember(context) { context.appGraph.meowmiChapterBackupManager }
         val state by syncManager.state.collectAsStateWithLifecycle()
+        val backupState by chapterBackupManager.chapterBackupState.collectAsStateWithLifecycle()
+
+        LaunchedEffect(state.isSignedIn, state.hasDriveFileAccess, state.backupDownloadedChapters) {
+            chapterBackupManager.refreshState()
+        }
 
         var showSignOutDialog by remember { mutableStateOf(false) }
         var setupExpanded by remember { mutableStateOf(false) }
@@ -197,6 +204,53 @@ data object MeowmiCloudSyncScreen : Screen() {
                         onShelvesChanged = syncManager::setSyncShelvesAndVault,
                         onLinksChanged = syncManager::setSyncMultiSourceLinks,
                         onBookmarksChanged = syncManager::setSyncPanelBookmarks,
+                    )
+                }
+
+                item(key = "sync-chapter-backup") {
+                    ChapterBackupCard(
+                        state = state,
+                        backupState = backupState,
+                        onBackupToggleChanged = { enabled ->
+                            scope.launch {
+                                syncManager.setBackupDownloadedChapters(enabled, activity)
+                                chapterBackupManager.refreshState()
+                            }
+                        },
+                        onDeleteOnLocalDeleteChanged = syncManager::setDeleteDriveBackupOnLocalDelete,
+                        onWifiOnlyChanged = syncManager::setBackupWifiOnly,
+                        onGrantAccessClick = {
+                            scope.launch {
+                                syncManager.requestDriveFileAccess(activity)
+                                chapterBackupManager.refreshState()
+                            }
+                        },
+                        onBackupExistingClick = {
+                            scope.launch {
+                                if (!state.hasDriveFileAccess) {
+                                    val grant = syncManager.requestDriveFileAccess(activity)
+                                    chapterBackupManager.refreshState()
+                                    if (grant.isSuccess && syncManager.state.value.hasDriveFileAccess) {
+                                        chapterBackupManager.backupAllExistingDownloads()
+                                    }
+                                } else {
+                                    chapterBackupManager.backupAllExistingDownloads()
+                                }
+                            }
+                        },
+                        onRestoreFromDriveClick = {
+                            scope.launch {
+                                if (!state.hasDriveFileAccess) {
+                                    val grant = syncManager.requestDriveFileAccess(activity)
+                                    chapterBackupManager.refreshState()
+                                    if (grant.isSuccess && syncManager.state.value.hasDriveFileAccess) {
+                                        chapterBackupManager.restoreMissingDownloadsFromDrive()
+                                    }
+                                } else {
+                                    chapterBackupManager.restoreMissingDownloadsFromDrive()
+                                }
+                            }
+                        },
                     )
                 }
 
@@ -880,29 +934,236 @@ private fun ScopeCard(
 }
 
 @Composable
+private fun ChapterBackupCard(
+    state: CloudSyncUiState,
+    backupState: ChapterBackupUiState,
+    onBackupToggleChanged: (Boolean) -> Unit,
+    onDeleteOnLocalDeleteChanged: (Boolean) -> Unit,
+    onWifiOnlyChanged: (Boolean) -> Unit,
+    onGrantAccessClick: () -> Unit,
+    onBackupExistingClick: () -> Unit,
+    onRestoreFromDriveClick: () -> Unit,
+) {
+    val needsPermission = state.isSignedIn &&
+        (backupState.needsDriveFilePermission || (state.backupDownloadedChapters && !state.hasDriveFileAccess))
+
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = mokoStringResource(MR.strings.meowmi_sync_section_chapter_backup),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            ) {
+                Text(
+                    text = mokoStringResource(
+                        MR.strings.meowmi_sync_chapter_backup_count,
+                        backupState.backedUpCount,
+                    ),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        SyncToggleRow(
+            title = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_toggle_title),
+            subtitle = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_toggle_subtitle),
+            checked = state.backupDownloadedChapters,
+            onCheckedChange = onBackupToggleChanged,
+        )
+
+        AnimatedVisibility(visible = state.backupDownloadedChapters) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+                SyncToggleRow(
+                    title = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_delete_title),
+                    subtitle = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_delete_subtitle),
+                    checked = state.deleteDriveBackupOnLocalDelete,
+                    onCheckedChange = onDeleteOnLocalDeleteChanged,
+                )
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+                SyncToggleRow(
+                    title = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_wifi_title),
+                    subtitle = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_wifi_subtitle),
+                    checked = state.backupWifiOnly,
+                    onCheckedChange = onWifiOnlyChanged,
+                )
+            }
+        }
+
+        if (backupState.isRunning) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            )
+        }
+
+        if (!backupState.statusText.isNullOrBlank()) {
+            Text(
+                text = backupState.statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (!backupState.lastError.isNullOrBlank()) {
+            Text(
+                text = backupState.lastError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (needsPermission) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_permission_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Button(
+                        onClick = onGrantAccessClick,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_grant_access),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state.isSignedIn) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onBackupExistingClick,
+                    enabled = state.backupDownloadedChapters && !backupState.isRunning,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Sync,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(18.dp),
+                    )
+                    Text(
+                        text = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_action_backup_all),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRestoreFromDriveClick,
+                    enabled = !backupState.isRunning,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(18.dp),
+                    )
+                    Text(
+                        text = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_action_restore),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            Text(
+                text = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_sign_in_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SyncToggleRow(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    subtitle: String? = null,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .sizeIn(minHeight = 48.dp)
-            .clickable { onCheckedChange(!checked) },
+            .clickable(enabled = enabled) { onCheckedChange(!checked) },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = MaterialTheme.colorScheme.onSurface,
+        Column(
             modifier = Modifier.weight(1f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = null,
         )
     }

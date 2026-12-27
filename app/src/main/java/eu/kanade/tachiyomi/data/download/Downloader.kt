@@ -527,6 +527,16 @@ class Downloader(
 
             download.status = Download.State.DOWNLOADED
 
+            try {
+                context.appGraph.meowmiChapterBackupManager.onChapterDownloaded(
+                    download.manga,
+                    download.chapter,
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) { "Failed to enqueue chapter Drive backup" }
+            }
+
             val elapsedMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
             val totalBytes = bytesDownloaded.get()
             val speedKbps = if (totalBytes > 0L) {

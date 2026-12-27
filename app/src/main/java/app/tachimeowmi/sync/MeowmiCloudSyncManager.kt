@@ -40,6 +40,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import logcat.LogPriority
+import mihon.app.di.appGraph
 import mihon.core.common.extensions.EMPTY
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.extension.repository.ExtensionStoreRepository
@@ -117,6 +118,10 @@ data class CloudSyncUiState(
     val syncShelvesAndVault: Boolean = true,
     val syncMultiSourceLinks: Boolean = true,
     val syncPanelBookmarks: Boolean = true,
+    val backupDownloadedChapters: Boolean = false,
+    val deleteDriveBackupOnLocalDelete: Boolean = true,
+    val backupWifiOnly: Boolean = true,
+    val hasDriveFileAccess: Boolean = false,
     val lastCounts: SyncCounts = SyncCounts(),
     val pendingMissingExtensions: List<PendingMissingExtension> = emptyList(),
     val isInstallingPendingExtensions: Boolean = false,
@@ -158,6 +163,8 @@ class MeowmiCloudSyncManager(
     private val syncMutex = Mutex()
     private val syncActive = AtomicBoolean(false)
     private val pendingBackupRestoreRevivalAt = AtomicLong(0L)
+    private val pendingDriveFileConsent = AtomicBoolean(false)
+    private val pendingDriveFileOnlyConsent = AtomicBoolean(false)
 
     @Volatile
     private var isApplyingSync: Boolean = false
@@ -166,6 +173,9 @@ class MeowmiCloudSyncManager(
     val state: StateFlow<CloudSyncUiState> = _state.asStateFlow()
 
     suspend fun beginSignIn(activity: Activity? = null): Result<Unit> {
+        val includeDriveFile = preferences.backupDownloadedChapters
+        pendingDriveFileConsent.set(includeDriveFile)
+        pendingDriveFileOnlyConsent.set(false)
         _state.update {
             it.copy(
                 phase = SyncPhase.AUTHORIZING,
@@ -175,8 +185,16 @@ class MeowmiCloudSyncManager(
             )
         }
 
-        return when (val authResult = authManager.authorizeDriveAppData(activity)) {
-            is DriveAuthResult.Authorized -> completeSignInWithToken(authResult.accessToken)
+        return when (val authResult = authManager.authorizeDriveAppData(activity, includeDriveFile)) {
+            is DriveAuthResult.Authorized -> {
+                if (includeDriveFile) {
+                    preferences.hasDriveFileAccess = true
+                    _state.update { it.copy(hasDriveFileAccess = true) }
+                    runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+                }
+                pendingDriveFileConsent.set(false)
+                completeSignInWithToken(authResult.accessToken)
+            }
             is DriveAuthResult.NeedsResolution -> {
                 _state.update {
                     it.copy(
@@ -188,10 +206,12 @@ class MeowmiCloudSyncManager(
                 Result.success(Unit)
             }
             is DriveAuthResult.Unavailable -> {
+                pendingDriveFileConsent.set(false)
                 setAuthFailure(authResult.message)
                 Result.failure(IllegalStateException(authResult.message))
             }
             is DriveAuthResult.Failed -> {
+                pendingDriveFileConsent.set(false)
                 setAuthFailure(authResult.message)
                 Result.failure(authResult.cause ?: IllegalStateException(authResult.message))
             }
@@ -206,7 +226,29 @@ class MeowmiCloudSyncManager(
         clearPendingResolution()
 
         return when (val authResult = authManager.extractFromActivityResult(resultCode, data, activity)) {
-            is DriveAuthResult.Authorized -> completeSignInWithToken(authResult.accessToken)
+            is DriveAuthResult.Authorized -> {
+                val grantedDriveFile = pendingDriveFileConsent.getAndSet(false)
+                val wasDriveFileOnly = pendingDriveFileOnlyConsent.getAndSet(false)
+                if (grantedDriveFile) {
+                    preferences.hasDriveFileAccess = true
+                    _state.update { it.copy(hasDriveFileAccess = true) }
+                    runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+                }
+                if (wasDriveFileOnly && preferences.isSignedIn) {
+                    _state.update {
+                        it.copy(
+                            phase = SyncPhase.IDLE,
+                            hasDriveFileAccess = preferences.hasDriveFileAccess,
+                            lastError = null,
+                            statusDetail = "Google Drive file access granted",
+                            pendingResolution = null,
+                        )
+                    }
+                    Result.success(Unit)
+                } else {
+                    completeSignInWithToken(authResult.accessToken)
+                }
+            }
             is DriveAuthResult.NeedsResolution -> {
                 _state.update {
                     it.copy(
@@ -218,10 +260,14 @@ class MeowmiCloudSyncManager(
                 Result.success(Unit)
             }
             is DriveAuthResult.Unavailable -> {
+                pendingDriveFileConsent.set(false)
+                pendingDriveFileOnlyConsent.set(false)
                 setAuthFailure(authResult.message)
                 Result.failure(IllegalStateException(authResult.message))
             }
             is DriveAuthResult.Failed -> {
+                pendingDriveFileConsent.set(false)
+                pendingDriveFileOnlyConsent.set(false)
                 setAuthFailure(authResult.message)
                 Result.failure(authResult.cause ?: IllegalStateException(authResult.message))
             }
@@ -229,6 +275,8 @@ class MeowmiCloudSyncManager(
     }
 
     fun onAuthorizationLaunchFailed(error: Throwable) {
+        pendingDriveFileConsent.set(false)
+        pendingDriveFileOnlyConsent.set(false)
         clearPendingResolution()
         val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
         setAuthFailure("Could not open Google sign-in dialog: $detail")
@@ -241,8 +289,12 @@ class MeowmiCloudSyncManager(
     suspend fun signOut() {
         syncMutex.withLock {
             MeowmiSyncWorker.cancel(appContext)
+            MeowmiChapterBackupWorker.cancelAll(appContext)
+            pendingDriveFileConsent.set(false)
+            pendingDriveFileOnlyConsent.set(false)
             preferences.clearAccountSession()
             metaDatabase.clearAllSyncMetadata()
+            runCatching { appContext.appGraph.meowmiChapterBackupManager.clearSessionCache() }
             _state.update {
                 it.copy(
                     phase = SyncPhase.SIGNED_OUT,
@@ -251,6 +303,7 @@ class MeowmiCloudSyncManager(
                     accountDisplayName = null,
                     lastSyncedAt = 0L,
                     lastCounts = SyncCounts(),
+                    hasDriveFileAccess = false,
                     lastError = null,
                     statusDetail = null,
                     pendingMissingExtensions = emptyList(),
@@ -415,8 +468,17 @@ class MeowmiCloudSyncManager(
                     )
                 }
 
-                when (val authResult = authManager.authorizeDriveAppData()) {
+                val includeDriveFile = preferences.backupDownloadedChapters
+                pendingDriveFileConsent.set(includeDriveFile)
+                pendingDriveFileOnlyConsent.set(false)
+                when (val authResult = authManager.authorizeDriveAppData(includeDriveFile = includeDriveFile)) {
                     is DriveAuthResult.Authorized -> {
+                        if (includeDriveFile) {
+                            preferences.hasDriveFileAccess = true
+                            _state.update { it.copy(hasDriveFileAccess = true) }
+                            runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+                        }
+                        pendingDriveFileConsent.set(false)
                         executeSyncLocked(accessToken = authResult.accessToken, reason = reason)
                     }
                     is DriveAuthResult.NeedsResolution -> {
@@ -432,6 +494,7 @@ class MeowmiCloudSyncManager(
                         Result.failure(DriveUnauthorizedException(message))
                     }
                     is DriveAuthResult.Unavailable -> {
+                        pendingDriveFileConsent.set(false)
                         _state.update {
                             it.copy(
                                 phase = SyncPhase.ERROR,
@@ -442,6 +505,7 @@ class MeowmiCloudSyncManager(
                         Result.failure(IllegalStateException(authResult.message))
                     }
                     is DriveAuthResult.Failed -> {
+                        pendingDriveFileConsent.set(false)
                         _state.update {
                             it.copy(
                                 phase = SyncPhase.ERROR,
@@ -542,6 +606,94 @@ class MeowmiCloudSyncManager(
     fun setSyncPanelBookmarks(enabled: Boolean) {
         preferences.syncPanelBookmarks = enabled
         _state.update { it.copy(syncPanelBookmarks = enabled) }
+    }
+
+    suspend fun setBackupDownloadedChapters(
+        enabled: Boolean,
+        activity: Activity? = null,
+    ): Result<Unit> {
+        preferences.backupDownloadedChapters = enabled
+        _state.update { it.copy(backupDownloadedChapters = enabled) }
+        if (!enabled) {
+            MeowmiChapterBackupWorker.cancelAll(appContext)
+            runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+            return Result.success(Unit)
+        }
+        runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+        if (preferences.isSignedIn && !preferences.hasDriveFileAccess) {
+            return requestDriveFileAccess(activity)
+        }
+        return Result.success(Unit)
+    }
+
+    suspend fun requestDriveFileAccess(activity: Activity? = null): Result<Unit> {
+        pendingDriveFileConsent.set(true)
+        pendingDriveFileOnlyConsent.set(preferences.isSignedIn)
+        _state.update {
+            it.copy(
+                lastError = null,
+                statusDetail = "Requesting Google Drive file access",
+                pendingResolution = null,
+            )
+        }
+        return when (val authResult = authManager.authorizeDriveAppData(activity = activity, includeDriveFile = true)) {
+            is DriveAuthResult.Authorized -> {
+                pendingDriveFileConsent.set(false)
+                pendingDriveFileOnlyConsent.set(false)
+                preferences.hasDriveFileAccess = true
+                _state.update {
+                    it.copy(
+                        hasDriveFileAccess = true,
+                        lastError = null,
+                        statusDetail = "Google Drive file access granted",
+                        pendingResolution = null,
+                    )
+                }
+                runCatching { appContext.appGraph.meowmiChapterBackupManager.refreshState() }
+                Result.success(Unit)
+            }
+            is DriveAuthResult.NeedsResolution -> {
+                _state.update {
+                    it.copy(
+                        statusDetail = "Waiting for Google Drive file access consent",
+                        pendingResolution = authResult.pendingIntent,
+                    )
+                }
+                Result.success(Unit)
+            }
+            is DriveAuthResult.Unavailable -> {
+                pendingDriveFileConsent.set(false)
+                pendingDriveFileOnlyConsent.set(false)
+                _state.update {
+                    it.copy(
+                        lastError = authResult.message,
+                        statusDetail = null,
+                    )
+                }
+                Result.failure(IllegalStateException(authResult.message))
+            }
+            is DriveAuthResult.Failed -> {
+                pendingDriveFileConsent.set(false)
+                pendingDriveFileOnlyConsent.set(false)
+                _state.update {
+                    it.copy(
+                        lastError = authResult.message,
+                        statusDetail = null,
+                    )
+                }
+                Result.failure(authResult.cause ?: IllegalStateException(authResult.message))
+            }
+        }
+    }
+
+    fun setDeleteDriveBackupOnLocalDelete(enabled: Boolean) {
+        preferences.deleteDriveBackupOnLocalDelete = enabled
+        _state.update { it.copy(deleteDriveBackupOnLocalDelete = enabled) }
+    }
+
+    fun setBackupWifiOnly(enabled: Boolean) {
+        preferences.backupWifiOnly = enabled
+        _state.update { it.copy(backupWifiOnly = enabled) }
     }
 
     private suspend fun completeSignInWithToken(accessToken: String): Result<Unit> {
@@ -2664,6 +2816,10 @@ class MeowmiCloudSyncManager(
             syncShelvesAndVault = preferences.syncShelvesAndVault,
             syncMultiSourceLinks = preferences.syncMultiSourceLinks,
             syncPanelBookmarks = preferences.syncPanelBookmarks,
+            backupDownloadedChapters = preferences.backupDownloadedChapters,
+            deleteDriveBackupOnLocalDelete = preferences.deleteDriveBackupOnLocalDelete,
+            backupWifiOnly = preferences.backupWifiOnly,
+            hasDriveFileAccess = preferences.hasDriveFileAccess,
             lastCounts = preferences.lastCounts,
         )
     }

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -19,6 +20,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -33,6 +37,16 @@ data class DriveFileRef(
     val modifiedTime: String? = null,
     val size: Long? = null,
     val md5Checksum: String? = null,
+)
+
+data class DriveLibraryFile(
+    val id: String,
+    val name: String,
+    val mimeType: String? = null,
+    val size: Long? = null,
+    val modifiedTime: String? = null,
+    val parents: List<String> = emptyList(),
+    val appProperties: Map<String, String> = emptyMap(),
 )
 
 class DriveUnauthorizedException(message: String) : IllegalStateException(message)
@@ -707,12 +721,523 @@ class MeowmiDriveClient(
         }
     }
 
+    suspend fun findOrCreateDriveFolder(
+        accessToken: String,
+        name: String,
+        parentId: String? = null,
+        appProperties: Map<String, String> = emptyMap(),
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val parentClause = parentId?.takeIf { it.isNotBlank() }?.let {
+                " and '${escapeDriveQueryValue(it)}' in parents"
+            }.orEmpty()
+
+            if (appProperties.isNotEmpty()) {
+                val propClauses = appProperties.entries.joinToString(" and ") { (k, v) ->
+                    "appProperties has { key='${escapeDriveQueryValue(k)}' and value='${escapeDriveQueryValue(v)}' }"
+                }
+                val propQuery = "$propClauses and mimeType='$FOLDER_MIME_TYPE' and trashed=false$parentClause"
+                val byProp = queryDriveFiles(accessToken, propQuery, pageSize = 5).getOrThrow()
+                val existing = byProp.firstOrNull()
+                if (existing != null) {
+                    return@withContext Result.success(existing.id)
+                }
+            }
+
+            val nameQuery = "name='${escapeDriveQueryValue(name)}' and " +
+                "mimeType='$FOLDER_MIME_TYPE' and trashed=false$parentClause"
+            val byName = queryDriveFiles(accessToken, nameQuery, pageSize = 5).getOrThrow()
+            val existingByName = byName.firstOrNull { it.name == name } ?: byName.firstOrNull()
+            if (existingByName != null) {
+                return@withContext Result.success(existingByName.id)
+            }
+
+            val metadataJson = buildJsonObject {
+                put("name", name)
+                put("mimeType", FOLDER_MIME_TYPE)
+                if (!parentId.isNullOrBlank()) {
+                    put("parents", JsonArray(listOf(JsonPrimitive(parentId))))
+                }
+                if (appProperties.isNotEmpty()) {
+                    put(
+                        "appProperties",
+                        buildJsonObject {
+                            appProperties.forEach { (k, v) -> put(k, v) }
+                        },
+                    )
+                }
+            }.toString()
+
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("drive/v3/files")
+                .addQueryParameter("fields", DRIVE_LIBRARY_FILE_FIELDS)
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .post(metadataJson.toRequestBody(JSON_MIME_TYPE.toMediaType()))
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        mapDriveHttpFailure(response.code, body, "Failed to create Google Drive folder"),
+                    )
+                }
+                val created = parseDriveLibraryFile(MeowmiSyncJson.parseToJsonElement(body).jsonObject)
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("Missing folder id in Drive folder create response."),
+                    )
+                Result.success(created.id)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun findDriveFileByAppProperty(
+        accessToken: String,
+        key: String,
+        value: String,
+    ): Result<DriveLibraryFile?> = withContext(Dispatchers.IO) {
+        try {
+            val query = "appProperties has { key='${escapeDriveQueryValue(key)}' and " +
+                "value='${escapeDriveQueryValue(value)}' } and trashed=false"
+            val files = queryDriveFiles(
+                accessToken = accessToken,
+                query = query,
+                pageSize = 10,
+                orderBy = "modifiedTime desc",
+            ).getOrThrow()
+            Result.success(files.firstOrNull())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun listDriveFilesInFolder(
+        accessToken: String,
+        folderId: String,
+        mimeTypeFilter: String? = null,
+    ): Result<List<DriveLibraryFile>> = withContext(Dispatchers.IO) {
+        try {
+            val mimeClause = mimeTypeFilter?.takeIf { it.isNotBlank() }?.let {
+                " and mimeType='${escapeDriveQueryValue(it)}'"
+            }.orEmpty()
+            val query = "'${escapeDriveQueryValue(folderId)}' in parents and trashed=false$mimeClause"
+            val collected = mutableListOf<DriveLibraryFile>()
+            var pageToken: String? = null
+            var pages = 0
+
+            do {
+                val urlBuilder = HttpUrl.Builder()
+                    .scheme("https")
+                    .host(DRIVE_API_HOST)
+                    .addPathSegments("drive/v3/files")
+                    .addQueryParameter("spaces", DRIVE_SPACE)
+                    .addQueryParameter("q", query)
+                    .addQueryParameter("fields", "nextPageToken,files($DRIVE_LIBRARY_FILE_FIELDS)")
+                    .addQueryParameter("orderBy", "name")
+                    .addQueryParameter("pageSize", "100")
+                if (!pageToken.isNullOrBlank()) {
+                    urlBuilder.addQueryParameter("pageToken", pageToken)
+                }
+
+                val request = Request.Builder()
+                    .url(urlBuilder.build())
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val body = response.body.string()
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            mapDriveHttpFailure(response.code, body, "Failed to list Google Drive folder"),
+                        )
+                    }
+                    val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
+                    val files = root["files"]?.jsonArray.orEmpty()
+                    for (element in files) {
+                        parseDriveLibraryFile(element.jsonObject)?.let(collected::add)
+                    }
+                    pageToken = root["nextPageToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                }
+                pages++
+            } while (pageToken != null && pages < MAX_LIST_PAGES)
+
+            Result.success(collected)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadCbzResumable(
+        accessToken: String,
+        parentFolderId: String,
+        fileName: String,
+        cbzFile: File,
+        appProperties: Map<String, String> = emptyMap(),
+        existingFileId: String? = null,
+    ): Result<DriveLibraryFile> = withContext(Dispatchers.IO) {
+        try {
+            if (!cbzFile.exists() || !cbzFile.isFile) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("CBZ file does not exist: ${cbzFile.absolutePath}"),
+                )
+            }
+
+            val totalBytes = cbzFile.length()
+            val updateFileId = existingFileId?.takeIf { it.isNotBlank() }
+            val metadataJson = buildJsonObject {
+                put("name", fileName)
+                put("mimeType", CBZ_MIME_TYPE)
+                if (updateFileId == null) {
+                    put("parents", JsonArray(listOf(JsonPrimitive(parentFolderId))))
+                }
+                if (appProperties.isNotEmpty()) {
+                    put(
+                        "appProperties",
+                        buildJsonObject {
+                            appProperties.forEach { (k, v) -> put(k, v) }
+                        },
+                    )
+                }
+            }.toString()
+
+            val initUrlBuilder = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("upload/drive/v3/files")
+            if (updateFileId != null) {
+                initUrlBuilder.addPathSegment(updateFileId)
+            }
+            val initUrl = initUrlBuilder
+                .addQueryParameter("uploadType", "resumable")
+                .addQueryParameter("fields", DRIVE_LIBRARY_FILE_FIELDS)
+                .build()
+
+            val metadataBody = metadataJson.toRequestBody(JSON_MIME_TYPE.toMediaType())
+            val initRequestBuilder = Request.Builder()
+                .url(initUrl)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .header("X-Upload-Content-Type", CBZ_MIME_TYPE)
+                .header("X-Upload-Content-Length", totalBytes.toString())
+            val initRequest = if (updateFileId != null) {
+                initRequestBuilder.patch(metadataBody).build()
+            } else {
+                initRequestBuilder.post(metadataBody).build()
+            }
+
+            val sessionUri = httpClient.newCall(initRequest).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        mapDriveHttpFailure(response.code, body, "Failed to initiate resumable CBZ upload"),
+                    )
+                }
+                response.header("Location")?.takeIf { it.isNotBlank() }
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("Google Drive did not return a resumable upload Location header."),
+                    )
+            }
+
+            if (totalBytes == 0L) {
+                val emptyRequest = Request.Builder()
+                    .url(sessionUri)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("Authorization", "Bearer $accessToken")
+                    .put(ByteArray(0).toRequestBody(CBZ_MIME_TYPE.toMediaType()))
+                    .build()
+
+                return@withContext httpClient.newCall(emptyRequest).execute().use { response ->
+                    val body = response.body.string()
+                    if (!response.isSuccessful) {
+                        return@use Result.failure(
+                            mapDriveHttpFailure(response.code, body, "Failed to upload empty CBZ file"),
+                        )
+                    }
+                    val uploaded = parseDriveLibraryFile(MeowmiSyncJson.parseToJsonElement(body).jsonObject)
+                        ?: return@use Result.failure(
+                            IllegalStateException("Missing file metadata in CBZ upload response."),
+                        )
+                    Result.success(uploaded)
+                }
+            }
+
+            val chunkBuffer = ByteArray(minOf(RESUMABLE_CHUNK_BYTES.toLong(), totalBytes).toInt())
+            RandomAccessFile(cbzFile, "r").use { raf ->
+                var offset = 0L
+                while (offset < totalBytes) {
+                    raf.seek(offset)
+                    val targetLen = minOf(chunkBuffer.size.toLong(), totalBytes - offset).toInt()
+                    var filled = 0
+                    while (filled < targetLen) {
+                        val read = raf.read(chunkBuffer, filled, targetLen - filled)
+                        if (read <= 0) break
+                        filled += read
+                    }
+                    if (filled <= 0) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Unexpected EOF while streaming CBZ upload at offset $offset."),
+                        )
+                    }
+
+                    val endByte = offset + filled - 1
+                    val chunkRequest = Request.Builder()
+                        .url(sessionUri)
+                        .cacheControl(CacheControl.FORCE_NETWORK)
+                        .header("Authorization", "Bearer $accessToken")
+                        .header("Content-Range", "bytes $offset-$endByte/$totalBytes")
+                        .put(chunkBuffer.toRequestBody(CBZ_MIME_TYPE.toMediaType(), 0, filled))
+                        .build()
+
+                    val completedFile = httpClient.newCall(chunkRequest).execute().use { response ->
+                        val body = response.body.string()
+                        when (response.code) {
+                            308 -> {
+                                val rangeHeader = response.header("Range")
+                                val nextOffset = parseNextOffsetFromRangeHeader(rangeHeader) ?: (offset + filled)
+                                if (nextOffset <= offset) {
+                                    return@withContext Result.failure(
+                                        IllegalStateException(
+                                            "Resumable CBZ upload stalled at byte $offset (Range=$rangeHeader).",
+                                        ),
+                                    )
+                                }
+                                offset = nextOffset
+                                null
+                            }
+                            in 200..299 -> {
+                                parseDriveLibraryFile(MeowmiSyncJson.parseToJsonElement(body).jsonObject)
+                                    ?: return@withContext Result.failure(
+                                        IllegalStateException("Missing file metadata in CBZ upload response."),
+                                    )
+                            }
+                            else -> {
+                                return@withContext Result.failure(
+                                    mapDriveHttpFailure(response.code, body, "Resumable CBZ upload chunk failed"),
+                                )
+                            }
+                        }
+                    }
+
+                    if (completedFile != null) {
+                        return@withContext Result.success(completedFile)
+                    }
+                }
+            }
+
+            Result.failure(IllegalStateException("Resumable CBZ upload ended without a final response from Drive."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun downloadDriveFileToFile(
+        accessToken: String,
+        fileId: String,
+        destFile: File,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("drive/v3/files")
+                .addPathSegment(fileId)
+                .addQueryParameter("alt", "media")
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val body = response.body.string()
+                    return@withContext Result.failure(
+                        mapDriveHttpFailure(response.code, body, "Failed to download Google Drive file"),
+                    )
+                }
+                destFile.parentFile?.mkdirs()
+                try {
+                    response.body.byteStream().use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            input.copyTo(output, bufferSize = STREAM_BUFFER_BYTES)
+                        }
+                    }
+                } catch (e: Exception) {
+                    destFile.delete()
+                    throw e
+                }
+                Result.success(Unit)
+            }
+        } catch (e: CancellationException) {
+            destFile.delete()
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteDriveFile(
+        accessToken: String,
+        fileId: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("drive/v3/files")
+                .addPathSegment(fileId)
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .delete()
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                if (response.code == 200 || response.code == 204 || response.code == 404) {
+                    return@withContext Result.success(Unit)
+                }
+                val body = response.body.string()
+                Result.failure(mapDriveHttpFailure(response.code, body, "Failed to delete Google Drive file"))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun queryDriveFiles(
+        accessToken: String,
+        query: String,
+        pageSize: Int,
+        orderBy: String? = null,
+    ): Result<List<DriveLibraryFile>> {
+        val urlBuilder = HttpUrl.Builder()
+            .scheme("https")
+            .host(DRIVE_API_HOST)
+            .addPathSegments("drive/v3/files")
+            .addQueryParameter("spaces", DRIVE_SPACE)
+            .addQueryParameter("q", query)
+            .addQueryParameter("fields", "files($DRIVE_LIBRARY_FILE_FIELDS)")
+            .addQueryParameter("pageSize", pageSize.toString())
+        if (!orderBy.isNullOrBlank()) {
+            urlBuilder.addQueryParameter("orderBy", orderBy)
+        }
+
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+
+        return httpClient.newCall(request).execute().use { response ->
+            val body = response.body.string()
+            if (!response.isSuccessful) {
+                return@use Result.failure(
+                    mapDriveHttpFailure(response.code, body, "Google Drive file query failed"),
+                )
+            }
+            val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
+            val files = root["files"]?.jsonArray.orEmpty()
+                .mapNotNull { parseDriveLibraryFile(it.jsonObject) }
+            Result.success(files)
+        }
+    }
+
+    private fun mapDriveHttpFailure(code: Int, body: String, actionDescription: String): Throwable {
+        if (isRateLimitOrQuotaError(code, body)) {
+            return DriveRateLimitException("Google Drive rate limit or quota exceeded (HTTP $code).")
+        }
+        if (isApiDisabledError(code, body)) {
+            return DriveApiDisabledException(
+                extractGoogleErrorMessage(body)
+                    ?: "Google Drive API is disabled for this project (HTTP $code).",
+            )
+        }
+        if (isUnauthorizedHttpError(code, body)) {
+            return DriveUnauthorizedException("Google Drive authorization expired (HTTP $code).")
+        }
+        val detail = extractGoogleErrorMessage(body) ?: body.take(MAX_ERROR_BODY_CHARS)
+        return IllegalStateException("$actionDescription (HTTP $code): $detail")
+    }
+
+    private fun parseDriveLibraryFile(obj: JsonObject): DriveLibraryFile? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: ""
+        val mimeType = obj["mimeType"]?.jsonPrimitive?.contentOrNull
+        val size = obj["size"]?.jsonPrimitive?.longOrNull
+            ?: obj["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val modifiedTime = obj["modifiedTime"]?.jsonPrimitive?.contentOrNull
+        val parents = (obj["parents"] as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { parent -> parent.isNotBlank() } }
+            .orEmpty()
+        val appProperties = (obj["appProperties"] as? JsonObject)
+            ?.mapNotNull { (key, value) -> value.jsonPrimitive.contentOrNull?.let { key to it } }
+            ?.toMap()
+            .orEmpty()
+        return DriveLibraryFile(
+            id = id,
+            name = name,
+            mimeType = mimeType,
+            size = size,
+            modifiedTime = modifiedTime,
+            parents = parents,
+            appProperties = appProperties,
+        )
+    }
+
+    private fun parseNextOffsetFromRangeHeader(rangeHeader: String?): Long? {
+        if (rangeHeader.isNullOrBlank()) return null
+        val dashIdx = rangeHeader.lastIndexOf('-')
+        if (dashIdx < 0 || dashIdx >= rangeHeader.lastIndex) return null
+        val endByte = rangeHeader.substring(dashIdx + 1).trim().toLongOrNull() ?: return null
+        return endByte + 1L
+    }
+
+    private fun escapeDriveQueryValue(value: String): String {
+        return value.replace("\\", "\\\\").replace("'", "\\'")
+    }
+
     companion object {
         const val DRIVE_API_HOST = "www.googleapis.com"
         const val APP_DATA_FOLDER = "appDataFolder"
+        const val DRIVE_SPACE = "drive"
         const val GZIP_MIME_TYPE = "application/gzip"
         const val JPEG_MIME_TYPE = "image/jpeg"
+        const val JSON_MIME_TYPE = "application/json; charset=UTF-8"
+        const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+        const val CBZ_MIME_TYPE = "application/vnd.comicbook+zip"
         const val DEFAULT_MAX_ETAG_ATTEMPTS = 3
+        private const val DRIVE_LIBRARY_FILE_FIELDS = "id,name,mimeType,size,modifiedTime,parents,appProperties"
+        private const val RESUMABLE_CHUNK_BYTES = 5 * 1024 * 1024
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
+        private const val MAX_LIST_PAGES = 100
         private const val MAX_ERROR_BODY_CHARS = 4096
 
         private val RATE_LIMIT_REASONS = setOf(

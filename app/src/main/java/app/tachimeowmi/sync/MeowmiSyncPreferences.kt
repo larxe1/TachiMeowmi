@@ -79,6 +79,22 @@ class MeowmiSyncPreferences(
         get() = prefs.getBoolean(KEY_SYNC_PANEL_BOOKMARKS, true)
         set(value) = prefs.edit().putBoolean(KEY_SYNC_PANEL_BOOKMARKS, value).apply()
 
+    var backupDownloadedChapters: Boolean
+        get() = prefs.getBoolean(KEY_BACKUP_DOWNLOADED_CHAPTERS, false)
+        set(value) = prefs.edit().putBoolean(KEY_BACKUP_DOWNLOADED_CHAPTERS, value).apply()
+
+    var deleteDriveBackupOnLocalDelete: Boolean
+        get() = prefs.getBoolean(KEY_DELETE_DRIVE_BACKUP_ON_LOCAL_DELETE, true)
+        set(value) = prefs.edit().putBoolean(KEY_DELETE_DRIVE_BACKUP_ON_LOCAL_DELETE, value).apply()
+
+    var backupWifiOnly: Boolean
+        get() = prefs.getBoolean(KEY_BACKUP_WIFI_ONLY, true)
+        set(value) = prefs.edit().putBoolean(KEY_BACKUP_WIFI_ONLY, value).apply()
+
+    var hasDriveFileAccess: Boolean
+        get() = prefs.getBoolean(KEY_HAS_DRIVE_FILE_ACCESS, false)
+        set(value) = prefs.edit().putBoolean(KEY_HAS_DRIVE_FILE_ACCESS, value).apply()
+
     var lastDriveFileId: String?
         get() = prefs.getString(KEY_LAST_DRIVE_FILE_ID, null)
         set(value) = prefs.edit().putString(KEY_LAST_DRIVE_FILE_ID, value).apply()
@@ -108,6 +124,7 @@ class MeowmiSyncPreferences(
     fun clearAccountSession() {
         prefs.edit()
             .putBoolean(KEY_IS_SIGNED_IN, false)
+            .putBoolean(KEY_HAS_DRIVE_FILE_ACCESS, false)
             .remove(KEY_ACCOUNT_EMAIL)
             .remove(KEY_ACCOUNT_DISPLAY_NAME)
             .remove(KEY_LAST_DRIVE_FILE_ID)
@@ -212,6 +229,10 @@ class MeowmiSyncPreferences(
         private const val KEY_SYNC_SHELVES_AND_VAULT = "sync_shelves_and_vault"
         private const val KEY_SYNC_MULTI_SOURCE_LINKS = "sync_multi_source_links"
         private const val KEY_SYNC_PANEL_BOOKMARKS = "sync_panel_bookmarks"
+        private const val KEY_BACKUP_DOWNLOADED_CHAPTERS = "backup_downloaded_chapters"
+        private const val KEY_DELETE_DRIVE_BACKUP_ON_LOCAL_DELETE = "delete_drive_backup_on_local_delete"
+        private const val KEY_BACKUP_WIFI_ONLY = "backup_wifi_only"
+        private const val KEY_HAS_DRIVE_FILE_ACCESS = "has_drive_file_access"
         private const val KEY_LAST_DRIVE_FILE_ID = "last_drive_file_id"
         private const val KEY_LAST_COUNT_MANGA = "last_count_manga"
         private const val KEY_LAST_COUNT_CHAPTER = "last_count_chapter"

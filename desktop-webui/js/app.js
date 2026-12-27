@@ -4,6 +4,7 @@ import { store } from './state.js';
 import { renderHomeView } from './views/home.js';
 import { renderUpdatesView } from './views/updates.js';
 import { renderBrowseView } from './views/browse.js';
+import { renderDriveView } from './views/drive.js';
 import { renderMangaView } from './views/manga.js';
 import { renderReaderView } from './views/reader.js';
 import { renderMoreView } from './views/more.js';
@@ -13,7 +14,11 @@ let renderToken = 0;
 
 function parseRoute(rawHash) {
     const cleaned = String(rawHash || '#home').replace(/^#\/?/, '').trim();
-    const segments = cleaned
+    const qIdx = cleaned.indexOf('?');
+    const pathPart = qIdx >= 0 ? cleaned.slice(0, qIdx) : cleaned;
+    const queryPart = qIdx >= 0 ? cleaned.slice(qIdx + 1) : '';
+    const queryParams = new URLSearchParams(queryPart);
+    const segments = pathPart
         .split('/')
         .filter(Boolean)
         .map((part) => {
@@ -42,14 +47,39 @@ function parseRoute(rawHash) {
         }
         return { name: 'browse', nav: 'browse', params: { tab: segments[1] || 'sources' } };
     }
+    if (segments[0] === 'drive') {
+        if (segments[1] === 'read' && segments[2] && segments[3]) {
+            return {
+                name: 'reader',
+                nav: null,
+                params: { driveFolderId: segments[2], driveFileId: segments[3] },
+            };
+        }
+        if (segments[1] === 'read' && segments[2]) {
+            return {
+                name: 'reader',
+                nav: null,
+                params: { driveFolderId: '', driveFileId: segments[2] },
+            };
+        }
+        if (segments[1]) {
+            return { name: 'drive', nav: 'drive', params: { folderId: segments[1] } };
+        }
+        return { name: 'drive', nav: 'drive', params: {} };
+    }
     if (segments[0] === 'manga' && segments[1]) {
         return { name: 'manga', nav: 'home', params: { id: segments[1] } };
     }
     if (segments[0] === 'reader' && segments[1] && segments[2]) {
+        const source = queryParams.get('source') || '';
         return {
             name: 'reader',
             nav: null,
-            params: { mangaId: segments[1], chapterId: segments[2] },
+            params: {
+                mangaId: segments[1],
+                chapterId: segments[2],
+                ...(source ? { source } : {}),
+            },
         };
     }
     if (segments[0] === 'more') {
@@ -129,6 +159,9 @@ async function handleRoute() {
                 break;
             case 'browse':
                 cleanup = await renderBrowseView(target, route.params);
+                break;
+            case 'drive':
+                cleanup = await renderDriveView(target, route.params);
                 break;
             case 'manga':
                 cleanup = await renderMangaView(target, route.params);

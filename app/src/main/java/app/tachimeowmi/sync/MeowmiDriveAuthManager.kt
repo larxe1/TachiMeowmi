@@ -38,7 +38,10 @@ class MeowmiDriveAuthManager(
 ) {
     private val appContext = context.applicationContext
 
-    suspend fun authorizeDriveAppData(activity: Activity? = null): DriveAuthResult {
+    suspend fun authorizeDriveAppData(
+        activity: Activity? = null,
+        includeDriveFile: Boolean = false,
+    ): DriveAuthResult {
         val playServicesStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
         if (playServicesStatus != ConnectionResult.SUCCESS) {
             return DriveAuthResult.Unavailable(
@@ -46,8 +49,13 @@ class MeowmiDriveAuthManager(
             )
         }
 
+        val scopes = if (includeDriveFile) {
+            listOf(Scope(DRIVE_APPDATA_SCOPE), Scope(DRIVE_FILE_SCOPE))
+        } else {
+            listOf(Scope(DRIVE_APPDATA_SCOPE))
+        }
         val request = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope(DRIVE_APPDATA_SCOPE)))
+            .setRequestedScopes(scopes)
             .build()
 
         val client = if (activity != null) {
@@ -202,6 +210,7 @@ class MeowmiDriveAuthManager(
 
     companion object {
         const val DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
+        const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 
         fun getAppSigningSha1(context: Context): String {
             return runCatching {

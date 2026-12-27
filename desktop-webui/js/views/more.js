@@ -394,6 +394,11 @@ export async function renderMoreView(container) {
         const usingBuiltIn = Boolean(syncStatus.usingBuiltInCredentials);
         const isBusy = Boolean(syncStatus.isBusy);
         const autoSync = Boolean(syncStatus.autoSync);
+        const hasDriveFileScope = Boolean(syncStatus.hasDriveFileScope);
+        const backupChapters = Boolean(syncStatus.backupDownloadedChapters);
+        const deleteDriveOnLocalDelete = syncStatus.deleteDriveBackupOnLocalDelete !== undefined
+            ? Boolean(syncStatus.deleteDriveBackupOnLocalDelete)
+            : true;
         const authError = Boolean(syncStatus.authError);
         const lastError = typeof syncStatus.lastError === 'string' ? syncStatus.lastError.trim() : '';
         const hasError = authError || lastError.length > 0;
@@ -438,6 +443,12 @@ export async function renderMoreView(container) {
                 <button type="button" class="btn-secondary" id="sync-reconnect-btn">Reconnect Bridge</button>
               </div>` : ''}
 
+            ${isConnected && !hasDriveFileScope && !authError ? `
+              <div class="sync-scope-banner" role="status">
+                <div class="sync-scope-text">Reconnect Google to grant Drive Library access (drive.file) for .cbz chapter backup and extension-free reading.</div>
+                <button type="button" class="btn-secondary" id="sync-grant-drive-btn"${isBusy ? ' disabled' : ''}>Reconnect Google</button>
+              </div>` : ''}
+
             ${isConnected ? renderSyncSummary(syncStatus.summary) : ''}
 
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;">
@@ -446,11 +457,23 @@ export async function renderMoreView(container) {
                   : `<button type="button" class="btn-primary" id="sync-login-btn"${canSignIn ? '' : ' disabled'}>Sign in with Google</button>`}
               ${isConnected
                   ? `<button type="button" class="btn-secondary" id="sync-login-btn"${isBusy || authError ? ' disabled' : ''}>Reconnect Google</button>
+                     ${hasDriveFileScope ? `<a class="btn-tonal" href="#drive" style="text-decoration:none;">Open Drive Library</a>` : ''}
                      <button type="button" class="btn-ghost" id="sync-logout-btn"${isBusy || authError ? ' disabled' : ''}>Sign Out</button>`
                   : ''}
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-left:auto;">
                 <input type="checkbox" id="sync-autosync-toggle"${autoSync ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
                 <span>Auto-sync every 15 min</span>
+              </label>
+            </div>
+
+            <div class="sync-backup-settings">
+              <label class="sync-toggle-row${!isConnected || authError ? ' is-disabled' : ''}">
+                <input type="checkbox" id="sync-backup-chapters-toggle"${backupChapters ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
+                <span>Back up downloaded chapters to Google Drive (.cbz)</span>
+              </label>
+              <label class="sync-toggle-row is-sub${!isConnected || authError || !backupChapters ? ' is-disabled' : ''}">
+                <input type="checkbox" id="sync-delete-drive-toggle"${deleteDriveOnLocalDelete ? ' checked' : ''}${!isConnected || authError || !backupChapters ? ' disabled' : ''}/>
+                <span>Delete chapter from Google Drive when deleted locally</span>
               </label>
             </div>
 
@@ -769,6 +792,22 @@ export async function renderMoreView(container) {
             }
         });
 
+        container.querySelector('#sync-grant-drive-btn')?.addEventListener('click', async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+                const res = await syncBridge.login();
+                if (!res?.ok) throw new Error(res?.error || 'Google sign-in failed.');
+                syncStatus = res.status || await syncBridge.getStatus();
+                store.showToast('Google Drive Library access updated.', 'success');
+                rerenderSyncCard();
+            } catch (err) {
+                store.showToast(err?.message || 'Sign-in cancelled or failed.', 'error');
+                syncStatus = await syncBridge.getStatus().catch(() => syncStatus);
+                rerenderSyncCard();
+            }
+        });
+
         container.querySelector('#sync-autosync-toggle')?.addEventListener('change', async (e) => {
             const enabled = Boolean(e.target.checked);
             try {
@@ -779,6 +818,51 @@ export async function renderMoreView(container) {
             } catch (err) {
                 e.target.checked = !enabled;
                 store.showToast(err?.message || 'Failed to update auto-sync setting.', 'error');
+            }
+        });
+
+        container.querySelector('#sync-backup-chapters-toggle')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            try {
+                const res = await syncBridge.updateSettings({ backupDownloadedChapters: enabled });
+                if (!res?.ok) throw new Error(res?.error || 'Failed to update chapter backup setting.');
+                if (res?.status) {
+                    syncStatus = res.status;
+                } else {
+                    syncStatus = { ...syncStatus, backupDownloadedChapters: enabled };
+                }
+                rerenderSyncCard();
+                store.showToast(
+                    enabled
+                        ? 'Google Drive chapter backup enabled.'
+                        : 'Google Drive chapter backup disabled.',
+                    'info',
+                );
+            } catch (err) {
+                e.target.checked = !enabled;
+                store.showToast(err?.message || 'Failed to update chapter backup setting.', 'error');
+            }
+        });
+
+        container.querySelector('#sync-delete-drive-toggle')?.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            try {
+                const res = await syncBridge.updateSettings({ deleteDriveBackupOnLocalDelete: enabled });
+                if (!res?.ok) throw new Error(res?.error || 'Failed to update Drive delete setting.');
+                if (res?.status) {
+                    syncStatus = res.status;
+                } else {
+                    syncStatus = { ...syncStatus, deleteDriveBackupOnLocalDelete: enabled };
+                }
+                store.showToast(
+                    enabled
+                        ? 'Local deletes will also remove Drive backups.'
+                        : 'Drive backups will be kept when local downloads are deleted.',
+                    'info',
+                );
+            } catch (err) {
+                e.target.checked = !enabled;
+                store.showToast(err?.message || 'Failed to update Drive delete setting.', 'error');
             }
         });
     }

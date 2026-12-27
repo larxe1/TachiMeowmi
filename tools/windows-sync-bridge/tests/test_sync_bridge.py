@@ -16,18 +16,27 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 from drive_client import (
+    CBZ_MIME_TYPE,
     DRIVE_APPDATA_SCOPE,
+    DRIVE_FILE_SCOPE,
+    DRIVE_LIBRARY_ROOT_NAME,
     DriveError,
     DriveNotFoundError,
     ETagConflictError,
     GoogleDriveClient,
     HttpResponse,
     _extract_google_error_detail,
+    build_chapter_app_properties,
     build_pkce_pair,
+    compute_chapter_hash,
+    compute_manga_key_prop,
+    format_chapter_cbz_name,
+    sanitize_drive_name,
 )
 from suwayomi_client import (
     BACKUP_UPLOAD_FIELD,
     BACKUP_UPLOAD_FILENAME,
+    SuwayomiChapter,
     SuwayomiClient,
     SuwayomiError,
     SuwayomiExtension,
@@ -1722,6 +1731,378 @@ class TestSuwayomiClient(unittest.TestCase):
             self.assertEqual([v for f, w, v in m_fields if f == 108 and w == 2], [b"SkipMe"])
             self.assertEqual(next(v for f, w, v in m_fields if f == 110), b"Imported note")
             self.assertEqual(next(v for f, w, v in m_fields if f == 111), 1)
+
+
+class TestDriveChapterBackup(unittest.TestCase):
+    def test_sanitize_drive_name_and_format_chapter_cbz_name(self) -> None:
+        self.assertEqual(sanitize_drive_name('  .My: <Manga>? / Title\\*|"  \x07\x1f  .'), "My_ _Manga__ _ Title____")
+        self.assertEqual(sanitize_drive_name("   ...   "), "Untitled")
+        self.assertEqual(sanitize_drive_name("A" * 130, 100), "A" * 100)
+        self.assertEqual(sanitize_drive_name("  Hello   \t  World  "), "Hello World")
+        self.assertEqual(sanitize_drive_name("A" * 99 + ".B", 100), "A" * 99)
+
+        self.assertEqual(format_chapter_cbz_name(1.0, "Chapter 1: Dawn"), "Ch. 001.cbz")
+        self.assertEqual(format_chapter_cbz_name(1.0, "Ch. 1"), "Ch. 001.cbz")
+        self.assertEqual(format_chapter_cbz_name(1.5, "Side Story"), "Ch. 001.5 - Side Story.cbz")
+        self.assertEqual(format_chapter_cbz_name(42.0, "The Truth"), "Ch. 042 - The Truth.cbz")
+        self.assertEqual(format_chapter_cbz_name(1000.0, ""), "Ch. 1000.cbz")
+        self.assertEqual(format_chapter_cbz_name(5.0, "Chaos Theory"), "Ch. 005 - Chaos Theory.cbz")
+        self.assertEqual(format_chapter_cbz_name(-1.0, "Prologue / Oneshot"), "Prologue _ Oneshot.cbz")
+        long_cbz = format_chapter_cbz_name(12.0, "B" * 150)
+        self.assertTrue(long_cbz.endswith(".cbz"))
+        self.assertEqual(len(long_cbz) - 4, 115)
+
+    def test_chapter_hash_and_manga_key_prop(self) -> None:
+        h = compute_chapter_hash(123, "/manga/abc", "/ch/1")
+        self.assertEqual(len(h), 32)
+        self.assertEqual(h, h.lower())
+        import hashlib
+
+        self.assertEqual(
+            h,
+            hashlib.sha256(b"123|/manga/abc|/ch/1").hexdigest()[:32],
+        )
+
+        short_key = compute_manga_key_prop(42, "/m/short")
+        self.assertEqual(short_key, "42|/m/short")
+        long_url = "/m/" + ("x" * 100)
+        long_key = compute_manga_key_prop(42, long_url)
+        self.assertEqual(len(long_key), 32)
+        self.assertEqual(long_key, hashlib.sha256(f"42|{long_url}".encode("utf-8")).hexdigest()[:32])
+
+        # Multi-byte UTF-8 boundary check (> 90 bytes even if < 90 chars).
+        utf8_url = "/m/" + ("é" * 45)
+        self.assertLess(len(f"1|{utf8_url}"), 90)
+        self.assertGreater(len(f"1|{utf8_url}".encode("utf-8")), 90)
+        self.assertEqual(len(compute_manga_key_prop(1, utf8_url)), 32)
+
+        props = build_chapter_app_properties(42, "/m/short", "/c/1", 12.5)
+        self.assertEqual(props["tachimeowmiRole"], "chapter_cbz")
+        self.assertEqual(props["tachimeowmiMangaKey"], "42|/m/short")
+        self.assertEqual(props["tachimeowmiChapterHash"], compute_chapter_hash(42, "/m/short", "/c/1"))
+        self.assertEqual(props["tachimeowmiChapterNum"], "12.5")
+        for k, v in props.items():
+            self.assertLess(len((k + v).encode("utf-8")), 124)
+
+    def test_has_drive_file_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, clock=lambda: 1000.0)
+            self.assertFalse(drive.has_drive_file_scope())
+            drive.save_tokens({"access_token": "t", "refresh_token": "r", "expires_at": 9000, "scope": DRIVE_APPDATA_SCOPE})
+            self.assertFalse(drive.has_drive_file_scope())
+            drive.save_tokens(
+                {
+                    "access_token": "t",
+                    "refresh_token": "r",
+                    "expires_at": 9000,
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+            self.assertTrue(drive.has_drive_file_scope())
+
+    def test_upload_cbz_resumable_create_and_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+            def transport(
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: int,
+            ) -> HttpResponse:
+                calls.append((method, url, dict(headers), body))
+                if method == "POST" and "uploadType=resumable" in url:
+                    return HttpResponse(200, {"Location": "https://upload.example/session-1"}, b"")
+                if method == "PATCH" and "uploadType=resumable" in url:
+                    return HttpResponse(200, {"Location": "https://upload.example/session-2"}, b"")
+                if method == "PUT" and url == "https://upload.example/session-1":
+                    return HttpResponse(200, {}, json.dumps({"id": "drv-1", "name": "Ch. 001.cbz", "size": "8"}).encode())
+                if method == "PUT" and url == "https://upload.example/session-2":
+                    return HttpResponse(200, {}, json.dumps({"id": "drv-1", "name": "Ch. 001.cbz", "size": "10"}).encode())
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            drive = GoogleDriveClient(
+                client_id="cid",
+                state_dir=Path(tmp),
+                transport=transport,
+                clock=lambda: 1000.0,
+            )
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+            props = build_chapter_app_properties(1, "/m/1", "/c/1", 1.0)
+            payload = b"PK\x03\x04test"
+            created = drive.upload_cbz_resumable("folder-1", "Ch. 001.cbz", payload, props)
+            self.assertEqual(created["id"], "drv-1")
+            self.assertEqual(calls[0][0], "POST")
+            init_meta = json.loads((calls[0][3] or b"{}").decode("utf-8"))
+            self.assertEqual(init_meta["mimeType"], CBZ_MIME_TYPE)
+            self.assertEqual(init_meta["parents"], ["folder-1"])
+            self.assertEqual(init_meta["appProperties"], props)
+            self.assertEqual(calls[0][2]["X-Upload-Content-Type"], CBZ_MIME_TYPE)
+            self.assertEqual(calls[0][2]["X-Upload-Content-Length"], str(len(payload)))
+            self.assertEqual(calls[1][0], "PUT")
+            self.assertEqual(calls[1][3], payload)
+
+            updated = drive.upload_cbz_resumable("folder-1", "Ch. 001.cbz", b"PK\x03\x04update", props, existing_file_id="drv-1")
+            self.assertEqual(updated["id"], "drv-1")
+            self.assertEqual(calls[2][0], "PATCH")
+            self.assertIn("/files/drv-1?uploadType=resumable", calls[2][1])
+
+    def test_download_chapter_cbz_validates_magic_header(self) -> None:
+        good_cbz = b"PK\x03\x04abc"
+        suwayomi_ok = SuwayomiClient(
+            base_url="http://127.0.0.1:4567",
+            binary_get_caller=lambda url, _hdrs, _t: (200, good_cbz) if url.endswith("/api/v1/chapter/7/download") else (404, b""),
+        )
+        self.assertEqual(suwayomi_ok.download_chapter_cbz(7), good_cbz)
+
+        suwayomi_bad = SuwayomiClient(
+            base_url="http://127.0.0.1:4567",
+            binary_get_caller=lambda _url, _hdrs, _t: (200, b"not-a-zip"),
+        )
+        with self.assertRaises(SuwayomiError):
+            suwayomi_bad.download_chapter_cbz(7)
+
+    def test_sync_default_backup_off_is_noop_and_missing_scope_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            stored_payload = {"gz": encode_gzip_json(SyncEnvelopeV1(lastWriterPlatform="android"))}
+            drive_requests: list[str] = []
+
+            def drive_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                drive_requests.append(f"{method} {url}")
+                if method == "GET" and "spaces=appDataFolder" in url:
+                    return HttpResponse(200, {}, json.dumps({"files": [{"id": "sync-1"}]}).encode())
+                if method == "GET" and "alt=media" in url:
+                    return HttpResponse(200, {"ETag": '"e1"'}, stored_payload["gz"])
+                if method == "PATCH":
+                    stored_payload["gz"] = body or b""
+                    return HttpResponse(200, {"ETag": '"e2"'}, b"{}")
+                raise AssertionError(f"Unexpected Drive request: {method} {url}")
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "scope": DRIVE_APPDATA_SCOPE})
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {
+                        "categories": {"nodes": []},
+                        "mangas": {
+                            "nodes": [
+                                {
+                                    "id": 1,
+                                    "sourceId": "10",
+                                    "url": "/m/1",
+                                    "title": "Demo",
+                                    "inLibrary": True,
+                                    "chapters": {
+                                        "nodes": [
+                                            {"id": 100, "url": "/c/1", "name": "Ch 1", "chapterNumber": 1.0, "isDownloaded": True}
+                                        ]
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                if "TachiMeowmiExtensionRepos" in query:
+                    return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
+                if "TachiMeowmiExtensions" in query:
+                    return {"extensions": {"nodes": []}}
+                return {}
+
+            dl_called = False
+
+            def bin_caller(_url: str, _hdrs: dict[str, str], _t: int) -> tuple[int, bytes]:
+                nonlocal dl_called
+                dl_called = True
+                return 200, b"PK\x03\x04zip"
+
+            suwayomi = SuwayomiClient(graphql_caller=gql_caller, binary_get_caller=bin_caller)
+
+            # Default config (backupDownloadedChapters=False): zero drive.file calls, zero warnings.
+            res_off = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=1000)
+            self.assertFalse(dl_called)
+            self.assertEqual(res_off["summary"]["warnings"], [])
+            self.assertFalse(any("spaces=drive" in r for r in drive_requests))
+
+            # Enabled without drive.file scope: warns cleanly and does not fail sync.
+            res_no_scope = bridge.run_sync_once(
+                drive,
+                suwayomi,
+                state_dir=state_dir,
+                now_ms=2000,
+                config={"backupDownloadedChapters": True},
+            )
+            self.assertFalse(dl_called)
+            self.assertIn(
+                "Drive Library permission not granted yet. Reconnect Google to enable chapter backup.",
+                res_no_scope["summary"]["warnings"],
+            )
+
+    def test_sync_dedupes_android_upload_uploads_new_and_delete_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            ch1_hash = compute_chapter_hash(10, "/m/1", "/c/1")
+            ch2_hash = compute_chapter_hash(10, "/m/1", "/c/2")
+            deleted_files: list[str] = []
+            uploaded_names: list[str] = []
+            created_folders: list[str] = []
+
+            def drive_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                if method == "GET" and "spaces=drive" in url:
+                    decoded = urllib.parse.unquote(url)
+                    if ch1_hash in decoded:
+                        return HttpResponse(
+                            200,
+                            {},
+                            json.dumps(
+                                {
+                                    "files": [
+                                        {
+                                            "id": "android-file-1",
+                                            "name": "Ch. 001.cbz",
+                                            "size": "555",
+                                            "parents": ["manga-folder-1"],
+                                        }
+                                    ]
+                                }
+                            ).encode(),
+                        )
+                    return HttpResponse(200, {}, json.dumps({"files": []}).encode())
+                if method == "POST" and f"{DRIVE_API_BASE_URL}/files?fields=id,name" == url:
+                    meta = json.loads((body or b"{}").decode("utf-8"))
+                    created_folders.append(meta["name"])
+                    fid = "root-folder-1" if meta["name"] == DRIVE_LIBRARY_ROOT_NAME else "manga-folder-1"
+                    return HttpResponse(200, {}, json.dumps({"id": fid, "name": meta["name"]}).encode())
+                if method == "POST" and "uploadType=resumable" in url:
+                    meta = json.loads((body or b"{}").decode("utf-8"))
+                    uploaded_names.append(meta["name"])
+                    return HttpResponse(200, {"Location": "https://upload.example/s1"}, b"")
+                if method == "PUT" and url == "https://upload.example/s1":
+                    return HttpResponse(200, {}, json.dumps({"id": "pc-file-2", "name": "Ch. 002 - Second.cbz"}).encode())
+                if method == "DELETE":
+                    deleted_files.append(url.rsplit("/", 1)[-1])
+                    return HttpResponse(204, {}, b"")
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            import urllib.parse
+            from drive_client import DRIVE_API_BASE as DRIVE_API_BASE_URL
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+            downloaded_ids: list[str] = []
+
+            def bin_caller(url: str, _hdrs: dict[str, str], _t: int) -> tuple[int, bytes]:
+                downloaded_ids.append(url)
+                return 200, b"PK\x03\x04cbzdata"
+
+            suwayomi = SuwayomiClient(binary_get_caller=bin_caller)
+            lib = SuwayomiLibraryData(
+                mangas=[
+                    SuwayomiManga(
+                        id=1,
+                        source_id=10,
+                        url="/m/1",
+                        title="Cool: Manga",
+                        chapters=[
+                            SuwayomiChapter(id=101, url="/c/1", name="Ch 1", chapter_number=1.0, is_downloaded=True),
+                            SuwayomiChapter(id=102, url="/c/2", name="Second", chapter_number=2.0, is_downloaded=True),
+                        ],
+                    )
+                ]
+            )
+            # First run: ch1 linked (NOT re-uploaded), ch2 uploaded.
+            r1 = bridge.sync_downloaded_chapters_to_drive(
+                drive,
+                suwayomi,
+                lib,
+                {"backupDownloadedChapters": True, "deleteDriveBackupOnLocalDelete": True},
+                state_dir,
+                now_ms=1000,
+            )
+            self.assertEqual(r1["linkedExisting"], 1)
+            self.assertEqual(r1["uploaded"], 1)
+            self.assertEqual(r1["deleted"], 0)
+            self.assertEqual(created_folders, [DRIVE_LIBRARY_ROOT_NAME, "Cool_ Manga"])
+            self.assertEqual(uploaded_names, ["Ch. 002 - Second.cbz"])
+            self.assertEqual(len(downloaded_ids), 1)
+            self.assertTrue(downloaded_ids[0].endswith("/api/v1/chapter/102/download"))
+
+            backups = json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(backups[ch1_hash]["driveFileId"], "android-file-1")
+            self.assertEqual(backups[ch2_hash]["driveFileId"], "pc-file-2")
+
+            # Add an unrelated manga entry in backups (NOT present in lib.mangas) — must NOT be deleted!
+            other_hash = compute_chapter_hash(99, "/other", "/c/99")
+            backups[other_hash] = {
+                "driveFileId": "other-file-99",
+                "folderId": "other-folder",
+                "mangaKey": "99|/other",
+                "chapterUrl": "/c/99",
+                "fileName": "Ch. 099.cbz",
+                "sizeBytes": 123,
+                "uploadedAtMs": 500,
+            }
+            (state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).write_text(json.dumps(backups), encoding="utf-8")
+
+            # Mark ch2 as deleted locally (is_downloaded=False) and ch1 still downloaded.
+            lib_after_delete = SuwayomiLibraryData(
+                mangas=[
+                    SuwayomiManga(
+                        id=1,
+                        source_id=10,
+                        url="/m/1",
+                        title="Cool: Manga",
+                        chapters=[
+                            SuwayomiChapter(id=101, url="/c/1", name="Ch 1", chapter_number=1.0, is_downloaded=True),
+                            SuwayomiChapter(id=102, url="/c/2", name="Second", chapter_number=2.0, is_downloaded=False),
+                        ],
+                    )
+                ]
+            )
+
+            # With deleteDriveBackupOnLocalDelete=False -> nothing deleted!
+            r_keep = bridge.sync_downloaded_chapters_to_drive(
+                drive,
+                suwayomi,
+                lib_after_delete,
+                {"backupDownloadedChapters": True, "deleteDriveBackupOnLocalDelete": False},
+                state_dir,
+                now_ms=2000,
+            )
+            self.assertEqual(r_keep["deleted"], 0)
+            self.assertEqual(deleted_files, [])
+
+            # With deleteDriveBackupOnLocalDelete=True -> ONLY ch2 deleted; ch1 & other manga kept!
+            r_del = bridge.sync_downloaded_chapters_to_drive(
+                drive,
+                suwayomi,
+                lib_after_delete,
+                {"backupDownloadedChapters": True, "deleteDriveBackupOnLocalDelete": True},
+                state_dir,
+                now_ms=3000,
+            )
+            self.assertEqual(r_del["deleted"], 1)
+            self.assertEqual(deleted_files, ["pc-file-2"])
+            backups_final = json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8"))
+            self.assertIn(ch1_hash, backups_final)
+            self.assertNotIn(ch2_hash, backups_final)
+            self.assertIn(other_hash, backups_final)
 
 
 if __name__ == "__main__":

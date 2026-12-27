@@ -13,6 +13,9 @@ const OFFLINE_SYNC_STATUS = {
     hasCredentials: false,
     usingBuiltInCredentials: false,
     isSignedIn: false,
+    hasDriveFileScope: false,
+    backupDownloadedChapters: false,
+    deleteDriveBackupOnLocalDelete: true,
     autoSync: false,
     isBusy: false,
     authError: false,
@@ -40,8 +43,15 @@ const OFFLINE_UPDATE_STATUS = {
     authError: false,
 };
 
+let activeBridgeApiBase = DEFAULT_BRIDGE_API_BASE;
+
+function isLoopbackHost(hostname) {
+    return hostname === '127.0.0.1' || hostname === 'localhost';
+}
+
 /**
- * Normalizes Suwayomi relative proxy asset URLs and rejects unsafe schemes or external hotlinks.
+ * Normalizes Suwayomi relative proxy asset URLs and local bridge Drive page URLs,
+ * while strictly rejecting unsafe schemes and arbitrary external origins.
  */
 export function resolveAssetUrl(url) {
     if (typeof url !== 'string') return '';
@@ -61,10 +71,21 @@ export function resolveAssetUrl(url) {
             const currentOrigin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
             const isLocalOrigin =
                 parsed.origin === currentOrigin ||
-                parsed.hostname === '127.0.0.1' ||
-                parsed.hostname === 'localhost';
+                isLoopbackHost(parsed.hostname);
             if (isLocalOrigin && parsed.pathname.startsWith('/api/')) {
                 return `${parsed.pathname}${parsed.search}`;
+            }
+
+            if (parsed.pathname.startsWith('/drive/chapter/page/')) {
+                const bridgeUrl = new URL(activeBridgeApiBase || DEFAULT_BRIDGE_API_BASE);
+                const sameScheme = parsed.protocol === bridgeUrl.protocol;
+                const samePort = parsed.port === bridgeUrl.port;
+                const sameLoopback =
+                    parsed.hostname === bridgeUrl.hostname ||
+                    (isLoopbackHost(parsed.hostname) && isLoopbackHost(bridgeUrl.hostname));
+                if (sameScheme && samePort && sameLoopback) {
+                    return parsed.href;
+                }
             }
         } catch {
             return '';
@@ -234,6 +255,7 @@ query MangaDetail($id: Int!) {
         chapters(orderBy: SOURCE_ORDER, orderByType: DESC) {
             nodes {
                 id
+                url
                 name
                 chapterNumber
                 scanlator
@@ -819,8 +841,10 @@ function normalizeBridgeConfig(raw, fallbackApiBase = DEFAULT_BRIDGE_API_BASE) {
     const rawBase = typeof raw.apiBase === 'string' && raw.apiBase.trim()
         ? raw.apiBase.trim()
         : fallbackApiBase;
+    const normalizedBase = rawBase.replace(/\/+$/, '');
+    activeBridgeApiBase = normalizedBase;
     return {
-        apiBase: rawBase.replace(/\/+$/, ''),
+        apiBase: normalizedBase,
         token: raw.token,
         version: raw.version || '',
         build: Number.isFinite(Number(raw.build)) ? Math.trunc(Number(raw.build)) : 0,
@@ -995,6 +1019,92 @@ export const syncBridge = {
         return syncRequest('/sync/autosync', {
             method: 'POST',
             body: { enabled: Boolean(enabled) },
+        });
+    },
+
+    async updateSettings(patch = {}) {
+        const body = {};
+        if (patch && typeof patch === 'object') {
+            if (Object.prototype.hasOwnProperty.call(patch, 'backupDownloadedChapters')) {
+                body.backupDownloadedChapters = Boolean(patch.backupDownloadedChapters);
+            }
+            if (Object.prototype.hasOwnProperty.call(patch, 'deleteDriveBackupOnLocalDelete')) {
+                body.deleteDriveBackupOnLocalDelete = Boolean(patch.deleteDriveBackupOnLocalDelete);
+            }
+        }
+        return syncRequest('/sync/settings', {
+            method: 'POST',
+            body,
+        });
+    },
+};
+
+export const driveBridge = {
+    async listLibrary(folderId = '') {
+        const cleanId = String(folderId ?? '').trim();
+        const qs = cleanId ? `?folderId=${encodeURIComponent(cleanId)}` : '';
+        return syncRequest(`/drive/library${qs}`, { method: 'GET' });
+    },
+
+    async getMangaBackups(mangaKey = '', title = '') {
+        const params = new URLSearchParams();
+        if (mangaKey !== undefined && mangaKey !== null && String(mangaKey).trim()) {
+            params.set('mangaKey', String(mangaKey).trim());
+        }
+        if (title !== undefined && title !== null && String(title).trim()) {
+            params.set('title', String(title).trim());
+        }
+        const qs = params.toString();
+        return syncRequest(`/drive/manga${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    },
+
+    async getChapterPages(opts = {}) {
+        const params = new URLSearchParams();
+        if (opts && typeof opts === 'object') {
+            if (opts.fileId !== undefined && opts.fileId !== null && String(opts.fileId).trim()) {
+                params.set('fileId', String(opts.fileId).trim());
+            } else {
+                if (opts.mangaKey !== undefined && opts.mangaKey !== null && String(opts.mangaKey).trim()) {
+                    params.set('mangaKey', String(opts.mangaKey).trim());
+                }
+                if (opts.chapterUrl !== undefined && opts.chapterUrl !== null && String(opts.chapterUrl).trim()) {
+                    params.set('chapterUrl', String(opts.chapterUrl).trim());
+                }
+                if (opts.title !== undefined && opts.title !== null && String(opts.title).trim()) {
+                    params.set('title', String(opts.title).trim());
+                }
+                if (opts.chapterName !== undefined && opts.chapterName !== null && String(opts.chapterName).trim()) {
+                    params.set('chapterName', String(opts.chapterName).trim());
+                }
+                if (opts.chapterNum !== undefined && opts.chapterNum !== null && String(opts.chapterNum).trim() !== '') {
+                    params.set('chapterNum', String(opts.chapterNum));
+                }
+            }
+        }
+        const qs = params.toString();
+        return syncRequest(`/drive/chapter/pages${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    },
+
+    async backupChapter(chapterId) {
+        return syncRequest('/drive/chapter/backup', {
+            method: 'POST',
+            body: { chapterId: normalizeIntId(chapterId) },
+        });
+    },
+
+    async deleteChapterBackup(opts = {}) {
+        const body = {};
+        if (opts && typeof opts === 'object') {
+            if (opts.fileId !== undefined && opts.fileId !== null && String(opts.fileId).trim()) {
+                body.fileId = String(opts.fileId).trim();
+            }
+            if (opts.chapterHash !== undefined && opts.chapterHash !== null && String(opts.chapterHash).trim()) {
+                body.chapterHash = String(opts.chapterHash).trim();
+            }
+        }
+        return syncRequest('/drive/chapter/delete', {
+            method: 'POST',
+            body,
         });
     },
 };
