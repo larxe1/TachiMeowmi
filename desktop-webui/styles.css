@@ -1379,7 +1379,7 @@ img {
         bottom: 0;
         height: var(--bottom-bar-height);
         display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(4, 1fr);
         background: var(--surface-low);
         border-top: 1px solid var(--outline-variant);
         padding: 4px 8px;
@@ -1782,11 +1782,53 @@ img {
 }
 
 .reader-source-pill {
-    min-height: 26px;
-    padding: 0 10px;
+    min-height: 28px;
+    padding: 0 11px;
     font-size: 11px;
     font-weight: 600;
-    pointer-events: none;
+    cursor: pointer;
+    transition: filter var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+}
+
+.reader-source-pill:hover {
+    filter: brightness(1.08);
+}
+
+.reader-source-notice {
+    max-width: 440px;
+    margin: auto;
+    padding: 28px 24px;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+}
+
+.reader-source-notice h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.reader-source-notice p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+}
+
+.reader-source-notice-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 6px;
 }
 
 .reader-source-pill.is-local {

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.6",
-  "build": 11,
+  "version": "1.0.7",
+  "build": 12,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.6: add opt-in Google Drive .cbz chapter backup under TachiMeowmi Library, toggleable local-delete Drive removal, Android Wi-Fi-only backup and Drive restore, and Desktop dynamic Local/Drive/Online reader with an extension-free Drive Library."
+  "releaseNotes": "TachiMeowmi v1.0.7: fix Android Google Drive v3 sync concurrency using version and md5Checksum snapshots when HTTP ETag headers are omitted, switch both Android and Windows app updaters to Google Drive first with GitHub Releases fallback, and integrate Google Drive as a Page Source control inside the Desktop Reader while removing the separate top-level Drive tab."
 }

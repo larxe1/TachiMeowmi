@@ -59,18 +59,20 @@ git diff --name-only v0.21.3..HEAD -- source-api core/common/src/main/kotlin/eu/
 
 ## Google Drive APK Distribution
 
-- **Default Release Trigger (Always Keep Drive Updated):** Whenever user-facing app changes are finalized and pushed to `main` (unless the user explicitly says not to build/release, or the commit is docs/formatting/CI-only), bump `version.json` and `app/build.gradle.kts` in lockstep, push the commit and matching `v<version>` tag, build and `apksigner`-verify the signed release APK (`CN=TachiMeowmi`), and update BOTH persistent Drive files below in place.
+- **Default Release Trigger (Always Keep Drive Updated):** Whenever user-facing app changes are finalized and pushed to `main` (unless the user explicitly says not to build/release, or the commit is docs/formatting/CI-only), bump `version.json` and `app/build.gradle.kts` in lockstep, push the commit and matching `v<version>` tag, build and `apksigner`-verify the signed release APK (`CN=TachiMeowmi`), build and self-test `TachiMeowmi.exe`, and update ALL THREE persistent Drive files below in place.
 - Target Drive folder: `Games` (`1PKKE3oKSo7HeqIEW-r1VS0cbW_N9fNhI`)
-- Existing persistent APK file ID: `1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ`
+- Existing persistent Android APK file ID: `1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ`
+- Existing persistent Windows EXE file ID: `1MH1-hDs30bR5xweHm5WUt0lownbTJSh5`
 - Existing persistent version manifest file ID (`TachiMeowmi-version.json`): `1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam`
-- Required Drive filenames: `TachiMeowmi-arm64-v8a-release.apk` (always include the app name in the Drive filename, never generic `app-arm64-v8a-release.apk` or `app-debug.apk`) and `TachiMeowmi-version.json`.
-- After verifying a signed release APK with `apksigner` (`CN=TachiMeowmi`), update BOTH existing Drive files in place to keep links stable:
+- Required Drive filenames: `TachiMeowmi-arm64-v8a-release.apk`, `TachiMeowmi-Windows.exe` (always include the app name in Drive filenames, never generic `app-arm64-v8a-release.apk` or `app-debug.apk`), and `TachiMeowmi-version.json`.
+- After verifying the signed release APK with `apksigner` (`CN=TachiMeowmi`) and compiling/self-testing the Windows EXE, update all three existing Drive files in place to keep links stable:
   ```powershell
   gdrive mutate update 1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ app\build\outputs\apk\release\app-arm64-v8a-release.apk
+  gdrive mutate update 1MH1-hDs30bR5xweHm5WUt0lownbTJSh5 D:\DevTools\suwayomi\TachiMeowmi.exe
   ```
-  Then write an enriched UTF-8 (no BOM) temp manifest at `D:\DevTools\temp\TachiMeowmi-version.json` containing `version`, `build`, `releaseNotes`, `apkAssetName` (`"TachiMeowmi-arm64-v8a-release.apk"`), exact `apkSizeBytes`, lowercase `sha256`, and `driveApkFileId` (`"1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"`), update Drive in place, and delete the temp file:
+  Then write an enriched UTF-8 (no BOM) temp manifest at `D:\DevTools\temp\TachiMeowmi-version.json` containing `version`, `build`, `releaseNotes`, `apkAssetName` (`"TachiMeowmi-arm64-v8a-release.apk"`), exact `apkSizeBytes`, lowercase `sha256`, `driveApkFileId` (`"1sdru2mXnHp9Yw9ztJwny8aksjxiOQBgJ"`), `windowsAssetName` (`"TachiMeowmi.exe"`), exact `windowsSizeBytes`, lowercase `windowsSha256`, and `driveWindowsFileId` (`"1MH1-hDs30bR5xweHm5WUt0lownbTJSh5"`), update Drive in place, and delete the temp file:
   ```powershell
   gdrive mutate update 1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam D:\DevTools\temp\TachiMeowmi-version.json
   Remove-Item D:\DevTools\temp\TachiMeowmi-version.json -Force
   ```
-- Ensure the Drive APK file is named `TachiMeowmi-arm64-v8a-release.apk` (use `gdrive mutate rename` if it is still generically named). Never run public sharing (`--type anyone`) or destructive Drive commands without explicit instruction.
+- Ensure the Drive files are named `TachiMeowmi-arm64-v8a-release.apk`, `TachiMeowmi-Windows.exe`, and `TachiMeowmi-version.json` (use `gdrive mutate rename` if needed). Never run public sharing (`--type anyone`) or destructive Drive commands without explicit instruction.

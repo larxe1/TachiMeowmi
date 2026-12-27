@@ -44,10 +44,18 @@ function computeWarmTintColor(warmTintPct) {
     return `rgb(${r}, ${g}, ${b})`;
 }
 
+const VALID_PAGE_SOURCES = new Set(['auto', 'drive', 'local_online']);
+
 function getSourcePillMeta(source) {
     if (source === 'local') return { label: 'Local', cls: 'is-local' };
     if (source === 'drive') return { label: 'Google Drive', cls: 'is-drive' };
     return { label: 'Online', cls: 'is-online' };
+}
+
+function getSourceToastMessage(source) {
+    if (source === 'drive') return 'Reading from Google Drive';
+    if (source === 'local') return 'Reading from Local';
+    return 'Reading Online';
 }
 
 function stripCbzExtension(name) {
@@ -113,6 +121,10 @@ export async function renderReaderView(container, params = {}) {
     let pageSource = isDriveOnlyMode ? 'drive' : 'online';
     let pages = [];
     let currentPage = 0;
+    let lastKnownPage = 0;
+    let driveBackupMissing = false;
+    let sourceLoading = false;
+    let loadSeq = 0;
     let hudVisible = true;
     let openDrawer = null; // 'controls' | 'chapters' | null
     let persistTimer = null;
@@ -143,8 +155,135 @@ export async function renderReaderView(container, params = {}) {
         brightness: 100,
         warmTint: 0,
         autoScrollSpeed: 0,
+        pageSource: 'auto',
         ...store.getReaderPrefs(),
     };
+
+    if (!VALID_PAGE_SOURCES.has(prefs.pageSource)) {
+        prefs.pageSource = 'auto';
+    }
+
+    let activeSourcePref = isDriveOnlyMode
+        ? 'drive'
+        : (requestedSource === 'drive' ? 'drive' : prefs.pageSource);
+
+    function lookupDrivePages() {
+        return driveBridge.getChapterPages({
+            mangaKey: `${manga?.sourceId || ''}|${manga?.url || ''}`,
+            chapterUrl: currentChapter?.url || '',
+            title: manga?.title || '',
+            chapterName: currentChapter?.name || '',
+            chapterNum: currentChapter?.chapterNumber,
+        }).catch(() => null);
+    }
+
+    async function loadChapterPagesForPref(sourcePref) {
+        if (sourcePref === 'drive') {
+            const dRes = await lookupDrivePages();
+            if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
+                return { pages: dRes.pages, source: 'drive', driveMissing: false, chapter: null };
+            }
+            return { pages: [], source: 'drive', driveMissing: true, chapter: null };
+        }
+        if (sourcePref === 'local_online') {
+            const pRes = await api.fetchChapterPages(chapterId);
+            return {
+                pages: Array.isArray(pRes?.pages) ? pRes.pages : [],
+                source: currentChapter?.isDownloaded === true ? 'local' : 'online',
+                driveMissing: false,
+                chapter: pRes?.chapter || null,
+            };
+        }
+        // 'auto': Local downloaded -> Google Drive .cbz -> Online extension
+        if (currentChapter?.isDownloaded === true) {
+            const pRes = await api.fetchChapterPages(chapterId);
+            return {
+                pages: Array.isArray(pRes?.pages) ? pRes.pages : [],
+                source: 'local',
+                driveMissing: false,
+                chapter: pRes?.chapter || null,
+            };
+        }
+        const dRes = await lookupDrivePages();
+        if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
+            return { pages: dRes.pages, source: 'drive', driveMissing: false, chapter: null };
+        }
+        const pRes = await api.fetchChapterPages(chapterId);
+        return {
+            pages: Array.isArray(pRes?.pages) ? pRes.pages : [],
+            source: 'online',
+            driveMissing: false,
+            chapter: pRes?.chapter || null,
+        };
+    }
+
+    function updateSourcePill() {
+        const pill = container.querySelector('[data-source-pill]');
+        if (!pill) return;
+        const meta = getSourcePillMeta(pageSource);
+        pill.dataset.sourcePill = pageSource;
+        pill.classList.remove('is-local', 'is-drive', 'is-online');
+        pill.classList.add(meta.cls);
+        pill.textContent = meta.label;
+        pill.setAttribute('aria-label', `Page source: ${meta.label}. Click to change.`);
+    }
+
+    async function switchPageSource(nextSource, { persist = true } = {}) {
+        if (isDriveOnlyMode || !VALID_PAGE_SOURCES.has(nextSource) || sourceLoading) return;
+        const mySeq = ++loadSeq;
+        const preservedPage = pages.length > 0 ? currentPage : lastKnownPage;
+        const prevPref = activeSourcePref;
+
+        sourceLoading = true;
+        if (persist) {
+            prefs.pageSource = nextSource;
+            activeSourcePref = nextSource;
+            store.setReaderPref('pageSource', nextSource);
+        }
+        renderDrawer();
+
+        try {
+            const res = await loadChapterPagesForPref(nextSource);
+            if (destroyed || mySeq !== loadSeq) return;
+            if (!currentChapter && res.chapter) {
+                currentChapter = res.chapter;
+            }
+            if (res.driveMissing) {
+                driveBackupMissing = true;
+                pageSource = 'drive';
+                pages = [];
+                lastKnownPage = preservedPage;
+                updateSourcePill();
+                renderStagePages();
+                store.showToast('Not backed up in Google Drive yet', 'warning');
+                return;
+            }
+            if (res.pages.length === 0) {
+                throw new Error('No pages returned from the selected source.');
+            }
+            driveBackupMissing = false;
+            pages = res.pages;
+            pageSource = res.source;
+            currentPage = Math.max(0, Math.min(pages.length - 1, preservedPage));
+            lastKnownPage = currentPage;
+            updateSourcePill();
+            renderStagePages();
+            store.showToast(getSourceToastMessage(pageSource), 'info');
+        } catch (err) {
+            if (destroyed || mySeq !== loadSeq) return;
+            if (persist && pages.length > 0) {
+                prefs.pageSource = prevPref;
+                activeSourcePref = prevPref;
+                store.setReaderPref('pageSource', prevPref);
+            }
+            store.showToast(err?.message || 'Could not load pages from selected source.', 'error');
+        } finally {
+            if (!destroyed && mySeq === loadSeq) {
+                sourceLoading = false;
+                renderDrawer();
+            }
+        }
+    }
 
     function stopAutoScroll(updateUi = true) {
         if (scrollRafId) {
@@ -296,7 +435,36 @@ export async function renderReaderView(container, params = {}) {
         disconnectObserver();
 
         if (pages.length === 0) {
+            if (driveBackupMissing && !isDriveOnlyMode) {
+                const isLocalAvailable = currentChapter?.isDownloaded === true;
+                const fallbackLabel = isLocalAvailable ? 'Read Local Copy Instead' : 'Read Online Instead';
+                stage.style.display = 'flex';
+                stage.style.flexDirection = 'column';
+                stage.style.alignItems = 'center';
+                stage.style.justifyContent = 'center';
+                stage.style.padding = '24px';
+                stage.innerHTML = `
+                  <div class="reader-source-notice" role="status">
+                    <h2>Not backed up in Google Drive</h2>
+                    <p>This chapter does not have a .cbz backup in Google Drive yet.</p>
+                    <div class="reader-source-notice-actions">
+                      <button type="button" class="btn-primary" id="reader-drive-fallback-btn">${fallbackLabel}</button>
+                      <button type="button" class="btn-secondary" id="reader-drive-auto-btn">Switch to Auto</button>
+                    </div>
+                  </div>`;
+                stage.querySelector('#reader-drive-fallback-btn')?.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    void switchPageSource('local_online', { persist: false });
+                });
+                stage.querySelector('#reader-drive-auto-btn')?.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    void switchPageSource('auto', { persist: true });
+                });
+                updateHudAndPill();
+                return;
+            }
             stage.innerHTML = `<div class="empty-state" style="color:#F5F0E6;"><h2>No pages available</h2></div>`;
+            updateHudAndPill();
             return;
         }
 
@@ -324,6 +492,7 @@ export async function renderReaderView(container, params = {}) {
                     }
                     if (bestIdx >= 0 && bestIdx !== currentPage) {
                         currentPage = bestIdx;
+                        lastKnownPage = currentPage;
                         updateHudAndPill();
                         schedulePersist(currentPage);
                     }
@@ -364,6 +533,7 @@ export async function renderReaderView(container, params = {}) {
         if (pages.length === 0) return;
         const clamped = Math.max(0, Math.min(pages.length - 1, nextIdx));
         currentPage = clamped;
+        lastKnownPage = clamped;
         if (prefs.mode === 'webtoon') {
             const img = container.querySelector(`#reader-stage img[data-page-idx="${clamped}"]`);
             if (img) img.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -421,11 +591,26 @@ export async function renderReaderView(container, params = {}) {
                 { id: 'height', label: 'Height' },
                 { id: 'original', label: 'Original' },
             ];
+            const sourceOptions = [
+                { id: 'auto', label: 'Auto' },
+                { id: 'drive', label: 'Google Drive' },
+                { id: 'local_online', label: 'Local / Online' },
+            ];
             slot.innerHTML = `
               <aside class="reader-drawer" aria-label="Quick reader controls">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
                   <h2 style="margin:0;font-size:17px;font-weight:600;">Quick Controls</h2>
                   <button type="button" class="btn-ghost" id="drawer-close-btn" aria-label="Close" style="width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${CLOSE_ICON}</button>
+                </div>
+
+                <div style="margin-bottom:16px;">
+                  <div style="font-size:12px;font-weight:600;color:var(--ink-muted);margin-bottom:8px;">Page Source</div>
+                  ${isDriveOnlyMode
+                      ? `<div style="font-size:12px;color:var(--ink-muted);">Opened directly from Google Drive backups.</div>`
+                      : `<div class="chip-row" role="radiogroup" aria-label="Page source" style="margin-bottom:0;">
+                           ${sourceOptions.map((opt) => `<button type="button" class="chip${activeSourcePref === opt.id ? ' active' : ''}" data-page-source="${opt.id}" role="radio" aria-checked="${activeSourcePref === opt.id ? 'true' : 'false'}"${sourceLoading ? ' disabled' : ''}>${opt.label}</button>`).join('')}
+                         </div>
+                         ${sourceLoading ? `<div style="font-size:11px;color:var(--ink-muted);margin-top:6px;">Switching source...</div>` : ''}`}
                 </div>
 
                 <div style="margin-bottom:16px;">
@@ -470,6 +655,13 @@ export async function renderReaderView(container, params = {}) {
               </aside>`;
 
             slot.querySelector('#drawer-close-btn')?.addEventListener('click', () => { openDrawer = null; renderDrawer(); });
+            slot.querySelectorAll('[data-page-source]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const nextSource = btn.dataset.pageSource;
+                    if (!nextSource || (nextSource === activeSourcePref && !driveBackupMissing)) return;
+                    void switchPageSource(nextSource, { persist: true });
+                });
+            });
             slot.querySelectorAll('[data-mode]').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     prefs.mode = btn.dataset.mode;
@@ -643,6 +835,7 @@ export async function renderReaderView(container, params = {}) {
             };
             const savedPage = loadDriveProgress(driveFileId);
             currentPage = pages.length > 0 ? Math.max(0, Math.min(pages.length - 1, savedPage)) : 0;
+            lastKnownPage = currentPage;
         } else {
             manga = await api.getManga(mangaId);
             if (destroyed) return () => {};
@@ -650,50 +843,17 @@ export async function renderReaderView(container, params = {}) {
             chaptersAsc = [...rawChapters].sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
             currentChapter = chaptersAsc.find((c) => Number(c.id) === chapterId) || null;
 
-            const lookupDrivePages = () => driveBridge.getChapterPages({
-                mangaKey: `${manga?.sourceId || ''}|${manga?.url || ''}`,
-                chapterUrl: currentChapter?.url || '',
-                title: manga?.title || '',
-                chapterName: currentChapter?.name || '',
-                chapterNum: currentChapter?.chapterNumber,
-            }).catch(() => null);
-
-            let pRes = null;
-            if (requestedSource === 'drive') {
-                const dRes = await lookupDrivePages();
-                if (destroyed) return () => {};
-                if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
-                    pages = dRes.pages;
-                    pageSource = 'drive';
-                } else {
-                    pRes = await api.fetchChapterPages(chapterId);
-                    if (destroyed) return () => {};
-                    pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
-                    pageSource = currentChapter?.isDownloaded === true ? 'local' : 'online';
-                }
-            } else if (currentChapter?.isDownloaded === true) {
-                pRes = await api.fetchChapterPages(chapterId);
-                if (destroyed) return () => {};
-                pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
-                pageSource = 'local';
-            } else {
-                const dRes = await lookupDrivePages();
-                if (destroyed) return () => {};
-                if (dRes?.ok && dRes?.found && Array.isArray(dRes.pages) && dRes.pages.length > 0) {
-                    pages = dRes.pages;
-                    pageSource = 'drive';
-                } else {
-                    pRes = await api.fetchChapterPages(chapterId);
-                    if (destroyed) return () => {};
-                    pages = Array.isArray(pRes?.pages) ? pRes.pages : [];
-                    pageSource = 'online';
-                }
+            const initialRes = await loadChapterPagesForPref(activeSourcePref);
+            if (destroyed) return () => {};
+            if (!currentChapter && initialRes.chapter) {
+                currentChapter = initialRes.chapter;
             }
+            driveBackupMissing = initialRes.driveMissing;
+            pageSource = initialRes.source;
+            pages = initialRes.pages;
 
-            if (!currentChapter && pRes?.chapter) {
-                currentChapter = pRes.chapter;
-            }
             const savedPage = Number(currentChapter?.lastPageRead) || 0;
+            lastKnownPage = Math.max(0, savedPage);
             currentPage = pages.length > 0 ? Math.max(0, Math.min(pages.length - 1, savedPage)) : 0;
         }
     } catch (err) {
@@ -727,7 +887,7 @@ export async function renderReaderView(container, params = {}) {
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex:0 0 auto;">
-            <span class="chip reader-source-pill ${pillMeta.cls}" data-source-pill="${pageSource}">${pillMeta.label}</span>
+            <button type="button" class="chip reader-source-pill ${pillMeta.cls}" data-source-pill="${pageSource}" title="Change page source" aria-label="Page source: ${pillMeta.label}. Click to change.">${pillMeta.label}</button>
             <button type="button" class="btn-ghost" id="reader-chapters-btn" aria-label="Chapters" title="Chapters" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${LIST_ICON}</button>
             <button type="button" class="btn-ghost" id="reader-controls-btn" aria-label="Quick controls" title="Quick controls" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${SLIDERS_ICON}</button>
           </div>
@@ -783,6 +943,10 @@ export async function renderReaderView(container, params = {}) {
         goToPage(Number(e.target.value) - 1);
     });
     container.querySelector('#reader-controls-btn')?.addEventListener('click', () => {
+        openDrawer = openDrawer === 'controls' ? null : 'controls';
+        renderDrawer();
+    });
+    container.querySelector('[data-source-pill]')?.addEventListener('click', () => {
         openDrawer = openDrawer === 'controls' ? null : 'controls';
         renderDrawer();
     });

@@ -37,6 +37,13 @@ data class DriveFileRef(
     val modifiedTime: String? = null,
     val size: Long? = null,
     val md5Checksum: String? = null,
+    val version: String? = null,
+)
+
+data class DriveFileVersionSnapshot(
+    val etag: String? = null,
+    val version: String? = null,
+    val md5Checksum: String? = null,
 )
 
 data class DriveLibraryFile(
@@ -175,7 +182,7 @@ class MeowmiDriveClient(
                     .addPathSegments("drive/v3/files")
                     .addQueryParameter("spaces", APP_DATA_FOLDER)
                     .addQueryParameter("q", query)
-                    .addQueryParameter("fields", "files(id,name,modifiedTime,size,md5Checksum)")
+                    .addQueryParameter("fields", "files(id,name,version,md5Checksum,modifiedTime,size)")
                     .addQueryParameter("orderBy", "modifiedTime desc")
                     .addQueryParameter("pageSize", "10")
                     .build()
@@ -228,7 +235,8 @@ class MeowmiDriveClient(
                             modifiedTime = obj["modifiedTime"]?.jsonPrimitive?.contentOrNull,
                             size = obj["size"]?.jsonPrimitive?.longOrNull
                                 ?: obj["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull(),
-                            md5Checksum = obj["md5Checksum"]?.jsonPrimitive?.contentOrNull,
+                            md5Checksum = obj["md5Checksum"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                            version = obj["version"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
                         )
                     }
                     val match = parsed.firstOrNull { it.name == fileName } ?: parsed.firstOrNull()
@@ -282,67 +290,83 @@ class MeowmiDriveClient(
             }
         }
 
-    suspend fun fetchFileMetadataEtag(accessToken: String, fileId: String): Result<String?> =
-        withContext(Dispatchers.IO) {
-            try {
-                val url = HttpUrl.Builder()
-                    .scheme("https")
-                    .host(DRIVE_API_HOST)
-                    .addPathSegments("drive/v3/files")
-                    .addPathSegment(fileId)
-                    .addQueryParameter("fields", "id,version,md5Checksum,modifiedTime")
-                    .build()
+    suspend fun fetchFileVersionSnapshot(
+        accessToken: String,
+        fileId: String,
+    ): Result<DriveFileVersionSnapshot> = withContext(Dispatchers.IO) {
+        try {
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("drive/v3/files")
+                .addPathSegment(fileId)
+                .addQueryParameter("fields", "id,version,md5Checksum,modifiedTime")
+                .build()
 
-                val request = Request.Builder()
-                    .url(url)
-                    .cacheControl(CacheControl.FORCE_NETWORK)
-                    .header("Authorization", "Bearer $accessToken")
-                    .get()
-                    .build()
+            val request = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    val body = response.body.string()
-                    if (response.code == 404) {
-                        return@withContext Result.success(null)
-                    }
-                    if (isRateLimitOrQuotaError(response.code, body)) {
-                        return@withContext Result.failure(
-                            DriveRateLimitException(
-                                "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
-                            ),
-                        )
-                    }
-                    if (isApiDisabledError(response.code, body)) {
-                        return@withContext Result.failure(
-                            DriveApiDisabledException(
-                                extractGoogleErrorMessage(body)
-                                    ?: "Google Drive API is disabled for this project (HTTP ${response.code}).",
-                            ),
-                        )
-                    }
-                    if (isUnauthorizedHttpError(response.code, body)) {
-                        return@withContext Result.failure(
-                            DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
-                        )
-                    }
-                    if (!response.isSuccessful) {
-                        val detail = extractGoogleErrorMessage(body)
-                        val message = if (detail != null) {
-                            "Failed to fetch cloud sync file metadata (HTTP ${response.code}): $detail"
-                        } else {
-                            "Failed to fetch cloud sync file metadata (HTTP ${response.code})."
-                        }
-                        return@withContext Result.failure(IllegalStateException(message))
-                    }
-                    val etag = response.header("ETag")?.takeIf { it.isNotBlank() }
-                    Result.success(etag)
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (response.code == 404) {
+                    return@withContext Result.success(DriveFileVersionSnapshot())
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
+                if (isRateLimitOrQuotaError(response.code, body)) {
+                    return@withContext Result.failure(
+                        DriveRateLimitException(
+                            "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                        ),
+                    )
+                }
+                if (isApiDisabledError(response.code, body)) {
+                    return@withContext Result.failure(
+                        DriveApiDisabledException(
+                            extractGoogleErrorMessage(body)
+                                ?: "Google Drive API is disabled for this project (HTTP ${response.code}).",
+                        ),
+                    )
+                }
+                if (isUnauthorizedHttpError(response.code, body)) {
+                    return@withContext Result.failure(
+                        DriveUnauthorizedException("Google Drive authorization expired (HTTP ${response.code})."),
+                    )
+                }
+                if (!response.isSuccessful) {
+                    val detail = extractGoogleErrorMessage(body)
+                    val message = if (detail != null) {
+                        "Failed to fetch cloud sync file metadata (HTTP ${response.code}): $detail"
+                    } else {
+                        "Failed to fetch cloud sync file metadata (HTTP ${response.code})."
+                    }
+                    return@withContext Result.failure(IllegalStateException(message))
+                }
+                val root = runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+                val etag = response.header("ETag")?.takeIf { it.isNotBlank() }
+                val version = (root?.get("version") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                val md5Checksum = (root?.get("md5Checksum") as? JsonPrimitive)
+                    ?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                Result.success(
+                    DriveFileVersionSnapshot(
+                        etag = etag,
+                        version = version,
+                        md5Checksum = md5Checksum,
+                    ),
+                )
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
+    }
+
+    suspend fun fetchFileMetadataEtag(accessToken: String, fileId: String): Result<String?> =
+        fetchFileVersionSnapshot(accessToken, fileId).map { it.etag }
 
     suspend fun createAppDataFile(
         accessToken: String,
@@ -416,11 +440,7 @@ class MeowmiDriveClient(
         bytes: ByteArray,
         etag: String?,
     ): DriveUploadResult = withContext(Dispatchers.IO) {
-        val requiredEtag = etag?.takeIf { it.isNotBlank() }
-            ?: return@withContext DriveUploadResult.HttpError(
-                code = 428,
-                body = "Missing ETag for conditional If-Match update.",
-            )
+        val normalizedEtag = etag?.takeIf { it.isNotBlank() }
 
         val url = HttpUrl.Builder()
             .scheme("https")
@@ -431,11 +451,14 @@ class MeowmiDriveClient(
             .addQueryParameter("fields", "id,name")
             .build()
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(url)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("Authorization", "Bearer $accessToken")
-            .header("If-Match", requiredEtag)
+        if (normalizedEtag != null) {
+            requestBuilder.header("If-Match", normalizedEtag)
+        }
+        val request = requestBuilder
             .patch(bytes.toRequestBody(mimeType.toMediaType()))
             .build()
 
@@ -474,6 +497,7 @@ class MeowmiDriveClient(
 
         for (attempt in 1..attemptsLimit) {
             var queriedLookupThisAttempt = false
+            var existingRef: DriveFileRef? = null
             if (currentFileId == null || attempt > 1) {
                 currentFileId = null
                 val lookup = findAppDataFile(accessToken, fileName)
@@ -487,12 +511,15 @@ class MeowmiDriveClient(
                         cause = lookupError,
                     )
                 }
-                currentFileId = lookup.getOrNull()?.id
+                existingRef = lookup.getOrNull()
+                currentFileId = existingRef?.id
                 queriedLookupThisAttempt = true
             }
 
             var remoteEnvelope: SyncEnvelopeV1? = null
             var remoteEtag: String? = null
+            var baselineVersion: String? = existingRef?.version?.takeIf { it.isNotBlank() }
+            var baselineMd5: String? = existingRef?.md5Checksum?.takeIf { it.isNotBlank() }
 
             var resolvedId = currentFileId
             if (resolvedId != null) {
@@ -511,8 +538,11 @@ class MeowmiDriveClient(
                             cause = lookupError,
                         )
                     }
-                    resolvedId = lookup.getOrNull()?.id
+                    existingRef = lookup.getOrNull()
+                    resolvedId = existingRef?.id
                     currentFileId = resolvedId
+                    baselineVersion = existingRef?.version?.takeIf { it.isNotBlank() }
+                    baselineMd5 = existingRef?.md5Checksum?.takeIf { it.isNotBlank() }
                     downloaded = if (resolvedId != null) {
                         downloadWithEtag(accessToken, resolvedId)
                     } else {
@@ -523,25 +553,27 @@ class MeowmiDriveClient(
                 when (downloaded) {
                     is DriveDownloadResult.Success -> {
                         remoteEtag = downloaded.etag?.takeIf { it.isNotBlank() }
-                        if (remoteEtag == null && resolvedId != null) {
-                            val metaResult = fetchFileMetadataEtag(accessToken, resolvedId)
-                            val metaError = metaResult.exceptionOrNull()
-                            if (metaError != null) {
-                                if (metaError is DriveUnauthorizedException) {
+                        if (
+                            remoteEtag == null &&
+                            resolvedId != null &&
+                            baselineVersion == null &&
+                            baselineMd5 == null
+                        ) {
+                            val snapshotResult = fetchFileVersionSnapshot(accessToken, resolvedId)
+                            val snapshotError = snapshotResult.exceptionOrNull()
+                            if (snapshotError != null) {
+                                if (snapshotError is DriveUnauthorizedException) {
                                     return DriveSyncRetryResult.Unauthorized
                                 }
                                 return DriveSyncRetryResult.Failed(
-                                    message = metaError.message ?: "Failed to read cloud sync file ETag.",
-                                    cause = metaError,
+                                    message = snapshotError.message ?: "Failed to read cloud sync file metadata.",
+                                    cause = snapshotError,
                                 )
                             }
-                            remoteEtag = metaResult.getOrNull()?.takeIf { it.isNotBlank() }
-                        }
-                        if (remoteEtag == null) {
-                            return DriveSyncRetryResult.Failed(
-                                message = "Google Drive did not return an ETag for cloud sync file; " +
-                                    "aborting update to avoid overwriting remote changes.",
-                            )
+                            val snapshot = snapshotResult.getOrNull()
+                            remoteEtag = snapshot?.etag?.takeIf { it.isNotBlank() }
+                            baselineVersion = snapshot?.version?.takeIf { it.isNotBlank() }
+                            baselineMd5 = snapshot?.md5Checksum?.takeIf { it.isNotBlank() }
                         }
                         remoteEnvelope = try {
                             if (downloaded.bytes.isEmpty()) {
@@ -590,7 +622,7 @@ class MeowmiDriveClient(
                     mimeType = GZIP_MIME_TYPE,
                     bytes = encodedBytes,
                 )
-            } else {
+            } else if (remoteEtag != null) {
                 updateAppDataFileIfMatch(
                     accessToken = accessToken,
                     fileId = uploadTargetId,
@@ -598,6 +630,38 @@ class MeowmiDriveClient(
                     bytes = encodedBytes,
                     etag = remoteEtag,
                 )
+            } else {
+                val prePatchSnapshotResult = fetchFileVersionSnapshot(accessToken, uploadTargetId)
+                val prePatchError = prePatchSnapshotResult.exceptionOrNull()
+                if (prePatchError != null) {
+                    if (prePatchError is DriveUnauthorizedException) {
+                        return DriveSyncRetryResult.Unauthorized
+                    }
+                    return DriveSyncRetryResult.Failed(
+                        message = prePatchError.message ?: "Failed to verify cloud sync file version.",
+                        cause = prePatchError,
+                    )
+                }
+                val currentSnapshot = prePatchSnapshotResult.getOrNull()
+                val currentVersion = currentSnapshot?.version?.takeIf { it.isNotBlank() }
+                val currentMd5 = currentSnapshot?.md5Checksum?.takeIf { it.isNotBlank() }
+                val versionChanged = baselineVersion != null &&
+                    currentVersion != null &&
+                    currentVersion != baselineVersion
+                val md5Changed = baselineMd5 != null &&
+                    currentMd5 != null &&
+                    currentMd5 != baselineMd5
+                if (versionChanged || md5Changed) {
+                    DriveUploadResult.PreconditionFailed
+                } else {
+                    updateAppDataFileIfMatch(
+                        accessToken = accessToken,
+                        fileId = uploadTargetId,
+                        mimeType = GZIP_MIME_TYPE,
+                        bytes = encodedBytes,
+                        etag = null,
+                    )
+                }
             }
 
             when (uploadResult) {

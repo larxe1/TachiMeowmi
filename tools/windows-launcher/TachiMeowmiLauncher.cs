@@ -288,6 +288,13 @@ namespace TachiMeowmiLauncher
                 errors.Add("ParseVersionJson should reject HTML");
 
             string sampleSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            string expectedDriveExeUrl = UpdateHelper.BuildDriveDownloadUrl(UpdateHelper.DriveWindowsExeFileId);
+            string expectedGhExeUrl = "https://github.com/larxe1/TachiMeowmi/releases/download/v1.2.3/TachiMeowmi.exe";
+            if (!string.Equals(UpdateHelper.DriveVersionJsonFileId, "1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam", StringComparison.Ordinal))
+                errors.Add("DriveVersionJsonFileId mismatch");
+            if (!string.Equals(UpdateHelper.DriveWindowsExeFileId, "1MH1-hDs30bR5xweHm5WUt0lownbTJSh5", StringComparison.Ordinal))
+                errors.Add("DriveWindowsExeFileId mismatch");
+
             string sampleManifest =
                 "{\"version\":\"v1.2.3\",\"build\":12,\"releaseNotes\":\"Notes\"," +
                 "\"windowsAssetName\":\"TachiMeowmi.exe\",\"windowsSizeBytes\":12345," +
@@ -295,9 +302,68 @@ namespace TachiMeowmiLauncher
             RemoteWindowsRelease parsed = UpdateHelper.ParseVersionJson(sampleManifest);
             if (parsed == null || parsed.Version != "1.2.3" || parsed.Build != 12 ||
                 parsed.SizeBytes != 12345 || parsed.Sha256 != sampleSha || !parsed.FromManifest ||
-                parsed.DownloadUrl != "https://github.com/larxe1/TachiMeowmi/releases/download/v1.2.3/TachiMeowmi.exe")
+                parsed.DownloadUrl != expectedGhExeUrl ||
+                parsed.FallbackDownloadUrl != expectedDriveExeUrl)
             {
                 errors.Add("ParseVersionJson valid manifest check failed");
+            }
+
+            RemoteWindowsRelease parsedFromDrive = UpdateHelper.ParseVersionJson(sampleManifest, true);
+            if (parsedFromDrive == null ||
+                parsedFromDrive.DriveWindowsFileId != UpdateHelper.DriveWindowsExeFileId ||
+                parsedFromDrive.DownloadUrl != expectedDriveExeUrl ||
+                parsedFromDrive.FallbackDownloadUrl != expectedGhExeUrl)
+            {
+                errors.Add("ParseVersionJson Google Drive default ordering check failed");
+            }
+
+            string customDriveId = "1CustomDriveExeId_123456789";
+            string sampleManifestWithDriveId =
+                "{\"version\":\"v1.2.3\",\"build\":12,\"releaseNotes\":\"Notes\"," +
+                "\"windowsAssetName\":\"TachiMeowmi.exe\",\"windowsSizeBytes\":12345," +
+                "\"windowsSha256\":\"" + sampleSha + "\"," +
+                "\"driveWindowsFileId\":\"" + customDriveId + "\"}";
+            RemoteWindowsRelease parsedWithDriveId = UpdateHelper.ParseVersionJson(sampleManifestWithDriveId, false);
+            if (parsedWithDriveId == null ||
+                parsedWithDriveId.DriveWindowsFileId != customDriveId ||
+                parsedWithDriveId.DownloadUrl != UpdateHelper.BuildDriveDownloadUrl(customDriveId) ||
+                parsedWithDriveId.FallbackDownloadUrl != expectedGhExeUrl)
+            {
+                errors.Add("ParseVersionJson explicit driveWindowsFileId check failed");
+            }
+
+            string sampleManifestWithBadDriveId =
+                "{\"version\":\"v1.2.3\",\"build\":12,\"windowsAssetName\":\"TachiMeowmi.exe\"," +
+                "\"windowsSha256\":\"" + sampleSha + "\",\"driveWindowsFileId\":\"../bad\"}";
+            if (UpdateHelper.ParseVersionJson(sampleManifestWithBadDriveId, true) != null)
+                errors.Add("ParseVersionJson should reject invalid driveWindowsFileId");
+
+            string sampleApiJson =
+                "{\"tag_name\":\"v1.2.3\",\"body\":\"Notes\",\"assets\":[{" +
+                "\"name\":\"TachiMeowmi.exe\",\"size\":12345," +
+                "\"digest\":\"sha256:" + sampleSha + "\"," +
+                "\"browser_download_url\":\"" + expectedGhExeUrl + "\"}]}";
+            RemoteWindowsRelease parsedApi = UpdateHelper.ParseLatestReleaseApi(sampleApiJson);
+            if (parsedApi == null ||
+                parsedApi.DownloadUrl != expectedGhExeUrl ||
+                parsedApi.FallbackDownloadUrl != expectedDriveExeUrl)
+            {
+                errors.Add("ParseLatestReleaseApi fallback URL check failed");
+            }
+
+            List<string> driveFirstCandidates = UpdateHelper.BuildCandidateDownloadUrls(parsedFromDrive);
+            if (driveFirstCandidates.Count != 2 ||
+                driveFirstCandidates[0] != expectedDriveExeUrl ||
+                driveFirstCandidates[1] != expectedGhExeUrl)
+            {
+                errors.Add("BuildCandidateDownloadUrls Drive-first ordering check failed");
+            }
+            List<string> ghFirstCandidates = UpdateHelper.BuildCandidateDownloadUrls(parsed);
+            if (ghFirstCandidates.Count != 2 ||
+                ghFirstCandidates[0] != expectedGhExeUrl ||
+                ghFirstCandidates[1] != expectedDriveExeUrl)
+            {
+                errors.Add("BuildCandidateDownloadUrls GitHub-first ordering check failed");
             }
 
             // Token / CORS / tokens.json helpers
@@ -1991,7 +2057,9 @@ namespace TachiMeowmiLauncher
         public string AssetName;
         public long SizeBytes;
         public string Sha256;
+        public string DriveWindowsFileId;
         public string DownloadUrl;
+        public string FallbackDownloadUrl;
         public bool FromManifest;
     }
 
@@ -2010,10 +2078,35 @@ namespace TachiMeowmiLauncher
         public const string GithubRepo = "TachiMeowmi";
         public const string DefaultAssetName = "TachiMeowmi.exe";
         public const string DriveVersionJsonFileId = "1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam";
+        public const string DriveWindowsExeFileId = "1MH1-hDs30bR5xweHm5WUt0lownbTJSh5";
         public const string DriveVersionJsonUrl =
             "https://drive.usercontent.google.com/download?id=1mb-ZMbRAxcFbGnsjV5kOXiW1695soxam&export=download&confirm=t";
         private const int MaxRedirects = 10;
         private const int MaxManifestBytes = 2 * 1024 * 1024;
+
+        public static string BuildDriveDownloadUrl(string fileId)
+        {
+            return "https://drive.usercontent.google.com/download?id=" + fileId + "&export=download&confirm=t";
+        }
+
+        public static List<string> BuildCandidateDownloadUrls(RemoteWindowsRelease rel)
+        {
+            List<string> urls = new List<string>();
+            if (rel == null) return urls;
+            string primary = rel.DownloadUrl != null ? rel.DownloadUrl.Trim() : "";
+            string fallback = rel.FallbackDownloadUrl != null ? rel.FallbackDownloadUrl.Trim() : "";
+            if (primary.Length > 0 && IsHttpsUrl(primary))
+            {
+                urls.Add(primary);
+            }
+            if (fallback.Length > 0 &&
+                IsHttpsUrl(fallback) &&
+                !string.Equals(fallback, primary, StringComparison.OrdinalIgnoreCase))
+            {
+                urls.Add(fallback);
+            }
+            return urls;
+        }
 
         public static long GetUnixTimeMs()
         {
@@ -2094,6 +2187,11 @@ namespace TachiMeowmiLauncher
 
         public static RemoteWindowsRelease ParseVersionJson(string body)
         {
+            return ParseVersionJson(body, false);
+        }
+
+        public static RemoteWindowsRelease ParseVersionJson(string body, bool fromGoogleDrive)
+        {
             if (string.IsNullOrWhiteSpace(body)) return null;
             if (body.TrimStart().StartsWith("<", StringComparison.Ordinal)) return null;
 
@@ -2142,13 +2240,39 @@ namespace TachiMeowmiLauncher
                 return null;
             }
 
-            string downloadUrl = GetString(root, "windowsDownloadUrl").Trim();
-            if (downloadUrl.Length == 0)
+            string driveWindowsFileId = GetString(root, "driveWindowsFileId").Trim();
+            if (driveWindowsFileId.Length > 0 && !DriveLibraryService.IsValidDriveFileId(driveWindowsFileId))
             {
-                downloadUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
+                return null;
+            }
+
+            string githubDownloadUrl = GetString(root, "windowsDownloadUrl").Trim();
+            if (githubDownloadUrl.Length == 0)
+            {
+                githubDownloadUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
                     "/releases/download/v" + version + "/" + assetName;
             }
-            if (!IsHttpsUrl(downloadUrl)) return null;
+            if (!IsHttpsUrl(githubDownloadUrl)) return null;
+
+            string primaryDownloadUrl;
+            string fallbackDownloadUrl;
+            if (driveWindowsFileId.Length > 0)
+            {
+                primaryDownloadUrl = BuildDriveDownloadUrl(driveWindowsFileId);
+                fallbackDownloadUrl = githubDownloadUrl;
+            }
+            else if (fromGoogleDrive)
+            {
+                driveWindowsFileId = DriveWindowsExeFileId;
+                primaryDownloadUrl = BuildDriveDownloadUrl(driveWindowsFileId);
+                fallbackDownloadUrl = githubDownloadUrl;
+            }
+            else
+            {
+                primaryDownloadUrl = githubDownloadUrl;
+                fallbackDownloadUrl = BuildDriveDownloadUrl(DriveWindowsExeFileId);
+            }
+            if (!IsHttpsUrl(primaryDownloadUrl) || !IsHttpsUrl(fallbackDownloadUrl)) return null;
 
             RemoteWindowsRelease rel = new RemoteWindowsRelease();
             rel.Version = version;
@@ -2157,7 +2281,9 @@ namespace TachiMeowmiLauncher
             rel.AssetName = assetName;
             rel.SizeBytes = sizeBytes;
             rel.Sha256 = sha256;
-            rel.DownloadUrl = downloadUrl;
+            rel.DriveWindowsFileId = driveWindowsFileId;
+            rel.DownloadUrl = primaryDownloadUrl;
+            rel.FallbackDownloadUrl = fallbackDownloadUrl;
             rel.FromManifest = true;
             return rel;
         }
@@ -2236,6 +2362,8 @@ namespace TachiMeowmiLauncher
                 rel.SizeBytes = sizeBytes;
                 rel.Sha256 = sha256;
                 rel.DownloadUrl = downloadUrl;
+                rel.FallbackDownloadUrl = BuildDriveDownloadUrl(DriveWindowsExeFileId);
+                rel.DriveWindowsFileId = "";
                 rel.FromManifest = false;
                 return rel;
             }
@@ -2309,40 +2437,48 @@ namespace TachiMeowmiLauncher
 
         public static UpdateFetchResult CheckFeeds()
         {
-            string primaryUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
-                "/releases/latest/download/version.json?t=" + GetUnixTimeMs();
-            UpdateFetchResult cdnResult = FetchManifest(primaryUrl, "version.json");
-            UpdateFetchResult primaryResult = cdnResult;
-            if (cdnResult.Kind == "not_found")
-            {
-                primaryResult = FetchGithubApi();
-            }
-
-            if (primaryResult.Kind == "found")
-            {
-                return primaryResult;
-            }
-
-            bool shouldFallback = primaryResult.Kind == "not_found" ||
-                                  primaryResult.Kind == "network_error" ||
-                                  (primaryResult.Kind == "http_error" &&
-                                   (primaryResult.HttpStatus == 403 ||
-                                    (primaryResult.HttpStatus >= 500 && primaryResult.HttpStatus <= 599)));
-            if (!shouldFallback)
-            {
-                return primaryResult;
-            }
-
             string driveUrl = DriveVersionJsonUrl + "&t=" + GetUnixTimeMs();
-            UpdateFetchResult driveResult = FetchManifest(driveUrl, "Google Drive version.json");
-            if (driveResult.Kind == "found" || driveResult.Kind == "invalid")
+            UpdateFetchResult driveResult = FetchManifest(driveUrl, "Google Drive version.json", true);
+            if (driveResult.Kind == "found")
             {
                 return driveResult;
             }
-            return primaryResult.Kind == "not_found" ? driveResult : primaryResult;
+
+            string githubManifestUrl = "https://github.com/" + GithubOwner + "/" + GithubRepo +
+                "/releases/latest/download/version.json?t=" + GetUnixTimeMs();
+            UpdateFetchResult cdnResult = FetchManifest(githubManifestUrl, "version.json", false);
+            if (cdnResult.Kind == "found")
+            {
+                return cdnResult;
+            }
+
+            bool shouldTryApi = cdnResult.Kind == "not_found" ||
+                                cdnResult.Kind == "network_error" ||
+                                cdnResult.Kind == "invalid" ||
+                                (cdnResult.Kind == "http_error" &&
+                                 (cdnResult.HttpStatus == 403 ||
+                                  (cdnResult.HttpStatus >= 500 && cdnResult.HttpStatus <= 599)));
+            if (shouldTryApi)
+            {
+                UpdateFetchResult apiResult = FetchGithubApi();
+                if (apiResult.Kind == "found")
+                {
+                    return apiResult;
+                }
+                if (apiResult.Kind != "not_found")
+                {
+                    return apiResult;
+                }
+            }
+
+            if (cdnResult.Kind != "not_found")
+            {
+                return cdnResult;
+            }
+            return driveResult;
         }
 
-        private static UpdateFetchResult FetchManifest(string url, string sourceLabel)
+        private static UpdateFetchResult FetchManifest(string url, string sourceLabel, bool fromGoogleDrive)
         {
             UpdateFetchResult res = new UpdateFetchResult();
             res.Source = sourceLabel;
@@ -2366,7 +2502,7 @@ namespace TachiMeowmiLauncher
                         return res;
                     }
                     string body = ReadResponseStringLimited(resp, MaxManifestBytes);
-                    RemoteWindowsRelease parsed = ParseVersionJson(body);
+                    RemoteWindowsRelease parsed = ParseVersionJson(body, fromGoogleDrive);
                     if (parsed == null)
                     {
                         res.Kind = "invalid";
@@ -2796,99 +2932,58 @@ namespace TachiMeowmiLauncher
                     throw new InvalidOperationException("Release manifest is missing required SHA-256 checksum.");
                 }
 
-                if (File.Exists(partPath))
+                List<string> candidateUrls = UpdateHelper.BuildCandidateDownloadUrls(rel);
+                if (candidateUrls.Count == 0)
                 {
-                    try { File.Delete(partPath); } catch { }
+                    throw new InvalidOperationException("Only HTTPS update downloads are allowed.");
                 }
 
-                long totalRead = 0;
-                long contentLength = -1;
-                string computedSha;
-
-                using (HttpWebResponse resp = UpdateHelper.GetHttpsWithRedirects(rel.DownloadUrl, null, 60000))
+                Exception lastDownloadError = null;
+                bool downloadedAndVerified = false;
+                for (int attempt = 0; attempt < candidateUrls.Count; attempt++)
                 {
-                    int code = (int)resp.StatusCode;
-                    if (code < 200 || code >= 300)
+                    string candidateUrl = candidateUrls[attempt];
+                    if (File.Exists(partPath))
                     {
-                        throw new InvalidOperationException("Download failed with HTTP " + code + ".");
+                        try { File.Delete(partPath); } catch { }
                     }
 
-                    contentLength = resp.ContentLength;
-                    long expectedSize = rel.SizeBytes > 0 ? rel.SizeBytes : (contentLength > 0 ? contentLength : -1);
-
-                    using (SHA256 sha = SHA256.Create())
-                    using (Stream input = resp.GetResponseStream())
-                    using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    if (attempt > 0)
                     {
-                        byte[] buffer = new byte[65536];
-                        int lastPct = -1;
-                        int read;
-                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        lock (stateLock)
                         {
-                            cts.Token.ThrowIfCancellationRequested();
-                            output.Write(buffer, 0, read);
-                            sha.TransformBlock(buffer, 0, read, null, 0);
-                            totalRead += read;
-
-                            double progress = expectedSize > 0
-                                ? Math.Min(1.0, (double)totalRead / expectedSize)
-                                : -1.0;
-                            int pct = progress >= 0 ? (int)Math.Round(progress * 100.0) : -1;
-                            if (pct != lastPct || expectedSize <= 0)
-                            {
-                                lastPct = pct;
-                                lock (stateLock)
-                                {
-                                    downloadedBytes = totalRead;
-                                    totalBytes = expectedSize > 0 ? expectedSize : totalRead;
-                                    downloadProgress = progress;
-                                    statusText = pct >= 0
-                                        ? "Downloading v" + rel.Version + "... " + pct + "%"
-                                        : "Downloading v" + rel.Version + "...";
-                                }
-                                RaiseStatusChanged();
-                            }
+                            state = "downloading";
+                            downloadedBytes = 0;
+                            totalBytes = rel.SizeBytes > 0 ? rel.SizeBytes : 0;
+                            downloadProgress = rel.SizeBytes > 0 ? 0.0 : -1.0;
+                            statusText = "Downloading v" + rel.Version + " (backup source)...";
                         }
-                        output.Flush();
-                        sha.TransformFinalBlock(new byte[0], 0, 0);
-                        computedSha = BytesToLowerHex(sha.Hash);
+                        RaiseStatusChanged();
+                    }
+
+                    try
+                    {
+                        DownloadAndVerifyCandidate(candidateUrl, partPath, rel, cts);
+                        downloadedAndVerified = true;
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastDownloadError = ex;
+                        CleanupTempFile(partPath);
+                        BridgeHelper.Log(
+                            "Update download attempt " + (attempt + 1) + " of " + candidateUrls.Count +
+                            " failed (" + candidateUrl + "): " + ex.Message);
                     }
                 }
 
-                cts.Token.ThrowIfCancellationRequested();
-
-                lock (stateLock)
+                if (!downloadedAndVerified)
                 {
-                    state = "verifying";
-                    downloadProgress = 1.0;
-                    downloadedBytes = totalRead;
-                    if (totalBytes <= 0) totalBytes = totalRead;
-                    statusText = "Verifying update...";
-                }
-                RaiseStatusChanged();
-
-                if (totalRead <= 0)
-                {
-                    throw new InvalidOperationException("Downloaded update file is empty.");
-                }
-                if (contentLength > 0 && totalRead != contentLength)
-                {
-                    throw new InvalidOperationException(
-                        "Incomplete download (" + totalRead + " of " + contentLength + " bytes).");
-                }
-                if (rel.SizeBytes > 0 && totalRead != rel.SizeBytes)
-                {
-                    throw new InvalidOperationException(
-                        "Update size mismatch (" + totalRead + " vs " + rel.SizeBytes + " bytes).");
-                }
-                if (!UpdateHelper.HasPeHeader(partPath))
-                {
-                    throw new InvalidOperationException("Downloaded file is not a valid Windows executable.");
-                }
-                if (!string.IsNullOrEmpty(rel.Sha256) &&
-                    !string.Equals(computedSha, rel.Sha256, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException("Update SHA-256 verification failed.");
+                    throw lastDownloadError ?? new InvalidOperationException("Update download failed.");
                 }
 
                 cts.Token.ThrowIfCancellationRequested();
@@ -2979,6 +3074,113 @@ namespace TachiMeowmiLauncher
                     }
                 }
                 cts.Dispose();
+            }
+        }
+
+        private void DownloadAndVerifyCandidate(
+            string downloadUrl,
+            string partPath,
+            RemoteWindowsRelease rel,
+            CancellationTokenSource cts)
+        {
+            if (!UpdateHelper.IsHttpsUrl(downloadUrl))
+            {
+                throw new InvalidOperationException("Only HTTPS update downloads are allowed.");
+            }
+
+            long totalRead = 0;
+            long contentLength = -1;
+            string computedSha;
+
+            using (HttpWebResponse resp = UpdateHelper.GetHttpsWithRedirects(downloadUrl, null, 60000))
+            {
+                int code = (int)resp.StatusCode;
+                if (code < 200 || code >= 300)
+                {
+                    throw new InvalidOperationException("Download failed with HTTP " + code + ".");
+                }
+                if (!string.IsNullOrEmpty(resp.ContentType) &&
+                    resp.ContentType.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    throw new InvalidOperationException("Download returned HTML instead of a Windows executable.");
+                }
+
+                contentLength = resp.ContentLength;
+                long expectedSize = rel.SizeBytes > 0 ? rel.SizeBytes : (contentLength > 0 ? contentLength : -1);
+
+                using (SHA256 sha = SHA256.Create())
+                using (Stream input = resp.GetResponseStream())
+                using (FileStream output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buffer = new byte[65536];
+                    int lastPct = -1;
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        output.Write(buffer, 0, read);
+                        sha.TransformBlock(buffer, 0, read, null, 0);
+                        totalRead += read;
+
+                        double progress = expectedSize > 0
+                            ? Math.Min(1.0, (double)totalRead / expectedSize)
+                            : -1.0;
+                        int pct = progress >= 0 ? (int)Math.Round(progress * 100.0) : -1;
+                        if (pct != lastPct || expectedSize <= 0)
+                        {
+                            lastPct = pct;
+                            lock (stateLock)
+                            {
+                                downloadedBytes = totalRead;
+                                totalBytes = expectedSize > 0 ? expectedSize : totalRead;
+                                downloadProgress = progress;
+                                statusText = pct >= 0
+                                    ? "Downloading v" + rel.Version + "... " + pct + "%"
+                                    : "Downloading v" + rel.Version + "...";
+                            }
+                            RaiseStatusChanged();
+                        }
+                    }
+                    output.Flush();
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    computedSha = BytesToLowerHex(sha.Hash);
+                }
+            }
+
+            cts.Token.ThrowIfCancellationRequested();
+
+            lock (stateLock)
+            {
+                state = "verifying";
+                downloadProgress = 1.0;
+                downloadedBytes = totalRead;
+                if (totalBytes <= 0) totalBytes = totalRead;
+                statusText = "Verifying update...";
+            }
+            RaiseStatusChanged();
+
+            if (totalRead <= 0)
+            {
+                throw new InvalidOperationException("Downloaded update file is empty.");
+            }
+            if (contentLength > 0 && totalRead != contentLength)
+            {
+                throw new InvalidOperationException(
+                    "Incomplete download (" + totalRead + " of " + contentLength + " bytes).");
+            }
+            if (rel.SizeBytes > 0 && totalRead != rel.SizeBytes)
+            {
+                throw new InvalidOperationException(
+                    "Update size mismatch (" + totalRead + " vs " + rel.SizeBytes + " bytes).");
+            }
+            if (!UpdateHelper.HasPeHeader(partPath))
+            {
+                throw new InvalidOperationException("Downloaded file is not a valid Windows executable.");
+            }
+            if (!string.IsNullOrEmpty(rel.Sha256) &&
+                !string.Equals(computedSha, rel.Sha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Update SHA-256 verification failed.");
             }
         }
 

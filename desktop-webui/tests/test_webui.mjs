@@ -572,9 +572,14 @@ test('index.html and styles.css define exact DESIGN.md themes and zero emojis', 
     assert.match(indexHtml, /href="#home"/);
     assert.match(indexHtml, /href="#updates"/);
     assert.match(indexHtml, /href="#browse"/);
-    assert.match(indexHtml, /href="#drive"/);
     assert.match(indexHtml, /href="#more"/);
-    assert.equal((indexHtml.match(/href="#drive"/g) || []).length, 2, 'Drive nav item must appear in both rail and bottom nav');
+    assert.equal((indexHtml.match(/href="#home"/g) || []).length, 3, 'Home link appears in brand mark, rail, and bottom nav');
+    assert.equal((indexHtml.match(/href="#updates"/g) || []).length, 2, 'Updates nav item must appear in both rail and bottom nav');
+    assert.equal((indexHtml.match(/href="#browse"/g) || []).length, 2, 'Browse nav item must appear in both rail and bottom nav');
+    assert.equal((indexHtml.match(/href="#more"/g) || []).length, 2, 'More nav item must appear in both rail and bottom nav');
+    assert.equal(/data-nav="drive"/.test(indexHtml), false, 'Top-level Drive nav tab must be removed from index.html');
+    assert.equal(/href="#drive"/.test(indexHtml), false, 'Top-level Drive link must be removed from index.html');
+    assert.match(stylesCss, /\.nav-bottom\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*1fr\)/);
 
     assert.match(stylesCss, /html\[data-theme="charcoal"\]/);
     assert.match(stylesCss, /html\[data-theme="oled"\]/);
@@ -704,16 +709,46 @@ test('more.js exposes Drive chapter backup toggles and reader/manga expose Drive
     const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
     const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
     const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
+    const stateJs = fs.readFileSync(path.join(webuiRoot, 'js', 'state.js'), 'utf8');
 
     assert.match(moreJs, /id="sync-backup-chapters-toggle"/);
     assert.match(moreJs, /id="sync-delete-drive-toggle"/);
     assert.match(moreJs, /Back up downloaded chapters to Google Drive \(\.cbz\)/);
     assert.match(moreJs, /Delete chapter from Google Drive when deleted locally/);
-    assert.match(readerJs, /data-source-pill/);
+    assert.match(moreJs, /Browse Drive Backups/);
+    assert.match(moreJs, /href="#drive"/);
+    assert.match(stateJs, /pageSource:\s*'auto'/);
+    assert.match(stateJs, /setReaderPref\(/);
+    assert.match(readerJs, /<button[^>]*data-source-pill=/);
+    assert.match(readerJs, /data-page-source=/);
+    assert.match(readerJs, /local_online/);
+    assert.match(readerJs, /Reading from Google Drive/);
+    assert.match(readerJs, /Reading from Local/);
+    assert.match(readerJs, /Reading Online/);
     assert.match(readerJs, /tachimeowmi:driveProgress:/);
     assert.match(mangaJs, /data-cf="drive"/);
     assert.match(mangaJs, /Read from Drive/);
     assert.match(mangaJs, /Back up to Drive/);
+});
+
+test('store readerPrefs default pageSource to auto and validate setReaderPref values', () => {
+    const backing = new Map();
+    const originalStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+        getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+        setItem: (k, v) => backing.set(k, String(v)),
+        removeItem: (k) => backing.delete(k),
+    };
+    try {
+        assert.equal(store.getReaderPrefs().pageSource, 'auto');
+        assert.equal(store.setReaderPref('pageSource', 'drive').pageSource, 'drive');
+        assert.equal(store.getReaderPrefs().pageSource, 'drive');
+        assert.equal(store.setReaderPref('pageSource', 'local_online').pageSource, 'local_online');
+        assert.equal(store.setReaderPref('pageSource', 'invalid').pageSource, 'auto');
+        assert.equal(store.getReaderPrefs().pageSource, 'auto');
+    } finally {
+        globalThis.localStorage = originalStorage;
+    }
 });
 
 test('more.js refreshes sync status on login error, escapes console URLs, and auto-syncs after backup restore', () => {

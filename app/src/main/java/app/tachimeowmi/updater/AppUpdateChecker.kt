@@ -61,7 +61,7 @@ class AppUpdateChecker(
                     else -> overrideOutcome
                 }
             } else {
-                checkGithubWithDriveFallback(supportedAbis)
+                checkDriveWithGithubFallback(supportedAbis)
             }
 
             when (outcome) {
@@ -89,7 +89,26 @@ class AppUpdateChecker(
         }
     }
 
-    private fun checkGithubWithDriveFallback(supportedAbis: Array<String>): FetchOutcome {
+    private fun checkDriveWithGithubFallback(supportedAbis: Array<String>): FetchOutcome {
+        val driveOutcome = if (isValidDriveFileId(driveVersionJsonFileId)) {
+            fetchVersionJson(
+                url = driveDirectDownloadUrl(driveVersionJsonFileId, cacheBust = true),
+                supportedAbis = supportedAbis,
+                allowCleartextDownloadUrl = false,
+                isDriveMirror = true,
+                sourceLabel = "Google Drive version.json",
+            )
+        } else {
+            null
+        }
+
+        if (driveOutcome is FetchOutcome.Found) {
+            val release = driveOutcome.release
+            val githubFallbackUrl = release.fallbackDownloadUrl
+                ?: "https://github.com/$owner/$repo/releases/download/v${release.version}/${release.apkAssetName}"
+            return FetchOutcome.Found(release.copy(fallbackDownloadUrl = githubFallbackUrl))
+        }
+
         val cdnUrl =
             "https://github.com/$owner/$repo/releases/latest/download/version.json?t=" +
                 System.currentTimeMillis()
@@ -99,50 +118,27 @@ class AppUpdateChecker(
             allowCleartextDownloadUrl = false,
             sourceLabel = "version.json",
         )
-        val primaryOutcome = if (cdnOutcome == FetchOutcome.NotFound) {
+        val githubOutcome = if (cdnOutcome == FetchOutcome.NotFound) {
             fetchLatestReleaseApi(supportedAbis)
         } else {
             cdnOutcome
         }
 
-        if (primaryOutcome is FetchOutcome.Found) {
-            val fallbackUrl = primaryOutcome.release.fallbackDownloadUrl
+        if (githubOutcome is FetchOutcome.Found) {
+            val driveFallbackUrl = githubOutcome.release.fallbackDownloadUrl
                 ?: driveApkFileId.takeIf { isValidDriveFileId(it) }?.let { driveDirectDownloadUrl(it) }
-            return FetchOutcome.Found(primaryOutcome.release.copy(fallbackDownloadUrl = fallbackUrl))
+            return FetchOutcome.Found(githubOutcome.release.copy(fallbackDownloadUrl = driveFallbackUrl))
         }
 
-        if (!shouldFallbackToDrive(primaryOutcome) || !isValidDriveFileId(driveVersionJsonFileId)) {
-            return primaryOutcome
+        return if (
+            githubOutcome == FetchOutcome.NotFound &&
+            driveOutcome != null &&
+            driveOutcome != FetchOutcome.NotFound
+        ) {
+            driveOutcome
+        } else {
+            githubOutcome
         }
-
-        val driveOutcome = fetchVersionJson(
-            url = driveDirectDownloadUrl(driveVersionJsonFileId, cacheBust = true),
-            supportedAbis = supportedAbis,
-            allowCleartextDownloadUrl = false,
-            isDriveMirror = true,
-            sourceLabel = "Google Drive version.json",
-        )
-        return when (driveOutcome) {
-            is FetchOutcome.Found -> driveOutcome
-            is FetchOutcome.InvalidPayload -> driveOutcome
-            FetchOutcome.NotFound -> primaryOutcome
-            is FetchOutcome.HttpError -> {
-                if (primaryOutcome == FetchOutcome.NotFound) driveOutcome else primaryOutcome
-            }
-            is FetchOutcome.NetworkError -> {
-                if (primaryOutcome == FetchOutcome.NotFound) driveOutcome else primaryOutcome
-            }
-        }
-    }
-
-    private fun shouldFallbackToDrive(outcome: FetchOutcome): Boolean = when (outcome) {
-        FetchOutcome.NotFound,
-        is FetchOutcome.NetworkError,
-        -> true
-        is FetchOutcome.HttpError -> outcome.code == 403 || outcome.code in 500..599
-        is FetchOutcome.Found,
-        is FetchOutcome.InvalidPayload,
-        -> false
     }
 
     private fun httpErrorException(code: Int, source: String): IllegalStateException {
@@ -207,6 +203,8 @@ class AppUpdateChecker(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: IllegalArgumentException) {
+            FetchOutcome.InvalidPayload(sourceLabel)
         } catch (e: IOException) {
             FetchOutcome.NetworkError(e)
         }
@@ -243,6 +241,8 @@ class AppUpdateChecker(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: IllegalArgumentException) {
+            FetchOutcome.InvalidPayload("GitHub API")
         } catch (e: IOException) {
             FetchOutcome.NetworkError(e)
         }
@@ -514,8 +514,12 @@ class AppUpdateChecker(
             } else {
                 null
             }
-            val downloadUrl = if (overrideDownloadUrl != null) {
-                overrideDownloadUrl
+            val githubApkUrl = "https://github.com/$owner/$repo/releases/download/v$version/$assetName"
+            val downloadUrl: String
+            val fallbackDownloadUrl: String?
+            if (overrideDownloadUrl != null) {
+                downloadUrl = overrideDownloadUrl
+                fallbackDownloadUrl = null
             } else if (isDriveMirror) {
                 val resolvedDriveId = (
                     selectedAbiObj?.stringValue("driveApkFileId")
@@ -525,9 +529,11 @@ class AppUpdateChecker(
                     ?.ifBlank { null }
                     ?: defaultDriveApkFileId
                 if (!isValidDriveFileId(resolvedDriveId)) return null
-                driveDirectDownloadUrl(resolvedDriveId)
+                downloadUrl = driveDirectDownloadUrl(resolvedDriveId)
+                fallbackDownloadUrl = githubApkUrl
             } else {
-                "https://github.com/$owner/$repo/releases/download/v$version/$assetName"
+                downloadUrl = githubApkUrl
+                fallbackDownloadUrl = null
             }
 
             return RemoteReleaseInfo(
@@ -538,6 +544,7 @@ class AppUpdateChecker(
                 apkDownloadUrl = downloadUrl,
                 apkSizeBytes = sizeBytes,
                 sha256 = sha256,
+                fallbackDownloadUrl = fallbackDownloadUrl,
             )
         }
 

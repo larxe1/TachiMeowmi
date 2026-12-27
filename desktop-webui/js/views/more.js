@@ -457,7 +457,7 @@ export async function renderMoreView(container) {
                   : `<button type="button" class="btn-primary" id="sync-login-btn"${canSignIn ? '' : ' disabled'}>Sign in with Google</button>`}
               ${isConnected
                   ? `<button type="button" class="btn-secondary" id="sync-login-btn"${isBusy || authError ? ' disabled' : ''}>Reconnect Google</button>
-                     ${hasDriveFileScope ? `<a class="btn-tonal" href="#drive" style="text-decoration:none;">Open Drive Library</a>` : ''}
+                     ${hasDriveFileScope ? `<a class="btn-secondary" href="#drive" style="text-decoration:none;">Browse Drive Backups</a>` : ''}
                      <button type="button" class="btn-ghost" id="sync-logout-btn"${isBusy || authError ? ' disabled' : ''}>Sign Out</button>`
                   : ''}
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-left:auto;">

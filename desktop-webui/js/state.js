@@ -3,6 +3,7 @@
 const VALID_THEMES = new Set(['charcoal', 'oled', 'paper']);
 const VALID_MODES = new Set(['webtoon', 'paged-rtl', 'paged-ltr', 'double']);
 const VALID_FITS = new Set(['width', 'height', 'original']);
+const VALID_PAGE_SOURCES = new Set(['auto', 'drive', 'local_online']);
 
 const THEME_STORAGE_KEY = 'tachimeowmi.theme';
 const READER_PREFS_STORAGE_KEY = 'tachimeowmi.readerPrefs';
@@ -13,6 +14,7 @@ const DEFAULT_READER_PREFS = Object.freeze({
     brightness: 100,
     warmTint: 0,
     autoScrollSpeed: 0,
+    pageSource: 'auto',
 });
 
 function hasStorage() {
@@ -46,6 +48,7 @@ function normalizeReaderPrefs(raw) {
         brightness: Math.round(clampNumber(src.brightness, 20, 150, DEFAULT_READER_PREFS.brightness)),
         warmTint: Math.round(clampNumber(src.warmTint, 0, 100, DEFAULT_READER_PREFS.warmTint)),
         autoScrollSpeed: Math.round(clampNumber(src.autoScrollSpeed, 0, 100, DEFAULT_READER_PREFS.autoScrollSpeed)),
+        pageSource: VALID_PAGE_SOURCES.has(src.pageSource) ? src.pageSource : DEFAULT_READER_PREFS.pageSource,
     };
 }
 
@@ -106,6 +109,10 @@ export const store = {
             }
         }
         return next;
+    },
+
+    setReaderPref(key, value) {
+        return this.setReaderPrefs({ [key]: value });
     },
 
     showToast(msg, tone = 'info') {
