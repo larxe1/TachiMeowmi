@@ -1,4 +1,10 @@
-import { api, resolveAssetUrl } from '../graphql.js';
+import {
+    api,
+    filterCategoriesByVault,
+    filterMangasByVault,
+    resolveAssetUrl,
+    vaultBridge,
+} from '../graphql.js';
 import { store } from '../state.js';
 
 const CAT_BOOK_SVG = `
@@ -159,6 +165,14 @@ export async function renderHomeView(container) {
     let sortBy = appSettings.libraryDefaultSort;
     let mangas = [];
     let categories = [];
+    let vaultState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: [],
+    };
 
     function onSettingsChanged() {
         if (destroyed) return;
@@ -170,6 +184,32 @@ export async function renderHomeView(container) {
         renderFull();
     }
 
+    function onVaultChanged(event) {
+        if (destroyed) return;
+        if (event?.detail && typeof event.detail === 'object') {
+            vaultState = event.detail;
+            const visibleCatIds = new Set(
+                filterCategoriesByVault(categories, vaultState).map((c) => String(c.id)),
+            );
+            if (activeCategoryId !== 'all' && !visibleCatIds.has(String(activeCategoryId))) {
+                activeCategoryId = 'all';
+            }
+            renderFull();
+        } else {
+            void vaultBridge.getStatus().then((res) => {
+                if (destroyed) return;
+                vaultState = res.vault;
+                const visibleCatIds = new Set(
+                    filterCategoriesByVault(categories, vaultState).map((c) => String(c.id)),
+                );
+                if (activeCategoryId !== 'all' && !visibleCatIds.has(String(activeCategoryId))) {
+                    activeCategoryId = 'all';
+                }
+                renderFull();
+            });
+        }
+    }
+
     container.innerHTML = `
       <div class="page-header">
         <h1>Home</h1>
@@ -178,13 +218,15 @@ export async function renderHomeView(container) {
     `;
 
     try {
-        const [libRes, catRes] = await Promise.all([
+        const [libRes, catRes, vaultRes] = await Promise.all([
             api.getLibrary(),
             api.getCategories(),
+            vaultBridge.getStatus().catch(() => ({ vault: vaultState })),
         ]);
         if (destroyed) return () => {};
         mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
+        if (vaultRes?.vault) vaultState = vaultRes.vault;
     } catch (err) {
         if (destroyed) return () => {};
         container.innerHTML = `
@@ -202,11 +244,16 @@ export async function renderHomeView(container) {
         return () => { destroyed = true; };
     }
 
+    function getVisibleLibrary() {
+        return filterMangasByVault(mangas, vaultState);
+    }
+
     function getBaseLibrary() {
+        const visible = getVisibleLibrary();
         if (appSettings.downloadedOnly) {
-            return mangas.filter((m) => (Number(m.downloadCount) || 0) > 0);
+            return visible.filter((m) => (Number(m.downloadCount) || 0) > 0);
         }
-        return mangas;
+        return visible;
     }
 
     function getCategoryCount(catId, baseList = getBaseLibrary()) {
@@ -265,12 +312,13 @@ export async function renderHomeView(container) {
         if (!gridEl) return;
         const list = getFilteredAndSorted();
         if (list.length === 0) {
+            const visibleCount = getVisibleLibrary().length;
             const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
             gridEl.innerHTML = downloadedEmpty
                 ? `
                   <div class="empty-state" style="padding:48px 16px;">
                     <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No downloaded series</h3>
-                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Downloaded Only is active, and none of your ${mangas.length} library series have local downloads.</p>
+                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Downloaded Only is active, and none of your ${visibleCount} library series have local downloads.</p>
                     <button type="button" class="btn-secondary" id="home-disable-dl-only">Turn off Downloaded Only</button>
                   </div>`
                 : `
@@ -308,7 +356,8 @@ export async function renderHomeView(container) {
 
     function renderFull() {
         if (destroyed) return;
-        if (mangas.length === 0) {
+        const visibleLibrary = getVisibleLibrary();
+        if (visibleLibrary.length === 0) {
             container.innerHTML = `
               <div class="page-header">
                 <h1>Home</h1>
@@ -319,7 +368,7 @@ export async function renderHomeView(container) {
 
         const baseList = getBaseLibrary();
         const continueManga = getContinueReadingManga(baseList);
-        const visibleCats = categories
+        const visibleCats = filterCategoriesByVault(categories, vaultState)
             .filter((c) => c && (getCategoryCount(c.id, baseList) > 0 || Number(c.id) !== 0))
             .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
 
@@ -333,7 +382,7 @@ export async function renderHomeView(container) {
         ].join('');
 
         const dlOnlyNote = appSettings.downloadedOnly
-            ? `<div class="tnum" style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">Showing ${baseList.length} downloaded series of ${mangas.length} total.</div>`
+            ? `<div class="tnum" style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">Showing ${baseList.length} downloaded series of ${visibleLibrary.length} total.</div>`
             : '';
 
         container.innerHTML = `
@@ -394,6 +443,7 @@ export async function renderHomeView(container) {
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
     }
 
     renderFull();
@@ -402,6 +452,7 @@ export async function renderHomeView(container) {
         destroyed = true;
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+            window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
         }
     };
 }

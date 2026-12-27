@@ -1,4 +1,4 @@
-import { api, resolveAssetUrl } from '../graphql.js';
+import { api, isMangaHiddenByVault, resolveAssetUrl, vaultBridge } from '../graphql.js';
 import { store } from '../state.js';
 
 const DOWNLOAD_ICON = `
@@ -52,9 +52,65 @@ export async function renderUpdatesView(container) {
     let destroyed = false;
     let pollTimer = null;
     let activeTab = 'updates';
+    let rawUpdates = [];
+    let rawLibrary = [];
     let updates = [];
     let historyItems = [];
+    let vaultState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: [],
+    };
     let updateStatus = { isRunning: false, totalJobs: 0, finishedJobs: 0 };
+
+    function applyVaultFilters() {
+        const libById = new Map();
+        for (const m of rawLibrary) {
+            if (m && m.id !== undefined && m.id !== null) {
+                libById.set(String(m.id), m);
+            }
+        }
+
+        updates = rawUpdates
+            .filter((ch) => {
+                if (!ch) return false;
+                if (ch.manga && ch.manga.inLibrary === false) return false;
+                if (ch.manga && isMangaHiddenByVault(ch.manga, vaultState)) return false;
+                const full = ch.manga?.id !== undefined ? libById.get(String(ch.manga.id)) : null;
+                if (full && isMangaHiddenByVault(full, vaultState)) return false;
+                return true;
+            })
+            .sort((a, b) => toEpochMs(b.fetchedAt || b.uploadDate) - toEpochMs(a.fetchedAt || a.uploadDate));
+
+        historyItems = rawLibrary
+            .filter((m) => (
+                m
+                && !isMangaHiddenByVault(m, vaultState)
+                && m.lastReadChapter
+                && m.lastReadChapter.id
+                && toEpochMs(m.lastReadChapter.lastReadAt) > 0
+            ))
+            .sort((a, b) => toEpochMs(b.lastReadChapter.lastReadAt) - toEpochMs(a.lastReadChapter.lastReadAt));
+    }
+
+    function onVaultChanged(event) {
+        if (destroyed) return;
+        if (event?.detail && typeof event.detail === 'object') {
+            vaultState = event.detail;
+            applyVaultFilters();
+            renderBody();
+        } else {
+            void vaultBridge.getStatus().then((res) => {
+                if (destroyed) return;
+                vaultState = res.vault;
+                applyVaultFilters();
+                renderBody();
+            });
+        }
+    }
 
     function clearPoll() {
         if (pollTimer) {
@@ -126,21 +182,16 @@ export async function renderUpdatesView(container) {
     }
 
     async function loadData() {
-        const [updRes, libRes, statusRes] = await Promise.all([
+        const [updRes, libRes, statusRes, vaultRes] = await Promise.all([
             api.getRecentUpdates(),
             api.getLibrary(),
             api.getLibraryUpdateStatus().catch(() => ({ isRunning: false, totalJobs: 0, finishedJobs: 0 })),
+            vaultBridge.getStatus().catch(() => ({ vault: vaultState })),
         ]);
-        const rawUpdates = Array.isArray(updRes) ? updRes : (updRes?.nodes || []);
-        updates = rawUpdates
-            .filter((ch) => ch && (!ch.manga || ch.manga.inLibrary !== false))
-            .sort((a, b) => toEpochMs(b.fetchedAt || b.uploadDate) - toEpochMs(a.fetchedAt || a.uploadDate));
-
-        const rawLib = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
-        historyItems = rawLib
-            .filter((m) => m && m.lastReadChapter && m.lastReadChapter.id && toEpochMs(m.lastReadChapter.lastReadAt) > 0)
-            .sort((a, b) => toEpochMs(b.lastReadChapter.lastReadAt) - toEpochMs(a.lastReadChapter.lastReadAt));
-
+        rawUpdates = Array.isArray(updRes) ? updRes : (updRes?.nodes || []);
+        rawLibrary = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+        if (vaultRes?.vault) vaultState = vaultRes.vault;
+        applyVaultFilters();
         updateStatus = normalizeStatus(statusRes);
     }
 
@@ -331,10 +382,17 @@ export async function renderUpdatesView(container) {
         }
     }
 
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
+    }
+
     await init();
 
     return () => {
         destroyed = true;
         clearPoll();
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
+        }
     };
 }

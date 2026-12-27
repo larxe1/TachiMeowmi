@@ -21,9 +21,15 @@ class MeowmiChapterBackupWorker(
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result {
-        val manager = context.appGraph.meowmiChapterBackupManager
         val action = inputData.getString(KEY_ACTION) ?: return Result.success()
+        if (isRetiredAction(action)) {
+            logcat(LogPriority.INFO) {
+                "MeowmiChapterBackupWorker retired action '$action' ignored as no-op"
+            }
+            return Result.success()
+        }
 
+        val manager = context.appGraph.meowmiChapterBackupManager
         val outcome: kotlin.Result<*> = when (action) {
             ACTION_UPLOAD_CHAPTER -> {
                 val mangaId = inputData.getLong(KEY_MANGA_ID, -1L)
@@ -33,12 +39,10 @@ class MeowmiChapterBackupWorker(
                 }
                 manager.backupSingleChapterNow(mangaId = mangaId, chapterId = chapterId)
             }
-            ACTION_DELETE_CHAPTERS -> {
-                val hashes = inputData.getStringArray(KEY_CHAPTER_HASHES)?.toList().orEmpty()
-                if (hashes.isEmpty()) {
-                    return Result.success()
-                }
-                manager.deleteChaptersFromDriveNow(hashes)
+            ACTION_TRASH_EXPLICIT_CHAPTERS -> {
+                val intentId = inputData.getString(KEY_INTENT_ID)?.takeIf { it.isNotBlank() }
+                    ?: return Result.success()
+                manager.executeExplicitTrashIntentNow(intentId)
             }
             ACTION_BACKUP_ALL -> {
                 manager.backupAllExistingDownloadsNow()
@@ -80,14 +84,24 @@ class MeowmiChapterBackupWorker(
         const val KEY_MANGA_ID = "manga_id"
         const val KEY_CHAPTER_ID = "chapter_id"
         const val KEY_CHAPTER_HASHES = "chapter_hashes"
+        const val KEY_INTENT_ID = "intent_id"
 
         const val ACTION_UPLOAD_CHAPTER = "upload_chapter"
         const val ACTION_DELETE_CHAPTERS = "delete_chapters"
+        const val ACTION_TRASH_EXPLICIT_CHAPTERS = "trash_explicit_chapters"
         const val ACTION_BACKUP_ALL = "backup_all"
         const val ACTION_RESTORE_ALL = "restore_all"
 
         private const val MAX_RETRY_ATTEMPTS = 3
-        private const val DELETE_BATCH_CHUNK_SIZE = 100
+
+        internal fun isRetiredAction(action: String?): Boolean = action == ACTION_DELETE_CHAPTERS
+
+        internal fun buildTrashIntentData(intentId: String): Data {
+            return Data.Builder()
+                .putString(KEY_ACTION, ACTION_TRASH_EXPLICIT_CHAPTERS)
+                .putString(KEY_INTENT_ID, intentId)
+                .build()
+        }
 
         fun enqueueUploadChapter(
             context: Context,
@@ -119,30 +133,36 @@ class MeowmiChapterBackupWorker(
             )
         }
 
+        @Suppress("UNUSED_PARAMETER")
         fun enqueueDeleteChapters(
             context: Context,
             chapterHashes: List<String>,
         ) {
-            if (chapterHashes.isEmpty()) return
+            // Retired: automatic local-to-cloud deletion is disabled by policy.
+        }
+
+        fun enqueueTrashIntent(
+            context: Context,
+            intentId: String,
+        ) {
+            if (intentId.isBlank()) return
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
-            chapterHashes.distinct().chunked(DELETE_BATCH_CHUNK_SIZE).forEach { chunk ->
-                val data = Data.Builder()
-                    .putString(KEY_ACTION, ACTION_DELETE_CHAPTERS)
-                    .putStringArray(KEY_CHAPTER_HASHES, chunk.toTypedArray())
-                    .build()
+            val data = buildTrashIntentData(intentId)
+            val request = OneTimeWorkRequestBuilder<MeowmiChapterBackupWorker>()
+                .setConstraints(constraints)
+                .setInputData(data)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .addTag(TAG_CHAPTER_BACKUP)
+                .build()
 
-                val request = OneTimeWorkRequestBuilder<MeowmiChapterBackupWorker>()
-                    .setConstraints(constraints)
-                    .setInputData(data)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
-                    .addTag(TAG_CHAPTER_BACKUP)
-                    .build()
-
-                context.workManager.enqueue(request)
-            }
+            context.workManager.enqueueUniqueWork(
+                "meowmi_cbz_trash_$intentId",
+                ExistingWorkPolicy.KEEP,
+                request,
+            )
         }
 
         fun enqueueBackupAll(

@@ -4,7 +4,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { api, bookmarksBridge, driveBridge, gql, resolveAssetUrl, syncBridge, synopsisBridge, updaterBridge } from '../js/graphql.js';
+import {
+    api,
+    bookmarksBridge,
+    driveBridge,
+    filterCategoriesByVault,
+    filterMangasByVault,
+    getMangaVaultKey,
+    gql,
+    isCategoryHiddenByVault,
+    isItemHiddenByVault,
+    isMangaHiddenByVault,
+    resolveAssetUrl,
+    syncBridge,
+    synopsisBridge,
+    updaterBridge,
+    vaultBridge,
+} from '../js/graphql.js';
 import { store } from '../js/state.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -705,16 +721,19 @@ test('syncBridge.updateSettings and driveBridge hit exact contract endpoints wit
     );
 });
 
-test('more.js exposes Drive chapter backup toggles and reader/manga expose Drive controls', () => {
+test('more.js enforces Keep-Drive-Copy policy and reader/manga expose Drive controls', () => {
     const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
     const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
     const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
     const stateJs = fs.readFileSync(path.join(webuiRoot, 'js', 'state.js'), 'utf8');
 
     assert.match(moreJs, /id="sync-backup-chapters-toggle"/);
-    assert.match(moreJs, /id="sync-delete-drive-toggle"/);
+    assert.equal(/id="sync-delete-drive-toggle"/.test(moreJs), false, 'Automatic Drive delete toggle must be removed');
+    assert.equal(/id="set-sync-delete-drive"/.test(moreJs), false, 'Settings automatic Drive delete toggle must be removed');
+    assert.equal(/Delete chapter from Google Drive when deleted locally/.test(moreJs), false);
+    assert.match(moreJs, /Keep-Drive-Copy policy/);
+    assert.match(moreJs, /explicit Move-to-Trash actions only/);
     assert.match(moreJs, /Back up downloaded chapters to Google Drive \(\.cbz\)/);
-    assert.match(moreJs, /Delete chapter from Google Drive when deleted locally/);
     assert.match(moreJs, /Browse Drive Backups/);
     assert.match(moreJs, /href="#drive"/);
     assert.match(stateJs, /pageSource:\s*'auto'/);
@@ -729,6 +748,7 @@ test('more.js exposes Drive chapter backup toggles and reader/manga expose Drive
     assert.match(mangaJs, /data-cf="drive"/);
     assert.match(mangaJs, /Read from Drive/);
     assert.match(mangaJs, /Back up to Drive/);
+    assert.equal(/driveBridge\.deleteChapterBackup/.test(mangaJs), false, 'Local download delete must not auto-delete Drive copy');
 });
 
 test('store readerPrefs default pageSource to auto and validate setReaderPref values', () => {
@@ -1024,5 +1044,342 @@ test('Release 1 manifest, icons, and view contracts are present with zero emojis
         ['browse.js', browseJs],
     ]) {
         assert.equal(emojiRe.test(content), false, `${name} must not contain emojis`);
+    }
+});
+
+test('syncBridge.confirmRemoval and OFFLINE_SYNC_STATUS Phase 1B fields work as contracted', async () => {
+    await withMockFetch(
+        async () => new Response('Not found', { status: 404 }),
+        async () => {
+            await syncBridge.loadConfig(true);
+            const offline = await syncBridge.getStatus();
+            assert.equal(offline.deleteDriveBackupOnLocalDelete, false);
+            assert.equal(offline.pendingRemovalReview, null);
+            assert.equal(offline.oldWriterWarning, '');
+        },
+    );
+
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'phase1b-tok',
+                        version: '1.0.8',
+                        build: 13,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true, status: { available: true, pendingRemovalReview: null } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            calls.length = 0;
+
+            await syncBridge.confirmRemoval('tok-abc', 'confirm');
+            await syncBridge.confirmRemoval(12345, 'cancel');
+
+            assert.equal(calls.length, 2);
+            assert.equal(calls[0].init.method, 'POST');
+            assert.equal(new URL(calls[0].url).pathname, '/sync/confirm-removal');
+            assert.equal(calls[0].init.headers['X-Meowmi-Token'], 'phase1b-tok');
+            assert.deepEqual(JSON.parse(calls[0].init.body), { token: 'tok-abc', action: 'confirm' });
+
+            assert.equal(calls[1].init.method, 'POST');
+            assert.equal(new URL(calls[1].url).pathname, '/sync/confirm-removal');
+            assert.deepEqual(JSON.parse(calls[1].init.body), { token: '12345', action: 'cancel' });
+
+            await assert.rejects(
+                () => syncBridge.confirmRemoval('tok-abc', 'delete'),
+                /confirm.*cancel/i,
+            );
+        },
+    );
+});
+
+test('vaultBridge covers all 5 endpoints and fails closed when offline', async () => {
+    await withMockFetch(
+        async () => new Response('Not found', { status: 404 }),
+        async () => {
+            await syncBridge.loadConfig(true);
+            const offline = await vaultBridge.getStatus();
+            assert.deepEqual(offline, {
+                ok: false,
+                offline: true,
+                vault: {
+                    enabled: false,
+                    hasPin: false,
+                    isUnlocked: false,
+                    acceptedLocalDbCaveat: false,
+                    hiddenCategoryNames: [],
+                    hiddenMangaKeys: [],
+                },
+            });
+        },
+    );
+
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'vault-tok',
+                        version: '1.0.8',
+                        build: 13,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    vault: {
+                        enabled: true,
+                        hasPin: true,
+                        isUnlocked: init.method === 'GET' ? false : url.endsWith('/unlock'),
+                        acceptedLocalDbCaveat: true,
+                        hiddenCategoryNames: ['Private'],
+                        hiddenMangaKeys: ['99|/manga/secret'],
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            calls.length = 0;
+
+            const status = await vaultBridge.getStatus();
+            assert.equal(status.ok, true);
+            assert.equal(status.vault.enabled, true);
+            assert.equal(status.vault.isUnlocked, false);
+            assert.deepEqual(status.vault.hiddenCategoryNames, ['Private']);
+            assert.deepEqual(status.vault.hiddenMangaKeys, ['99|/manga/secret']);
+
+            await vaultBridge.setup('4321', true);
+            await vaultBridge.unlock('4321');
+            await vaultBridge.lock();
+            await vaultBridge.disable('4321');
+
+            assert.equal(calls.length, 5);
+            for (const c of calls) {
+                assert.equal(c.init.headers['X-Meowmi-Token'], 'vault-tok');
+            }
+            assert.equal(calls[0].init.method, 'GET');
+            assert.equal(new URL(calls[0].url).pathname, '/vault/status');
+
+            assert.equal(calls[1].init.method, 'POST');
+            assert.equal(new URL(calls[1].url).pathname, '/vault/setup');
+            assert.deepEqual(JSON.parse(calls[1].init.body), { pin: '4321', acceptedLocalDbCaveat: true });
+
+            assert.equal(calls[2].init.method, 'POST');
+            assert.equal(new URL(calls[2].url).pathname, '/vault/unlock');
+            assert.deepEqual(JSON.parse(calls[2].init.body), { pin: '4321' });
+
+            assert.equal(calls[3].init.method, 'POST');
+            assert.equal(new URL(calls[3].url).pathname, '/vault/lock');
+
+            assert.equal(calls[4].init.method, 'POST');
+            assert.equal(new URL(calls[4].url).pathname, '/vault/disable');
+            assert.deepEqual(JSON.parse(calls[4].init.body), { pin: '4321' });
+        },
+    );
+});
+
+test('Vault privacy-wins filtering hides mixed public+Vault titles when locked or disabled and reveals when unlocked', () => {
+    const publicCat = { id: 1, name: 'Shonen' };
+    const vaultCat = { id: 2, name: 'Private' };
+    const vaultCatLower = { id: 3, name: '  private  ' };
+
+    const publicManga = {
+        id: 10,
+        sourceId: '100',
+        url: '/manga/public',
+        title: 'Public Series',
+        categories: { nodes: [publicCat] },
+    };
+    const mixedManga = {
+        id: 11,
+        sourceId: '100',
+        url: '/manga/mixed',
+        title: 'Mixed Series',
+        categories: { nodes: [publicCat, vaultCat] },
+    };
+    const keyedVaultManga = {
+        id: 12,
+        sourceId: '200',
+        url: '/manga/keyed',
+        title: 'Keyed Secret',
+        categories: { nodes: [publicCat] },
+    };
+
+    const lockedState = {
+        enabled: true,
+        hasPin: true,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: true,
+        hiddenCategoryNames: ['Private'],
+        hiddenMangaKeys: ['200|/manga/keyed'],
+    };
+    const disabledWithHiddenState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: ['Private'],
+        hiddenMangaKeys: ['200|/manga/keyed'],
+    };
+    const unlockedState = {
+        enabled: true,
+        hasPin: true,
+        isUnlocked: true,
+        acceptedLocalDbCaveat: true,
+        hiddenCategoryNames: ['Private'],
+        hiddenMangaKeys: ['200|/manga/keyed'],
+    };
+
+    assert.equal(getMangaVaultKey(keyedVaultManga), '200|/manga/keyed');
+
+    // Locked state: fail-closed, mixed category stays hidden
+    assert.equal(isCategoryHiddenByVault(publicCat, lockedState), false);
+    assert.equal(isCategoryHiddenByVault(vaultCat, lockedState), true);
+    assert.equal(isCategoryHiddenByVault(vaultCatLower, lockedState), true);
+    assert.equal(isMangaHiddenByVault(publicManga, lockedState), false);
+    assert.equal(isMangaHiddenByVault(mixedManga, lockedState), true);
+    assert.equal(isMangaHiddenByVault(keyedVaultManga, lockedState), true);
+    assert.equal(isItemHiddenByVault({ manga: mixedManga }, lockedState), true);
+    assert.equal(isItemHiddenByVault({ manga: publicManga }, lockedState), false);
+    assert.deepEqual(
+        filterCategoriesByVault([publicCat, vaultCat, vaultCatLower], lockedState).map((c) => c.id),
+        [1],
+    );
+    assert.deepEqual(
+        filterMangasByVault([publicManga, mixedManga, keyedVaultManga], lockedState).map((m) => m.id),
+        [10],
+    );
+
+    // Disabled state with hidden lists: still fail-closed because isUnlocked !== true
+    assert.equal(isMangaHiddenByVault(mixedManga, disabledWithHiddenState), true);
+    assert.equal(isMangaHiddenByVault(keyedVaultManga, disabledWithHiddenState), true);
+    assert.deepEqual(
+        filterMangasByVault([publicManga, mixedManga, keyedVaultManga], disabledWithHiddenState).map((m) => m.id),
+        [10],
+    );
+
+    // Missing isUnlocked fails closed
+    assert.equal(
+        isMangaHiddenByVault(mixedManga, { hiddenCategoryNames: ['Private'], hiddenMangaKeys: [] }),
+        true,
+    );
+
+    // Unlocked state: all visible
+    assert.equal(isCategoryHiddenByVault(vaultCat, unlockedState), false);
+    assert.equal(isMangaHiddenByVault(mixedManga, unlockedState), false);
+    assert.equal(isMangaHiddenByVault(keyedVaultManga, unlockedState), false);
+    assert.deepEqual(
+        filterCategoriesByVault([publicCat, vaultCat], unlockedState).map((c) => c.id),
+        [1, 2],
+    );
+    assert.deepEqual(
+        filterMangasByVault([publicManga, mixedManga, keyedVaultManga], unlockedState).map((m) => m.id),
+        [10, 11, 12],
+    );
+});
+
+test('Phase 1A-1C UI contracts, XSS escaping, and zero-storage PIN rules hold', () => {
+    const appJs = fs.readFileSync(path.join(webuiRoot, 'js', 'app.js'), 'utf8');
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+    const homeJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'home.js'), 'utf8');
+    const updatesJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'updates.js'), 'utf8');
+    const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
+    const browseJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'browse.js'), 'utf8');
+    const stylesCss = fs.readFileSync(path.join(webuiRoot, 'styles.css'), 'utf8');
+
+    // app.js Vault unlocked pill
+    assert.match(appJs, /tachimeowmi:vault-changed/);
+    assert.match(appJs, /vaultBridge\.getStatus/);
+    assert.match(appJs, /mode-pill is-vault/);
+    assert.match(appJs, /Vault Unlocked/);
+    assert.match(appJs, /Lock Vault/);
+
+    // more.js 1A, 1B, 1C
+    assert.match(moreJs, /Keep-Drive-Copy policy/);
+    assert.match(moreJs, /Sync Removal Review Needed/);
+    assert.match(moreJs, /Confirm Removal/);
+    assert.match(moreJs, /Cancel &amp; Keep Baseline/);
+    assert.match(moreJs, /syncBridge\.confirmRemoval/);
+    assert.match(moreJs, /sync-old-writer-banner/);
+    assert.match(moreJs, /store\.escapeHtml\(warningText\)/);
+    assert.match(moreJs, /store\.escapeHtml\(reason\)/);
+    assert.match(moreJs, /samples\.map\(\(t\) => `<li>\$\{store\.escapeHtml\(t\)\}<\/li>`\)/);
+    assert.match(moreJs, /Set Up Windows Vault \(PIN\)/);
+    assert.ok(
+        moreJs.includes("I understand this Windows UI PIN lock does not encrypt Suwayomi's local database or localhost API (127.0.0.1:4567)."),
+        'Exact local DB caveat disclosure text must be present in more.js',
+    );
+    assert.match(moreJs, /vault-setup-disclosure/);
+    assert.match(moreJs, /Unlock Vault/);
+    assert.match(moreJs, /Lock Vault/);
+    assert.match(moreJs, /Disable Vault/);
+    assert.match(moreJs, /filterMangasByVault\(statsLibrary,\s*vaultState\)/);
+    assert.match(moreJs, /more-vault-card/);
+    assert.match(moreJs, /settings-vault-card/);
+    assert.match(moreJs, /removeEventListener\('tachimeowmi:vault-changed'/);
+
+    // home.js, updates.js, browse.js, manga.js listeners & cleanup
+    for (const [name, src] of [
+        ['home.js', homeJs],
+        ['updates.js', updatesJs],
+        ['manga.js', mangaJs],
+        ['browse.js', browseJs],
+    ]) {
+        assert.match(src, /addEventListener\('tachimeowmi:vault-changed'/, `${name} must listen for vault-changed`);
+        assert.match(src, /removeEventListener\('tachimeowmi:vault-changed'/, `${name} must clean up vault-changed`);
+        assert.equal(/localStorage|sessionStorage/i.test(src), false, `${name} must never store Vault PINs in Web Storage`);
+    }
+    assert.equal(/localStorage|sessionStorage/i.test(moreJs), false, 'more.js must never store Vault PINs in Web Storage');
+
+    // Direct #manga/:id gate leaks zero title/cover/chapters when locked
+    assert.match(mangaJs, /if \(isMangaHiddenByVault\(manga, vaultState\)\) \{\s*renderVaultGate\(\);\s*return;\s*\}/);
+    const gateFnMatch = mangaJs.match(/function renderVaultGate\(\) \{[\s\S]*?\n    \}/);
+    assert.ok(gateFnMatch, 'renderVaultGate must exist in manga.js');
+    assert.equal(/manga\.title|manga\.thumbnailUrl|manga\.description|manga\.chapters/.test(gateFnMatch[0]), false, 'Vault gate must not leak manga metadata');
+
+    // Required editorial CSS classes
+    for (const cls of [
+        '.sync-review-card',
+        '.sync-old-writer-banner',
+        '.vault-card',
+        '.vault-disclosure-box',
+        '.vault-gate',
+        '.mode-pill.is-vault',
+    ]) {
+        assert.ok(stylesCss.includes(cls), `styles.css must define ${cls}`);
+    }
+
+    // Zero emojis in updated files
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    for (const [name, src] of [
+        ['app.js', appJs],
+        ['updates.js', updatesJs],
+        ['styles.css', stylesCss],
+    ]) {
+        assert.equal(emojiRe.test(src), false, `${name} must not contain emojis`);
     }
 });

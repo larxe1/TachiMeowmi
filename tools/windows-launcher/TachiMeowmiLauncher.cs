@@ -635,6 +635,178 @@ namespace TachiMeowmiLauncher
                 }
                 catch { }
             }
+
+            // SYNC-001 Phase 1A/1B/1C offline self-tests
+            string syncTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sync-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(syncTempDir);
+
+                // 1A: cloudDeletePolicyVersion=2 migration resets legacy deleteDriveBackupOnLocalDelete=true to false
+                string legacyCfgPath = Path.Combine(syncTempDir, "config.json");
+                File.WriteAllText(
+                    legacyCfgPath,
+                    "{\"googleClientId\":\"\",\"deleteDriveBackupOnLocalDelete\":true,\"cloudDeletePolicyVersion\":1}",
+                    new UTF8Encoding(false));
+                Dictionary<string, object> migratedCfg = BridgeHelper.LoadConfig(legacyCfgPath, true);
+                if (BridgeHelper.GetConfigBool(migratedCfg, "deleteDriveBackupOnLocalDelete", true))
+                    errors.Add("cloudDeletePolicyVersion migration failed to reset deleteDriveBackupOnLocalDelete to false");
+                if (BridgeHelper.GetConfigInt(migratedCfg, "cloudDeletePolicyVersion", 0, 0, 100) != 2)
+                    errors.Add("cloudDeletePolicyVersion migration did not persist version 2");
+                string persistedCfgRaw = File.ReadAllText(legacyCfgPath, Encoding.UTF8);
+                JavaScriptSerializer checkJs = new JavaScriptSerializer();
+                Dictionary<string, object> reloadedCfg = checkJs.Deserialize<Dictionary<string, object>>(persistedCfgRaw);
+                if (reloadedCfg == null ||
+                    BridgeHelper.GetConfigBool(reloadedCfg, "deleteDriveBackupOnLocalDelete", true) ||
+                    BridgeHelper.GetConfigInt(reloadedCfg, "cloudDeletePolicyVersion", 0, 0, 100) != 2)
+                {
+                    errors.Add("cloudDeletePolicyVersion migration was not persisted to disk");
+                }
+                if (BridgeHelper.GetConfigBool(reloadedCfg, "windowsVaultEnabled", true))
+                    errors.Add("windowsVaultEnabled should default to false");
+
+                // 1A: Trash metadata validation helper
+                string trashErr;
+                Dictionary<string, object> validCaps = new Dictionary<string, object>();
+                validCaps["canTrash"] = true;
+                Dictionary<string, object> validProps = new Dictionary<string, object>();
+                validProps["tachimeowmiRole"] = "chapter_cbz";
+                validProps["tachimeowmiChapterHash"] = "0123456789abcdef0123456789abcdef";
+                validProps["tachimeowmiMangaKey"] = "123|/manga/test";
+                Dictionary<string, object> validMeta = new Dictionary<string, object>();
+                validMeta["id"] = "abc12345678";
+                validMeta["trashed"] = false;
+                validMeta["capabilities"] = validCaps;
+                validMeta["appProperties"] = validProps;
+                if (!DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "0123456789abcdef0123456789abcdef", "123|/manga/test", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata rejected valid target: " + trashErr);
+                validMeta["trashed"] = true;
+                if (DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "0123456789abcdef0123456789abcdef", "123|/manga/test", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata should reject already trashed file");
+                validMeta["trashed"] = false;
+                validCaps["canTrash"] = false;
+                if (DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "0123456789abcdef0123456789abcdef", "123|/manga/test", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata should reject canTrash=false");
+                validCaps["canTrash"] = true;
+                validProps["tachimeowmiRole"] = "other_file";
+                if (DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "0123456789abcdef0123456789abcdef", "123|/manga/test", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata should reject wrong role");
+                validProps["tachimeowmiRole"] = "chapter_cbz";
+                if (DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "ffffffffffffffffffffffffffffffff", "123|/manga/test", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata should reject mismatched chapterHash");
+                if (DriveLibraryService.ValidateTrashTargetMetadata(validMeta, "0123456789abcdef0123456789abcdef", "999|/manga/other", out trashErr))
+                    errors.Add("ValidateTrashTargetMetadata should reject mismatched mangaKey");
+
+                // 1B: confirm-removal token validation
+                if (!SyncService.IsValidConfirmRemovalToken("rev_token-1234"))
+                    errors.Add("IsValidConfirmRemovalToken rejected valid token");
+                if (SyncService.IsValidConfirmRemovalToken("bad token\" --flag"))
+                    errors.Add("IsValidConfirmRemovalToken should reject unsafe token");
+
+                // 1C: VaultService PBKDF2 setup, unlock, lock, disable & backup exclusion
+                string vaultPath = Path.Combine(syncTempDir, "vault_state.json");
+                string hiddenPath = Path.Combine(syncTempDir, "vault_hidden_categories.json");
+                File.WriteAllText(
+                    hiddenPath,
+                    "{\"hiddenCategoryNames\":[\"Secret Vault\"],\"hiddenMangaKeys\":[\"42|/manga/hidden\"]}",
+                    new UTF8Encoding(false));
+
+                VaultService vault = new VaultService(vaultPath, syncTempDir, legacyCfgPath);
+
+                // Backup exclusion while disabled
+                if (!vault.ShouldSkipMangaForBackup("42|/manga/hidden", new string[] { "Reading" }))
+                    errors.Add("Vault disabled should skip hiddenMangaKeys");
+                if (!vault.ShouldSkipMangaForBackup("99|/manga/mixed", new string[] { "Reading", "secret vault" }))
+                    errors.Add("Vault disabled should skip hiddenCategoryNames (case-insensitive)");
+                if (vault.ShouldSkipMangaForBackup("99|/manga/public", new string[] { "Reading" }))
+                    errors.Add("Vault disabled should allow non-Vault manga");
+
+                int vh;
+                string vc;
+                string ve;
+                // Reject missing caveat
+                vault.Setup("1234", false, out vh, out vc, out ve);
+                if (vh != 400)
+                    errors.Add("VaultService.Setup should reject missing acceptedLocalDbCaveat");
+                // Reject short PIN
+                vault.Setup("123", true, out vh, out vc, out ve);
+                if (vh != 400)
+                    errors.Add("VaultService.Setup should reject short PIN");
+                // Reject over-long PIN
+                vault.Setup("12345678901234567", true, out vh, out vc, out ve);
+                if (vh != 400)
+                    errors.Add("VaultService.Setup should reject PIN > 16 chars");
+
+                // Valid setup
+                Dictionary<string, object> setupStatus = vault.Setup("987654", true, out vh, out vc, out ve);
+                if (vh != 200 || setupStatus == null || !(bool)setupStatus["enabled"] || !(bool)setupStatus["isUnlocked"])
+                    errors.Add("VaultService.Setup valid call failed");
+
+                string vaultRaw = File.ReadAllText(vaultPath, Encoding.UTF8);
+                if (vaultRaw.IndexOf("987654", StringComparison.Ordinal) >= 0)
+                    errors.Add("VaultService must never store plaintext PIN on disk");
+
+                Dictionary<string, object> cfgAfterSetup = BridgeHelper.LoadConfig(legacyCfgPath, false);
+                if (!BridgeHelper.GetConfigBool(cfgAfterSetup, "windowsVaultEnabled", false))
+                    errors.Add("VaultService.Setup did not enable windowsVaultEnabled in config.json");
+
+                // When enabled & unlocked, hidden items are allowed
+                if (vault.ShouldSkipMangaForBackup("42|/manga/hidden", new string[] { "Secret Vault" }))
+                    errors.Add("Unlocked Vault should allow backup of hidden manga");
+
+                // Fresh instance MUST start locked on app start
+                VaultService restartedVault = new VaultService(vaultPath, syncTempDir, legacyCfgPath);
+                Dictionary<string, object> restartedStatus = restartedVault.GetStatus();
+                if (!(bool)restartedStatus["enabled"] || (bool)restartedStatus["isUnlocked"])
+                    errors.Add("VaultService must always start locked on fresh instance");
+                if (!restartedVault.ShouldSkipMangaForBackup("42|/manga/hidden", new string[] { "Reading" }))
+                    errors.Add("Locked Vault should skip hiddenMangaKeys");
+                if (!restartedVault.ShouldSkipMangaForBackup("77|/manga/catonly", new string[] { "Secret Vault" }))
+                    errors.Add("Locked Vault should skip hiddenCategoryNames");
+
+                // Lock
+                Dictionary<string, object> lockedStatus = vault.Lock();
+                if ((bool)lockedStatus["isUnlocked"])
+                    errors.Add("VaultService.Lock did not lock vault");
+
+                // Unlock wrong PIN -> 403 INVALID_PIN
+                vault.Unlock("000000", out vh, out vc, out ve);
+                if (vh != 403 || !string.Equals(vc, "INVALID_PIN", StringComparison.Ordinal))
+                    errors.Add("VaultService.Unlock wrong PIN should return 403 INVALID_PIN");
+
+                // Unlock correct PIN -> 200
+                Dictionary<string, object> unlockedStatus = vault.Unlock("987654", out vh, out vc, out ve);
+                if (vh != 200 || unlockedStatus == null || !(bool)unlockedStatus["isUnlocked"])
+                    errors.Add("VaultService.Unlock correct PIN failed");
+
+                // Disable wrong PIN -> 403
+                vault.Disable("111111", out vh, out vc, out ve);
+                if (vh != 403 || !string.Equals(vc, "INVALID_PIN", StringComparison.Ordinal))
+                    errors.Add("VaultService.Disable wrong PIN should return 403 INVALID_PIN");
+
+                // Disable correct PIN -> 200, windowsVaultEnabled=false, hidden file intact
+                Dictionary<string, object> disabledStatus = vault.Disable("987654", out vh, out vc, out ve);
+                if (vh != 200 || disabledStatus == null || (bool)disabledStatus["enabled"] || (bool)disabledStatus["isUnlocked"])
+                    errors.Add("VaultService.Disable correct PIN failed");
+                Dictionary<string, object> cfgAfterDisable = BridgeHelper.LoadConfig(legacyCfgPath, false);
+                if (BridgeHelper.GetConfigBool(cfgAfterDisable, "windowsVaultEnabled", true))
+                    errors.Add("VaultService.Disable did not set windowsVaultEnabled=false in config.json");
+                if (!File.Exists(hiddenPath))
+                    errors.Add("VaultService.Disable must not purge Vault metadata files");
+            }
+            catch (Exception ex)
+            {
+                errors.Add("SYNC-001 Phase 1A-1C self-test threw: " + ex.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(syncTempDir))
+                        Directory.Delete(syncTempDir, true);
+                }
+                catch { }
+            }
         }
     }
 
@@ -808,6 +980,56 @@ namespace TachiMeowmiLauncher
         public static string GetLastSyncSummaryPath()
         {
             return Path.Combine(GetSyncStateDir(), "last_sync_summary.json");
+        }
+
+        public static string GetPendingRemovalReviewPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "pending_removal_review.json");
+        }
+
+        public static string GetVaultStatePath()
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(local, "TachiMeowmi", "vault_state.json");
+        }
+
+        public static string GetVaultHiddenCategoriesPath(string syncStateDir)
+        {
+            string dir = string.IsNullOrEmpty(syncStateDir) ? GetSyncStateDir() : syncStateDir;
+            return Path.Combine(dir, "vault_hidden_categories.json");
+        }
+
+        public static Dictionary<string, object> LoadPendingRemovalReview()
+        {
+            string path = GetPendingRemovalReviewPath();
+            if (!File.Exists(path)) return null;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                js.MaxJsonLength = 8 * 1024 * 1024;
+                return js.Deserialize<Dictionary<string, object>>(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool DeletePendingRemovalReview()
+        {
+            string path = GetPendingRemovalReviewPath();
+            if (!File.Exists(path)) return false;
+            try
+            {
+                File.Delete(path);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool ValidateTokensJson(string rawJson)
@@ -1223,6 +1445,11 @@ namespace TachiMeowmiLauncher
 
         public static Dictionary<string, object> LoadConfig()
         {
+            return LoadConfig(GetConfigPath(), true);
+        }
+
+        public static Dictionary<string, object> LoadConfig(string configPath, bool persistMigration)
+        {
             Dictionary<string, object> cfg = new Dictionary<string, object>();
             cfg["googleClientId"] = "";
             cfg["googleClientSecret"] = "";
@@ -1232,17 +1459,18 @@ namespace TachiMeowmiLauncher
             cfg["suwayomiPassword"] = "";
             cfg["syncIntervalMinutes"] = 15;
             cfg["backupDownloadedChapters"] = false;
-            cfg["deleteDriveBackupOnLocalDelete"] = true;
+            cfg["deleteDriveBackupOnLocalDelete"] = false;
+            cfg["cloudDeletePolicyVersion"] = 2;
+            cfg["windowsVaultEnabled"] = false;
             cfg["autoSynopsisEnabled"] = true;
 
-            string path = GetConfigPath();
-            if (!File.Exists(path))
+            if (string.IsNullOrEmpty(configPath) || !File.Exists(configPath))
             {
                 return cfg;
             }
             try
             {
-                string raw = File.ReadAllText(path, Encoding.UTF8);
+                string raw = File.ReadAllText(configPath, Encoding.UTF8);
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 Dictionary<string, object> loaded = js.Deserialize<Dictionary<string, object>>(raw);
                 if (loaded != null)
@@ -1251,9 +1479,36 @@ namespace TachiMeowmiLauncher
                     {
                         cfg[kv.Key] = kv.Value;
                     }
+                    bool hadVersion = loaded.ContainsKey("cloudDeletePolicyVersion") && loaded["cloudDeletePolicyVersion"] != null;
+                    int policyVer = hadVersion ? GetConfigInt(loaded, "cloudDeletePolicyVersion", 0, 0, int.MaxValue) : 0;
+                    if (policyVer < 2)
+                    {
+                        cfg["deleteDriveBackupOnLocalDelete"] = false;
+                        cfg["cloudDeletePolicyVersion"] = 2;
+                        if (persistMigration)
+                        {
+                            try
+                            {
+                                SaveConfigDict(cfg, configPath);
+                            }
+                            catch { }
+                        }
+                    }
                 }
             }
             catch { }
+            if (!cfg.ContainsKey("windowsVaultEnabled"))
+            {
+                cfg["windowsVaultEnabled"] = false;
+            }
+            if (!cfg.ContainsKey("cloudDeletePolicyVersion"))
+            {
+                cfg["cloudDeletePolicyVersion"] = 2;
+            }
+            if (!cfg.ContainsKey("deleteDriveBackupOnLocalDelete"))
+            {
+                cfg["deleteDriveBackupOnLocalDelete"] = false;
+            }
             return cfg;
         }
 
@@ -1316,6 +1571,11 @@ namespace TachiMeowmiLauncher
 
         public static void SaveConfigDict(Dictionary<string, object> cfg)
         {
+            SaveConfigDict(cfg, GetConfigPath());
+        }
+
+        public static void SaveConfigDict(Dictionary<string, object> cfg, string configPath)
+        {
             if (!cfg.ContainsKey("suwayomiUrl") || string.IsNullOrWhiteSpace(Convert.ToString(cfg["suwayomiUrl"])))
             {
                 cfg["suwayomiUrl"] = Program.SuwayomiUrl;
@@ -1332,9 +1592,11 @@ namespace TachiMeowmiLauncher
             {
                 cfg["backupDownloadedChapters"] = false;
             }
-            if (!cfg.ContainsKey("deleteDriveBackupOnLocalDelete"))
+            cfg["deleteDriveBackupOnLocalDelete"] = false;
+            cfg["cloudDeletePolicyVersion"] = 2;
+            if (!cfg.ContainsKey("windowsVaultEnabled"))
             {
-                cfg["deleteDriveBackupOnLocalDelete"] = true;
+                cfg["windowsVaultEnabled"] = false;
             }
             if (!cfg.ContainsKey("autoSynopsisEnabled"))
             {
@@ -1342,7 +1604,7 @@ namespace TachiMeowmiLauncher
             }
 
             JavaScriptSerializer js = new JavaScriptSerializer();
-            AtomicWriteText(GetConfigPath(), js.Serialize(cfg));
+            AtomicWriteText(configPath, js.Serialize(cfg));
         }
 
         public static void SaveSyncSettings(
@@ -1356,10 +1618,9 @@ namespace TachiMeowmiLauncher
             {
                 cfg["backupDownloadedChapters"] = backupDownloadedChapters.Value;
             }
-            if (deleteDriveBackupOnLocalDelete.HasValue)
-            {
-                cfg["deleteDriveBackupOnLocalDelete"] = deleteDriveBackupOnLocalDelete.Value;
-            }
+            // Policy v2: automatic cloud delete propagation is permanently disabled.
+            cfg["deleteDriveBackupOnLocalDelete"] = false;
+            cfg["cloudDeletePolicyVersion"] = 2;
             if (autoSyncIntervalMinutes.HasValue)
             {
                 int clamped = autoSyncIntervalMinutes.Value;
@@ -2063,6 +2324,417 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    class VaultService
+    {
+        public const int MinPinLength = 4;
+        public const int MaxPinLength = 16;
+        public const int DefaultIterations = 100000;
+        public const int MinIterations = 50000;
+        public const int SaltBytes = 16;
+        public const int HashBytes = 32;
+
+        private readonly object vaultLock = new object();
+        private readonly string statePath;
+        private readonly string syncStateDir;
+        private readonly string configPath;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        private bool enabled;
+        private string pinSaltBase64 = "";
+        private string pinHashBase64 = "";
+        private int iterations = DefaultIterations;
+        private bool acceptedLocalDbCaveat;
+        // In-memory ONLY — always false on app start!
+        private bool isUnlocked;
+
+        public VaultService()
+            : this(BridgeHelper.GetVaultStatePath(), BridgeHelper.GetSyncStateDir(), BridgeHelper.GetConfigPath())
+        {
+        }
+
+        public VaultService(string statePath, string syncStateDir, string configPath)
+        {
+            this.statePath = string.IsNullOrEmpty(statePath) ? BridgeHelper.GetVaultStatePath() : statePath;
+            this.syncStateDir = string.IsNullOrEmpty(syncStateDir) ? BridgeHelper.GetSyncStateDir() : syncStateDir;
+            this.configPath = string.IsNullOrEmpty(configPath) ? BridgeHelper.GetConfigPath() : configPath;
+            this.isUnlocked = false;
+            LoadStateLocked();
+        }
+
+        public static bool ConstantTimeEquals(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++)
+            {
+                diff |= a[i] ^ b[i];
+            }
+            return diff == 0;
+        }
+
+        public static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null) return false;
+            return ConstantTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
+        }
+
+        private static byte[] DerivePinHash(string pin, byte[] salt, int iterCount)
+        {
+            using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(pin, salt, iterCount))
+            {
+                return kdf.GetBytes(HashBytes);
+            }
+        }
+
+        private static byte[] GenerateSalt()
+        {
+            byte[] salt = new byte[SaltBytes];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(salt);
+            }
+            return salt;
+        }
+
+        private void LoadStateLocked()
+        {
+            enabled = false;
+            pinSaltBase64 = "";
+            pinHashBase64 = "";
+            iterations = DefaultIterations;
+            acceptedLocalDbCaveat = false;
+            isUnlocked = false;
+
+            if (!File.Exists(statePath)) return;
+            try
+            {
+                string raw = File.ReadAllText(statePath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                Dictionary<string, object> dict = serializer.Deserialize<Dictionary<string, object>>(raw);
+                if (dict == null) return;
+                enabled = BridgeHelper.GetConfigBool(dict, "enabled", false);
+                pinSaltBase64 = dict.ContainsKey("pinSaltBase64") && dict["pinSaltBase64"] != null
+                    ? Convert.ToString(dict["pinSaltBase64"]).Trim() : "";
+                pinHashBase64 = dict.ContainsKey("pinHashBase64") && dict["pinHashBase64"] != null
+                    ? Convert.ToString(dict["pinHashBase64"]).Trim() : "";
+                iterations = BridgeHelper.GetConfigInt(dict, "iterations", DefaultIterations, MinIterations, 2000000);
+                acceptedLocalDbCaveat = BridgeHelper.GetConfigBool(dict, "acceptedLocalDbCaveat", false);
+                isUnlocked = false;
+            }
+            catch
+            {
+                enabled = false;
+                pinSaltBase64 = "";
+                pinHashBase64 = "";
+                iterations = DefaultIterations;
+                acceptedLocalDbCaveat = false;
+                isUnlocked = false;
+            }
+        }
+
+        private void SaveStateLocked()
+        {
+            Dictionary<string, object> dict = new Dictionary<string, object>();
+            dict["enabled"] = enabled;
+            dict["pinSaltBase64"] = pinSaltBase64 ?? "";
+            dict["pinHashBase64"] = pinHashBase64 ?? "";
+            dict["iterations"] = iterations < MinIterations ? DefaultIterations : iterations;
+            dict["acceptedLocalDbCaveat"] = acceptedLocalDbCaveat;
+            BridgeHelper.AtomicWriteText(statePath, serializer.Serialize(dict));
+        }
+
+        private void SetWindowsVaultEnabledInConfig(bool flag)
+        {
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig(configPath, false);
+            cfg["windowsVaultEnabled"] = flag;
+            BridgeHelper.SaveConfigDict(cfg, configPath);
+        }
+
+        private bool VerifyPinLocked(string pin)
+        {
+            if (string.IsNullOrEmpty(pin)) return false;
+            if (string.IsNullOrEmpty(pinSaltBase64) || string.IsNullOrEmpty(pinHashBase64)) return false;
+            try
+            {
+                byte[] salt = Convert.FromBase64String(pinSaltBase64);
+                byte[] expected = Convert.FromBase64String(pinHashBase64);
+                int iterCount = iterations < MinIterations ? DefaultIterations : iterations;
+                byte[] actual = DerivePinHash(pin, salt, iterCount);
+                return ConstantTimeEquals(expected, actual);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool TryLoadHiddenSets(
+            out List<string> categoryNamesList,
+            out List<string> mangaKeysList,
+            out HashSet<string> categoryNamesSet,
+            out HashSet<string> mangaKeysSet)
+        {
+            categoryNamesList = new List<string>();
+            mangaKeysList = new List<string>();
+            categoryNamesSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            mangaKeysSet = new HashSet<string>(StringComparer.Ordinal);
+
+            string path = BridgeHelper.GetVaultHiddenCategoriesPath(syncStateDir);
+            if (!File.Exists(path)) return true;
+
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return true;
+                Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                if (root == null) return false;
+
+                if (root.ContainsKey("hiddenCategoryNames") && root["hiddenCategoryNames"] is System.Collections.IEnumerable && !(root["hiddenCategoryNames"] is string))
+                {
+                    foreach (object item in (System.Collections.IEnumerable)root["hiddenCategoryNames"])
+                    {
+                        if (item == null) continue;
+                        string name = Convert.ToString(item).Trim();
+                        if (name.Length > 0 && categoryNamesSet.Add(name))
+                        {
+                            categoryNamesList.Add(name);
+                        }
+                    }
+                }
+                if (root.ContainsKey("hiddenMangaKeys") && root["hiddenMangaKeys"] is System.Collections.IEnumerable && !(root["hiddenMangaKeys"] is string))
+                {
+                    foreach (object item in (System.Collections.IEnumerable)root["hiddenMangaKeys"])
+                    {
+                        if (item == null) continue;
+                        string key = Convert.ToString(item).Trim();
+                        if (key.Length > 0 && mangaKeysSet.Add(key))
+                        {
+                            mangaKeysList.Add(key);
+                        }
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsMangaHidden(
+            string mangaKey,
+            IEnumerable<string> categoryNames,
+            HashSet<string> hiddenMangaKeys,
+            HashSet<string> hiddenCategoryNames)
+        {
+            string key = (mangaKey ?? "").Trim();
+            if (key.Length > 0 && hiddenMangaKeys != null && hiddenMangaKeys.Contains(key))
+            {
+                return true;
+            }
+            if (categoryNames != null && hiddenCategoryNames != null && hiddenCategoryNames.Count > 0)
+            {
+                foreach (string rawCat in categoryNames)
+                {
+                    if (string.IsNullOrEmpty(rawCat)) continue;
+                    string cat = rawCat.Trim();
+                    if (cat.Length > 0 && hiddenCategoryNames.Contains(cat))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public bool IsEnabledAndUnlocked()
+        {
+            lock (vaultLock)
+            {
+                return enabled && isUnlocked;
+            }
+        }
+
+        public bool HasHiddenEntriesOrUnreadable()
+        {
+            List<string> catList;
+            List<string> keyList;
+            HashSet<string> catSet;
+            HashSet<string> keySet;
+            if (!TryLoadHiddenSets(out catList, out keyList, out catSet, out keySet))
+            {
+                return true;
+            }
+            return catSet.Count > 0 || keySet.Count > 0;
+        }
+
+        public bool ShouldSkipMangaForBackup(string mangaKey, IEnumerable<string> categoryNames)
+        {
+            if (IsEnabledAndUnlocked())
+            {
+                return false;
+            }
+
+            List<string> catList;
+            List<string> keyList;
+            HashSet<string> catSet;
+            HashSet<string> keySet;
+            if (!TryLoadHiddenSets(out catList, out keyList, out catSet, out keySet))
+            {
+                // Fail closed when Vault privacy metadata cannot be parsed while disabled/locked.
+                return true;
+            }
+            return IsMangaHidden(mangaKey, categoryNames, keySet, catSet);
+        }
+
+        private Dictionary<string, object> BuildStatusLocked()
+        {
+            List<string> catList;
+            List<string> keyList;
+            HashSet<string> catSet;
+            HashSet<string> keySet;
+            TryLoadHiddenSets(out catList, out keyList, out catSet, out keySet);
+
+            bool hasPin = !string.IsNullOrEmpty(pinSaltBase64) && !string.IsNullOrEmpty(pinHashBase64);
+            Dictionary<string, object> status = new Dictionary<string, object>();
+            status["enabled"] = enabled;
+            status["hasPin"] = hasPin;
+            status["isUnlocked"] = enabled && isUnlocked;
+            status["acceptedLocalDbCaveat"] = acceptedLocalDbCaveat;
+            status["hiddenCategoryNames"] = catList.ToArray();
+            status["hiddenMangaKeys"] = keyList.ToArray();
+            return status;
+        }
+
+        public Dictionary<string, object> GetStatus()
+        {
+            lock (vaultLock)
+            {
+                return BuildStatusLocked();
+            }
+        }
+
+        public Dictionary<string, object> Setup(
+            string pin,
+            bool caveatAccepted,
+            out int httpStatus,
+            out string code,
+            out string error)
+        {
+            httpStatus = 200;
+            code = null;
+            error = null;
+
+            if (!caveatAccepted)
+            {
+                httpStatus = 400;
+                code = "CAVEAT_REQUIRED";
+                error = "You must acknowledge the local database privacy caveat before enabling Vault.";
+                return GetStatus();
+            }
+
+            string candidatePin = pin ?? "";
+            if (candidatePin.Length < MinPinLength || candidatePin.Length > MaxPinLength)
+            {
+                httpStatus = 400;
+                code = "INVALID_PIN_FORMAT";
+                error = "Vault PIN must be between 4 and 16 characters.";
+                return GetStatus();
+            }
+
+            byte[] salt = GenerateSalt();
+            byte[] hash = DerivePinHash(candidatePin, salt, DefaultIterations);
+
+            lock (vaultLock)
+            {
+                enabled = true;
+                pinSaltBase64 = Convert.ToBase64String(salt);
+                pinHashBase64 = Convert.ToBase64String(hash);
+                iterations = DefaultIterations;
+                acceptedLocalDbCaveat = true;
+                SaveStateLocked();
+                SetWindowsVaultEnabledInConfig(true);
+                isUnlocked = true;
+                return BuildStatusLocked();
+            }
+        }
+
+        public Dictionary<string, object> Unlock(
+            string pin,
+            out int httpStatus,
+            out string code,
+            out string error)
+        {
+            httpStatus = 200;
+            code = null;
+            error = null;
+
+            lock (vaultLock)
+            {
+                bool hasPin = !string.IsNullOrEmpty(pinSaltBase64) && !string.IsNullOrEmpty(pinHashBase64);
+                if (!enabled || !hasPin)
+                {
+                    httpStatus = 400;
+                    code = "VAULT_NOT_CONFIGURED";
+                    error = "Vault is not enabled yet.";
+                    return BuildStatusLocked();
+                }
+
+                if (!VerifyPinLocked(pin ?? ""))
+                {
+                    httpStatus = 403;
+                    code = "INVALID_PIN";
+                    error = "Incorrect Vault PIN.";
+                    return BuildStatusLocked();
+                }
+
+                isUnlocked = true;
+                return BuildStatusLocked();
+            }
+        }
+
+        public Dictionary<string, object> Lock()
+        {
+            lock (vaultLock)
+            {
+                isUnlocked = false;
+                return BuildStatusLocked();
+            }
+        }
+
+        public Dictionary<string, object> Disable(
+            string pin,
+            out int httpStatus,
+            out string code,
+            out string error)
+        {
+            httpStatus = 200;
+            code = null;
+            error = null;
+
+            lock (vaultLock)
+            {
+                bool hasPin = !string.IsNullOrEmpty(pinSaltBase64) && !string.IsNullOrEmpty(pinHashBase64);
+                if (hasPin && !VerifyPinLocked(pin ?? ""))
+                {
+                    httpStatus = 403;
+                    code = "INVALID_PIN";
+                    error = "Incorrect Vault PIN.";
+                    return BuildStatusLocked();
+                }
+
+                enabled = false;
+                isUnlocked = false;
+                pinSaltBase64 = "";
+                pinHashBase64 = "";
+                acceptedLocalDbCaveat = false;
+                SaveStateLocked();
+                SetWindowsVaultEnabledInConfig(false);
+                return BuildStatusLocked();
+            }
+        }
+    }
+
     class SyncCommandResult
     {
         public bool Ok;
@@ -2076,6 +2748,7 @@ namespace TachiMeowmiLauncher
     class SyncService : IDisposable
     {
         private readonly object stateLock = new object();
+        private readonly VaultService vaultService;
         private bool autoSync;
         private bool isBusy;
         private bool disposed;
@@ -2094,8 +2767,19 @@ namespace TachiMeowmiLauncher
         private string backupLastError = "";
         private string backupLastCompletedAt = "";
 
-        public SyncService()
+        public VaultService Vault
         {
+            get { return vaultService; }
+        }
+
+        public SyncService()
+            : this(new VaultService())
+        {
+        }
+
+        public SyncService(VaultService vaultService)
+        {
+            this.vaultService = vaultService ?? new VaultService();
             Dictionary<string, object> state = BridgeHelper.LoadLauncherState();
             autoSync = (bool)state["autoSync"];
             lastSyncedAt = Convert.ToString(state["lastSyncedAt"]);
@@ -2247,6 +2931,15 @@ namespace TachiMeowmiLauncher
             bool? autoSynopsisEnabled)
         {
             SyncCommandResult res = new SyncCommandResult();
+            if (deleteDriveBackupOnLocalDelete.HasValue && deleteDriveBackupOnLocalDelete.Value)
+            {
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Code = "CLOUD_DELETE_DISABLED";
+                res.Error = "Automatic cloud delete propagation is disabled in this version. Use explicit Trash actions instead.";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
             try
             {
                 int? clampedInterval = null;
@@ -2260,7 +2953,7 @@ namespace TachiMeowmiLauncher
 
                 BridgeHelper.SaveSyncSettings(
                     backupDownloadedChapters,
-                    deleteDriveBackupOnLocalDelete,
+                    false,
                     clampedInterval,
                     autoSynopsisEnabled);
 
@@ -2417,9 +3110,11 @@ namespace TachiMeowmiLauncher
         private class DownloadedChapterItem
         {
             public int ChapterId;
+            public string MangaKey;
             public string MangaTitle;
             public string ChapterName;
             public string ChapterHash;
+            public List<string> CategoryNames;
         }
 
         public bool StartBackupAll(
@@ -2490,9 +3185,15 @@ namespace TachiMeowmiLauncher
                 HashSet<string> existingHashes = LoadBackedUpChapterHashes();
 
                 List<DownloadedChapterItem> pending = new List<DownloadedChapterItem>();
+                int skippedVault = 0;
                 for (int i = 0; i < downloaded.Count; i++)
                 {
                     DownloadedChapterItem item = downloaded[i];
+                    if (vaultService.ShouldSkipMangaForBackup(item.MangaKey, item.CategoryNames))
+                    {
+                        skippedVault++;
+                        continue;
+                    }
                     if (string.IsNullOrEmpty(item.ChapterHash) || !existingHashes.Contains(item.ChapterHash))
                     {
                         pending.Add(item);
@@ -2505,7 +3206,9 @@ namespace TachiMeowmiLauncher
                     backupCompletedCount = 0;
                     if (pending.Count == 0)
                     {
-                        backupStatusText = "All downloaded chapters are already backed up.";
+                        backupStatusText = skippedVault > 0
+                            ? "All visible downloaded chapters are already backed up."
+                            : "All downloaded chapters are already backed up.";
                     }
                     else
                     {
@@ -2642,7 +3345,7 @@ namespace TachiMeowmiLauncher
             string gqlUrl = baseUrl + "/api/graphql";
 
             string query1 =
-                "{\"query\":\"{ chapters(condition: { isDownloaded: true }) { nodes { id url name chapterNumber isDownloaded manga { id sourceId url title source { id } } } } }\"}";
+                "{\"query\":\"{ chapters(condition: { isDownloaded: true }) { nodes { id url name chapterNumber isDownloaded manga { id sourceId url title source { id } categories { nodes { name } } } } } }\"}";
             Dictionary<string, object> resp1 = PostSuwayomiGraphQL(gqlUrl, query1, cfg);
             Dictionary<string, object> data1 = resp1 != null && resp1.ContainsKey("data")
                 ? resp1["data"] as Dictionary<string, object> : null;
@@ -2663,7 +3366,7 @@ namespace TachiMeowmiLauncher
 
             // Fallback query through in-library mangas
             string query2 =
-                "{\"query\":\"{ mangas(condition: { inLibrary: true }) { nodes { id sourceId url title source { id } chapters { nodes { id url name chapterNumber isDownloaded } } } } }\"}";
+                "{\"query\":\"{ mangas(condition: { inLibrary: true }) { nodes { id sourceId url title source { id } categories { nodes { name } } chapters { nodes { id url name chapterNumber isDownloaded } } } } }\"}";
             Dictionary<string, object> resp2 = PostSuwayomiGraphQL(gqlUrl, query2, cfg);
             Dictionary<string, object> data2 = resp2 != null && resp2.ContainsKey("data")
                 ? resp2["data"] as Dictionary<string, object> : null;
@@ -2690,6 +3393,80 @@ namespace TachiMeowmiLauncher
             return items;
         }
 
+        private static List<string> ExtractCategoryNames(Dictionary<string, object> manga)
+        {
+            List<string> names = new List<string>();
+            if (manga == null || !manga.ContainsKey("categories")) return names;
+            Dictionary<string, object> catsObj = manga["categories"] as Dictionary<string, object>;
+            if (catsObj == null || !catsObj.ContainsKey("nodes") || !(catsObj["nodes"] is System.Collections.IEnumerable))
+            {
+                return names;
+            }
+            foreach (object nodeObj in (System.Collections.IEnumerable)catsObj["nodes"])
+            {
+                Dictionary<string, object> cat = nodeObj as Dictionary<string, object>;
+                if (cat == null || !cat.ContainsKey("name") || cat["name"] == null) continue;
+                string name = Convert.ToString(cat["name"]).Trim();
+                if (name.Length > 0) names.Add(name);
+            }
+            return names;
+        }
+
+        private static string ExtractMangaKey(Dictionary<string, object> manga)
+        {
+            if (manga == null) return "";
+            string mangaUrl = manga.ContainsKey("url") && manga["url"] != null ? Convert.ToString(manga["url"]) : "";
+            if (string.IsNullOrEmpty(mangaUrl)) return "";
+
+            string sourceIdStr = "";
+            if (manga.ContainsKey("sourceId") && manga["sourceId"] != null)
+            {
+                sourceIdStr = Convert.ToString(manga["sourceId"], CultureInfo.InvariantCulture).Trim();
+            }
+            if (string.IsNullOrEmpty(sourceIdStr) || sourceIdStr == "0")
+            {
+                Dictionary<string, object> srcObj = manga.ContainsKey("source") ? manga["source"] as Dictionary<string, object> : null;
+                if (srcObj != null && srcObj.ContainsKey("id") && srcObj["id"] != null)
+                {
+                    sourceIdStr = Convert.ToString(srcObj["id"], CultureInfo.InvariantCulture).Trim();
+                }
+            }
+            if (string.IsNullOrEmpty(sourceIdStr)) sourceIdStr = "0";
+            return sourceIdStr + "|" + mangaUrl;
+        }
+
+        private static bool FetchChapterVaultMetadata(
+            int chapterId,
+            Dictionary<string, object> cfg,
+            out string mangaKey,
+            out List<string> categoryNames)
+        {
+            mangaKey = "";
+            categoryNames = new List<string>();
+            try
+            {
+                string baseUrl = BridgeHelper.GetSuwayomiBaseUrl().TrimEnd('/');
+                string gqlUrl = baseUrl + "/api/graphql";
+                string query = "{\"query\":\"{ chapter(id: " + chapterId.ToString(CultureInfo.InvariantCulture) +
+                    ") { id manga { id sourceId url source { id } categories { nodes { name } } } } }\"}";
+                Dictionary<string, object> resp = PostSuwayomiGraphQL(gqlUrl, query, cfg);
+                Dictionary<string, object> data = resp != null && resp.ContainsKey("data")
+                    ? resp["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> chapter = data != null && data.ContainsKey("chapter")
+                    ? data["chapter"] as Dictionary<string, object> : null;
+                Dictionary<string, object> manga = chapter != null && chapter.ContainsKey("manga")
+                    ? chapter["manga"] as Dictionary<string, object> : null;
+                if (manga == null) return false;
+                mangaKey = ExtractMangaKey(manga);
+                categoryNames = ExtractCategoryNames(manga);
+                return mangaKey.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void AddDownloadedChapterIfValid(
             List<DownloadedChapterItem> items,
             Dictionary<string, object> manga,
@@ -2707,30 +3484,16 @@ namespace TachiMeowmiLauncher
             if (chId <= 0) return;
 
             string chUrl = ch.ContainsKey("url") && ch["url"] != null ? Convert.ToString(ch["url"]) : "";
-            string mangaUrl = manga.ContainsKey("url") && manga["url"] != null ? Convert.ToString(manga["url"]) : "";
-            if (string.IsNullOrEmpty(chUrl) || string.IsNullOrEmpty(mangaUrl)) return;
+            string mangaKey = ExtractMangaKey(manga);
+            if (string.IsNullOrEmpty(chUrl) || string.IsNullOrEmpty(mangaKey)) return;
 
-            string sourceIdStr = "";
-            if (manga.ContainsKey("sourceId") && manga["sourceId"] != null)
-            {
-                sourceIdStr = Convert.ToString(manga["sourceId"], CultureInfo.InvariantCulture).Trim();
-            }
-            if (string.IsNullOrEmpty(sourceIdStr) || sourceIdStr == "0")
-            {
-                Dictionary<string, object> srcObj = manga.ContainsKey("source") ? manga["source"] as Dictionary<string, object> : null;
-                if (srcObj != null && srcObj.ContainsKey("id") && srcObj["id"] != null)
-                {
-                    sourceIdStr = Convert.ToString(srcObj["id"], CultureInfo.InvariantCulture).Trim();
-                }
-            }
-            if (string.IsNullOrEmpty(sourceIdStr)) sourceIdStr = "0";
-
-            string mangaKey = sourceIdStr + "|" + mangaUrl;
             DownloadedChapterItem item = new DownloadedChapterItem();
             item.ChapterId = chId;
+            item.MangaKey = mangaKey;
             item.MangaTitle = manga.ContainsKey("title") && manga["title"] != null ? Convert.ToString(manga["title"]) : "";
             item.ChapterName = ch.ContainsKey("name") && ch["name"] != null ? Convert.ToString(ch["name"]) : ("Chapter " + chId);
             item.ChapterHash = DriveLibraryService.ComputeChapterHash(mangaKey, chUrl);
+            item.CategoryNames = ExtractCategoryNames(manga);
             items.Add(item);
         }
 
@@ -2853,6 +3616,37 @@ namespace TachiMeowmiLauncher
                 return res;
             }
 
+            if (!vaultService.IsEnabledAndUnlocked())
+            {
+                Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+                string chMangaKey;
+                List<string> chCategories;
+                bool metaOk = FetchChapterVaultMetadata(chapterId, cfg, out chMangaKey, out chCategories);
+                if (metaOk)
+                {
+                    if (vaultService.ShouldSkipMangaForBackup(chMangaKey, chCategories))
+                    {
+                        res.Ok = false;
+                        res.HttpStatus = 403;
+                        res.Code = "VAULT_LOCKED";
+                        res.Error = "This manga is protected by Vault. Unlock Vault to back up its chapters.";
+                        res.Summary = "";
+                        res.Status = GetStatusSnapshot();
+                        return res;
+                    }
+                }
+                else if (vaultService.HasHiddenEntriesOrUnreadable())
+                {
+                    res.Ok = false;
+                    res.HttpStatus = 503;
+                    res.Code = "VAULT_CHECK_FAILED";
+                    res.Error = "Could not verify Vault privacy status for this chapter.";
+                    res.Summary = "";
+                    res.Status = GetStatusSnapshot();
+                    return res;
+                }
+            }
+
             lock (stateLock)
             {
                 if (isBusy)
@@ -2910,10 +3704,41 @@ namespace TachiMeowmiLauncher
             return res;
         }
 
+        public static bool IsValidConfirmRemovalToken(string token)
+        {
+            if (string.IsNullOrEmpty(token) || token.Length > 128) return false;
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                bool ok = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         public SyncCommandResult RunBridgeCommand(string command)
+        {
+            return RunBridgeCommand(command, null);
+        }
+
+        public SyncCommandResult RunBridgeCommand(string command, string confirmRemovalToken)
         {
             SyncCommandResult res = new SyncCommandResult();
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            string safeConfirmToken = (confirmRemovalToken ?? "").Trim();
+            if (safeConfirmToken.Length > 0 && !IsValidConfirmRemovalToken(safeConfirmToken))
+            {
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Code = "INVALID_TOKEN";
+                res.Error = "Invalid removal confirmation token.";
+                res.Summary = "";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
 
             if (string.Equals(command, "login", StringComparison.Ordinal))
             {
@@ -2988,6 +3813,10 @@ namespace TachiMeowmiLauncher
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = pythonExe;
                 psi.Arguments = "\"" + entry + "\" " + command;
+                if (string.Equals(command, "sync", StringComparison.Ordinal) && safeConfirmToken.Length > 0)
+                {
+                    psi.Arguments = psi.Arguments + " --confirm-removal-token " + safeConfirmToken;
+                }
                 psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -3094,6 +3923,13 @@ namespace TachiMeowmiLauncher
 
         private Dictionary<string, object> BuildStatusSnapshotLocked(Dictionary<string, object> cfg)
         {
+            Dictionary<string, object> lastSummary = BridgeHelper.LoadLastSyncSummary();
+            string oldWriterWarning = "";
+            if (lastSummary != null && lastSummary.ContainsKey("oldWriterWarning") && lastSummary["oldWriterWarning"] != null)
+            {
+                oldWriterWarning = Convert.ToString(lastSummary["oldWriterWarning"]);
+            }
+
             Dictionary<string, object> status = new Dictionary<string, object>();
             status["available"] = true;
             status["hasCredentials"] = BridgeHelper.HasValidClientId(cfg);
@@ -3101,7 +3937,9 @@ namespace TachiMeowmiLauncher
             status["isSignedIn"] = BridgeHelper.HasValidTokens();
             status["hasDriveFileScope"] = BridgeHelper.HasDriveFileScope();
             status["backupDownloadedChapters"] = BridgeHelper.GetConfigBool(cfg, "backupDownloadedChapters", false);
-            status["deleteDriveBackupOnLocalDelete"] = BridgeHelper.GetConfigBool(cfg, "deleteDriveBackupOnLocalDelete", true);
+            status["deleteDriveBackupOnLocalDelete"] = false;
+            status["cloudDeletePolicyVersion"] = 2;
+            status["windowsVaultEnabled"] = BridgeHelper.GetConfigBool(cfg, "windowsVaultEnabled", false);
             status["autoSync"] = autoSync;
             status["autoSyncIntervalMinutes"] = BridgeHelper.GetConfigInt(cfg, "syncIntervalMinutes", autoSyncIntervalMinutes, 5, 1440);
             status["autoSynopsisEnabled"] = BridgeHelper.GetConfigBool(cfg, "autoSynopsisEnabled", true);
@@ -3110,7 +3948,9 @@ namespace TachiMeowmiLauncher
             status["lastSyncedAt"] = lastSyncedAt ?? "";
             status["clientIdMasked"] = BridgeHelper.MaskClientId(cfg);
             status["lastError"] = lastError ?? "";
-            status["summary"] = BridgeHelper.LoadLastSyncSummary();
+            status["summary"] = lastSummary;
+            status["oldWriterWarning"] = oldWriterWarning;
+            status["pendingRemovalReview"] = BridgeHelper.LoadPendingRemovalReview();
             status["backupStatus"] = BuildBackupStatusLocked(cfg);
             return status;
         }
@@ -4788,17 +5628,34 @@ namespace TachiMeowmiLauncher
 
         private string DriveRequestText(string method, string url, bool allowRetry401, out int statusCode)
         {
+            return DriveRequestText(method, url, null, null, allowRetry401, out statusCode);
+        }
+
+        private string DriveRequestText(
+            string method,
+            string url,
+            string requestBody,
+            string contentType,
+            bool allowRetry401,
+            out int statusCode)
+        {
             string token = GetValidAccessToken(false);
-            string body = ExecuteDriveTextRequest(method, url, token, out statusCode);
+            string body = ExecuteDriveTextRequest(method, url, token, requestBody, contentType, out statusCode);
             if (statusCode == 401 && allowRetry401)
             {
                 token = GetValidAccessToken(true);
-                body = ExecuteDriveTextRequest(method, url, token, out statusCode);
+                body = ExecuteDriveTextRequest(method, url, token, requestBody, contentType, out statusCode);
             }
             return body;
         }
 
-        private static string ExecuteDriveTextRequest(string method, string url, string bearerToken, out int statusCode)
+        private static string ExecuteDriveTextRequest(
+            string method,
+            string url,
+            string bearerToken,
+            string requestBody,
+            string contentType,
+            out int statusCode)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = method;
@@ -4806,6 +5663,17 @@ namespace TachiMeowmiLauncher
             req.Headers["Authorization"] = "Bearer " + bearerToken;
             req.Timeout = 30000;
             req.ReadWriteTimeout = 30000;
+
+            if (requestBody != null)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(requestBody);
+                req.ContentType = string.IsNullOrEmpty(contentType) ? "application/json; charset=utf-8" : contentType;
+                req.ContentLength = bytes.Length;
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(bytes, 0, bytes.Length);
+                }
+            }
 
             try
             {
@@ -5620,15 +6488,114 @@ namespace TachiMeowmiLauncher
             }
         }
 
-        public bool DeleteChapter(string fileId, string chapterHash)
+        public static bool ValidateTrashTargetMetadata(
+            Dictionary<string, object> fileMeta,
+            string expectedChapterHash,
+            string expectedMangaKey,
+            out string error)
+        {
+            error = null;
+            if (fileMeta == null)
+            {
+                error = "Google Drive did not return file metadata for verification.";
+                return false;
+            }
+            if (fileMeta.ContainsKey("trashed") && fileMeta["trashed"] is bool && (bool)fileMeta["trashed"])
+            {
+                error = "This Drive backup file is already in Trash.";
+                return false;
+            }
+
+            Dictionary<string, object> capabilities = GetDict(fileMeta, "capabilities");
+            bool canTrash = capabilities != null &&
+                capabilities.ContainsKey("canTrash") &&
+                capabilities["canTrash"] is bool &&
+                (bool)capabilities["canTrash"];
+            if (!canTrash)
+            {
+                error = "Active Google account does not have permission to move this Drive file to Trash.";
+                return false;
+            }
+
+            Dictionary<string, object> appProps = GetDict(fileMeta, "appProperties");
+            if (appProps == null)
+            {
+                error = "Drive file is missing TachiMeowmi ownership metadata.";
+                return false;
+            }
+
+            string role = GetString(appProps, "tachimeowmiRole");
+            if (!string.Equals(role, "chapter_cbz", StringComparison.Ordinal))
+            {
+                error = "Drive file is not a TachiMeowmi chapter backup.";
+                return false;
+            }
+
+            string propHash = GetString(appProps, "tachimeowmiChapterHash").Trim();
+            string expHash = (expectedChapterHash ?? "").Trim();
+            if (propHash.Length == 0 || (expHash.Length > 0 && !string.Equals(propHash, expHash, StringComparison.OrdinalIgnoreCase)))
+            {
+                error = "Drive backup chapter hash does not match the requested chapter.";
+                return false;
+            }
+
+            string expMangaKey = (expectedMangaKey ?? "").Trim();
+            if (expMangaKey.Length > 0)
+            {
+                string propMangaKey = GetString(appProps, "tachimeowmiMangaKey").Trim();
+                string expectedPropKey = ComputeMangaKeyProp(expMangaKey);
+                if (!string.Equals(propMangaKey, expectedPropKey, StringComparison.Ordinal))
+                {
+                    error = "Drive backup manga identity does not match the requested manga.";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private void VerifyActiveAccountForTrash()
+        {
+            Dictionary<string, object> tokens = BridgeHelper.LoadTokensDict();
+            if (tokens == null || !BridgeHelper.HasValidTokens())
+            {
+                throw new UnauthorizedAccessException("Sign in with Google before trashing a Drive backup.");
+            }
+            if (!BridgeHelper.HasDriveFileScope())
+            {
+                throw new UnauthorizedAccessException("Google Drive file access scope is not granted.");
+            }
+
+            string expectedEmail = GetString(tokens, "email").Trim();
+            string aboutUrl = DriveApiBase + "/about?fields=user(emailAddress)";
+            int aboutStatus;
+            string aboutBody = DriveRequestText("GET", aboutUrl, true, out aboutStatus);
+            if (aboutStatus != 200)
+            {
+                throw new UnauthorizedAccessException("Could not verify active Google account: " + ExtractGoogleError(aboutBody, aboutStatus));
+            }
+
+            Dictionary<string, object> aboutRoot = null;
+            try { aboutRoot = serializer.Deserialize<Dictionary<string, object>>(aboutBody); } catch { }
+            Dictionary<string, object> user = GetDict(aboutRoot, "user");
+            string liveEmail = GetString(user, "emailAddress").Trim();
+            if (liveEmail.Length == 0)
+            {
+                throw new UnauthorizedAccessException("Google Drive did not return an active signed-in account email.");
+            }
+            if (expectedEmail.Length > 0 && !string.Equals(expectedEmail, liveEmail, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException("Active Google Drive account does not match the signed-in account.");
+            }
+        }
+
+        public bool TrashChapter(string fileId, string chapterHash, string expectedMangaKey)
         {
             string targetId = (fileId ?? "").Trim();
             string targetHash = (chapterHash ?? "").Trim();
+            string targetMangaKey = (expectedMangaKey ?? "").Trim();
 
-            if (!BridgeHelper.HasDriveFileScope())
-            {
-                throw new InvalidOperationException("Google Drive file access scope is not granted.");
-            }
+            VerifyActiveAccountForTrash();
 
             if (targetId.Length == 0 && targetHash.Length > 0)
             {
@@ -5655,17 +6622,64 @@ namespace TachiMeowmiLauncher
                 throw new ArgumentException("Invalid Drive fileId.");
             }
 
-            string url = DriveApiBase + "/files/" + Uri.EscapeDataString(targetId);
-            int status;
-            string body = DriveRequestText("DELETE", url, true, out status);
-            if (status != 200 && status != 204 && status != 404)
+            string metaUrl = DriveApiBase + "/files/" + Uri.EscapeDataString(targetId) +
+                "?fields=id,name,trashed,capabilities(canTrash),appProperties";
+            int metaStatus;
+            string metaBody = DriveRequestText("GET", metaUrl, true, out metaStatus);
+            if (metaStatus == 403)
             {
-                throw new InvalidOperationException(ExtractGoogleError(body, status));
+                throw new UnauthorizedAccessException(ExtractGoogleError(metaBody, metaStatus));
+            }
+            if (metaStatus != 200)
+            {
+                throw new InvalidOperationException(ExtractGoogleError(metaBody, metaStatus));
+            }
+
+            Dictionary<string, object> fileMeta = null;
+            try { fileMeta = serializer.Deserialize<Dictionary<string, object>>(metaBody); } catch { }
+            string validationError;
+            if (!ValidateTrashTargetMetadata(fileMeta, targetHash, targetMangaKey, out validationError))
+            {
+                if (validationError != null && validationError.IndexOf("permission", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    throw new UnauthorizedAccessException(validationError);
+                }
+                throw new InvalidDataException(validationError ?? "Drive file metadata validation failed.");
+            }
+
+            // Explicit Trash ONLY — NEVER fall back to HTTP DELETE.
+            string patchUrl = DriveApiBase + "/files/" + Uri.EscapeDataString(targetId) + "?fields=id,trashed";
+            int patchStatus;
+            string patchBody = DriveRequestText("PATCH", patchUrl, "{\"trashed\":true}", "application/json; charset=utf-8", true, out patchStatus);
+            if (patchStatus == 403)
+            {
+                throw new UnauthorizedAccessException(ExtractGoogleError(patchBody, patchStatus));
+            }
+            if (patchStatus != 200 && patchStatus != 204)
+            {
+                throw new InvalidOperationException(ExtractGoogleError(patchBody, patchStatus));
+            }
+
+            if (!string.IsNullOrWhiteSpace(patchBody))
+            {
+                try
+                {
+                    Dictionary<string, object> patchResp = serializer.Deserialize<Dictionary<string, object>>(patchBody);
+                    if (patchResp != null && patchResp.ContainsKey("trashed") && patchResp["trashed"] is bool && !(bool)patchResp["trashed"])
+                    {
+                        throw new InvalidOperationException("Google Drive did not confirm file was moved to Trash.");
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    throw;
+                }
+                catch { }
             }
 
             EvictCachedFile(targetId);
             RemoveFromBackupsIndex(targetId, targetHash);
-            return status != 404;
+            return true;
         }
 
         private string LookupFileIdInBackupsIndex(string chapterHash)
@@ -6795,6 +7809,7 @@ namespace TachiMeowmiLauncher
         private readonly SyncService syncService;
         private readonly AppUpdateService updateService;
         private readonly DriveLibraryService driveService;
+        private readonly VaultService vaultService;
         private readonly SynopsisService synopsisService;
         private readonly PanelBookmarkStore bookmarkStore;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
@@ -6814,6 +7829,7 @@ namespace TachiMeowmiLauncher
             this.syncService = syncService;
             this.updateService = updateService;
             this.driveService = driveService;
+            this.vaultService = (syncService != null && syncService.Vault != null) ? syncService.Vault : new VaultService();
             this.synopsisService = new SynopsisService();
             this.bookmarkStore = new PanelBookmarkStore();
             this.serializer.MaxJsonLength = 8 * 1024 * 1024;
@@ -7095,6 +8111,171 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
+            if (method == "POST" && path == "/sync/confirm-removal")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    Dictionary<string, object> bad = new Dictionary<string, object>();
+                    bad["ok"] = false;
+                    bad["code"] = "INVALID_JSON";
+                    bad["error"] = "Invalid JSON payload.";
+                    bad["status"] = syncService.GetStatusSnapshot();
+                    WriteJson(resp, 400, bad);
+                    return;
+                }
+
+                string token = body.ContainsKey("token") && body["token"] != null
+                    ? Convert.ToString(body["token"]).Trim() : "";
+                string action = body.ContainsKey("action") && body["action"] != null
+                    ? Convert.ToString(body["action"]).Trim().ToLowerInvariant() : "";
+
+                if (action == "cancel")
+                {
+                    BridgeHelper.DeletePendingRemovalReview();
+                    Dictionary<string, object> cancelPayload = new Dictionary<string, object>();
+                    cancelPayload["ok"] = true;
+                    cancelPayload["status"] = syncService.GetStatusSnapshot();
+                    WriteJson(resp, 200, cancelPayload);
+                    return;
+                }
+
+                if (action == "confirm")
+                {
+                    Dictionary<string, object> pending = BridgeHelper.LoadPendingRemovalReview();
+                    string pendingToken = (pending != null && pending.ContainsKey("token") && pending["token"] != null)
+                        ? Convert.ToString(pending["token"]).Trim() : "";
+                    if (token.Length == 0 || pendingToken.Length == 0 ||
+                        !VaultService.ConstantTimeEquals(token, pendingToken))
+                    {
+                        Dictionary<string, object> mismatch = new Dictionary<string, object>();
+                        mismatch["ok"] = false;
+                        mismatch["code"] = "REVIEW_TOKEN_MISMATCH";
+                        mismatch["error"] = "Removal review token is missing or no longer matches the pending review.";
+                        mismatch["status"] = syncService.GetStatusSnapshot();
+                        WriteJson(resp, 409, mismatch);
+                        return;
+                    }
+
+                    SyncCommandResult res = syncService.RunBridgeCommand("sync", token);
+                    Dictionary<string, object> confirmPayload = new Dictionary<string, object>();
+                    confirmPayload["ok"] = res.Ok;
+                    if (!res.Ok && !string.IsNullOrEmpty(res.Code)) confirmPayload["code"] = res.Code;
+                    if (!res.Ok) confirmPayload["error"] = res.Error;
+                    confirmPayload["summary"] = res.Summary ?? "";
+                    confirmPayload["status"] = res.Status;
+                    WriteJson(resp, res.HttpStatus, confirmPayload);
+                    return;
+                }
+
+                Dictionary<string, object> badAction = new Dictionary<string, object>();
+                badAction["ok"] = false;
+                badAction["code"] = "INVALID_REQUEST";
+                badAction["error"] = "Expected 'action' to be 'confirm' or 'cancel'.";
+                badAction["status"] = syncService.GetStatusSnapshot();
+                WriteJson(resp, 400, badAction);
+                return;
+            }
+
+            if (method == "GET" && path == "/vault/status")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["vault"] = vaultService.GetStatus();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/vault/setup")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string pin = body.ContainsKey("pin") && body["pin"] != null
+                    ? Convert.ToString(body["pin"]) : "";
+                bool caveat = body.ContainsKey("acceptedLocalDbCaveat") &&
+                    body["acceptedLocalDbCaveat"] is bool &&
+                    (bool)body["acceptedLocalDbCaveat"];
+                int httpStatus;
+                string code;
+                string errMsg;
+                Dictionary<string, object> vaultSnap = vaultService.Setup(pin, caveat, out httpStatus, out code, out errMsg);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = (httpStatus == 200);
+                if (httpStatus != 200)
+                {
+                    if (!string.IsNullOrEmpty(code)) payload["code"] = code;
+                    payload["error"] = errMsg ?? "Could not set up Vault.";
+                }
+                payload["vault"] = vaultSnap;
+                WriteJson(resp, httpStatus, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/vault/unlock")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string pin = body.ContainsKey("pin") && body["pin"] != null
+                    ? Convert.ToString(body["pin"]) : "";
+                int httpStatus;
+                string code;
+                string errMsg;
+                Dictionary<string, object> vaultSnap = vaultService.Unlock(pin, out httpStatus, out code, out errMsg);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = (httpStatus == 200);
+                if (httpStatus != 200)
+                {
+                    if (!string.IsNullOrEmpty(code)) payload["code"] = code;
+                    payload["error"] = errMsg ?? "Incorrect Vault PIN.";
+                }
+                payload["vault"] = vaultSnap;
+                WriteJson(resp, httpStatus, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/vault/lock")
+            {
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["vault"] = vaultService.Lock();
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/vault/disable")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string pin = body.ContainsKey("pin") && body["pin"] != null
+                    ? Convert.ToString(body["pin"]) : "";
+                int httpStatus;
+                string code;
+                string errMsg;
+                Dictionary<string, object> vaultSnap = vaultService.Disable(pin, out httpStatus, out code, out errMsg);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = (httpStatus == 200);
+                if (httpStatus != 200)
+                {
+                    if (!string.IsNullOrEmpty(code)) payload["code"] = code;
+                    payload["error"] = errMsg ?? "Could not disable Vault.";
+                }
+                payload["vault"] = vaultSnap;
+                WriteJson(resp, httpStatus, payload);
+                return;
+            }
+
             if (method == "POST" && path == "/sync/autosync")
             {
                 Dictionary<string, object> body = ReadJsonBody(req);
@@ -7290,6 +8471,8 @@ namespace TachiMeowmiLauncher
                     ? Convert.ToString(body["fileId"]) : "";
                 string chapterHash = body.ContainsKey("chapterHash") && body["chapterHash"] != null
                     ? Convert.ToString(body["chapterHash"]) : "";
+                string mangaKey = body.ContainsKey("mangaKey") && body["mangaKey"] != null
+                    ? Convert.ToString(body["mangaKey"]) : "";
 
                 if (string.IsNullOrWhiteSpace(fileId) && string.IsNullOrWhiteSpace(chapterHash))
                 {
@@ -7299,11 +8482,22 @@ namespace TachiMeowmiLauncher
 
                 try
                 {
-                    bool deleted = driveService.DeleteChapter(fileId, chapterHash);
+                    bool trashed = driveService.TrashChapter(fileId, chapterHash, mangaKey);
                     Dictionary<string, object> payload = new Dictionary<string, object>();
                     payload["ok"] = true;
-                    payload["deleted"] = deleted;
+                    payload["trashed"] = trashed;
+                    payload["deleted"] = trashed;
                     WriteJson(resp, 200, payload);
+                    return;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    WriteError(resp, 403, "DRIVE_DENIED", ex.Message);
+                    return;
+                }
+                catch (InvalidDataException ex)
+                {
+                    WriteError(resp, 409, "DRIVE_METADATA_MISMATCH", ex.Message);
                     return;
                 }
                 catch (ArgumentException ex)

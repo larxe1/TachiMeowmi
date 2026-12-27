@@ -7,7 +7,9 @@ Stores all tokens and sync snapshots outside the git repository under
 from __future__ import annotations
 
 import base64
+import ctypes
 from dataclasses import dataclass
+import gzip
 import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -15,22 +17,30 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
+import socket
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 
 from sync_merger import (
+    DEVICE_SYNC_PREFIX,
     SYNC_FILENAME,
     SyncEnvelopeV1,
+    UnsupportedSchemaVersionError,
     decode_gzip_json,
+    device_sync_filename,
     encode_gzip_json,
     envelopes_content_equal,
+    is_sync_envelope_filename,
+    reduce_envelopes,
 )
 
 DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
@@ -42,6 +52,10 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
+
+DEVICE_IDENTITY_FILENAME = "device_identity.json"
+ACCOUNT_FILE_MAP_FILENAME = "account_file_map.json"
+SYNC_LOCK_FILENAME = "sync.lock"
 
 
 class DriveError(RuntimeError):
@@ -58,6 +72,18 @@ class ETagConflictError(DriveError):
 
 class DriveNotFoundError(DriveError):
     """Raised when a Drive file no longer exists (HTTP 404)."""
+
+
+class DriveTrashDeniedError(DriveError):
+    """Raised when explicit Drive file trashing fails safety revalidation."""
+
+
+class IncompatibleRemoteSyncError(DriveError):
+    """Raised when any remote sync file is unreadable or has schemaVersion > supported."""
+
+
+class SyncLockError(DriveError):
+    """Raised when another live sync writer holds sync.lock for the state directory."""
 
 
 @dataclass
@@ -175,6 +201,239 @@ def load_snapshot(path: Path | None = None) -> dict[str, Any] | None:
 def save_snapshot(snapshot: dict[str, Any], path: Path | None = None) -> None:
     target = path or (get_state_dir() / "sync_snapshot.json")
     atomic_write_json(target, snapshot)
+
+
+def _default_machine_id() -> str:
+    parts = [platform.node(), platform.machine(), str(uuid.getnode())]
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+            ) as key:
+                guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+                if guid:
+                    parts.append(str(guid))
+        except Exception:
+            pass
+    return "|".join(parts)
+
+
+def compute_clone_fingerprint(state_dir: Path, *, machine_id: str | None = None) -> str:
+    """Compute a deterministic fingerprint binding state_dir path and host machine."""
+    resolved_machine = machine_id if machine_id is not None else _default_machine_id()
+    norm_path = os.path.normcase(str(state_dir.resolve()))
+    raw = f"{resolved_machine}|{norm_path}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_valid_uuid4(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if cleaned != cleaned.lower():
+        return False
+    try:
+        parsed = uuid.UUID(cleaned)
+    except ValueError:
+        return False
+    return parsed.version == 4 and str(parsed) == cleaned
+
+
+def load_or_create_device_identity(
+    state_dir: Path,
+    *,
+    machine_id: str | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Load opaque lowercase UUID v4 installId, auto-rotating if state_dir was cloned."""
+    path = state_dir / DEVICE_IDENTITY_FILENAME
+    current_fp = compute_clone_fingerprint(state_dir, machine_id=machine_id)
+    existing = read_json_file(path)
+    if (
+        isinstance(existing, dict)
+        and _is_valid_uuid4(existing.get("installId"))
+        and str(existing.get("cloneFingerprint") or "") == current_fp
+    ):
+        return {
+            "installId": str(existing["installId"]),
+            "cloneFingerprint": current_fp,
+            "createdAtMs": int(existing.get("createdAtMs") or 0),
+            "rotated": False,
+        }
+
+    previous_id = str(existing.get("installId") or "") if isinstance(existing, dict) else ""
+    new_install_id = str(uuid.uuid4()).lower()
+    ts = int(time.time() * 1000) if now_ms is None else now_ms
+    record: dict[str, Any] = {
+        "installId": new_install_id,
+        "cloneFingerprint": current_fp,
+        "createdAtMs": ts,
+    }
+    if previous_id:
+        record["rotatedFrom"] = previous_id
+    atomic_write_json(path, record)
+    record["rotated"] = bool(previous_id)
+    return record
+
+
+def load_account_file_map(state_dir: Path) -> dict[str, Any]:
+    data = read_json_file(state_dir / ACCOUNT_FILE_MAP_FILENAME)
+    return data if isinstance(data, dict) else {}
+
+
+def save_account_file_map(state_dir: Path, file_map: dict[str, Any]) -> None:
+    atomic_write_json(state_dir / ACCOUNT_FILE_MAP_FILENAME, file_map)
+
+
+def normalize_account_email(email: str | None) -> str:
+    return (email or "").strip().lower()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class StateDirLock:
+    """Single-writer exclusive file lock (sync.lock) per state directory with stale-lock safety."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        stale_after_seconds: float = 1800.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.lock_path = state_dir / SYNC_LOCK_FILENAME
+        self.stale_after_seconds = float(stale_after_seconds)
+        self._clock = clock or time.time
+        self._token = secrets.token_hex(12)
+        self._acquired = False
+
+    def _try_create_lock(self) -> bool:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": socket.gethostname(),
+                "createdAt": self._clock(),
+                "token": self._token,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        try:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        self._acquired = True
+        return True
+
+    def _is_existing_lock_stale(self) -> bool:
+        try:
+            raw = self.lock_path.read_text(encoding="utf-8")
+            info = json.loads(raw)
+        except FileNotFoundError:
+            return True
+        except Exception:
+            try:
+                mtime = self.lock_path.stat().st_mtime
+                return (self._clock() - mtime) >= self.stale_after_seconds
+            except OSError:
+                return True
+        if not isinstance(info, dict):
+            return True
+        created_at = info.get("createdAt")
+        if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+            if (self._clock() - float(created_at)) >= self.stale_after_seconds:
+                return True
+        lock_host = str(info.get("host") or "")
+        lock_pid = info.get("pid")
+        if lock_host == socket.gethostname() and isinstance(lock_pid, int) and not isinstance(lock_pid, bool):
+            if not _is_pid_alive(lock_pid):
+                return True
+        return False
+
+    def acquire(self) -> None:
+        if self._try_create_lock():
+            return
+        if self._is_existing_lock_stale():
+            try:
+                self.lock_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise SyncLockError(f"Could not clear stale sync lock at {self.lock_path}: {exc}") from exc
+            if self._try_create_lock():
+                return
+        raise SyncLockError(
+            f"Another TachiMeowmi sync writer is already active (lock held at {self.lock_path})."
+        )
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        try:
+            existing = read_json_file(self.lock_path)
+            if existing is None or existing.get("token") == self._token:
+                self.lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def __enter__(self) -> StateDirLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+@dataclass
+class PerDeviceSyncResult:
+    envelope: SyncEnvelopeV1
+    remote_merged: SyncEnvelopeV1 | None
+    file_id: str
+    filename: str
+    etag: str
+    created: bool
+    skipped: bool
+    retries: int
+    remote_files_count: int
+    legacy_files: dict[str, dict[str, str]]
+    old_writer_warning: str | None = None
 
 
 def build_pkce_pair() -> tuple[str, str]:
@@ -830,13 +1089,340 @@ class GoogleDriveClient:
             raise DriveError(f"Drive upload response for '{file_name}' did not include a file ID.")
         return data
 
-    def delete_drive_file(self, file_id: str) -> bool:
-        """Delete a file from Google Drive. Returns True on HTTP 200, 204, or 404."""
-        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}"
-        resp = self._request_with_auth_retry("DELETE", url, timeout=30)
-        if resp.status in {200, 204, 404}:
-            return True
-        raise DriveError(_drive_http_error_message(f"Failed to delete Drive file {file_id}", resp))
+    def get_active_account_email(self, *, fetch_if_missing: bool = False) -> str:
+        """Return normalized active Google account email from tokens (optionally fetching profile)."""
+        tokens = self.load_tokens()
+        if not tokens:
+            return ""
+        cached = normalize_account_email(str(tokens.get("email") or ""))
+        if cached:
+            return cached
+        if not fetch_if_missing:
+            return ""
+        profile = self.fetch_user_profile()
+        email = normalize_account_email(profile.get("emailAddress", ""))
+        if email:
+            tokens["email"] = profile.get("emailAddress", "")
+            if profile.get("displayName"):
+                tokens["display_name"] = profile.get("displayName", "")
+            self.save_tokens(tokens)
+        return email
+
+    def list_app_data_sync_files(self) -> list[dict[str, Any]]:
+        """Enumerate EVERY page and EVERY duplicate legacy/per-device sync file in appDataFolder."""
+        q = f"(name = '{SYNC_FILENAME}' or name contains '{DEVICE_SYNC_PREFIX}') and trashed = false"
+        all_files: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+
+        while True:
+            params: dict[str, str] = {
+                "spaces": "appDataFolder",
+                "q": q,
+                "fields": "nextPageToken,files(id,name,modifiedTime,size,md5Checksum)",
+                "orderBy": "modifiedTime desc",
+                "pageSize": "100",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{DRIVE_API_BASE}/files?{urllib.parse.urlencode(params)}"
+            resp = self._request_with_auth_retry("GET", url, timeout=30)
+            if resp.status != 200:
+                raise DriveError(_drive_http_error_message("Failed to list Drive appDataFolder sync files", resp))
+            data = self._parse_json(resp, "list_app_data_sync_files")
+            files = data.get("files")
+            if isinstance(files, list):
+                for item in files:
+                    if not isinstance(item, dict):
+                        continue
+                    fid = str(item.get("id") or "")
+                    if not fid or fid in seen_ids:
+                        continue
+                    name = str(item.get("name") or "")
+                    if name and not is_sync_envelope_filename(name):
+                        continue
+                    normalized_item = dict(item)
+                    if not name:
+                        normalized_item["name"] = SYNC_FILENAME
+                    seen_ids.add(fid)
+                    all_files.append(normalized_item)
+
+            next_token = data.get("nextPageToken")
+            if not next_token or not isinstance(next_token, str):
+                break
+            if next_token in seen_tokens:
+                raise DriveError("Google Drive appDataFolder pagination returned a repeated nextPageToken.")
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        return all_files
+
+    def trash_drive_file(
+        self,
+        file_id: str,
+        expected_account_email: str,
+        expected_manga_key: str,
+        expected_chapter_hash: str,
+    ) -> dict[str, Any]:
+        """Explicitly trash a single verified chapter .cbz backup on Google Drive via PATCH trashed=true.
+
+        NEVER uses HTTP DELETE and NEVER touches appDataFolder.
+        """
+        cleaned_id = (file_id or "").strip()
+        if not cleaned_id or cleaned_id.lower() == "appdatafolder":
+            raise DriveTrashDeniedError("Invalid or forbidden Drive file ID for trashing.")
+
+        expected_email_norm = normalize_account_email(expected_account_email)
+        if not expected_email_norm:
+            raise DriveTrashDeniedError("expected_account_email is required to trash a Drive chapter backup.")
+        if not (expected_manga_key or "").strip():
+            raise DriveTrashDeniedError("expected_manga_key is required to trash a Drive chapter backup.")
+        if not (expected_chapter_hash or "").strip():
+            raise DriveTrashDeniedError("expected_chapter_hash is required to trash a Drive chapter backup.")
+
+        tokens = self.load_tokens()
+        if not tokens:
+            raise DriveAuthError("Not signed in to Google Drive.")
+
+        active_email = self.get_active_account_email(fetch_if_missing=True)
+        if not active_email or active_email != expected_email_norm:
+            raise DriveTrashDeniedError(
+                f"Active Google account '{active_email or 'unknown'}' does not match "
+                f"expected account '{expected_email_norm}'."
+            )
+
+        if not self.has_drive_file_scope():
+            raise DriveTrashDeniedError(
+                "Drive Library (drive.file) scope is not active; cannot trash chapter backup."
+            )
+
+        get_params = urllib.parse.urlencode(
+            {"fields": "id,name,trashed,capabilities(canTrash),appProperties"}
+        )
+        get_url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(cleaned_id)}?{get_params}"
+        get_resp = self._request_with_auth_retry("GET", get_url, timeout=30)
+        if get_resp.status == 404:
+            raise DriveNotFoundError(_drive_http_error_message(f"Drive file {cleaned_id} not found", get_resp))
+        if get_resp.status != 200:
+            raise DriveError(_drive_http_error_message(f"Failed to inspect Drive file {cleaned_id}", get_resp))
+
+        meta = self._parse_json(get_resp, "trash_drive_file(get)")
+        if meta.get("trashed") is True:
+            raise DriveTrashDeniedError(f"Drive file {cleaned_id} is already trashed.")
+
+        capabilities = meta.get("capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get("canTrash") is not True:
+            raise DriveTrashDeniedError(
+                f"Google Drive denied trash permission (capabilities.canTrash is not true) for {cleaned_id}."
+            )
+
+        app_props = meta.get("appProperties")
+        if not isinstance(app_props, dict):
+            raise DriveTrashDeniedError(f"Drive file {cleaned_id} is missing required appProperties metadata.")
+
+        role = app_props.get("tachimeowmiRole")
+        manga_key = app_props.get("tachimeowmiMangaKey")
+        chapter_hash = app_props.get("tachimeowmiChapterHash")
+        if role != "chapter_cbz":
+            raise DriveTrashDeniedError(
+                f"Refusing to trash Drive file {cleaned_id}: tachimeowmiRole={role!r} != 'chapter_cbz'."
+            )
+        if manga_key != expected_manga_key:
+            raise DriveTrashDeniedError(
+                f"Refusing to trash Drive file {cleaned_id}: tachimeowmiMangaKey mismatch."
+            )
+        if chapter_hash != expected_chapter_hash:
+            raise DriveTrashDeniedError(
+                f"Refusing to trash Drive file {cleaned_id}: tachimeowmiChapterHash mismatch."
+            )
+
+        patch_url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(cleaned_id)}?fields=id,name,trashed"
+        patch_resp = self._request_with_auth_retry(
+            "PATCH",
+            patch_url,
+            extra_headers={"Content-Type": "application/json; charset=UTF-8"},
+            body=json.dumps({"trashed": True}).encode("utf-8"),
+            timeout=30,
+        )
+        if patch_resp.status != 200:
+            raise DriveError(_drive_http_error_message(f"Failed to trash Drive file {cleaned_id}", patch_resp))
+        result = self._parse_json(patch_resp, "trash_drive_file(patch)")
+        if result and result.get("trashed") is False:
+            raise DriveError(f"Drive PATCH response did not confirm trashed=true for {cleaned_id}.")
+        return {
+            "id": str(result.get("id") or cleaned_id),
+            "name": str(result.get("name") or meta.get("name") or ""),
+            "trashed": True,
+        }
+
+    def sync_per_device_with_retry(
+        self,
+        merge_fn: Callable[[SyncEnvelopeV1 | None], SyncEnvelopeV1],
+        *,
+        install_id: str,
+        known_device_file_id: str | None = None,
+        known_legacy_files: dict[str, Any] | None = None,
+        max_retries: int = 3,
+        skip_if_unchanged: bool = True,
+    ) -> PerDeviceSyncResult:
+        """Enumerate all appDataFolder envelopes, reduce N-way, and write ONLY this device's file."""
+        own_filename = device_sync_filename(install_id)
+        tracked_own_id = known_device_file_id or None
+
+        for attempt in range(max_retries + 1):
+            listed = self.list_app_data_sync_files()
+            decoded_envelopes: list[SyncEnvelopeV1] = []
+            own_candidates: list[tuple[dict[str, Any], SyncEnvelopeV1, str]] = []
+            legacy_files: dict[str, dict[str, str]] = {}
+            retry_missing = False
+
+            for meta in listed:
+                fid = str(meta["id"])
+                fname = str(meta.get("name") or SYNC_FILENAME)
+                try:
+                    raw_bytes, etag = self.download_with_etag(fid)
+                except DriveNotFoundError:
+                    if attempt >= max_retries:
+                        raise
+                    if fid == tracked_own_id:
+                        tracked_own_id = None
+                    retry_missing = True
+                    break
+
+                try:
+                    env = decode_gzip_json(raw_bytes)
+                except (
+                    UnsupportedSchemaVersionError,
+                    ValueError,
+                    OSError,
+                    gzip.BadGzipFile,
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                ) as exc:
+                    raise IncompatibleRemoteSyncError(
+                        f"Sync paused: remote file '{fname}' ({fid}) could not be decoded or uses an "
+                        f"unsupported schema version ({exc}). All remote and local files were preserved."
+                    ) from exc
+
+                decoded_envelopes.append(env)
+                if fname == own_filename or (tracked_own_id and fid == tracked_own_id):
+                    own_candidates.append((meta, env, etag))
+                if fname == SYNC_FILENAME:
+                    legacy_files[fid] = {
+                        "md5Checksum": str(meta.get("md5Checksum") or ""),
+                        "modifiedTime": str(meta.get("modifiedTime") or ""),
+                        "contentSha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    }
+
+            if retry_missing:
+                continue
+
+            old_writer_warning: str | None = None
+            if known_legacy_files is not None and legacy_files:
+                legacy_changed = False
+                for fid, cur_info in legacy_files.items():
+                    prev_info = known_legacy_files.get(fid)
+                    if not isinstance(prev_info, dict):
+                        legacy_changed = True
+                        break
+                    cur_md5 = cur_info.get("md5Checksum", "")
+                    prev_md5 = str(prev_info.get("md5Checksum") or "")
+                    cur_mtime = cur_info.get("modifiedTime", "")
+                    prev_mtime = str(prev_info.get("modifiedTime") or "")
+                    cur_sha = cur_info.get("contentSha256", "")
+                    prev_sha = str(prev_info.get("contentSha256") or "")
+                    if (
+                        (cur_md5 and cur_md5 != prev_md5)
+                        or (cur_mtime and cur_mtime != prev_mtime)
+                        or (prev_sha and cur_sha and cur_sha != prev_sha)
+                    ):
+                        legacy_changed = True
+                        break
+                if legacy_changed:
+                    old_writer_warning = (
+                        "An older TachiMeowmi version wrote to the legacy sync file "
+                        f"({SYNC_FILENAME}). Its changes were merged safely; please update all devices."
+                    )
+
+            remote_merged: SyncEnvelopeV1 | None = (
+                reduce_envelopes(decoded_envelopes) if decoded_envelopes else None
+            )
+            merged = merge_fn(remote_merged)
+
+            own_meta: dict[str, Any] | None = None
+            own_env: SyncEnvelopeV1 | None = None
+            own_etag = ""
+            if own_candidates:
+                matched_known = next(
+                    (c for c in own_candidates if tracked_own_id and str(c[0]["id"]) == tracked_own_id),
+                    None,
+                )
+                own_meta, own_env, own_etag = matched_known if matched_known is not None else own_candidates[0]
+
+            if own_meta is None:
+                payload = encode_gzip_json(merged)
+                new_id, new_etag = self.create_app_data_file(own_filename, payload)
+                return PerDeviceSyncResult(
+                    envelope=merged,
+                    remote_merged=remote_merged,
+                    file_id=new_id,
+                    filename=own_filename,
+                    etag=new_etag,
+                    created=True,
+                    skipped=False,
+                    retries=attempt,
+                    remote_files_count=len(decoded_envelopes),
+                    legacy_files=legacy_files,
+                    old_writer_warning=old_writer_warning,
+                )
+
+            own_file_id = str(own_meta["id"])
+            if (
+                skip_if_unchanged
+                and own_env is not None
+                and len(own_candidates) == 1
+                and envelopes_content_equal(own_env, merged)
+            ):
+                return PerDeviceSyncResult(
+                    envelope=merged,
+                    remote_merged=remote_merged,
+                    file_id=own_file_id,
+                    filename=own_filename,
+                    etag=own_etag,
+                    created=False,
+                    skipped=True,
+                    retries=attempt,
+                    remote_files_count=len(decoded_envelopes),
+                    legacy_files=legacy_files,
+                    old_writer_warning=old_writer_warning,
+                )
+
+            payload = encode_gzip_json(merged)
+            try:
+                new_etag = self.update_app_data_file_if_match(own_file_id, payload, own_etag)
+                return PerDeviceSyncResult(
+                    envelope=merged,
+                    remote_merged=remote_merged,
+                    file_id=own_file_id,
+                    filename=own_filename,
+                    etag=new_etag,
+                    created=False,
+                    skipped=False,
+                    retries=attempt,
+                    remote_files_count=len(decoded_envelopes),
+                    legacy_files=legacy_files,
+                    old_writer_warning=old_writer_warning,
+                )
+            except ETagConflictError:
+                if attempt >= max_retries:
+                    raise
+            except DriveNotFoundError:
+                tracked_own_id = None
+                if attempt >= max_retries:
+                    raise
+
+        raise ETagConflictError("Exceeded maximum ETag retry attempts during per-device sync.")
 
     def sync_with_etag_retry(
         self,

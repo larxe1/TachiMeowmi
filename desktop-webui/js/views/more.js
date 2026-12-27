@@ -1,4 +1,14 @@
-import { api, bookmarksBridge, driveBridge, resolveAssetUrl, syncBridge, updaterBridge } from '../graphql.js';
+import {
+    api,
+    bookmarksBridge,
+    driveBridge,
+    filterCategoriesByVault,
+    filterMangasByVault,
+    resolveAssetUrl,
+    syncBridge,
+    updaterBridge,
+    vaultBridge,
+} from '../graphql.js';
 import { store } from '../state.js';
 
 const THEMES = [
@@ -41,6 +51,9 @@ const LANGUAGES = [
     { value: 'id', label: 'Indonesian (ID)' },
     { value: 'vi', label: 'Vietnamese (VI)' },
 ];
+
+const KEEP_DRIVE_COPY_NOTE = 'Keep-Drive-Copy policy: local cleanup never deletes Google Drive copies. Drive removals are explicit Move-to-Trash actions only.';
+const VAULT_DISCLOSURE_TEXT = "I understand this Windows UI PIN lock does not encrypt Suwayomi's local database or localhost API (127.0.0.1:4567).";
 
 const DEFAULT_BACKUP_STATUS = {
     isRunning: false,
@@ -320,6 +333,15 @@ export async function renderMoreView(container, params = {}) {
     let syncStatus = null;
     let updateStatus = null;
     let backupStatus = { ...DEFAULT_BACKUP_STATUS };
+    let vaultAvailable = false;
+    let vaultState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: [],
+    };
     let setupOpen = false;
     let updateNotesOpen = false;
 
@@ -409,6 +431,47 @@ export async function renderMoreView(container, params = {}) {
         }
     }
 
+    function dispatchVaultChanged(nextVault) {
+        if (nextVault && typeof nextVault === 'object') {
+            vaultState = nextVault;
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: vaultState }));
+        }
+    }
+
+    function applyVaultUpdate(nextVault, available) {
+        if (typeof available === 'boolean') {
+            vaultAvailable = available;
+        }
+        if (nextVault && typeof nextVault === 'object') {
+            vaultState = nextVault;
+        }
+        if (destroyed) return;
+        if (activeSection === '') {
+            rerenderVaultCard();
+            rerenderCategoriesCard();
+        } else if (activeSection === 'settings') {
+            if (activeSettingsTab === 'sync') {
+                renderSettingsView();
+            }
+        } else if (activeSection === 'stats') {
+            renderStatsView();
+        }
+    }
+
+    function onVaultChanged(event) {
+        if (destroyed) return;
+        if (event?.detail && typeof event.detail === 'object') {
+            applyVaultUpdate(event.detail);
+        } else {
+            void vaultBridge.getStatus().then((res) => {
+                if (destroyed) return;
+                applyVaultUpdate(res.vault, res.ok === true);
+            });
+        }
+    }
+
     function onSettingsChanged() {
         if (destroyed) return;
         if (activeSection === '') {
@@ -441,14 +504,17 @@ export async function renderMoreView(container, params = {}) {
         if (triggerBtn) triggerBtn.disabled = true;
         try {
             const cfg = await syncBridge.loadConfig(true);
-            const [nextSync, nextUpdate, nextBackup] = await Promise.all([
+            const [nextSync, nextUpdate, nextBackup, nextVault] = await Promise.all([
                 syncBridge.getStatus().catch(() => ({ available: false })),
                 updaterBridge.getStatus().catch(() => ({ available: false })),
                 driveBridge.getBackupStatus().catch(() => null),
+                vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
             ]);
             if (destroyed) return;
             syncStatus = nextSync || { available: false };
             updateStatus = nextUpdate || { available: false };
+            vaultAvailable = nextVault?.ok === true;
+            if (nextVault?.vault) vaultState = nextVault.vault;
             if (nextBackup?.ok && nextBackup?.backup) {
                 backupStatus = normalizeBackupStatus(nextBackup.backup);
             } else if (syncStatus?.backupStatus) {
@@ -456,6 +522,8 @@ export async function renderMoreView(container, params = {}) {
             }
             rerenderDriveBackupCard();
             rerenderSyncCard();
+            rerenderVaultCard();
+            rerenderCategoriesCard();
             rerenderUpdateCard();
             syncUpdatePolling();
             syncBackupPolling();
@@ -767,6 +835,316 @@ export async function renderMoreView(container, params = {}) {
             </div>` : ''}`;
     }
 
+    function renderOldWriterAndReviewHtml() {
+        const warningText = typeof syncStatus?.oldWriterWarning === 'string'
+            ? syncStatus.oldWriterWarning.trim()
+            : '';
+        const review = syncStatus?.pendingRemovalReview && typeof syncStatus.pendingRemovalReview === 'object'
+            ? syncStatus.pendingRemovalReview
+            : null;
+        const warningHtml = warningText
+            ? `<div class="sync-old-writer-banner" role="alert">${store.escapeHtml(warningText)}</div>`
+            : '';
+        if (!review || !review.token) {
+            return warningHtml;
+        }
+        const prevCount = Math.max(0, Math.trunc(Number(review.previousCount) || 0));
+        const currCount = Math.max(0, Math.trunc(Number(review.currentCount) || 0));
+        const candCount = Math.max(0, Math.trunc(Number(review.candidateCount) || 0));
+        const reason = String(review.reason || 'A large drop in synced titles was detected. Review before applying removals.');
+        const samples = Array.isArray(review.sampleNonVaultTitles)
+            ? review.sampleNonVaultTitles.map((t) => String(t ?? '').trim()).filter(Boolean)
+            : [];
+        const escToken = store.escapeHtml(String(review.token));
+
+        return `${warningHtml}
+          <div class="sync-review-card" role="alert" data-sync-review-card>
+            <h3 class="sync-review-title">Sync Removal Review Needed</h3>
+            <div class="sync-review-counts">
+              <span>Previous: <strong>${prevCount}</strong></span>
+              <span>Current: <strong>${currCount}</strong></span>
+              <span>Pending removals: <strong>${candCount}</strong></span>
+            </div>
+            <div class="sync-review-reason">${store.escapeHtml(reason)}</div>
+            ${samples.length > 0 ? `
+              <div>
+                <div style="font-size:12px;font-weight:600;">Sample affected titles:</div>
+                <ul class="sync-review-samples">
+                  ${samples.map((t) => `<li>${store.escapeHtml(t)}</li>`).join('')}
+                </ul>
+              </div>` : ''}
+            <div class="sync-review-actions">
+              <button type="button" class="btn-danger" data-review-action="confirm" data-review-token="${escToken}">Confirm Removal</button>
+              <button type="button" class="btn-secondary" data-review-action="cancel" data-review-token="${escToken}">Cancel &amp; Keep Baseline</button>
+            </div>
+          </div>`;
+    }
+
+    function renderVaultSection(cardId = 'more-vault-card') {
+        const enabled = Boolean(vaultState?.enabled);
+        const unlocked = Boolean(vaultState?.isUnlocked);
+
+        let badgeLabel = 'Offline';
+        let badgeColor = 'var(--ink-muted)';
+        let statusLine = 'Start TachiMeowmi.exe to configure Windows Vault.';
+        let actionsHtml = '';
+
+        if (vaultAvailable) {
+            if (!enabled) {
+                badgeLabel = 'Off';
+                badgeColor = 'var(--ink-muted)';
+                statusLine = 'Hide private shelves and series behind a Windows UI PIN lock. Nothing is deleted when Vault is enabled or locked.';
+                actionsHtml = `<button type="button" class="btn-primary" id="vault-setup-btn" data-vault-action="setup">Set Up Windows Vault (PIN)</button>`;
+            } else if (!unlocked) {
+                badgeLabel = 'Locked';
+                badgeColor = 'var(--warning)';
+                statusLine = 'Vault-protected shelves and series are hidden from Home, Updates, Search, Stats, and Browse until unlocked.';
+                actionsHtml = `
+                  <button type="button" class="btn-primary" id="vault-unlock-btn" data-vault-action="unlock">Unlock Vault</button>
+                  <button type="button" class="btn-secondary" id="vault-disable-btn" data-vault-action="disable">Disable Vault</button>`;
+            } else {
+                badgeLabel = 'Unlocked';
+                badgeColor = 'var(--tertiary)';
+                statusLine = 'Vault items are currently visible in this Windows UI session. Lock when finished.';
+                actionsHtml = `
+                  <button type="button" class="btn-secondary" id="vault-lock-btn" data-vault-action="lock">Lock Vault</button>
+                  <button type="button" class="btn-ghost" id="vault-disable-btn" data-vault-action="disable" style="color:var(--error);">Disable Vault</button>`;
+            }
+        }
+
+        return `
+          <section class="vault-card" id="${store.escapeHtml(cardId)}">
+            <div class="vault-card-header">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span style="font-size:16px;font-weight:600;">Windows Vault</span>
+                  <span class="chip" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${store.escapeHtml(badgeLabel)}</span>
+                </div>
+                <div style="font-size:13px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">${store.escapeHtml(statusLine)}</div>
+              </div>
+              <div class="vault-card-actions">${actionsHtml}</div>
+            </div>
+            <div class="sync-keep-drive-note">
+              ${store.escapeHtml(VAULT_DISCLOSURE_TEXT)}
+            </div>
+          </section>`;
+    }
+
+    function openVaultSetupModal() {
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Set Up Windows Vault (PIN)</h2>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);">Choose a 4 to 16 character PIN to hide Vault shelves and titles in this desktop UI.</p>
+          <form id="vault-setup-form" style="display:flex;flex-direction:column;gap:10px;" autocomplete="off">
+            <input class="input-field" id="vault-setup-pin" type="password" minlength="4" maxlength="16" placeholder="New PIN (4-16 characters)" autocomplete="new-password" required/>
+            <input class="input-field" id="vault-setup-confirm" type="password" minlength="4" maxlength="16" placeholder="Confirm PIN" autocomplete="new-password" required/>
+            <label class="vault-disclosure-box">
+              <input type="checkbox" id="vault-setup-disclosure" required/>
+              <span>${store.escapeHtml(VAULT_DISCLOSURE_TEXT)}</span>
+            </label>
+            <div id="vault-setup-error" style="font-size:12.5px;color:var(--error);min-height:18px;" role="alert"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+              <button type="button" class="btn-secondary" id="vault-setup-cancel">Cancel</button>
+              <button type="submit" class="btn-primary" id="vault-setup-submit">Enable Vault</button>
+            </div>
+          </form>
+        `, (modal) => {
+            const pinEl = modal.querySelector('#vault-setup-pin');
+            const confirmEl = modal.querySelector('#vault-setup-confirm');
+            const disclosureEl = modal.querySelector('#vault-setup-disclosure');
+            const errEl = modal.querySelector('#vault-setup-error');
+            const submitBtn = modal.querySelector('#vault-setup-submit');
+            pinEl?.focus();
+            modal.querySelector('#vault-setup-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#vault-setup-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const pin = pinEl?.value || '';
+                const confirmPin = confirmEl?.value || '';
+                const accepted = Boolean(disclosureEl?.checked);
+                if (pin.length < 4 || pin.length > 16) {
+                    if (errEl) errEl.textContent = 'PIN must be between 4 and 16 characters.';
+                    return;
+                }
+                if (pin !== confirmPin) {
+                    if (errEl) errEl.textContent = 'PINs do not match.';
+                    return;
+                }
+                if (!accepted) {
+                    if (errEl) errEl.textContent = 'Please acknowledge the local database disclosure to continue.';
+                    return;
+                }
+                if (submitBtn) submitBtn.disabled = true;
+                if (errEl) errEl.textContent = '';
+                try {
+                    const res = await vaultBridge.setup(pin, accepted);
+                    if (pinEl) pinEl.value = '';
+                    if (confirmEl) confirmEl.value = '';
+                    if (!res?.ok) {
+                        if (errEl) errEl.textContent = res?.error || 'Could not set up Vault.';
+                        if (submitBtn) submitBtn.disabled = false;
+                        return;
+                    }
+                    const nextVault = res.vault || (await vaultBridge.getStatus()).vault;
+                    store.closeModal();
+                    store.showToast('Windows Vault enabled.', 'success');
+                    dispatchVaultChanged(nextVault);
+                } catch (err) {
+                    if (pinEl) pinEl.value = '';
+                    if (confirmEl) confirmEl.value = '';
+                    if (errEl) errEl.textContent = err?.message || 'Could not set up Vault.';
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function openVaultUnlockModal() {
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Unlock Vault</h2>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);">Enter your Windows Vault PIN to show hidden shelves and series in this UI session.</p>
+          <form id="vault-unlock-form" style="display:flex;flex-direction:column;gap:10px;" autocomplete="off">
+            <input class="input-field" id="vault-unlock-pin" type="password" minlength="4" maxlength="16" placeholder="Enter Vault PIN" autocomplete="current-password" required/>
+            <div id="vault-unlock-error" style="font-size:12.5px;color:var(--error);min-height:18px;" role="alert"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+              <button type="button" class="btn-secondary" id="vault-unlock-cancel">Cancel</button>
+              <button type="submit" class="btn-primary" id="vault-unlock-submit">Unlock</button>
+            </div>
+          </form>
+        `, (modal) => {
+            const pinEl = modal.querySelector('#vault-unlock-pin');
+            const errEl = modal.querySelector('#vault-unlock-error');
+            const submitBtn = modal.querySelector('#vault-unlock-submit');
+            pinEl?.focus();
+            modal.querySelector('#vault-unlock-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#vault-unlock-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const pin = pinEl?.value || '';
+                if (pin.length < 4 || pin.length > 16) {
+                    if (errEl) errEl.textContent = 'PIN must be between 4 and 16 characters.';
+                    return;
+                }
+                if (submitBtn) submitBtn.disabled = true;
+                if (errEl) errEl.textContent = '';
+                try {
+                    const res = await vaultBridge.unlock(pin);
+                    if (pinEl) pinEl.value = '';
+                    if (!res?.ok) {
+                        if (errEl) errEl.textContent = res?.error || 'Incorrect PIN.';
+                        if (submitBtn) submitBtn.disabled = false;
+                        return;
+                    }
+                    const nextVault = res.vault || (await vaultBridge.getStatus()).vault;
+                    store.closeModal();
+                    store.showToast('Vault unlocked.', 'success');
+                    dispatchVaultChanged(nextVault);
+                } catch (err) {
+                    if (pinEl) pinEl.value = '';
+                    if (errEl) errEl.textContent = err?.message || 'Could not unlock Vault.';
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function openVaultDisableModal() {
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Disable Windows Vault</h2>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);">Enter your current PIN to disable the Windows Vault lock. Nothing in your library or Google Drive will be deleted.</p>
+          <form id="vault-disable-form" style="display:flex;flex-direction:column;gap:10px;" autocomplete="off">
+            <input class="input-field" id="vault-disable-pin" type="password" minlength="4" maxlength="16" placeholder="Current Vault PIN" autocomplete="current-password" required/>
+            <div id="vault-disable-error" style="font-size:12.5px;color:var(--error);min-height:18px;" role="alert"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+              <button type="button" class="btn-secondary" id="vault-disable-cancel">Cancel</button>
+              <button type="submit" class="btn-danger" id="vault-disable-submit">Disable Vault</button>
+            </div>
+          </form>
+        `, (modal) => {
+            const pinEl = modal.querySelector('#vault-disable-pin');
+            const errEl = modal.querySelector('#vault-disable-error');
+            const submitBtn = modal.querySelector('#vault-disable-submit');
+            pinEl?.focus();
+            modal.querySelector('#vault-disable-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#vault-disable-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const pin = pinEl?.value || '';
+                if (pin.length < 4 || pin.length > 16) {
+                    if (errEl) errEl.textContent = 'PIN must be between 4 and 16 characters.';
+                    return;
+                }
+                if (submitBtn) submitBtn.disabled = true;
+                if (errEl) errEl.textContent = '';
+                try {
+                    const res = await vaultBridge.disable(pin);
+                    if (pinEl) pinEl.value = '';
+                    if (!res?.ok) {
+                        if (errEl) errEl.textContent = res?.error || 'Could not disable Vault.';
+                        if (submitBtn) submitBtn.disabled = false;
+                        return;
+                    }
+                    const nextVault = res.vault || (await vaultBridge.getStatus()).vault;
+                    store.closeModal();
+                    store.showToast('Windows Vault disabled. No data was deleted.', 'info');
+                    dispatchVaultChanged(nextVault);
+                } catch (err) {
+                    if (pinEl) pinEl.value = '';
+                    if (errEl) errEl.textContent = err?.message || 'Could not disable Vault.';
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function bindSyncReviewEvents() {
+        container.querySelectorAll('[data-review-action]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const action = btn.dataset.reviewAction === 'confirm' ? 'confirm' : 'cancel';
+                const token = btn.dataset.reviewToken || '';
+                if (!token) return;
+                const card = btn.closest('[data-sync-review-card]');
+                card?.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+                try {
+                    const res = await syncBridge.confirmRemoval(token, action);
+                    if (!res?.ok) throw new Error(res?.error || 'Could not process removal review.');
+                    syncStatus = res.status || await syncBridge.getStatus().catch(() => syncStatus);
+                    store.showToast(
+                        action === 'confirm'
+                            ? 'Removal confirmed and sync updated.'
+                            : 'Removal cancelled. Baseline preserved.',
+                        'info',
+                    );
+                    if (activeSection === 'settings') {
+                        renderSettingsView();
+                    } else {
+                        rerenderSyncCard();
+                    }
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not process removal review.', 'error');
+                    card?.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+                }
+            });
+        });
+    }
+
+    function bindVaultEvents(rootEl) {
+        if (!rootEl) return;
+        rootEl.querySelector('[data-vault-action="setup"]')?.addEventListener('click', openVaultSetupModal);
+        rootEl.querySelector('[data-vault-action="unlock"]')?.addEventListener('click', openVaultUnlockModal);
+        rootEl.querySelector('[data-vault-action="disable"]')?.addEventListener('click', openVaultDisableModal);
+        rootEl.querySelector('[data-vault-action="lock"]')?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            try {
+                const res = await vaultBridge.lock();
+                if (!res?.ok) throw new Error(res?.error || 'Could not lock Vault.');
+                const nextVault = res.vault || (await vaultBridge.getStatus()).vault;
+                store.showToast('Vault locked.', 'info');
+                dispatchVaultChanged(nextVault);
+            } catch (err) {
+                store.showToast(err?.message || 'Could not lock Vault.', 'error');
+                btn.disabled = false;
+            }
+        });
+    }
+
     function renderSyncSection() {
         if (!syncStatus || syncStatus.available === false) {
             return `
@@ -792,9 +1170,6 @@ export async function renderMoreView(container, params = {}) {
         const intervalMin = Number(syncStatus.autoSyncIntervalMinutes) || 15;
         const hasDriveFileScope = Boolean(syncStatus.hasDriveFileScope);
         const backupChapters = Boolean(syncStatus.backupDownloadedChapters);
-        const deleteDriveOnLocalDelete = syncStatus.deleteDriveBackupOnLocalDelete !== undefined
-            ? Boolean(syncStatus.deleteDriveBackupOnLocalDelete)
-            : true;
         const authError = Boolean(syncStatus.authError);
         const lastError = typeof syncStatus.lastError === 'string' ? syncStatus.lastError.trim() : '';
         const hasError = authError || lastError.length > 0;
@@ -847,6 +1222,8 @@ export async function renderMoreView(container, params = {}) {
 
             ${isConnected ? renderSyncSummary(syncStatus.summary) : ''}
 
+            ${renderOldWriterAndReviewHtml()}
+
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;">
               ${isConnected
                   ? `<button type="button" class="btn-primary" id="sync-run-btn"${isBusy || authError ? ' disabled' : ''}>${isBusy ? 'Syncing...' : 'Sync Now'}</button>`
@@ -867,10 +1244,7 @@ export async function renderMoreView(container, params = {}) {
                 <input type="checkbox" id="sync-backup-chapters-toggle"${backupChapters ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
                 <span>Back up downloaded chapters to Google Drive (.cbz)</span>
               </label>
-              <label class="sync-toggle-row is-sub${!isConnected || authError || !backupChapters ? ' is-disabled' : ''}">
-                <input type="checkbox" id="sync-delete-drive-toggle"${deleteDriveOnLocalDelete ? ' checked' : ''}${!isConnected || authError || !backupChapters ? ' disabled' : ''}/>
-                <span>Delete chapter from Google Drive when deleted locally</span>
-              </label>
+              <div class="sync-keep-drive-note" id="sync-keep-drive-note">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
             </div>
 
             <details id="sync-setup-details"${setupOpen || (!hasCreds && !authError) ? ' open' : ''} style="margin-top:14px;padding-top:12px;border-top:1px solid var(--outline-variant);">
@@ -943,7 +1317,7 @@ export async function renderMoreView(container, params = {}) {
     }
 
     function renderCategoriesSection() {
-        const editable = categories.filter((c) => Number(c.id) !== 0);
+        const editable = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
         return `
           <section class="section-card" id="more-categories-card" style="padding:18px 20px;margin-bottom:16px;">
             <div style="font-size:16px;font-weight:600;margin-bottom:12px;">Categories &amp; Shelves</div>
@@ -1173,14 +1547,12 @@ export async function renderMoreView(container, params = {}) {
             const autoSync = Boolean(syncStatus?.autoSync);
             const interval = Number(syncStatus?.autoSyncIntervalMinutes) || 15;
             const backupDl = Boolean(syncStatus?.backupDownloadedChapters);
-            const deleteDrive = syncStatus?.deleteDriveBackupOnLocalDelete !== undefined
-                ? Boolean(syncStatus.deleteDriveBackupOnLocalDelete)
-                : true;
             const disabledAttr = !online || !signedIn || syncStatus?.authError ? ' disabled' : '';
 
             return `
               <div class="settings-group">
-                ${!online ? `<div style="font-size:13px;color:var(--ink-muted);margin-bottom:10px;">Desktop launcher bridge is offline. Start TachiMeowmi.exe to edit Google Drive sync settings.</div>` : ''}
+                ${!online ? `<div style="font-size:13px;color:var(--ink-muted);padding:12px 18px 0;">Desktop launcher bridge is offline. Start TachiMeowmi.exe to edit Google Drive sync settings.</div>` : ''}
+                ${renderOldWriterAndReviewHtml()}
                 <label class="settings-row" style="cursor:${disabledAttr ? 'not-allowed' : 'pointer'};">
                   <div>
                     <div style="font-weight:600;">Auto-Sync</div>
@@ -1204,13 +1576,12 @@ export async function renderMoreView(container, params = {}) {
                   </div>
                   <input type="checkbox" id="set-sync-backup-dl"${backupDl ? ' checked' : ''}${disabledAttr}/>
                 </label>
-                <label class="settings-row" style="cursor:${disabledAttr || !backupDl ? 'not-allowed' : 'pointer'};">
-                  <div>
-                    <div style="font-weight:600;">Delete Drive copy on local delete</div>
-                    <div style="font-size:12px;color:var(--ink-muted);">Remove the .cbz file from Google Drive when deleting a local download.</div>
-                  </div>
-                  <input type="checkbox" id="set-sync-delete-drive"${deleteDrive ? ' checked' : ''}${disabledAttr || !backupDl ? ' disabled' : ''}/>
-                </label>
+                <div class="settings-row">
+                  <div class="sync-keep-drive-note" style="margin-top:0;width:100%;">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
+                </div>
+              </div>
+              <div style="margin-top:16px;">
+                ${renderVaultSection('settings-vault-card')}
               </div>`;
         }
 
@@ -1357,6 +1728,9 @@ export async function renderMoreView(container, params = {}) {
                 store.showToast(err?.message || 'Could not update sync interval.', 'error');
             }
         });
+        bindSyncReviewEvents();
+        bindVaultEvents(container.querySelector('#settings-vault-card'));
+
         container.querySelector('#set-sync-backup-dl')?.addEventListener('change', async (e) => {
             const enabled = Boolean(e.target.checked);
             try {
@@ -1368,17 +1742,6 @@ export async function renderMoreView(container, params = {}) {
             } catch (err) {
                 e.target.checked = !enabled;
                 store.showToast(err?.message || 'Could not update chapter backup setting.', 'error');
-            }
-        });
-        container.querySelector('#set-sync-delete-drive')?.addEventListener('change', async (e) => {
-            const enabled = Boolean(e.target.checked);
-            try {
-                const res = await syncBridge.updateSettings({ deleteDriveBackupOnLocalDelete: enabled });
-                if (!res?.ok) throw new Error(res?.error || 'Could not update Drive delete setting.');
-                syncStatus = res?.status || { ...syncStatus, deleteDriveBackupOnLocalDelete: enabled };
-            } catch (err) {
-                e.target.checked = !enabled;
-                store.showToast(err?.message || 'Could not update Drive delete setting.', 'error');
             }
         });
 
@@ -1496,7 +1859,8 @@ export async function renderMoreView(container, params = {}) {
               </div>`;
             return;
         }
-        const st = computeLibraryStats(statsLibrary);
+        const visibleStatsLibrary = filterMangasByVault(statsLibrary, vaultState);
+        const st = computeLibraryStats(visibleStatsLibrary);
         container.innerHTML = `
           <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
           ${renderSubNav()}
@@ -1887,27 +2251,7 @@ export async function renderMoreView(container, params = {}) {
             }
         });
 
-        container.querySelector('#sync-delete-drive-toggle')?.addEventListener('change', async (e) => {
-            const enabled = Boolean(e.target.checked);
-            try {
-                const res = await syncBridge.updateSettings({ deleteDriveBackupOnLocalDelete: enabled });
-                if (!res?.ok) throw new Error(res?.error || 'Failed to update Drive delete setting.');
-                if (res?.status) {
-                    syncStatus = res.status;
-                } else {
-                    syncStatus = { ...syncStatus, deleteDriveBackupOnLocalDelete: enabled };
-                }
-                store.showToast(
-                    enabled
-                        ? 'Local deletes will also remove Drive backups.'
-                        : 'Drive backups will be kept when local downloads are deleted.',
-                    'info',
-                );
-            } catch (err) {
-                e.target.checked = !enabled;
-                store.showToast(err?.message || 'Failed to update Drive delete setting.', 'error');
-            }
-        });
+        bindSyncReviewEvents();
     }
 
     function bindDownloadEvents() {
@@ -1964,6 +2308,7 @@ export async function renderMoreView(container, params = {}) {
         });
 
         bindSyncEvents();
+        bindVaultEvents(container.querySelector('#more-vault-card'));
         bindDownloadEvents();
 
         container.querySelector('#cat-create-form')?.addEventListener('submit', async (e) => {
@@ -2123,6 +2468,23 @@ export async function renderMoreView(container, params = {}) {
         }
     }
 
+    function rerenderVaultCard() {
+        if (destroyed || activeSection !== '') return;
+        const el = container.querySelector('#more-vault-card');
+        if (el) {
+            el.outerHTML = renderVaultSection('more-vault-card');
+            bindVaultEvents(container.querySelector('#more-vault-card'));
+        }
+    }
+
+    function rerenderCategoriesCard() {
+        if (destroyed || activeSection !== '') return;
+        const el = container.querySelector('#more-categories-card');
+        if (el) {
+            render();
+        }
+    }
+
     function render() {
         if (destroyed) return;
         container.innerHTML = `
@@ -2135,6 +2497,7 @@ export async function renderMoreView(container, params = {}) {
           ${renderUpdateSection()}
           ${renderThemeCard()}
           ${renderSyncSection()}
+          ${renderVaultSection('more-vault-card')}
           ${renderDownloadsSection()}
           ${renderCategoriesSection()}
           ${renderBackupSection()}
@@ -2180,11 +2543,13 @@ export async function renderMoreView(container, params = {}) {
         clearBackupPoll();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+            window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
         }
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
     }
 
     // --- ROUTE BY SECTION ---
@@ -2193,12 +2558,15 @@ export async function renderMoreView(container, params = {}) {
           <div class="page-header"><h1 style="margin:0;">Settings</h1></div>
           ${renderSubNav()}
           <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading settings...</div>`;
-        const [sRes, tRes] = await Promise.all([
+        const [sRes, tRes, vRes] = await Promise.all([
             syncBridge.getStatus().catch(() => ({ available: false })),
             api.getTrackers().then((list) => ({ ok: true, list })).catch((err) => ({ ok: false, error: err?.message || 'Could not load trackers.' })),
+            vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
         ]);
         if (destroyed) return cleanup;
         syncStatus = sRes || { available: false };
+        vaultAvailable = vRes?.ok === true;
+        if (vRes?.vault) vaultState = vRes.vault;
         if (tRes.ok) {
             trackers = Array.isArray(tRes.list) ? tRes.list : [];
             trackersError = '';
@@ -2216,9 +2584,14 @@ export async function renderMoreView(container, params = {}) {
           ${renderSubNav()}
           <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Calculating reading statistics...</div>`;
         try {
-            const libRes = await api.getLibrary();
+            const [libRes, vRes] = await Promise.all([
+                api.getLibrary(),
+                vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
+            ]);
             if (destroyed) return cleanup;
             statsLibrary = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+            vaultAvailable = vRes?.ok === true;
+            if (vRes?.vault) vaultState = vRes.vault;
             statsError = '';
         } catch (err) {
             if (destroyed) return cleanup;
@@ -2253,18 +2626,21 @@ export async function renderMoreView(container, params = {}) {
     `;
 
     try {
-        const [catRes, dlRes, sStatus, uStatus, bStatus] = await Promise.all([
+        const [catRes, dlRes, sStatus, uStatus, bStatus, vStatus] = await Promise.all([
             api.getCategories().catch(() => []),
             api.getDownloadStatus().catch(() => ({ state: 'STOPPED', queue: [] })),
             syncBridge.getStatus().catch(() => ({ available: false })),
             updaterBridge.getStatus().catch(() => ({ available: false })),
             driveBridge.getBackupStatus().catch(() => null),
+            vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
         ]);
         if (destroyed) return cleanup;
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
         downloadStatus = dlRes || { state: 'STOPPED', queue: [] };
         syncStatus = sStatus || { available: false };
         updateStatus = uStatus || { available: false };
+        vaultAvailable = vStatus?.ok === true;
+        if (vStatus?.vault) vaultState = vStatus.vault;
         if (bStatus?.ok && bStatus?.backup) {
             backupStatus = normalizeBackupStatus(bStatus.backup);
         } else if (syncStatus?.backupStatus) {

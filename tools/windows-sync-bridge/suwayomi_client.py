@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from enum import Enum
 import gzip
 import json
 import secrets
@@ -100,6 +101,23 @@ def _to_int64(value: Any, default: int = 0) -> int:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return default
+
+
+def _parse_strict_int64(value: Any) -> int | None:
+    """Strictly parse an int64 identity field, rejecting None, bool, blank, or non-integer values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return int(cleaned)
+        except ValueError:
+            return None
+    return None
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
@@ -473,6 +491,24 @@ class SuwayomiManga:
     initialized: bool = False
 
 
+class MangaPresenceStatus(str, Enum):
+    """Explicit tri-state (+ NOT_FOUND) presence result for find_existing_mangas."""
+
+    EXPLICIT_FALSE = "EXPLICIT_FALSE"
+    IN_LIBRARY_TRUE = "IN_LIBRARY_TRUE"
+    NOT_FOUND = "NOT_FOUND"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass
+class ExistingMangaLookup:
+    """Result of querying Suwayomi for an exact (source, url) manga record."""
+
+    status: MangaPresenceStatus
+    manga: SuwayomiManga | None = None
+    reason: str = ""
+
+
 @dataclass
 class SuwayomiLibraryData:
     categories: list[SuwayomiCategory] = field(default_factory=list)
@@ -482,6 +518,11 @@ class SuwayomiLibraryData:
     settings_extension_repos: list[str] = field(default_factory=list)
     extension_repos_fetched: bool = True
     extensions_fetched: bool = True
+    categories_complete: bool = True
+    mangas_complete: bool = True
+    incomplete_chapter_manga_keys: set[tuple[int, str]] = field(default_factory=set)
+    scan_warnings: list[str] = field(default_factory=list)
+    server_identity: str = ""
 
 
 @dataclass
@@ -627,128 +668,277 @@ def _parse_extensions(ext_nodes: list[dict[str, Any]] | None) -> list[SuwayomiEx
     return result
 
 
+def classify_vault_entities(
+    merged: SyncEnvelopeV1,
+    prior_vault: dict[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Classify Vault categories and Vault/mixed-privacy/ambiguous manga keys under privacy-wins.
+
+    - ANY category with ``isHiddenVault == True`` is a Vault category.
+    - ANY category previously recorded as hidden whose ``isHiddenVault`` is ``None`` (ambiguous)
+      remains hidden.
+    - ANY manga belonging to >= 1 Vault category (including mixed public + Vault) OR flagged
+      ambiguous/hidden is treated as Vault.
+    """
+    prior_hidden_cats = {
+        str(c).strip()
+        for c in ((prior_vault or {}).get("hiddenCategoryNames") or [])
+        if isinstance(c, str) and str(c).strip()
+    }
+    prior_hidden_manga = {
+        str(k).strip()
+        for k in ((prior_vault or {}).get("hiddenMangaKeys") or [])
+        if isinstance(k, str) and str(k).strip()
+    }
+
+    cats_by_name = {c.name: c for c in merged.categories if c.name}
+    hidden_categories: set[str] = set()
+    for cat in merged.categories:
+        if not cat.name:
+            continue
+        if cat.isHiddenVault is True:
+            hidden_categories.add(cat.name)
+        elif cat.isHiddenVault is None and cat.name in prior_hidden_cats:
+            hidden_categories.add(cat.name)
+
+    hidden_manga_keys: set[str] = set()
+    for m in merged.manga:
+        mkey = _manga_key_str(m.source, m.url)
+        extra = m.extra or {}
+        flagged_ambiguous = bool(
+            extra.get("isHiddenVault") is True
+            or extra.get("vaultAmbiguous") is True
+            or extra.get("isVault") is True
+        )
+        in_vault_cat = any(cat_name in hidden_categories for cat_name in m.categories)
+        has_unknown_cat_and_was_hidden = (
+            mkey in prior_hidden_manga
+            and any(
+                (cat_name not in cats_by_name) or (cats_by_name[cat_name].isHiddenVault is None)
+                for cat_name in m.categories
+            )
+        )
+        if flagged_ambiguous or in_vault_cat or has_unknown_cat_and_was_hidden:
+            hidden_manga_keys.add(mkey)
+
+    return hidden_categories, hidden_manga_keys
+
+
 def parse_library_response(
-    categories_nodes: list[dict[str, Any]],
-    mangas_nodes: list[dict[str, Any]],
+    categories_nodes: list[dict[str, Any]] | None,
+    mangas_nodes: list[dict[str, Any]] | None,
     extension_stores_nodes: list[dict[str, Any]] | None = None,
     settings_repos: list[str] | None = None,
     extensions_nodes: list[dict[str, Any]] | None = None,
+    *,
+    categories_complete: bool = True,
+    mangas_complete: bool = True,
+    incomplete_chapter_manga_keys: set[tuple[int, str]] | None = None,
+    scan_warnings: list[str] | None = None,
+    validate_nested_chapter_pagination: bool = False,
+    server_identity: str = "",
 ) -> SuwayomiLibraryData:
+    warnings = list(scan_warnings or [])
+    cats_ok = bool(categories_complete)
+    mangas_ok = bool(mangas_complete)
+    incomplete_chapters: set[tuple[int, str]] = set(incomplete_chapter_manga_keys or set())
+
     categories: list[SuwayomiCategory] = []
-    for node in categories_nodes:
-        if not isinstance(node, dict):
-            continue
-        name = str(node.get("name", "")).strip()
-        if not name:
-            continue
-        categories.append(
-            SuwayomiCategory(
-                id=_to_int64(node.get("id")),
-                name=name,
-                order=_to_int64(node.get("order")),
-                is_default=bool(node.get("default", False)),
+    seen_cat_ids: set[int] = set()
+    seen_cat_names: set[str] = set()
+    if not isinstance(categories_nodes, list):
+        cats_ok = False
+        warnings.append("Categories nodes collection missing or not a list.")
+    else:
+        for idx, node in enumerate(categories_nodes):
+            if not isinstance(node, dict):
+                cats_ok = False
+                warnings.append(f"Invalid category node at index {idx}: expected object.")
+                continue
+            cat_id = _parse_strict_int64(node.get("id"))
+            raw_name = node.get("name")
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if cat_id is None or not name:
+                cats_ok = False
+                warnings.append(f"Category node at index {idx} missing required id/name.")
+                continue
+            if cat_id in seen_cat_ids or name in seen_cat_names:
+                cats_ok = False
+                warnings.append(f"Duplicate category identity detected: id={cat_id}, name={name!r}.")
+                continue
+            seen_cat_ids.add(cat_id)
+            seen_cat_names.add(name)
+            categories.append(
+                SuwayomiCategory(
+                    id=cat_id,
+                    name=name,
+                    order=_to_int64(node.get("order")),
+                    is_default=bool(node.get("default", False)),
+                )
             )
-        )
 
     mangas: list[SuwayomiManga] = []
-    for node in mangas_nodes:
-        if not isinstance(node, dict):
-            continue
-        url = str(node.get("url", ""))
-        if not url:
-            continue
-        manga_id = _to_int64(node.get("id"))
-        raw_cats = node.get("categories") or {}
-        cat_nodes = raw_cats.get("nodes", []) if isinstance(raw_cats, dict) else []
-        cat_names = [
-            str(c.get("name", "")).strip()
-            for c in cat_nodes
-            if isinstance(c, dict) and str(c.get("name", "")).strip()
-        ]
-        raw_chapters = node.get("chapters") or {}
-        ch_nodes = raw_chapters.get("nodes", []) if isinstance(raw_chapters, dict) else []
-        chapters: list[SuwayomiChapter] = []
-        for ch in ch_nodes:
-            if not isinstance(ch, dict):
+    seen_manga_ids: set[int] = set()
+    seen_manga_keys: set[tuple[int, str]] = set()
+    if not isinstance(mangas_nodes, list):
+        mangas_ok = False
+        warnings.append("Mangas nodes collection missing or not a list.")
+    else:
+        for idx, node in enumerate(mangas_nodes):
+            if not isinstance(node, dict):
+                mangas_ok = False
+                warnings.append(f"Invalid manga node at index {idx}: expected object.")
                 continue
-            ch_url = str(ch.get("url", ""))
-            if not ch_url:
+            manga_id = _parse_strict_int64(node.get("id"))
+            raw_source = node.get("source")
+            source_obj = raw_source if isinstance(raw_source, dict) else {}
+            source_id = _parse_strict_int64(node.get("sourceId"))
+            if source_id is None and source_obj.get("id") is not None:
+                source_id = _parse_strict_int64(source_obj.get("id"))
+            raw_url = node.get("url")
+            url = raw_url if isinstance(raw_url, str) and raw_url != "" else ""
+            if manga_id is None or source_id is None or not url:
+                mangas_ok = False
+                warnings.append(f"Manga node at index {idx} missing required id/sourceId/url.")
                 continue
-            chapters.append(
-                SuwayomiChapter(
-                    id=_to_int64(ch.get("id")),
-                    url=ch_url,
-                    name=str(ch.get("name", "")),
-                    scanlator=str(ch["scanlator"]) if ch.get("scanlator") is not None else None,
-                    is_read=bool(ch.get("isRead", False)),
-                    is_bookmarked=bool(ch.get("isBookmarked", False)),
-                    is_downloaded=bool(ch.get("isDownloaded", False)),
-                    last_page_read=_to_int64(ch.get("lastPageRead")),
-                    chapter_number=float(ch.get("chapterNumber", -1.0)),
-                    source_order=_to_int64(ch.get("sourceOrder")),
-                    fetched_at_ms=to_epoch_ms(ch.get("fetchedAt")),
-                    upload_date_ms=to_epoch_ms(ch.get("uploadDate")),
-                    last_read_at_ms=to_epoch_ms(ch.get("lastReadAt")),
+            mkey = (source_id, url)
+            if manga_id in seen_manga_ids or mkey in seen_manga_keys:
+                mangas_ok = False
+                warnings.append(f"Duplicate manga identity detected: id={manga_id}, key={source_id}|{url}.")
+                continue
+            seen_manga_ids.add(manga_id)
+            seen_manga_keys.add(mkey)
+
+            raw_cats = node.get("categories")
+            if raw_cats is None:
+                cat_names: list[str] = []
+            elif isinstance(raw_cats, dict) and isinstance(raw_cats.get("nodes"), list):
+                cat_names = []
+                for c in raw_cats["nodes"]:
+                    if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"].strip():
+                        mangas_ok = False
+                        warnings.append(f"Malformed category reference on manga {source_id}|{url}.")
+                        continue
+                    cat_names.append(c["name"].strip())
+            else:
+                mangas_ok = False
+                warnings.append(f"Malformed categories collection on manga {source_id}|{url}.")
+                cat_names = []
+
+            raw_chapters = node.get("chapters")
+            chapters: list[SuwayomiChapter] = []
+            if not isinstance(raw_chapters, dict) or not isinstance(raw_chapters.get("nodes"), list):
+                incomplete_chapters.add(mkey)
+                warnings.append(f"Missing or malformed chapters collection for manga {source_id}|{url}.")
+            else:
+                ch_nodes = raw_chapters["nodes"]
+                if validate_nested_chapter_pagination:
+                    ch_total = raw_chapters.get("totalCount")
+                    ch_page_info = raw_chapters.get("pageInfo")
+                    ch_total_ok = (
+                        isinstance(ch_total, int)
+                        and not isinstance(ch_total, bool)
+                        and ch_total >= 0
+                        and len(ch_nodes) == ch_total
+                    )
+                    ch_page_ok = (
+                        isinstance(ch_page_info, dict)
+                        and isinstance(ch_page_info.get("hasNextPage"), bool)
+                        and ch_page_info.get("hasNextPage") is False
+                    )
+                    if not ch_total_ok or not ch_page_ok:
+                        incomplete_chapters.add(mkey)
+                        warnings.append(
+                            f"Incomplete chapter pagination/count for manga {source_id}|{url} "
+                            f"(nodes={len(ch_nodes)}, totalCount={ch_total!r}, pageInfo={ch_page_info!r})."
+                        )
+                seen_ch_urls: set[str] = set()
+                for ch_idx, ch in enumerate(ch_nodes):
+                    if not isinstance(ch, dict):
+                        incomplete_chapters.add(mkey)
+                        warnings.append(f"Invalid chapter node {ch_idx} on manga {source_id}|{url}.")
+                        continue
+                    raw_ch_url = ch.get("url")
+                    ch_url = raw_ch_url if isinstance(raw_ch_url, str) and raw_ch_url != "" else ""
+                    if not ch_url:
+                        incomplete_chapters.add(mkey)
+                        warnings.append(f"Chapter node {ch_idx} missing url on manga {source_id}|{url}.")
+                        continue
+                    if ch_url in seen_ch_urls:
+                        incomplete_chapters.add(mkey)
+                        warnings.append(f"Duplicate chapter url {ch_url!r} on manga {source_id}|{url}.")
+                        continue
+                    seen_ch_urls.add(ch_url)
+                    chapters.append(
+                        SuwayomiChapter(
+                            id=_to_int64(ch.get("id")),
+                            url=ch_url,
+                            name=str(ch.get("name", "")),
+                            scanlator=str(ch["scanlator"]) if ch.get("scanlator") is not None else None,
+                            is_read=bool(ch.get("isRead", False)),
+                            is_bookmarked=bool(ch.get("isBookmarked", False)),
+                            is_downloaded=bool(ch.get("isDownloaded", False)),
+                            last_page_read=_to_int64(ch.get("lastPageRead")),
+                            chapter_number=float(ch.get("chapterNumber", -1.0)),
+                            source_order=_to_int64(ch.get("sourceOrder")),
+                            fetched_at_ms=to_epoch_ms(ch.get("fetchedAt")),
+                            upload_date_ms=to_epoch_ms(ch.get("uploadDate")),
+                            last_read_at_ms=to_epoch_ms(ch.get("lastReadAt")),
+                        )
+                    )
+
+            raw_tracks = node.get("trackRecords") or {}
+            tr_nodes = raw_tracks.get("nodes", []) if isinstance(raw_tracks, dict) else []
+            tracks: list[SuwayomiTrackRecord] = []
+            for tr in tr_nodes:
+                if not isinstance(tr, dict):
+                    continue
+                tracker_id = _to_int64(tr.get("trackerId"))
+                if tracker_id <= 0:
+                    continue
+                tracks.append(
+                    SuwayomiTrackRecord(
+                        id=_to_int64(tr.get("id")),
+                        manga_id=_to_int64(tr.get("mangaId"), manga_id),
+                        tracker_id=tracker_id,
+                        remote_id=_to_int64(tr.get("remoteId")),
+                        title=str(tr.get("title") or ""),
+                        last_chapter_read=_to_float(tr.get("lastChapterRead"), 0.0),
+                        total_chapters=_to_int64(tr.get("totalChapters")),
+                        status=_to_int64(tr.get("status")),
+                        score=_to_float(tr.get("score"), 0.0),
+                        remote_url=str(tr.get("remoteUrl") or ""),
+                        start_date=to_epoch_ms(tr.get("startDate")),
+                        finish_date=to_epoch_ms(tr.get("finishDate")),
+                    )
+                )
+
+            raw_genre = node.get("genre")
+            genres = [str(g) for g in raw_genre if g is not None] if isinstance(raw_genre, list) else []
+            source_name = str(source_obj.get("name") or "")
+
+            mangas.append(
+                SuwayomiManga(
+                    id=manga_id,
+                    source_id=source_id,
+                    url=url,
+                    title=str(node.get("title", "")),
+                    artist=str(node["artist"]) if node.get("artist") is not None else None,
+                    author=str(node["author"]) if node.get("author") is not None else None,
+                    description=str(node["description"]) if node.get("description") is not None else None,
+                    genre=genres,
+                    status=_status_to_int(node.get("status")),
+                    thumbnail_url=str(node["thumbnailUrl"]) if node.get("thumbnailUrl") is not None else None,
+                    in_library=bool(node.get("inLibrary", True)),
+                    in_library_at_ms=to_epoch_ms(node.get("inLibraryAt")),
+                    category_names=cat_names,
+                    chapters=chapters,
+                    tracks=tracks,
+                    source_name=source_name,
+                    update_strategy=_update_strategy_to_int(node.get("updateStrategy")),
+                    initialized=bool(node.get("initialized", False)),
                 )
             )
-
-        raw_tracks = node.get("trackRecords") or {}
-        tr_nodes = raw_tracks.get("nodes", []) if isinstance(raw_tracks, dict) else []
-        tracks: list[SuwayomiTrackRecord] = []
-        for tr in tr_nodes:
-            if not isinstance(tr, dict):
-                continue
-            tracker_id = _to_int64(tr.get("trackerId"))
-            if tracker_id <= 0:
-                continue
-            tracks.append(
-                SuwayomiTrackRecord(
-                    id=_to_int64(tr.get("id")),
-                    manga_id=_to_int64(tr.get("mangaId"), manga_id),
-                    tracker_id=tracker_id,
-                    remote_id=_to_int64(tr.get("remoteId")),
-                    title=str(tr.get("title") or ""),
-                    last_chapter_read=_to_float(tr.get("lastChapterRead"), 0.0),
-                    total_chapters=_to_int64(tr.get("totalChapters")),
-                    status=_to_int64(tr.get("status")),
-                    score=_to_float(tr.get("score"), 0.0),
-                    remote_url=str(tr.get("remoteUrl") or ""),
-                    start_date=to_epoch_ms(tr.get("startDate")),
-                    finish_date=to_epoch_ms(tr.get("finishDate")),
-                )
-            )
-
-        raw_genre = node.get("genre")
-        genres = [str(g) for g in raw_genre if g is not None] if isinstance(raw_genre, list) else []
-        raw_source = node.get("source")
-        source_obj = raw_source if isinstance(raw_source, dict) else {}
-        source_id = _to_int64(node.get("sourceId"))
-        if source_id == 0 and source_obj.get("id") is not None:
-            source_id = _to_int64(source_obj.get("id"))
-        source_name = str(source_obj.get("name") or "")
-
-        mangas.append(
-            SuwayomiManga(
-                id=manga_id,
-                source_id=source_id,
-                url=url,
-                title=str(node.get("title", "")),
-                artist=str(node["artist"]) if node.get("artist") is not None else None,
-                author=str(node["author"]) if node.get("author") is not None else None,
-                description=str(node["description"]) if node.get("description") is not None else None,
-                genre=genres,
-                status=_status_to_int(node.get("status")),
-                thumbnail_url=str(node["thumbnailUrl"]) if node.get("thumbnailUrl") is not None else None,
-                in_library=bool(node.get("inLibrary", True)),
-                in_library_at_ms=to_epoch_ms(node.get("inLibraryAt")),
-                category_names=cat_names,
-                chapters=chapters,
-                tracks=tracks,
-                source_name=source_name,
-                update_strategy=_update_strategy_to_int(node.get("updateStrategy")),
-                initialized=bool(node.get("initialized", False)),
-            )
-        )
 
     norm_settings_repos = sorted(
         {normalize_repo_url(u) for u in (settings_repos or []) if isinstance(u, str) and normalize_repo_url(u)}
@@ -759,6 +949,11 @@ def parse_library_response(
         extension_repos=_merge_extension_stores(extension_stores_nodes, settings_repos),
         extensions=_parse_extensions(extensions_nodes),
         settings_extension_repos=norm_settings_repos,
+        categories_complete=cats_ok,
+        mangas_complete=mangas_ok,
+        incomplete_chapter_manga_keys=incomplete_chapters,
+        scan_warnings=warnings,
+        server_identity=server_identity,
     )
 
 
@@ -768,18 +963,32 @@ def build_local_envelope(
     *,
     now_ms: int | None = None,
     device_id: str = "windows-suwayomi",
+    confirmed_removed_manga_keys: set[str] | None = None,
+    hidden_category_names: set[str] | None = None,
+    hidden_manga_keys: set[str] | None = None,
+    windows_vault_enabled: bool = False,
 ) -> SyncEnvelopeV1:
     """Convert Suwayomi library state + previous snapshot into a SyncEnvelopeV1.
 
     Uses snapshot diffing to detect deletions (tombstones) and to avoid bumping
     ``manga.updatedAt`` on chapter reads. On first sync (no prior snapshot),
     local entities with real state receive ``now_ms`` (never ``0``).
+
+    Safety guarantees:
+    - Never emits category tombstones when ``library.categories_complete`` is False.
+    - Never emits manga tombstones when ``library.mangas_complete`` is False.
+    - When ``confirmed_removed_manga_keys`` is provided, only keys in that explicitly
+      verified set receive ``deletedManga`` tombstones.
+    - When ``windows_vault_enabled`` is False, withheld Vault categories and Vault/mixed
+      manga NEVER emit deletion tombstones.
     """
     ts = int(time.time() * 1000) if now_ms is None else now_ms
     prev_repos = (snapshot or {}).get("extensionRepos") or {}
     prev_exts = (snapshot or {}).get("extensions") or {}
     prev_cats = (snapshot or {}).get("categories") or {}
     prev_manga = (snapshot or {}).get("manga") or {}
+    withheld_cats = set() if windows_vault_enabled else set(hidden_category_names or set())
+    withheld_manga = set() if windows_vault_enabled else set(hidden_manga_keys or set())
 
     # Extension repos
     sync_repos: list[SyncExtensionRepoV1] = []
@@ -872,9 +1081,10 @@ def build_local_envelope(
         )
 
     deleted_categories: list[SyncCategoryTombstoneV1] = []
-    for prev_name in prev_cats.keys():
-        if prev_name not in seen_cats:
-            deleted_categories.append(SyncCategoryTombstoneV1(name=prev_name, deletedAt=ts))
+    if library.categories_complete:
+        for prev_name in prev_cats.keys():
+            if prev_name not in seen_cats and prev_name not in withheld_cats:
+                deleted_categories.append(SyncCategoryTombstoneV1(name=prev_name, deletedAt=ts))
 
     # Manga, chapters, history, tracks, and sources
     sync_manga: list[SyncMangaV1] = []
@@ -996,8 +1206,14 @@ def build_local_envelope(
         sync_manga.append(candidate)
 
     deleted_manga: list[SyncMangaTombstoneV1] = []
-    for prev_key in prev_manga.keys():
-        if prev_key not in seen_manga and "|" in prev_key:
+    if library.mangas_complete:
+        for prev_key in prev_manga.keys():
+            if prev_key in seen_manga or "|" not in prev_key:
+                continue
+            if prev_key in withheld_manga:
+                continue
+            if confirmed_removed_manga_keys is not None and prev_key not in confirmed_removed_manga_keys:
+                continue
             src_str, url = prev_key.split("|", 1)
             deleted_manga.append(
                 SyncMangaTombstoneV1(source=_to_int64(src_str), url=url, deletedAt=ts)
@@ -1138,88 +1354,109 @@ def build_snapshot_from_library(
     else:
         exts = dict((prev_snapshot or {}).get("extensions") or {})
 
-    cats: dict[str, Any] = {}
-    for cat in library.categories:
-        if cat.is_default:
-            continue
-        matched_cat = env_cats.get(cat.name)
-        cats[cat.name] = {
-            "order": cat.order,
-            "updatedAt": (
-                matched_cat.updatedAt if matched_cat is not None and matched_cat.updatedAt > 0 else synced_at_ms
-            ),
-        }
+    if library.categories_complete:
+        cats: dict[str, Any] = {}
+        for cat in library.categories:
+            if cat.is_default:
+                continue
+            matched_cat = env_cats.get(cat.name)
+            cats[cat.name] = {
+                "order": cat.order,
+                "updatedAt": (
+                    matched_cat.updatedAt if matched_cat is not None and matched_cat.updatedAt > 0 else synced_at_ms
+                ),
+            }
+    else:
+        cats = dict((prev_snapshot or {}).get("categories") or {})
 
-    mangas: dict[str, Any] = {}
-    for m in library.mangas:
-        if not m.in_library:
-            continue
-        matched_m = env_manga.get((m.source_id, m.url))
-        matched_chapters = {c.url: c for c in matched_m.chapters} if matched_m is not None else {}
-        matched_tracks = {t.trackerId: t for t in matched_m.tracks} if matched_m is not None else {}
+    prev_manga_map = (prev_snapshot or {}).get("manga") or {}
+    if library.mangas_complete:
+        mangas: dict[str, Any] = {}
+        for m in library.mangas:
+            if not m.in_library:
+                continue
+            mkey = _manga_key_str(m.source_id, m.url)
+            matched_m = env_manga.get((m.source_id, m.url))
+            matched_chapters = {c.url: c for c in matched_m.chapters} if matched_m is not None else {}
+            matched_tracks = {t.trackerId: t for t in matched_m.tracks} if matched_m is not None else {}
 
-        chapters: dict[str, Any] = {}
-        for ch in m.chapters:
-            cur_sig = _chapter_sig(ch.is_read, ch.is_bookmarked, ch.last_page_read)
-            has_state = bool(ch.is_read or ch.is_bookmarked or ch.last_page_read > 0)
-            matched_ch = matched_chapters.get(ch.url)
-            if (
-                matched_ch is not None
-                and _chapter_sig(matched_ch.read, matched_ch.bookmark, matched_ch.lastPageRead) == cur_sig
+            if (m.source_id, m.url) in library.incomplete_chapter_manga_keys and isinstance(
+                prev_manga_map.get(mkey), dict
             ):
-                last_mod = matched_ch.lastModifiedAt
+                chapters = dict((prev_manga_map[mkey].get("chapters") or {}))
             else:
-                last_mod = synced_at_ms if has_state else 0
-            chapters[ch.url] = {"sig": cur_sig, "lastModifiedAt": last_mod}
+                chapters = {}
+                for ch in m.chapters:
+                    cur_sig = _chapter_sig(ch.is_read, ch.is_bookmarked, ch.last_page_read)
+                    has_state = bool(ch.is_read or ch.is_bookmarked or ch.last_page_read > 0)
+                    matched_ch = matched_chapters.get(ch.url)
+                    if (
+                        matched_ch is not None
+                        and _chapter_sig(matched_ch.read, matched_ch.bookmark, matched_ch.lastPageRead) == cur_sig
+                    ):
+                        last_mod = matched_ch.lastModifiedAt
+                    else:
+                        last_mod = synced_at_ms if has_state else 0
+                    chapters[ch.url] = {"sig": cur_sig, "lastModifiedAt": last_mod}
 
-        tracks: dict[str, Any] = {}
-        for tr in m.tracks:
-            cur_tr_sig = _track_sig(
-                tr.remote_id,
-                tr.last_chapter_read,
-                tr.total_chapters,
-                tr.status,
-                tr.score,
-                tr.start_date,
-                tr.finish_date,
+            tracks: dict[str, Any] = {}
+            for tr in m.tracks:
+                cur_tr_sig = _track_sig(
+                    tr.remote_id,
+                    tr.last_chapter_read,
+                    tr.total_chapters,
+                    tr.status,
+                    tr.score,
+                    tr.start_date,
+                    tr.finish_date,
+                )
+                matched_tr = matched_tracks.get(tr.tracker_id)
+                if matched_tr is not None and matched_tr.updatedAt > 0:
+                    tr_updated = matched_tr.updatedAt
+                else:
+                    tr_updated = synced_at_ms
+                tracks[str(tr.tracker_id)] = {"sig": cur_tr_sig, "updatedAt": tr_updated}
+
+            local_candidate = SyncMangaV1(
+                source=m.source_id,
+                url=m.url,
+                title=m.title,
+                artist=m.artist,
+                author=m.author,
+                description=m.description,
+                genre=list(m.genre),
+                status=m.status,
+                thumbnailUrl=m.thumbnail_url,
+                favorite=m.in_library,
+                categories=list(m.category_names),
+                updateStrategy=m.update_strategy,
+                initialized=m.initialized,
             )
-            matched_tr = matched_tracks.get(tr.tracker_id)
-            if matched_tr is not None and matched_tr.updatedAt > 0:
-                tr_updated = matched_tr.updatedAt
-            else:
-                tr_updated = synced_at_ms
-            tracks[str(tr.tracker_id)] = {"sig": cur_tr_sig, "updatedAt": tr_updated}
+            m_updated = (
+                matched_m.updatedAt
+                if matched_m is not None and matched_m.updatedAt > 0
+                else (m.in_library_at_ms if m.in_library_at_ms > 0 else synced_at_ms)
+            )
+            mangas[mkey] = {
+                "metaSig": _manga_meta_sig(local_candidate),
+                "updatedAt": m_updated,
+                "chapters": chapters,
+                "tracks": tracks,
+            }
+    else:
+        mangas = dict(prev_manga_map)
 
-        local_candidate = SyncMangaV1(
-            source=m.source_id,
-            url=m.url,
-            title=m.title,
-            artist=m.artist,
-            author=m.author,
-            description=m.description,
-            genre=list(m.genre),
-            status=m.status,
-            thumbnailUrl=m.thumbnail_url,
-            favorite=m.in_library,
-            categories=list(m.category_names),
-            updateStrategy=m.update_strategy,
-            initialized=m.initialized,
-        )
-        m_updated = (
-            matched_m.updatedAt
-            if matched_m is not None and matched_m.updatedAt > 0
-            else (m.in_library_at_ms if m.in_library_at_ms > 0 else synced_at_ms)
-        )
-        mangas[_manga_key_str(m.source_id, m.url)] = {
-            "metaSig": _manga_meta_sig(local_candidate),
-            "updatedAt": m_updated,
-            "chapters": chapters,
-            "tracks": tracks,
-        }
+    prev_identity = str((prev_snapshot or {}).get("libraryIdentity") or "")
+    library_identity = (
+        library.server_identity
+        if (library.mangas_complete and library.server_identity)
+        else (prev_identity or library.server_identity)
+    )
 
     return {
         "schemaVersion": 1,
         "lastSyncedAtMs": synced_at_ms,
+        "libraryIdentity": library_identity,
         "extensionRepos": repos,
         "extensions": exts,
         "extensionStorePriority": list(merged_envelope.extensionStorePriority) if merged_envelope else [],
@@ -1234,9 +1471,28 @@ def build_snapshot_from_library(
 def plan_suwayomi_updates(
     library: SuwayomiLibraryData,
     merged: SyncEnvelopeV1,
+    *,
+    windows_vault_enabled: bool = False,
+    hidden_category_names: set[str] | None = None,
+    hidden_manga_keys: set[str] | None = None,
+    suppress_import_manga_keys: set[tuple[int, str]] | None = None,
 ) -> SuwayomiApplyPlan:
-    """Compute idempotent Suwayomi mutations required to reflect merged state."""
+    """Compute idempotent Suwayomi mutations required to reflect merged state.
+
+    When ``windows_vault_enabled`` is False (default Option B), all Vault categories and
+    Vault/mixed-privacy manga are withheld with ZERO purging of prior local imports.
+    """
     plan = SuwayomiApplyPlan()
+    if hidden_category_names is None or hidden_manga_keys is None:
+        derived_cats, derived_manga = classify_vault_entities(merged)
+        vault_cats = derived_cats if hidden_category_names is None else set(hidden_category_names)
+        vault_manga_keys = derived_manga if hidden_manga_keys is None else set(hidden_manga_keys)
+    else:
+        vault_cats = set(hidden_category_names)
+        vault_manga_keys = set(hidden_manga_keys)
+
+    withhold_vault = not bool(windows_vault_enabled)
+    suppressed_imports = set(suppress_import_manga_keys or set())
 
     # Extension repos
     if library.extension_repos_fetched:
@@ -1277,6 +1533,8 @@ def plan_suwayomi_updates(
     deleted_cat_names = {tb.name for tb in merged.deletedCategories}
 
     for cat in merged.categories:
+        if withhold_vault and cat.name in vault_cats:
+            continue
         existing = local_cats_by_name.get(cat.name)
         if existing is None and cat.name not in deleted_cat_names:
             plan.categories_to_create.append(cat.name)
@@ -1290,6 +1548,8 @@ def plan_suwayomi_updates(
             plan.category_order_updates.append((existing.id, cat.order))
 
     for cat in library.categories:
+        if withhold_vault and cat.name in vault_cats:
+            continue
         if not cat.is_default and cat.name in deleted_cat_names:
             plan.category_ids_to_delete.append(cat.id)
 
@@ -1298,14 +1558,28 @@ def plan_suwayomi_updates(
     deleted_manga_keys = {(tb.source, tb.url) for tb in merged.deletedManga}
 
     for key, lm in local_manga_by_key.items():
+        mkey_str = _manga_key_str(key[0], key[1])
+        if withhold_vault and (
+            mkey_str in vault_manga_keys or any(c in vault_cats for c in lm.category_names)
+        ):
+            continue
         if key in deleted_manga_keys and lm.in_library:
             plan.manga_in_library_updates.append((lm.id, False))
 
     for sm in merged.manga:
         key = (sm.source, sm.url)
+        mkey_str = _manga_key_str(sm.source, sm.url)
         lm = local_manga_by_key.get(key)
+        is_vault_manga = (
+            mkey_str in vault_manga_keys
+            or any(c in vault_cats for c in sm.categories)
+            or (lm is not None and any(c in vault_cats for c in lm.category_names))
+        )
+        if withhold_vault and is_vault_manga:
+            continue
+
         if lm is None:
-            if sm.favorite and key not in deleted_manga_keys:
+            if sm.favorite and key not in deleted_manga_keys and key not in suppressed_imports:
                 plan.missing_manga_to_import.append(sm)
             continue
 
@@ -1314,6 +1588,9 @@ def plan_suwayomi_updates(
 
         local_cat_set = set(lm.category_names)
         merged_cat_set = {c for c in sm.categories if c not in deleted_cat_names}
+        if withhold_vault:
+            local_cat_set -= vault_cats
+            merged_cat_set -= vault_cats
         to_add = sorted(merged_cat_set - local_cat_set)
         to_remove = sorted(local_cat_set - merged_cat_set)
         if to_add or to_remove:
@@ -1748,10 +2025,251 @@ class SuwayomiClient:
             {"input": {"id": normalize_pkg_name(pkg_name), "patch": {"uninstall": True}}},
         )
 
+    @staticmethod
+    def _is_pagination_schema_error(exc: SuwayomiError) -> bool:
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "cannot query field",
+                "unknown field",
+                "unknown argument",
+                "pageinfo",
+                "totalcount",
+                "validationerror",
+                "fieldundefined",
+            )
+        )
+
+    def _paginate_collection(
+        self,
+        initial_collection: Any,
+        *,
+        label: str,
+        page_query: str,
+        collection_key: str,
+        extra_vars: dict[str, Any] | None = None,
+        warnings: list[str],
+        max_pages: int = 500,
+    ) -> tuple[list[Any] | None, bool, int | None, bool]:
+        """Validate totalCount/pageInfo and follow endCursor pages while hasNextPage is True."""
+        if not isinstance(initial_collection, dict) or not isinstance(initial_collection.get("nodes"), list):
+            warnings.append(f"{label} collection missing or malformed in Suwayomi response.")
+            return None, False, None, False
+
+        nodes: list[Any] = list(initial_collection["nodes"])
+        raw_total = initial_collection.get("totalCount")
+        total_valid = isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+        total_count = raw_total if total_valid else None
+        raw_page_info = initial_collection.get("pageInfo")
+        page_info_valid = isinstance(raw_page_info, dict) and isinstance(
+            raw_page_info.get("hasNextPage"), bool
+        )
+
+        if not total_valid or not page_info_valid:
+            warnings.append(
+                f"{label} response missing valid totalCount/pageInfo; marking {label} incomplete."
+            )
+            return nodes, False, total_count, False
+
+        has_next = bool(raw_page_info["hasNextPage"])
+        cursor = raw_page_info.get("endCursor")
+        seen_cursors: set[str] = set()
+        pages = 1
+
+        while has_next:
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors or pages >= max_pages:
+                warnings.append(
+                    f"{label} pagination stopped early (hasNextPage=True, cursor={cursor!r}, pages={pages})."
+                )
+                return nodes, False, total_count, True
+            seen_cursors.add(cursor)
+            variables = dict(extra_vars or {})
+            variables["after"] = cursor
+            try:
+                page_data = self._post_graphql(page_query, variables)
+            except SuwayomiError as exc:
+                warnings.append(f"{label} pagination query failed: {exc}")
+                return nodes, False, total_count, True
+            coll = page_data.get(collection_key) if isinstance(page_data, dict) else None
+            if not isinstance(coll, dict) or not isinstance(coll.get("nodes"), list):
+                warnings.append(f"{label} pagination page {pages + 1} missing nodes collection.")
+                return nodes, False, total_count, True
+            nodes.extend(coll["nodes"])
+            p_total = coll.get("totalCount")
+            if isinstance(p_total, int) and not isinstance(p_total, bool) and p_total >= 0:
+                if total_count is not None and p_total != total_count:
+                    warnings.append(
+                        f"{label} totalCount changed during pagination ({total_count} -> {p_total})."
+                    )
+                    return nodes, False, p_total, True
+                total_count = p_total
+            p_info = coll.get("pageInfo")
+            if not isinstance(p_info, dict) or not isinstance(p_info.get("hasNextPage"), bool):
+                warnings.append(f"{label} pagination page {pages + 1} missing valid pageInfo.")
+                return nodes, False, total_count, True
+            has_next = bool(p_info["hasNextPage"])
+            cursor = p_info.get("endCursor")
+            pages += 1
+
+        if total_count is None or len(nodes) != total_count:
+            warnings.append(
+                f"{label} node count mismatch: fetched {len(nodes)} != totalCount {total_count!r}."
+            )
+            return nodes, False, total_count, False
+        return nodes, True, total_count, False
+
     def fetch_library(self, *, include_extensions: bool = True) -> SuwayomiLibraryData:
         self._ensure_ui_login()
-        query = """
-        query TachiMeowmiLibrary {
+        manga_fields = """
+              id
+              sourceId
+              url
+              title
+              artist
+              author
+              description
+              genre
+              status
+              thumbnailUrl
+              inLibrary
+              inLibraryAt
+              initialized
+              updateStrategy
+              source {
+                id
+                name
+              }
+              categories {
+                nodes {
+                  name
+                }
+              }
+              chapters {
+                totalCount
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  id
+                  url
+                  name
+                  scanlator
+                  isRead
+                  isBookmarked
+                  isDownloaded
+                  lastPageRead
+                  chapterNumber
+                  sourceOrder
+                  fetchedAt
+                  uploadDate
+                  lastReadAt
+                }
+              }
+              trackRecords {
+                nodes {
+                  id
+                  mangaId
+                  trackerId
+                  remoteId
+                  title
+                  lastChapterRead
+                  totalChapters
+                  status
+                  score
+                  remoteUrl
+                  startDate
+                  finishDate
+                }
+              }
+        """
+        query = f"""
+        query TachiMeowmiLibrary {{
+          categories {{
+            totalCount
+            pageInfo {{
+              hasNextPage
+              endCursor
+            }}
+            nodes {{
+              id
+              name
+              order
+              default
+            }}
+          }}
+          mangas(condition: {{ inLibrary: true }}) {{
+            totalCount
+            pageInfo {{
+              hasNextPage
+              endCursor
+            }}
+            nodes {{
+{manga_fields}
+            }}
+          }}
+        }}
+        """
+        categories_page_query = """
+        query TachiMeowmiCategoriesPage($after: Cursor) {
+          categories(after: $after) {
+            totalCount
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              id
+              name
+              order
+              default
+            }
+          }
+        }
+        """
+        mangas_page_query = f"""
+        query TachiMeowmiMangasPage($after: Cursor) {{
+          mangas(condition: {{ inLibrary: true }}, after: $after) {{
+            totalCount
+            pageInfo {{
+              hasNextPage
+              endCursor
+            }}
+            nodes {{
+{manga_fields}
+            }}
+          }}
+        }}
+        """
+        chapters_page_query = """
+        query TachiMeowmiChaptersPage($mangaId: Int!, $after: Cursor) {
+          chapters(condition: { mangaId: $mangaId }, after: $after) {
+            totalCount
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              id
+              url
+              name
+              scanlator
+              isRead
+              isBookmarked
+              isDownloaded
+              lastPageRead
+              chapterNumber
+              sourceOrder
+              fetchedAt
+              uploadDate
+              lastReadAt
+            }
+          }
+        }
+        """
+        legacy_query = """
+        query TachiMeowmiLibraryLegacy {
           categories {
             nodes {
               id
@@ -1822,10 +2340,88 @@ class SuwayomiClient:
           }
         }
         """
-        data = self._post_graphql(query)
-        cat_nodes = ((data.get("categories") or {}).get("nodes")) or []
-        manga_nodes = ((data.get("mangas") or {}).get("nodes")) or []
-        library = parse_library_response(cat_nodes, manga_nodes)
+        scan_warnings: list[str] = []
+        used_legacy_fallback = False
+        try:
+            data = self._post_graphql(query)
+        except SuwayomiError as exc:
+            if not self._is_pagination_schema_error(exc):
+                raise
+            used_legacy_fallback = True
+            scan_warnings.append(
+                f"Suwayomi schema lacks pagination/totalCount fields ({exc}); falling back with completeness=False."
+            )
+            data = self._post_graphql(legacy_query)
+
+        if used_legacy_fallback:
+            raw_cats = data.get("categories") if isinstance(data, dict) else None
+            raw_mangas = data.get("mangas") if isinstance(data, dict) else None
+            cat_nodes = raw_cats.get("nodes") if isinstance(raw_cats, dict) else None
+            manga_nodes = raw_mangas.get("nodes") if isinstance(raw_mangas, dict) else None
+            library = parse_library_response(
+                cat_nodes,
+                manga_nodes,
+                categories_complete=False,
+                mangas_complete=False,
+                scan_warnings=scan_warnings,
+                validate_nested_chapter_pagination=False,
+                server_identity=self.base_url,
+            )
+            for m in library.mangas:
+                library.incomplete_chapter_manga_keys.add((m.source_id, m.url))
+        else:
+            cat_nodes, cats_complete, _, _ = self._paginate_collection(
+                data.get("categories") if isinstance(data, dict) else None,
+                label="categories",
+                page_query=categories_page_query,
+                collection_key="categories",
+                warnings=scan_warnings,
+            )
+            manga_nodes, mangas_complete, _, _ = self._paginate_collection(
+                data.get("mangas") if isinstance(data, dict) else None,
+                label="mangas",
+                page_query=mangas_page_query,
+                collection_key="mangas",
+                warnings=scan_warnings,
+            )
+            # Paginate any nested chapters collections with hasNextPage == True.
+            if isinstance(manga_nodes, list):
+                for m_node in manga_nodes:
+                    if not isinstance(m_node, dict):
+                        continue
+                    raw_ch = m_node.get("chapters")
+                    if not isinstance(raw_ch, dict):
+                        continue
+                    p_info = raw_ch.get("pageInfo")
+                    if not (isinstance(p_info, dict) and p_info.get("hasNextPage") is True):
+                        continue
+                    manga_id = _parse_strict_int64(m_node.get("id"))
+                    if manga_id is None:
+                        continue
+                    ch_nodes, ch_ok, ch_total, ch_has_next = self._paginate_collection(
+                        raw_ch,
+                        label=f"chapters(mangaId={manga_id})",
+                        page_query=chapters_page_query,
+                        collection_key="chapters",
+                        extra_vars={"mangaId": manga_id},
+                        warnings=scan_warnings,
+                    )
+                    if ch_nodes is not None:
+                        m_node["chapters"] = {
+                            "totalCount": ch_total if ch_ok else raw_ch.get("totalCount"),
+                            "pageInfo": {"hasNextPage": False if ch_ok else (ch_has_next or True), "endCursor": None},
+                            "nodes": ch_nodes,
+                        }
+
+            library = parse_library_response(
+                cat_nodes,
+                manga_nodes,
+                categories_complete=cats_complete,
+                mangas_complete=mangas_complete,
+                scan_warnings=scan_warnings,
+                validate_nested_chapter_pagination=True,
+                server_identity=self.base_url,
+            )
 
         if include_extensions:
             try:
@@ -1845,12 +2441,20 @@ class SuwayomiClient:
             library.extensions_fetched = False
         return library
 
-    def find_existing_mangas(self, keys: list[tuple[int, str]]) -> dict[tuple[int, str], SuwayomiManga]:
-        """Look up whether missing favorite manga already exist in Suwayomi DB with inLibrary=False."""
+    def find_existing_mangas(self, keys: list[tuple[int, str]]) -> dict[tuple[int, str], ExistingMangaLookup]:
+        """Look up exact (source, url) presence in Suwayomi DB with explicit tri-state status.
+
+        Returns per-key ``ExistingMangaLookup`` with status:
+        - ``EXPLICIT_FALSE``: unique exact match AND raw JSON ``inLibrary`` is strictly ``False``
+        - ``IN_LIBRARY_TRUE``: unique exact match AND raw JSON ``inLibrary`` is strictly ``True``
+        - ``NOT_FOUND``: valid empty result (no matching record)
+        - ``UNKNOWN``: absent/null/non-bool ``inLibrary``, duplicate/conflicting rows,
+          malformed response, or HTTP/GraphQL error
+        """
         self._ensure_ui_login()
-        found: dict[tuple[int, str], SuwayomiManga] = {}
+        results: dict[tuple[int, str], ExistingMangaLookup] = {}
         if not keys:
-            return found
+            return results
 
         query = """
         query FindManga($sourceId: LongString!, $url: String!) {
@@ -1866,26 +2470,106 @@ class SuwayomiClient:
         }
         """
         for source_id, url in keys:
+            key = (source_id, url)
             try:
                 data = self._post_graphql(query, {"sourceId": str(source_id), "url": url})
-            except SuwayomiError:
+            except Exception as exc:
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason=f"Query failed: {exc}",
+                )
                 continue
-            nodes = ((data.get("mangas") or {}).get("nodes")) or []
+
+            if not isinstance(data, dict):
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason="Malformed GraphQL data root.",
+                )
+                continue
+            mangas_obj = data.get("mangas")
+            if not isinstance(mangas_obj, dict) or not isinstance(mangas_obj.get("nodes"), list):
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason="Missing or malformed mangas.nodes collection.",
+                )
+                continue
+
+            nodes = mangas_obj["nodes"]
+            exact_matches: list[dict[str, Any]] = []
+            malformed = False
             for node in nodes:
                 if not isinstance(node, dict):
-                    continue
-                node_url = str(node.get("url") or "")
-                node_src = _to_int64(node.get("sourceId"))
-                if (node_src, node_url) == (source_id, url):
-                    found[(source_id, url)] = SuwayomiManga(
-                        id=_to_int64(node.get("id")),
-                        source_id=node_src,
-                        url=node_url,
-                        title=str(node.get("title") or ""),
-                        in_library=bool(node.get("inLibrary", False)),
-                    )
+                    malformed = True
                     break
-        return found
+                node_src = _parse_strict_int64(node.get("sourceId"))
+                raw_node_url = node.get("url")
+                if node_src is None or not isinstance(raw_node_url, str) or not raw_node_url:
+                    malformed = True
+                    break
+                if (node_src, raw_node_url) == key:
+                    exact_matches.append(node)
+
+            if malformed:
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason="Malformed manga node in FindManga response.",
+                )
+                continue
+
+            if len(exact_matches) == 0:
+                results[key] = ExistingMangaLookup(status=MangaPresenceStatus.NOT_FOUND)
+                continue
+
+            if len(exact_matches) > 1:
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason=f"Duplicate/conflicting rows ({len(exact_matches)}) for {source_id}|{url}.",
+                )
+                continue
+
+            node = exact_matches[0]
+            if "inLibrary" not in node or not isinstance(node["inLibrary"], bool):
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason=f"Absent, null, or non-bool inLibrary ({node.get('inLibrary')!r}).",
+                )
+                continue
+
+            node_id = _parse_strict_int64(node.get("id"))
+            if node_id is None:
+                results[key] = ExistingMangaLookup(
+                    status=MangaPresenceStatus.UNKNOWN,
+                    reason="Missing or invalid manga id.",
+                )
+                continue
+
+            in_lib: bool = node["inLibrary"]
+            manga_obj = SuwayomiManga(
+                id=node_id,
+                source_id=source_id,
+                url=url,
+                title=str(node.get("title") or ""),
+                in_library=in_lib,
+            )
+            results[key] = ExistingMangaLookup(
+                status=(
+                    MangaPresenceStatus.IN_LIBRARY_TRUE
+                    if in_lib
+                    else MangaPresenceStatus.EXPLICIT_FALSE
+                ),
+                manga=manga_obj,
+            )
+        return results
+
+    def find_existing_manga_records(self, keys: list[tuple[int, str]]) -> dict[tuple[int, str], SuwayomiManga]:
+        """Compatibility helper returning SuwayomiManga objects for confirmed matches only."""
+        lookups = self.find_existing_mangas(keys)
+        return {
+            key: entry.manga
+            for key, entry in lookups.items()
+            if entry.manga is not None
+            and entry.status in {MangaPresenceStatus.EXPLICIT_FALSE, MangaPresenceStatus.IN_LIBRARY_TRUE}
+        }
 
     def set_manga_in_library(self, manga_id: int, in_library: bool) -> None:
         self._ensure_ui_login()

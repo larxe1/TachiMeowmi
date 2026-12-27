@@ -15,7 +15,7 @@ const OFFLINE_SYNC_STATUS = {
     isSignedIn: false,
     hasDriveFileScope: false,
     backupDownloadedChapters: false,
-    deleteDriveBackupOnLocalDelete: true,
+    deleteDriveBackupOnLocalDelete: false,
     autoSync: false,
     autoSyncIntervalMinutes: 15,
     autoSynopsisEnabled: true,
@@ -27,7 +27,140 @@ const OFFLINE_SYNC_STATUS = {
     lastError: '',
     summary: null,
     backupStatus: null,
+    pendingRemovalReview: null,
+    oldWriterWarning: '',
 };
+
+const DEFAULT_VAULT_STATE = {
+    enabled: false,
+    hasPin: false,
+    isUnlocked: false,
+    acceptedLocalDbCaveat: false,
+    hiddenCategoryNames: [],
+    hiddenMangaKeys: [],
+};
+
+function createOfflineVaultResponse(offline = true, error = '') {
+    const res = {
+        ok: false,
+        offline: Boolean(offline),
+        vault: {
+            ...DEFAULT_VAULT_STATE,
+            hiddenCategoryNames: [],
+            hiddenMangaKeys: [],
+        },
+    };
+    if (error) {
+        res.error = error;
+    }
+    return res;
+}
+
+function normalizeVaultState(raw) {
+    const v = raw && typeof raw === 'object' ? raw : {};
+    return {
+        enabled: Boolean(v.enabled),
+        hasPin: Boolean(v.hasPin),
+        isUnlocked: Boolean(v.isUnlocked),
+        acceptedLocalDbCaveat: Boolean(v.acceptedLocalDbCaveat),
+        hiddenCategoryNames: Array.isArray(v.hiddenCategoryNames)
+            ? v.hiddenCategoryNames.map((n) => String(n ?? '').trim()).filter(Boolean)
+            : [],
+        hiddenMangaKeys: Array.isArray(v.hiddenMangaKeys)
+            ? v.hiddenMangaKeys.map((k) => String(k ?? '').trim()).filter(Boolean)
+            : [],
+    };
+}
+
+function buildVaultSets(vaultState) {
+    const isUnlocked = vaultState?.isUnlocked === true;
+    const rawCats = Array.isArray(vaultState?.hiddenCategoryNames) ? vaultState.hiddenCategoryNames : [];
+    const rawKeys = Array.isArray(vaultState?.hiddenMangaKeys) ? vaultState.hiddenMangaKeys : [];
+    const hiddenCatNames = new Set(
+        rawCats.map((n) => String(n ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const hiddenMangaKeys = new Set(
+        rawKeys.map((k) => String(k ?? '').trim()).filter(Boolean),
+    );
+    return { isUnlocked, hiddenCatNames, hiddenMangaKeys };
+}
+
+function getMangaCategoryNames(manga) {
+    const raw = manga?.categories?.nodes ?? manga?.categories ?? [];
+    if (!Array.isArray(raw)) return [];
+    return raw
+        .map((c) => (typeof c === 'string' ? c : c?.name))
+        .map((n) => String(n ?? '').trim().toLowerCase())
+        .filter(Boolean);
+}
+
+/**
+ * Returns the canonical `sourceId|url` key used by Vault filtering.
+ */
+export function getMangaVaultKey(manga) {
+    if (!manga || typeof manga !== 'object') return '';
+    const sourceId = String(manga.sourceId ?? manga.source?.id ?? '').trim();
+    const url = String(manga.url ?? '').trim();
+    if (!sourceId && !url) return '';
+    return `${sourceId}|${url}`;
+}
+
+/**
+ * Returns true when a category must be hidden because the Vault is not unlocked.
+ */
+export function isCategoryHiddenByVault(category, vaultState) {
+    const { isUnlocked, hiddenCatNames } = buildVaultSets(vaultState);
+    if (isUnlocked || hiddenCatNames.size === 0) return false;
+    const name = typeof category === 'string' ? category : category?.name;
+    const normalized = String(name ?? '').trim().toLowerCase();
+    return Boolean(normalized && hiddenCatNames.has(normalized));
+}
+
+/**
+ * Returns true when a manga must be hidden by Vault privacy-wins rules.
+ * Mixed public+Vault category membership always stays hidden when locked.
+ */
+export function isMangaHiddenByVault(manga, vaultState) {
+    const { isUnlocked, hiddenCatNames, hiddenMangaKeys } = buildVaultSets(vaultState);
+    if (isUnlocked || !manga || typeof manga !== 'object') return false;
+    if (hiddenCatNames.size === 0 && hiddenMangaKeys.size === 0) return false;
+
+    const key = getMangaVaultKey(manga);
+    if (key && hiddenMangaKeys.has(key)) return true;
+
+    const catNames = getMangaCategoryNames(manga);
+    for (const name of catNames) {
+        if (hiddenCatNames.has(name)) return true;
+    }
+    return false;
+}
+
+/**
+ * Returns true when a category, manga, or chapter-update item must be hidden by Vault rules.
+ */
+export function isItemHiddenByVault(item, vaultState) {
+    if (!item || typeof item !== 'object') return false;
+    if (isMangaHiddenByVault(item, vaultState)) return true;
+    if (item.manga && isMangaHiddenByVault(item.manga, vaultState)) return true;
+    if (!item.url && !item.sourceId && !item.categories && item.name) {
+        return isCategoryHiddenByVault(item, vaultState);
+    }
+    return false;
+}
+
+export function filterCategoriesByVault(categories, vaultState) {
+    if (!Array.isArray(categories)) return [];
+    const { isUnlocked, hiddenCatNames } = buildVaultSets(vaultState);
+    if (isUnlocked || hiddenCatNames.size === 0) return categories;
+    return categories.filter((c) => !isCategoryHiddenByVault(c, vaultState));
+}
+
+export function filterMangasByVault(mangas, vaultState) {
+    if (!Array.isArray(mangas)) return [];
+    const { isUnlocked, hiddenCatNames, hiddenMangaKeys } = buildVaultSets(vaultState);
+    if (isUnlocked || (hiddenCatNames.size === 0 && hiddenMangaKeys.size === 0)) return mangas;
+    return mangas.filter((m) => !isMangaHiddenByVault(m, vaultState));
+}
 
 const OFFLINE_UPDATE_STATUS = {
     available: false,
@@ -308,6 +441,14 @@ query RecentChapters($first: Int!) {
                 title
                 thumbnailUrl
                 inLibrary
+                sourceId
+                url
+                categories {
+                    nodes {
+                        id
+                        name
+                    }
+                }
                 source {
                     id
                     displayName
@@ -450,13 +591,13 @@ export const api = {
             ? `mutation FetchSourceManga($source: LongString!, $page: Int!, $query: String) {
                 fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page, query: $query }) {
                     hasNextPage
-                    mangas { id title thumbnailUrl inLibrary sourceId }
+                    mangas { id title thumbnailUrl inLibrary sourceId url }
                 }
             }`
             : `mutation FetchSourceManga($source: LongString!, $page: Int!) {
                 fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page }) {
                     hasNextPage
-                    mangas { id title thumbnailUrl inLibrary sourceId }
+                    mangas { id title thumbnailUrl inLibrary sourceId url }
                 }
             }`;
         const variables = hasQuery
@@ -1247,6 +1388,70 @@ export const syncBridge = {
         return syncRequest('/sync/settings', {
             method: 'POST',
             body,
+        });
+    },
+
+    async confirmRemoval(token, action) {
+        const normalizedAction = String(action ?? '').trim();
+        if (normalizedAction !== 'confirm' && normalizedAction !== 'cancel') {
+            throw new Error("confirmRemoval action must be 'confirm' or 'cancel'.");
+        }
+        return syncRequest('/sync/confirm-removal', {
+            method: 'POST',
+            body: {
+                token: String(token ?? ''),
+                action: normalizedAction,
+            },
+        });
+    },
+};
+
+export const vaultBridge = {
+    async getStatus() {
+        const result = await syncRequest('/vault/status', { method: 'GET' });
+        if (result && result.ok === true && result.vault && typeof result.vault === 'object') {
+            return {
+                ok: true,
+                vault: normalizeVaultState(result.vault),
+            };
+        }
+        if (result && result.offline) {
+            return createOfflineVaultResponse(true);
+        }
+        return createOfflineVaultResponse(false, result?.error || '');
+    },
+
+    async setup(pin, acceptedLocalDbCaveat) {
+        return syncRequest('/vault/setup', {
+            method: 'POST',
+            body: {
+                pin: String(pin ?? ''),
+                acceptedLocalDbCaveat: Boolean(acceptedLocalDbCaveat),
+            },
+        });
+    },
+
+    async unlock(pin) {
+        return syncRequest('/vault/unlock', {
+            method: 'POST',
+            body: {
+                pin: String(pin ?? ''),
+            },
+        });
+    },
+
+    async lock() {
+        return syncRequest('/vault/lock', {
+            method: 'POST',
+        });
+    },
+
+    async disable(pin) {
+        return syncRequest('/vault/disable', {
+            method: 'POST',
+            body: {
+                pin: String(pin ?? ''),
+            },
         });
     },
 };

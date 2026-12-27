@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -100,6 +101,33 @@ sealed interface DriveSyncRetryResult {
     data class Failed(val message: String, val cause: Throwable? = null) : DriveSyncRetryResult
 }
 
+sealed interface DrivePerDeviceSyncResult {
+    data class Success(
+        val localDeviceFileId: String,
+        val localDeviceFileName: String,
+        val etag: String?,
+        val mergedEnvelope: SyncEnvelopeV1,
+        val remoteEnvelope: SyncEnvelopeV1,
+        val legacyFingerprints: Map<String, String>,
+        val oldWriterWarning: String?,
+        val attempts: Int,
+    ) : DrivePerDeviceSyncResult
+
+    data class Paused(val reason: String, val cause: Throwable? = null) : DrivePerDeviceSyncResult
+    data object Unauthorized : DrivePerDeviceSyncResult
+    data class ConflictExhausted(val attempts: Int) : DrivePerDeviceSyncResult
+    data class Failed(val message: String, val cause: Throwable? = null) : DrivePerDeviceSyncResult
+}
+
+sealed interface DriveTrashResult {
+    data class Trashed(val fileId: String) : DriveTrashResult
+    data class AlreadyTrashed(val fileId: String) : DriveTrashResult
+    data class Denied(val reason: String) : DriveTrashResult
+    data object NotFound : DriveTrashResult
+    data object Unauthorized : DriveTrashResult
+    data class Failed(val message: String, val cause: Throwable? = null) : DriveTrashResult
+}
+
 class MeowmiDriveClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
 ) {
@@ -167,6 +195,342 @@ class MeowmiDriveClient(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun listAllAppDataSyncFiles(
+        accessToken: String,
+        maxPages: Int = MAX_LIST_PAGES,
+    ): Result<List<DriveFileRef>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val pageLimit = maxPages.coerceAtLeast(1)
+                val query = "(name='${MeowmiSyncCodec.LEGACY_SYNC_FILE_NAME}' or " +
+                    "name contains '${MeowmiSyncCodec.DEVICE_SYNC_FILE_PREFIX}') and trashed=false"
+                val collected = LinkedHashMap<String, DriveFileRef>()
+                val seenPageTokens = HashSet<String>()
+                var pageToken: String? = null
+                var pages = 0
+
+                do {
+                    val urlBuilder = HttpUrl.Builder()
+                        .scheme("https")
+                        .host(DRIVE_API_HOST)
+                        .addPathSegments("drive/v3/files")
+                        .addQueryParameter("spaces", APP_DATA_FOLDER)
+                        .addQueryParameter("q", query)
+                        .addQueryParameter(
+                            "fields",
+                            "nextPageToken,files(id,name,version,md5Checksum,modifiedTime,size)",
+                        )
+                        .addQueryParameter("pageSize", "100")
+                    if (!pageToken.isNullOrBlank()) {
+                        urlBuilder.addQueryParameter("pageToken", pageToken)
+                    }
+
+                    val request = Request.Builder()
+                        .url(urlBuilder.build())
+                        .cacheControl(CacheControl.FORCE_NETWORK)
+                        .header("Authorization", "Bearer $accessToken")
+                        .get()
+                        .build()
+
+                    httpClient.newCall(request).execute().use { response ->
+                        val body = response.body.string()
+                        if (!response.isSuccessful) {
+                            return@withContext Result.failure(
+                                mapDriveHttpFailure(response.code, body, "Drive sync file listing failed"),
+                            )
+                        }
+                        val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
+                        val files = root["files"]?.jsonArray.orEmpty()
+                        for (element in files) {
+                            val obj = element.jsonObject
+                            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                ?: continue
+                            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                            if (!MeowmiSyncCodec.isSyncEnvelopeFileName(name)) continue
+                            collected[id] = DriveFileRef(
+                                id = id,
+                                name = name,
+                                modifiedTime = obj["modifiedTime"]?.jsonPrimitive?.contentOrNull,
+                                size = obj["size"]?.jsonPrimitive?.longOrNull
+                                    ?: obj["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull(),
+                                md5Checksum = obj["md5Checksum"]?.jsonPrimitive?.contentOrNull
+                                    ?.takeIf { it.isNotBlank() },
+                                version = obj["version"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                            )
+                        }
+                        val nextToken = root["nextPageToken"]?.jsonPrimitive?.contentOrNull
+                            ?.takeIf { it.isNotBlank() }
+                        if (nextToken != null && !seenPageTokens.add(nextToken)) {
+                            return@withContext Result.failure(
+                                IllegalStateException(
+                                    "Drive sync file listing failed: repeated nextPageToken cycle detected.",
+                                ),
+                            )
+                        }
+                        pageToken = nextToken
+                    }
+                    pages++
+                } while (pageToken != null && pages < pageLimit)
+
+                if (pageToken != null) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "Drive sync file listing incomplete: exceeded $pageLimit pages.",
+                        ),
+                    )
+                }
+
+                Result.success(collected.values.toList())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun syncPerDevice(
+        accessToken: String,
+        deviceId: String,
+        knownLocalFileId: String? = null,
+        previousLegacyFingerprints: Map<String, String>? = null,
+        maxAttempts: Int = DEFAULT_MAX_ETAG_ATTEMPTS,
+        mergeWithRemote: suspend (remoteReduced: SyncEnvelopeV1) -> SyncEnvelopeV1,
+    ): DrivePerDeviceSyncResult {
+        val attemptsLimit = maxAttempts.coerceAtLeast(1)
+        val localFileName = MeowmiSyncCodec.deviceSyncFileName(deviceId)
+        var preferredLocalFileId = knownLocalFileId?.takeIf { it.isNotBlank() }
+
+        for (attempt in 1..attemptsLimit) {
+            val listResult = listAllAppDataSyncFiles(accessToken)
+            val listError = listResult.exceptionOrNull()
+            if (listError != null) {
+                if (listError is DriveUnauthorizedException) {
+                    return DrivePerDeviceSyncResult.Unauthorized
+                }
+                return DrivePerDeviceSyncResult.Failed(
+                    message = listError.message ?: "Failed to list cloud sync files.",
+                    cause = listError,
+                )
+            }
+
+            val allFiles = listResult.getOrNull().orEmpty()
+            val legacyFiles = allFiles.filter { MeowmiSyncCodec.isLegacySyncFileName(it.name) }
+            val deviceFiles = allFiles.filter { it.name.contains(MeowmiSyncCodec.DEVICE_SYNC_FILE_PREFIX) }
+
+            val localTargetRef = preferredLocalFileId?.let { id ->
+                deviceFiles.firstOrNull { it.id == id && it.name == localFileName }
+            } ?: deviceFiles
+                .filter { it.name == localFileName }
+                .maxByOrNull { it.modifiedTime.orEmpty() }
+
+            val decodedEnvelopes = mutableListOf<SyncEnvelopeV1>()
+            var localRemoteEtag: String? = null
+            var localBaselineVersion = localTargetRef?.version?.takeIf { it.isNotBlank() }
+            var localBaselineMd5 = localTargetRef?.md5Checksum?.takeIf { it.isNotBlank() }
+
+            val filesToRead = LinkedHashMap<String, DriveFileRef>()
+            for (file in legacyFiles) {
+                filesToRead[file.id] = file
+            }
+            for (file in deviceFiles) {
+                filesToRead[file.id] = file
+            }
+
+            for (file in filesToRead.values) {
+                val downloaded = downloadWithEtag(accessToken, file.id)
+                when (downloaded) {
+                    is DriveDownloadResult.Success -> {
+                        if (file.id == localTargetRef?.id) {
+                            localRemoteEtag = downloaded.etag?.takeIf { it.isNotBlank() }
+                            if (
+                                localRemoteEtag == null &&
+                                localBaselineVersion == null &&
+                                localBaselineMd5 == null
+                            ) {
+                                val snapshotResult = fetchFileVersionSnapshot(accessToken, file.id)
+                                val snapshotError = snapshotResult.exceptionOrNull()
+                                if (snapshotError != null) {
+                                    if (snapshotError is DriveUnauthorizedException) {
+                                        return DrivePerDeviceSyncResult.Unauthorized
+                                    }
+                                    return DrivePerDeviceSyncResult.Failed(
+                                        message = snapshotError.message
+                                            ?: "Failed to read cloud sync file metadata.",
+                                        cause = snapshotError,
+                                    )
+                                }
+                                val snapshot = snapshotResult.getOrNull()
+                                localRemoteEtag = snapshot?.etag?.takeIf { it.isNotBlank() }
+                                localBaselineVersion = snapshot?.version?.takeIf { it.isNotBlank() }
+                                localBaselineMd5 = snapshot?.md5Checksum?.takeIf { it.isNotBlank() }
+                            }
+                        }
+
+                        if (downloaded.bytes.isEmpty()) {
+                            return DrivePerDeviceSyncResult.Paused(
+                                reason = "Cloud sync paused: '${file.name}' is empty or unreadable. " +
+                                    "Existing cloud files were left untouched.",
+                            )
+                        }
+
+                        val decoded = try {
+                            MeowmiSyncCodec.decodeEnvelopeGzip(downloaded.bytes)
+                        } catch (e: Exception) {
+                            return DrivePerDeviceSyncResult.Paused(
+                                reason = "Cloud sync paused: could not decode '${file.name}'. " +
+                                    "Existing cloud files were left untouched.",
+                                cause = e,
+                            )
+                        }
+
+                        if (decoded.schemaVersion > MeowmiSyncCodec.SUPPORTED_SCHEMA_VERSION) {
+                            return DrivePerDeviceSyncResult.Paused(
+                                reason = "Cloud sync paused: '${file.name}' uses newer schema version " +
+                                    "${decoded.schemaVersion}. Update TachiMeowmi to continue syncing. " +
+                                    "Existing cloud files were left untouched.",
+                            )
+                        }
+
+                        decodedEnvelopes.add(decoded)
+                    }
+                    DriveDownloadResult.NotFound -> {
+                        if (file.id == localTargetRef?.id) {
+                            preferredLocalFileId = null
+                        }
+                    }
+                    DriveDownloadResult.Unauthorized -> return DrivePerDeviceSyncResult.Unauthorized
+                    is DriveDownloadResult.HttpError -> {
+                        val apiDisabled = isApiDisabledError(downloaded.code, downloaded.body)
+                        val message = when {
+                            apiDisabled -> extractGoogleErrorMessage(downloaded.body)
+                                ?: "Google Drive API is disabled for this project (HTTP ${downloaded.code})."
+                            isRateLimitOrQuotaError(downloaded.code, downloaded.body) ->
+                                "Google Drive rate limit or quota exceeded (HTTP ${downloaded.code}). " +
+                                    "Try again shortly."
+                            else -> extractGoogleErrorMessage(downloaded.body)
+                                ?: "Failed to download cloud sync file (HTTP ${downloaded.code})."
+                        }
+                        return DrivePerDeviceSyncResult.Failed(
+                            message = message,
+                            cause = if (apiDisabled) DriveApiDisabledException(message) else null,
+                        )
+                    }
+                }
+            }
+
+            val currentLegacyFingerprints = LinkedHashMap<String, String>()
+            for (legacy in legacyFiles) {
+                val fingerprint = "${legacy.md5Checksum.orEmpty()}|${legacy.modifiedTime.orEmpty()}"
+                currentLegacyFingerprints[legacy.id] = fingerprint
+            }
+
+            val legacyChanged = previousLegacyFingerprints != null &&
+                currentLegacyFingerprints.any { (id, fp) ->
+                    val prev = previousLegacyFingerprints[id]
+                    prev == null || prev != fp
+                }
+            val oldWriterWarning = if (legacyChanged) OLD_WRITER_WARNING_MESSAGE else null
+
+            val remoteReduced = MeowmiSyncMerger.reduceEnvelopes(decodedEnvelopes)
+            val merged = mergeWithRemote(remoteReduced)
+            val encodedBytes = MeowmiSyncCodec.encodeEnvelopeGzip(merged)
+
+            val uploadTargetId = localTargetRef?.id
+            val uploadResult = if (uploadTargetId == null) {
+                createAppDataFile(
+                    accessToken = accessToken,
+                    fileName = localFileName,
+                    mimeType = GZIP_MIME_TYPE,
+                    bytes = encodedBytes,
+                )
+            } else if (localRemoteEtag != null) {
+                updateAppDataFileIfMatch(
+                    accessToken = accessToken,
+                    fileId = uploadTargetId,
+                    mimeType = GZIP_MIME_TYPE,
+                    bytes = encodedBytes,
+                    etag = localRemoteEtag,
+                )
+            } else {
+                val prePatchSnapshotResult = fetchFileVersionSnapshot(accessToken, uploadTargetId)
+                val prePatchError = prePatchSnapshotResult.exceptionOrNull()
+                if (prePatchError != null) {
+                    if (prePatchError is DriveUnauthorizedException) {
+                        return DrivePerDeviceSyncResult.Unauthorized
+                    }
+                    return DrivePerDeviceSyncResult.Failed(
+                        message = prePatchError.message ?: "Failed to verify cloud sync file version.",
+                        cause = prePatchError,
+                    )
+                }
+                val currentSnapshot = prePatchSnapshotResult.getOrNull()
+                val currentVersion = currentSnapshot?.version?.takeIf { it.isNotBlank() }
+                val currentMd5 = currentSnapshot?.md5Checksum?.takeIf { it.isNotBlank() }
+                val versionChanged = localBaselineVersion != null &&
+                    currentVersion != null &&
+                    currentVersion != localBaselineVersion
+                val md5Changed = localBaselineMd5 != null &&
+                    currentMd5 != null &&
+                    currentMd5 != localBaselineMd5
+                if (versionChanged || md5Changed) {
+                    DriveUploadResult.PreconditionFailed
+                } else {
+                    updateAppDataFileIfMatch(
+                        accessToken = accessToken,
+                        fileId = uploadTargetId,
+                        mimeType = GZIP_MIME_TYPE,
+                        bytes = encodedBytes,
+                        etag = null,
+                    )
+                }
+            }
+
+            when (uploadResult) {
+                is DriveUploadResult.Success -> {
+                    return DrivePerDeviceSyncResult.Success(
+                        localDeviceFileId = uploadResult.fileId,
+                        localDeviceFileName = localFileName,
+                        etag = uploadResult.etag,
+                        mergedEnvelope = merged,
+                        remoteEnvelope = remoteReduced,
+                        legacyFingerprints = currentLegacyFingerprints,
+                        oldWriterWarning = oldWriterWarning,
+                        attempts = attempt,
+                    )
+                }
+                DriveUploadResult.PreconditionFailed -> {
+                    preferredLocalFileId = null
+                    if (attempt == attemptsLimit) {
+                        return DrivePerDeviceSyncResult.ConflictExhausted(attempts = attemptsLimit)
+                    }
+                }
+                DriveUploadResult.Unauthorized -> return DrivePerDeviceSyncResult.Unauthorized
+                is DriveUploadResult.HttpError -> {
+                    if (uploadResult.code == 404 && attempt < attemptsLimit) {
+                        preferredLocalFileId = null
+                        continue
+                    }
+                    val apiDisabled = isApiDisabledError(uploadResult.code, uploadResult.body)
+                    val message = when {
+                        apiDisabled -> extractGoogleErrorMessage(uploadResult.body)
+                            ?: "Google Drive API is disabled for this project (HTTP ${uploadResult.code})."
+                        isRateLimitOrQuotaError(uploadResult.code, uploadResult.body) ->
+                            "Google Drive rate limit or quota exceeded (HTTP ${uploadResult.code}). " +
+                                "Try again shortly."
+                        else -> extractGoogleErrorMessage(uploadResult.body)
+                            ?: "Failed to upload cloud sync file (HTTP ${uploadResult.code})."
+                    }
+                    return DrivePerDeviceSyncResult.Failed(
+                        message = message,
+                        cause = if (apiDisabled) DriveApiDisabledException(message) else null,
+                    )
+                }
+            }
+        }
+
+        return DrivePerDeviceSyncResult.ConflictExhausted(attempts = attemptsLimit)
     }
 
     suspend fun findAppDataFile(accessToken: String, fileName: String): Result<DriveFileRef?> =
@@ -1162,36 +1526,160 @@ class MeowmiDriveClient(
         }
     }
 
-    suspend fun deleteDriveFile(
+    /**
+     * Revalidates target metadata via `files.get` and moves a chapter backup CBZ to Google Drive Trash
+     * using `PATCH {"trashed": true}` only. Never falls back to HTTP DELETE and never targets appDataFolder.
+     */
+    suspend fun trashDriveFile(
         accessToken: String,
         fileId: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+        expectedMangaKey: String,
+        expectedChapterHash: String,
+    ): DriveTrashResult = withContext(Dispatchers.IO) {
+        val cleanFileId = fileId.trim()
+        val cleanMangaKey = expectedMangaKey.trim()
+        val cleanChapterHash = expectedChapterHash.trim()
+        if (cleanFileId.isEmpty() || cleanMangaKey.isEmpty() || cleanChapterHash.isEmpty()) {
+            return@withContext DriveTrashResult.Denied(
+                "Missing required file identifier, manga key, or chapter hash for Drive Trash.",
+            )
+        }
+
         try {
-            val url = HttpUrl.Builder()
+            val getUrl = HttpUrl.Builder()
                 .scheme("https")
                 .host(DRIVE_API_HOST)
                 .addPathSegments("drive/v3/files")
-                .addPathSegment(fileId)
+                .addPathSegment(cleanFileId)
+                .addQueryParameter("fields", "id,name,trashed,capabilities(canTrash),appProperties")
                 .build()
 
-            val request = Request.Builder()
-                .url(url)
+            val getRequest = Request.Builder()
+                .url(getUrl)
                 .cacheControl(CacheControl.FORCE_NETWORK)
                 .header("Authorization", "Bearer $accessToken")
-                .delete()
+                .get()
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
-                if (response.code == 200 || response.code == 204 || response.code == 404) {
-                    return@withContext Result.success(Unit)
-                }
+            val metadataObj = httpClient.newCall(getRequest).execute().use { response ->
                 val body = response.body.string()
-                Result.failure(mapDriveHttpFailure(response.code, body, "Failed to delete Google Drive file"))
+                when {
+                    response.code == 404 -> return@withContext DriveTrashResult.NotFound
+                    isRateLimitOrQuotaError(response.code, body) -> return@withContext DriveTrashResult.Failed(
+                        "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                        DriveRateLimitException("Google Drive rate limit or quota exceeded (HTTP ${response.code})."),
+                    )
+                    isApiDisabledError(response.code, body) -> {
+                        val msg = extractGoogleErrorMessage(body)
+                            ?: "Google Drive API is disabled for this project (HTTP ${response.code})."
+                        return@withContext DriveTrashResult.Failed(msg, DriveApiDisabledException(msg))
+                    }
+                    isUnauthorizedHttpError(response.code, body) -> return@withContext DriveTrashResult.Unauthorized
+                    !response.isSuccessful -> {
+                        val detail = extractGoogleErrorMessage(body) ?: body.take(MAX_ERROR_BODY_CHARS)
+                        return@withContext DriveTrashResult.Failed(
+                            "Failed to verify Drive file metadata before trashing (HTTP ${response.code}): $detail",
+                        )
+                    }
+                    else -> runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+                        ?: return@withContext DriveTrashResult.Failed(
+                            "Google Drive returned unreadable metadata while verifying file before trashing.",
+                        )
+                }
+            }
+
+            val appProperties = (metadataObj["appProperties"] as? JsonObject)
+                ?.mapNotNull { (key, value) -> value.jsonPrimitive.contentOrNull?.let { key to it } }
+                ?.toMap()
+                .orEmpty()
+
+            val role = appProperties[MeowmiChapterBackupManager.PROP_ROLE]
+            if (role != MeowmiChapterBackupManager.ROLE_CHAPTER_CBZ) {
+                return@withContext DriveTrashResult.Denied(
+                    "Refused to trash Drive file: unexpected role '${role.orEmpty()}'.",
+                )
+            }
+            val actualMangaKey = appProperties[MeowmiChapterBackupManager.PROP_MANGA_KEY]
+            if (actualMangaKey != cleanMangaKey) {
+                return@withContext DriveTrashResult.Denied(
+                    "Refused to trash Drive file: manga key mismatch.",
+                )
+            }
+            val actualChapterHash = appProperties[MeowmiChapterBackupManager.PROP_CHAPTER_HASH]
+            if (actualChapterHash != cleanChapterHash) {
+                return@withContext DriveTrashResult.Denied(
+                    "Refused to trash Drive file: chapter hash mismatch.",
+                )
+            }
+
+            val alreadyTrashed = (metadataObj["trashed"] as? JsonPrimitive)?.booleanOrNull == true
+            if (alreadyTrashed) {
+                return@withContext DriveTrashResult.AlreadyTrashed(cleanFileId)
+            }
+
+            val canTrash = ((metadataObj["capabilities"] as? JsonObject)?.get("canTrash") as? JsonPrimitive)
+                ?.booleanOrNull == true
+            if (!canTrash) {
+                return@withContext DriveTrashResult.Denied(
+                    "Google Drive denied trashing this file (canTrash=false).",
+                )
+            }
+
+            val patchUrl = HttpUrl.Builder()
+                .scheme("https")
+                .host(DRIVE_API_HOST)
+                .addPathSegments("drive/v3/files")
+                .addPathSegment(cleanFileId)
+                .addQueryParameter("fields", "id,trashed")
+                .build()
+
+            val patchBody = buildJsonObject {
+                put("trashed", true)
+            }.toString()
+
+            val patchRequest = Request.Builder()
+                .url(patchUrl)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Authorization", "Bearer $accessToken")
+                .patch(patchBody.toRequestBody(JSON_MIME_TYPE.toMediaType()))
+                .build()
+
+            httpClient.newCall(patchRequest).execute().use { response ->
+                val body = response.body.string()
+                when {
+                    response.code == 404 -> DriveTrashResult.NotFound
+                    isRateLimitOrQuotaError(response.code, body) -> DriveTrashResult.Failed(
+                        "Google Drive rate limit or quota exceeded (HTTP ${response.code}).",
+                        DriveRateLimitException("Google Drive rate limit or quota exceeded (HTTP ${response.code})."),
+                    )
+                    isApiDisabledError(response.code, body) -> {
+                        val msg = extractGoogleErrorMessage(body)
+                            ?: "Google Drive API is disabled for this project (HTTP ${response.code})."
+                        DriveTrashResult.Failed(msg, DriveApiDisabledException(msg))
+                    }
+                    response.code == 401 -> DriveTrashResult.Unauthorized
+                    response.code == 403 -> DriveTrashResult.Denied(
+                        extractGoogleErrorMessage(body) ?: "Google Drive denied moving this file to Trash (HTTP 403).",
+                    )
+                    !response.isSuccessful -> {
+                        val detail = extractGoogleErrorMessage(body) ?: body.take(MAX_ERROR_BODY_CHARS)
+                        DriveTrashResult.Failed("Failed to move Drive file to Trash (HTTP ${response.code}): $detail")
+                    }
+                    else -> {
+                        val parsed = runCatching { MeowmiSyncJson.parseToJsonElement(body).jsonObject }.getOrNull()
+                        val trashedFlag = (parsed?.get("trashed") as? JsonPrimitive)?.booleanOrNull
+                        if (trashedFlag == false) {
+                            DriveTrashResult.Denied("Google Drive did not move this file to Trash.")
+                        } else {
+                            DriveTrashResult.Trashed(cleanFileId)
+                        }
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            DriveTrashResult.Failed(e.message ?: "Failed to move Drive file to Trash.", e)
         }
     }
 
@@ -1298,6 +1786,9 @@ class MeowmiDriveClient(
         const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         const val CBZ_MIME_TYPE = "application/vnd.comicbook+zip"
         const val DEFAULT_MAX_ETAG_ATTEMPTS = 3
+        const val OLD_WRITER_WARNING_MESSAGE =
+            "An older version of TachiMeowmi synced to the legacy cloud file. " +
+                "Its changes were merged safely. Update all devices to the latest version."
         private const val DRIVE_LIBRARY_FILE_FIELDS = "id,name,mimeType,size,modifiedTime,parents,appProperties"
         private const val RESUMABLE_CHUNK_BYTES = 5 * 1024 * 1024
         private const val STREAM_BUFFER_BYTES = 64 * 1024

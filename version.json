@@ -1,7 +1,7 @@
 {
-  "version": "1.0.8",
-  "build": 13,
+  "version": "1.0.9",
+  "build": 14,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.8: new cat app icon across Android and Windows with desktop taskbar icon fix, full 6-tab Windows settings, Google Drive backup status and progress card in More, automatic synopsis lookup from MangaUpdates and MyAnimeList, two-view scrollable Android Updates home-screen widget with a Settings > Appearance view toggle, and Windows parity for reading stats, panel bookmarks, tracking, incognito mode, and downloaded-only filtering."
+  "releaseNotes": "TachiMeowmi v1.0.9: Keep-Drive-Copy safe cloud Trash with no automatic deletions, strict dual-scan removal verification with a collapse circuit-breaker, opt-in PIN-locked Windows Vault with privacy-wins filtering, and race-free per-device cloud sync convergence with old-writer warnings."
 }

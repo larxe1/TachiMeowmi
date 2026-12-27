@@ -49,6 +49,23 @@ data class DriveChapterBackupRecord(
     val uploadedAt: Long,
 )
 
+data class DriveTrashIntentRecord(
+    val intentId: String,
+    val accountEmail: String,
+    val status: String,
+    val createdAt: Long,
+    val completedAt: Long? = null,
+)
+
+data class DriveTrashIntentItemRecord(
+    val intentId: String,
+    val driveFileId: String,
+    val chapterHash: String,
+    val mangaKey: String,
+    val status: String,
+    val errorMessage: String? = null,
+)
+
 internal interface MeowmiMetaStore {
     fun getAllShelfCategoryMeta(): Map<Long, ShelfCategoryMeta>
     fun upsertShelfCategoryMeta(meta: ShelfCategoryMeta)
@@ -111,6 +128,23 @@ internal interface MeowmiMetaStore {
     fun getAllDriveChapterBackups(): List<DriveChapterBackupRecord>
     fun deleteDriveChapterBackup(chapterHash: String)
     fun countDriveChapterBackups(): Int
+
+    fun createDriveTrashIntent(intent: DriveTrashIntentRecord, items: List<DriveTrashIntentItemRecord>)
+    fun getDriveTrashIntent(intentId: String): DriveTrashIntentRecord?
+    fun getDriveTrashIntentItems(intentId: String): List<DriveTrashIntentItemRecord>
+    fun updateDriveTrashIntentItemStatus(
+        intentId: String,
+        driveFileId: String,
+        status: String,
+        errorMessage: String?,
+    )
+    fun markTrashItemTrashedAndDeleteBackup(
+        intentId: String,
+        driveFileId: String,
+        chapterHash: String,
+        errorMessage: String? = null,
+    )
+    fun completeDriveTrashIntent(intentId: String, status: String, completedAt: Long)
 }
 
 /**
@@ -315,9 +349,61 @@ class MeowmiMetaDatabase internal constructor(
         store.countDriveChapterBackups()
     }
 
+    fun createDriveTrashIntent(
+        intent: DriveTrashIntentRecord,
+        items: List<DriveTrashIntentItemRecord>,
+    ) = synchronized(lock) {
+        store.createDriveTrashIntent(intent, items)
+    }
+
+    fun getDriveTrashIntent(intentId: String): DriveTrashIntentRecord? = synchronized(lock) {
+        store.getDriveTrashIntent(intentId)
+    }
+
+    fun getDriveTrashIntentItems(intentId: String): List<DriveTrashIntentItemRecord> = synchronized(lock) {
+        store.getDriveTrashIntentItems(intentId)
+    }
+
+    fun updateDriveTrashIntentItemStatus(
+        intentId: String,
+        driveFileId: String,
+        status: String,
+        errorMessage: String? = null,
+    ) = synchronized(lock) {
+        store.updateDriveTrashIntentItemStatus(intentId, driveFileId, status, errorMessage)
+    }
+
+    fun markTrashItemTrashedAndDeleteBackup(
+        intentId: String,
+        driveFileId: String,
+        chapterHash: String,
+        errorMessage: String? = null,
+    ) = synchronized(lock) {
+        store.markTrashItemTrashedAndDeleteBackup(intentId, driveFileId, chapterHash, errorMessage)
+    }
+
+    fun completeDriveTrashIntent(
+        intentId: String,
+        status: String,
+        completedAt: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        store.completeDriveTrashIntent(intentId, status, completedAt)
+    }
+
     companion object {
         const val DATABASE_NAME = "meowmi_meta.db"
-        const val DATABASE_VERSION = 4
+        const val DATABASE_VERSION = 5
+
+        const val TRASH_INTENT_STATUS_PENDING = "PENDING"
+        const val TRASH_INTENT_STATUS_COMPLETED = "COMPLETED"
+        const val TRASH_INTENT_STATUS_PARTIAL = "PARTIAL"
+        const val TRASH_INTENT_STATUS_DENIED = "DENIED"
+        const val TRASH_INTENT_STATUS_FAILED = "FAILED"
+
+        const val TRASH_ITEM_STATUS_PENDING = "PENDING"
+        const val TRASH_ITEM_STATUS_TRASHED = "TRASHED"
+        const val TRASH_ITEM_STATUS_DENIED = "DENIED"
+        const val TRASH_ITEM_STATUS_FAILED = "FAILED"
 
         internal fun createInMemory(): MeowmiMetaDatabase = MeowmiMetaDatabase(InMemoryMeowmiMetaStore())
     }
@@ -415,6 +501,7 @@ private class SqliteMeowmiMetaStore(
         )
         createSyncTablesV3(db)
         createDriveChapterBackupTableV4(db)
+        createDriveTrashIntentTablesV5(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -429,6 +516,42 @@ private class SqliteMeowmiMetaStore(
         if (oldVersion < 4) {
             createDriveChapterBackupTableV4(db)
         }
+        if (oldVersion < 5) {
+            createDriveTrashIntentTablesV5(db)
+        }
+    }
+
+    private fun createDriveTrashIntentTablesV5(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS drive_trash_intents (
+                intent_id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                completed_at INTEGER
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS drive_trash_intent_items (
+                intent_id TEXT NOT NULL,
+                drive_file_id TEXT NOT NULL,
+                chapter_hash TEXT NOT NULL,
+                manga_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                PRIMARY KEY (intent_id, drive_file_id)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_trash_intent_items_intent_id
+            ON drive_trash_intent_items(intent_id)
+            """.trimIndent(),
+        )
     }
 
     private fun createDriveChapterBackupTableV4(db: SQLiteDatabase) {
@@ -1201,6 +1324,180 @@ private class SqliteMeowmiMetaStore(
         return 0
     }
 
+    override fun createDriveTrashIntent(
+        intent: DriveTrashIntentRecord,
+        items: List<DriveTrashIntentItemRecord>,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val intentValues = ContentValues().apply {
+                put("intent_id", intent.intentId)
+                put("account_email", intent.accountEmail)
+                put("status", intent.status)
+                put("created_at", intent.createdAt)
+                if (intent.completedAt != null) {
+                    put("completed_at", intent.completedAt)
+                } else {
+                    putNull("completed_at")
+                }
+            }
+            db.insertWithOnConflict(
+                "drive_trash_intents",
+                null,
+                intentValues,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            for (item in items) {
+                val itemValues = ContentValues().apply {
+                    put("intent_id", item.intentId)
+                    put("drive_file_id", item.driveFileId)
+                    put("chapter_hash", item.chapterHash)
+                    put("manga_key", item.mangaKey)
+                    put("status", item.status)
+                    if (item.errorMessage != null) {
+                        put("error_message", item.errorMessage)
+                    } else {
+                        putNull("error_message")
+                    }
+                }
+                db.insertWithOnConflict(
+                    "drive_trash_intent_items",
+                    null,
+                    itemValues,
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun getDriveTrashIntent(intentId: String): DriveTrashIntentRecord? {
+        readableDatabase.rawQuery(
+            """
+            SELECT intent_id, account_email, status, created_at, completed_at
+            FROM drive_trash_intents
+            WHERE intent_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(intentId),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return DriveTrashIntentRecord(
+                    intentId = cursor.getString(0),
+                    accountEmail = cursor.getString(1),
+                    status = cursor.getString(2),
+                    createdAt = cursor.getLong(3),
+                    completedAt = if (cursor.isNull(4)) null else cursor.getLong(4),
+                )
+            }
+        }
+        return null
+    }
+
+    override fun getDriveTrashIntentItems(intentId: String): List<DriveTrashIntentItemRecord> {
+        val result = mutableListOf<DriveTrashIntentItemRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT intent_id, drive_file_id, chapter_hash, manga_key, status, error_message
+            FROM drive_trash_intent_items
+            WHERE intent_id = ?
+            ORDER BY drive_file_id ASC
+            """.trimIndent(),
+            arrayOf(intentId),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    DriveTrashIntentItemRecord(
+                        intentId = cursor.getString(0),
+                        driveFileId = cursor.getString(1),
+                        chapterHash = cursor.getString(2),
+                        mangaKey = cursor.getString(3),
+                        status = cursor.getString(4),
+                        errorMessage = if (cursor.isNull(5)) null else cursor.getString(5),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    override fun updateDriveTrashIntentItemStatus(
+        intentId: String,
+        driveFileId: String,
+        status: String,
+        errorMessage: String?,
+    ) {
+        val values = ContentValues().apply {
+            put("status", status)
+            if (errorMessage != null) {
+                put("error_message", errorMessage)
+            } else {
+                putNull("error_message")
+            }
+        }
+        writableDatabase.update(
+            "drive_trash_intent_items",
+            values,
+            "intent_id = ? AND drive_file_id = ?",
+            arrayOf(intentId, driveFileId),
+        )
+    }
+
+    override fun markTrashItemTrashedAndDeleteBackup(
+        intentId: String,
+        driveFileId: String,
+        chapterHash: String,
+        errorMessage: String?,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val values = ContentValues().apply {
+                put("status", MeowmiMetaDatabase.TRASH_ITEM_STATUS_TRASHED)
+                if (errorMessage != null) {
+                    put("error_message", errorMessage)
+                } else {
+                    putNull("error_message")
+                }
+            }
+            db.update(
+                "drive_trash_intent_items",
+                values,
+                "intent_id = ? AND drive_file_id = ?",
+                arrayOf(intentId, driveFileId),
+            )
+            // Delete local backup record ONLY if it still points at the trashed drive_file_id.
+            db.delete(
+                "drive_chapter_backups",
+                "chapter_hash = ? AND drive_file_id = ?",
+                arrayOf(chapterHash, driveFileId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun completeDriveTrashIntent(
+        intentId: String,
+        status: String,
+        completedAt: Long,
+    ) {
+        val values = ContentValues().apply {
+            put("status", status)
+            put("completed_at", completedAt)
+        }
+        writableDatabase.update(
+            "drive_trash_intents",
+            values,
+            "intent_id = ?",
+            arrayOf(intentId),
+        )
+    }
+
     private fun readDriveChapterBackup(cursor: android.database.Cursor): DriveChapterBackupRecord {
         return DriveChapterBackupRecord(
             chapterHash = cursor.getString(0),
@@ -1240,6 +1537,9 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     private val syncTombstones = LinkedHashMap<Pair<SyncEntityType, String>, SyncTombstoneRecord>()
     private val syncSnapshots = LinkedHashMap<Pair<SyncEntityType, String>, SyncSnapshotRecord>()
     private val driveChapterBackups = LinkedHashMap<String, DriveChapterBackupRecord>()
+    private val driveTrashIntents = LinkedHashMap<String, DriveTrashIntentRecord>()
+    private val driveTrashIntentItems =
+        LinkedHashMap<Pair<String, String>, DriveTrashIntentItemRecord>()
     private var nextWorkId = 1L
     private var nextBookmarkId = 1L
 
@@ -1470,4 +1770,70 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
     }
 
     override fun countDriveChapterBackups(): Int = driveChapterBackups.size
+
+    override fun createDriveTrashIntent(
+        intent: DriveTrashIntentRecord,
+        items: List<DriveTrashIntentItemRecord>,
+    ) {
+        driveTrashIntents[intent.intentId] = intent
+        for (item in items) {
+            driveTrashIntentItems[item.intentId to item.driveFileId] = item
+        }
+    }
+
+    override fun getDriveTrashIntent(intentId: String): DriveTrashIntentRecord? {
+        return driveTrashIntents[intentId]
+    }
+
+    override fun getDriveTrashIntentItems(intentId: String): List<DriveTrashIntentItemRecord> {
+        return driveTrashIntentItems.values
+            .filter { it.intentId == intentId }
+            .sortedBy { it.driveFileId }
+    }
+
+    override fun updateDriveTrashIntentItemStatus(
+        intentId: String,
+        driveFileId: String,
+        status: String,
+        errorMessage: String?,
+    ) {
+        val key = intentId to driveFileId
+        val existing = driveTrashIntentItems[key] ?: return
+        driveTrashIntentItems[key] = existing.copy(
+            status = status,
+            errorMessage = errorMessage,
+        )
+    }
+
+    override fun markTrashItemTrashedAndDeleteBackup(
+        intentId: String,
+        driveFileId: String,
+        chapterHash: String,
+        errorMessage: String?,
+    ) {
+        val key = intentId to driveFileId
+        val existing = driveTrashIntentItems[key]
+        if (existing != null) {
+            driveTrashIntentItems[key] = existing.copy(
+                status = MeowmiMetaDatabase.TRASH_ITEM_STATUS_TRASHED,
+                errorMessage = errorMessage,
+            )
+        }
+        val currentBackup = driveChapterBackups[chapterHash]
+        if (currentBackup != null && currentBackup.driveFileId == driveFileId) {
+            driveChapterBackups.remove(chapterHash)
+        }
+    }
+
+    override fun completeDriveTrashIntent(
+        intentId: String,
+        status: String,
+        completedAt: Long,
+    ) {
+        val existing = driveTrashIntents[intentId] ?: return
+        driveTrashIntents[intentId] = existing.copy(
+            status = status,
+            completedAt = completedAt,
+        )
+    }
 }

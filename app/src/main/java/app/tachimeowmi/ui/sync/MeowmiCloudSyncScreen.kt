@@ -175,6 +175,13 @@ data object MeowmiCloudSyncScreen : Screen() {
                     }
                 }
 
+                val oldWriterWarning = state.oldWriterWarning
+                if (!oldWriterWarning.isNullOrBlank()) {
+                    item(key = "sync-old-writer-warning") {
+                        OldWriterWarningCard(message = oldWriterWarning)
+                    }
+                }
+
                 if (state.pendingMissingExtensions.isNotEmpty()) {
                     item(key = "sync-pending-extensions") {
                         PendingExtensionsCard(
@@ -217,7 +224,6 @@ data object MeowmiCloudSyncScreen : Screen() {
                                 chapterBackupManager.refreshState()
                             }
                         },
-                        onDeleteOnLocalDeleteChanged = syncManager::setDeleteDriveBackupOnLocalDelete,
                         onWifiOnlyChanged = syncManager::setBackupWifiOnly,
                         onGrantAccessClick = {
                             scope.launch {
@@ -812,6 +818,50 @@ private fun StatusBannerCard(
     }
 }
 
+@Composable
+private fun OldWriterWarningCard(message: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.2f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.RoundedFilled.Warning,
+                contentDescription = null,
+                tint = MeowmiHealthColors.warning(),
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(20.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Older app version detected",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScheduleCard(
@@ -938,7 +988,6 @@ private fun ChapterBackupCard(
     state: CloudSyncUiState,
     backupState: ChapterBackupUiState,
     onBackupToggleChanged: (Boolean) -> Unit,
-    onDeleteOnLocalDeleteChanged: (Boolean) -> Unit,
     onWifiOnlyChanged: (Boolean) -> Unit,
     onGrantAccessClick: () -> Unit,
     onBackupExistingClick: () -> Unit,
@@ -991,12 +1040,30 @@ private fun ChapterBackupCard(
                     thickness = 1.dp,
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                 )
-                SyncToggleRow(
-                    title = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_delete_title),
-                    subtitle = mokoStringResource(MR.strings.meowmi_sync_chapter_backup_delete_subtitle),
-                    checked = state.deleteDriveBackupOnLocalDelete,
-                    onCheckedChange = onDeleteOnLocalDeleteChanged,
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Drive copies are kept when you delete locally",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Removing a chapter or series from this device never deletes its Google Drive " +
+                                "backup. Only an explicit Trash action moves a backup to Drive Trash.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 HorizontalDivider(
                     thickness = 1.dp,
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),

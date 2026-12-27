@@ -2370,6 +2370,188 @@ img {
     border-color: var(--outline);
 }
 
+/* Vault Mode Pill */
+.mode-pill.is-vault {
+    background: var(--tertiary-container);
+    color: var(--on-tertiary-container);
+    border-color: color-mix(in srgb, var(--tertiary) 45%, transparent);
+}
+
+.mode-pill.is-vault .mode-pill-dot {
+    background: var(--tertiary);
+}
+
+/* Sync Keep-Drive-Copy Policy Note */
+.sync-keep-drive-note {
+    margin-top: 6px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-low);
+    border: 1px solid var(--outline-variant);
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-muted);
+}
+
+/* Sync Old Writer Warning Banner */
+.sync-old-writer-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--warning) 14%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+/* Sync Removal Review Needed Card */
+.sync-review-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--error-container) 72%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--error) 55%, transparent);
+    color: var(--on-error-container);
+}
+
+.sync-review-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.sync-review-counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+.sync-review-reason {
+    font-size: 12.5px;
+    line-height: 1.45;
+    opacity: 0.92;
+}
+
+.sync-review-samples {
+    margin: 2px 0 0;
+    padding-left: 18px;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.sync-review-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+/* Windows Vault Card & Disclosure */
+.vault-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+}
+
+.vault-card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.vault-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.vault-disclosure-box {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--warning) 10%, var(--surface-low));
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--ink);
+    cursor: pointer;
+}
+
+.vault-disclosure-box input[type="checkbox"] {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+/* Direct #manga/:id Vault PIN Gate */
+.vault-gate {
+    max-width: 460px;
+    margin: 56px auto;
+    padding: 28px 24px;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: center;
+}
+
+.vault-gate-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.vault-gate-body {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+}
+
+.vault-gate-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+    text-align: left;
+}
+
+.vault-gate-error {
+    font-size: 12.5px;
+    color: var(--error);
+    min-height: 18px;
+}
+
+.vault-gate-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+}
+
 @media (max-width: 820px) {
     .mode-banner-root {
         padding: 10px 16px 0;

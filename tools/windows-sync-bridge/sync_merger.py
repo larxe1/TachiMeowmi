@@ -16,6 +16,28 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 SYNC_FILENAME = "tachimeowmi_sync_v1.json.gz"
+DEVICE_SYNC_PREFIX = "tachimeowmi_device_"
+DEVICE_SYNC_SUFFIX = ".json.gz"
+
+
+class UnsupportedSchemaVersionError(ValueError):
+    """Raised when a remote sync envelope has a schemaVersion newer than supported."""
+
+
+def device_sync_filename(install_id: str) -> str:
+    """Return the canonical per-device appDataFolder filename for an opaque UUID v4 installId."""
+    cleaned = install_id.strip().lower()
+    if not cleaned:
+        raise ValueError("install_id must be a non-empty UUID string.")
+    return f"{DEVICE_SYNC_PREFIX}{cleaned}{DEVICE_SYNC_SUFFIX}"
+
+
+def is_device_sync_filename(name: str) -> bool:
+    return bool(name and name.startswith(DEVICE_SYNC_PREFIX) and name.endswith(DEVICE_SYNC_SUFFIX))
+
+
+def is_sync_envelope_filename(name: str) -> bool:
+    return name == SYNC_FILENAME or (DEVICE_SYNC_PREFIX in (name or ""))
 
 
 def _now_ms() -> int:
@@ -41,6 +63,120 @@ def _merge_extra(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any
     for k, v in overlay.items():
         merged[k] = copy.deepcopy(v)
     return merged
+
+
+def _merge_extra_symmetric(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Commutative, associative merge of unknown extra dicts for equal-timestamp ties."""
+    merged: dict[str, Any] = {}
+    for k in sorted(set(a.keys()) | set(b.keys())):
+        if k in a and k in b:
+            ja = json.dumps(a[k], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            jb = json.dumps(b[k], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            merged[k] = copy.deepcopy(a[k] if ja <= jb else b[k])
+        elif k in a:
+            merged[k] = copy.deepcopy(a[k])
+        else:
+            merged[k] = copy.deepcopy(b[k])
+    return merged
+
+
+def _sym_str(a: str, b: str) -> str:
+    a_non_blank = a.strip() != ""
+    b_non_blank = b.strip() != ""
+    if a_non_blank and b_non_blank:
+        return a if a <= b else b
+    if a_non_blank:
+        return a
+    if b_non_blank:
+        return b
+    return a if a <= b else b
+
+
+def _sym_opt_str(a: str | None, b: str | None) -> str | None:
+    a_non_blank = a is not None and a.strip() != ""
+    b_non_blank = b is not None and b.strip() != ""
+    if a_non_blank and b_non_blank:
+        return a if a <= b else b
+    if a_non_blank:
+        return a
+    if b_non_blank:
+        return b
+    if a is not None and b is not None:
+        return a if a <= b else b
+    return a if a is not None else b
+
+
+def _sym_str_list(a: list[str], b: list[str]) -> list[str]:
+    if a and b:
+        return list(a if a <= b else b)
+    if a:
+        return list(a)
+    return list(b)
+
+
+def _sym_int_nonzero(a: int, b: int) -> int:
+    if a != 0 and b != 0:
+        return min(a, b)
+    if a != 0:
+        return a
+    return b
+
+
+def _sym_opt_bool(a: bool | None, b: bool | None) -> bool | None:
+    if a is not None and b is not None:
+        return a and b
+    return a if a is not None else b
+
+
+def _merge_hidden_vault_pair(
+    val_a: bool | None,
+    ts_a: int,
+    val_b: bool | None,
+    ts_b: int,
+) -> bool | None:
+    """Privacy-wins ambiguity rule for SyncCategoryV1.isHiddenVault.
+
+    - True beats None/False on equal updatedAt.
+    - None NEVER clears True even if None carries a newer updatedAt.
+    - Only explicit False with strictly newer updatedAt clears True.
+    """
+    if val_a is True and val_b is True:
+        return True
+    if val_a is True:
+        if val_b is False and ts_b > ts_a:
+            return False
+        return True
+    if val_b is True:
+        if val_a is False and ts_a > ts_b:
+            return False
+        return True
+    if val_a is False or val_b is False:
+        return False
+    return None
+
+
+def _merge_shelf_kind_pair(
+    val_a: str | None,
+    ts_a: int,
+    val_b: str | None,
+    ts_b: int,
+) -> str | None:
+    """Symmetric shelfKind merge: strictly newer wins (non-blank preferred over blank/null);
+    on equal updatedAt, non-blank wins or lexicographically smaller non-blank string.
+    """
+    a_val = val_a if (val_a is not None and val_a.strip() != "") else None
+    b_val = val_b if (val_b is not None and val_b.strip() != "") else None
+    if a_val is None and b_val is None:
+        return None
+    if a_val is None:
+        return b_val
+    if b_val is None:
+        return a_val
+    if ts_a > ts_b:
+        return a_val
+    if ts_b > ts_a:
+        return b_val
+    return a_val if a_val <= b_val else b_val
 
 
 def _apply_extra(target: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -983,7 +1119,13 @@ def encode_gzip_json(envelope: SyncEnvelopeV1) -> bytes:
 
 
 def decode_gzip_json(raw_bytes: bytes) -> SyncEnvelopeV1:
-    """Decompress gzip UTF-8 JSON into SyncEnvelopeV1, preserving unknown keys."""
+    """Decompress gzip UTF-8 JSON into SyncEnvelopeV1, preserving unknown keys.
+
+    Raises ``UnsupportedSchemaVersionError`` if ``schemaVersion > SCHEMA_VERSION``,
+    or ``ValueError`` / ``OSError`` / ``json.JSONDecodeError`` on corrupt payloads.
+    """
+    if not raw_bytes:
+        raise ValueError("Sync envelope payload is empty.")
     if raw_bytes.startswith(b"\x1f\x8b"):
         decoded = gzip.decompress(raw_bytes)
     else:
@@ -991,95 +1133,128 @@ def decode_gzip_json(raw_bytes: bytes) -> SyncEnvelopeV1:
     data = json.loads(decoded.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("Sync envelope JSON root must be an object.")
+    raw_version = data.get("schemaVersion")
+    if raw_version is not None:
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raise ValueError(f"Invalid sync envelope schemaVersion: {raw_version!r}")
+        if raw_version > SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(
+                f"Sync envelope schemaVersion {raw_version} is newer than supported version {SCHEMA_VERSION}."
+            )
     return SyncEnvelopeV1.from_dict(data)
 
 
 def merge_category(local: SyncCategoryV1, remote: SyncCategoryV1) -> SyncCategoryV1:
-    """Merge two category records by updatedAt while never clearing Android-only fields."""
+    """Symmetrically merge two category records by updatedAt with privacy-wins Vault rule."""
     if local.updatedAt > remote.updatedAt:
-        winner, loser = local, remote
+        order = local.order
+        flags = local.flags
+        merged_extra = _merge_extra(remote.extra, local.extra)
     elif remote.updatedAt > local.updatedAt:
-        winner, loser = remote, local
+        order = remote.order
+        flags = remote.flags
+        merged_extra = _merge_extra(local.extra, remote.extra)
     else:
-        winner, loser = remote, local
+        order = min(local.order, remote.order)
+        flags = max(local.flags, remote.flags)
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
-    shelf_kind = winner.shelfKind if winner.shelfKind is not None else loser.shelfKind
-    is_hidden_vault = winner.isHiddenVault if winner.isHiddenVault is not None else loser.isHiddenVault
+    shelf_kind = _merge_shelf_kind_pair(local.shelfKind, local.updatedAt, remote.shelfKind, remote.updatedAt)
+    is_hidden_vault = _merge_hidden_vault_pair(
+        local.isHiddenVault,
+        local.updatedAt,
+        remote.isHiddenVault,
+        remote.updatedAt,
+    )
     return SyncCategoryV1(
-        name=winner.name,
-        order=winner.order,
-        flags=winner.flags,
+        name=_sym_str(local.name, remote.name),
+        order=order,
+        flags=flags,
         shelfKind=shelf_kind,
         isHiddenVault=is_hidden_vault,
         updatedAt=max(local.updatedAt, remote.updatedAt),
-        extra=_merge_extra(loser.extra, winner.extra),
+        extra=merged_extra,
     )
 
 
 def merge_extension_repo(local: SyncExtensionRepoV1, remote: SyncExtensionRepoV1) -> SyncExtensionRepoV1:
-    """Merge two extension repo records by updatedAt with deterministic metadata tie-break."""
+    """Symmetrically merge two extension repo records by updatedAt."""
     if local.updatedAt > remote.updatedAt:
-        winner, loser = local, remote
+        name = _pick_non_blank(local.name, remote.name) or ""
+        signing_key = _pick_non_blank(local.signingKey, remote.signingKey)
+        extension_list_url = _pick_non_blank(local.extensionListUrl, remote.extensionListUrl)
+        is_legacy = local.isLegacy if local.isLegacy is not None else remote.isLegacy
+        merged_extra = _merge_extra(remote.extra, local.extra)
     elif remote.updatedAt > local.updatedAt:
-        winner, loser = remote, local
+        name = _pick_non_blank(remote.name, local.name) or ""
+        signing_key = _pick_non_blank(remote.signingKey, local.signingKey)
+        extension_list_url = _pick_non_blank(remote.extensionListUrl, local.extensionListUrl)
+        is_legacy = remote.isLegacy if remote.isLegacy is not None else local.isLegacy
+        merged_extra = _merge_extra(local.extra, remote.extra)
     else:
-        winner, loser = remote, local
-
-    name = _pick_non_blank(winner.name, loser.name) or ""
-    signing_key = _pick_non_blank(winner.signingKey, loser.signingKey)
-    extension_list_url = _pick_non_blank(winner.extensionListUrl, loser.extensionListUrl)
-    is_legacy = winner.isLegacy if winner.isLegacy is not None else loser.isLegacy
+        name = _sym_str(local.name, remote.name)
+        signing_key = _sym_opt_str(local.signingKey, remote.signingKey)
+        extension_list_url = _sym_opt_str(local.extensionListUrl, remote.extensionListUrl)
+        is_legacy = _sym_opt_bool(local.isLegacy, remote.isLegacy)
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
     return SyncExtensionRepoV1(
-        indexUrl=normalize_repo_url(winner.indexUrl or loser.indexUrl),
+        indexUrl=normalize_repo_url(_sym_str(local.indexUrl, remote.indexUrl)),
         name=name,
         signingKey=signing_key,
         isLegacy=is_legacy,
         extensionListUrl=extension_list_url,
         updatedAt=max(local.updatedAt, remote.updatedAt),
-        extra=_merge_extra(loser.extra, winner.extra),
+        extra=merged_extra,
     )
 
 
 def merge_extension(local: SyncExtensionV1, remote: SyncExtensionV1) -> SyncExtensionV1:
-    """Merge two installed extension records by updatedAt with deterministic tie-break."""
+    """Symmetrically merge two installed extension records by updatedAt."""
+    norm_local_repo = (
+        normalize_repo_url(local.repoUrl)
+        if local.repoUrl is not None and local.repoUrl.strip() != ""
+        else local.repoUrl
+    )
+    norm_remote_repo = (
+        normalize_repo_url(remote.repoUrl)
+        if remote.repoUrl is not None and remote.repoUrl.strip() != ""
+        else remote.repoUrl
+    )
     if local.updatedAt > remote.updatedAt:
-        winner, loser = local, remote
-        version_code = winner.versionCode if winner.versionCode > 0 else loser.versionCode
+        version_code = local.versionCode if local.versionCode > 0 else remote.versionCode
+        name = _pick_non_blank(local.name, remote.name) or ""
+        lang = _pick_non_blank(local.lang, remote.lang) or ""
+        raw_repo = _pick_non_blank(norm_local_repo, norm_remote_repo)
+        merged_extra = _merge_extra(remote.extra, local.extra)
     elif remote.updatedAt > local.updatedAt:
-        winner, loser = remote, local
-        version_code = winner.versionCode if winner.versionCode > 0 else loser.versionCode
+        version_code = remote.versionCode if remote.versionCode > 0 else local.versionCode
+        name = _pick_non_blank(remote.name, local.name) or ""
+        lang = _pick_non_blank(remote.lang, local.lang) or ""
+        raw_repo = _pick_non_blank(norm_remote_repo, norm_local_repo)
+        merged_extra = _merge_extra(local.extra, remote.extra)
     else:
-        if local.versionCode > remote.versionCode:
-            winner, loser = local, remote
-        else:
-            winner, loser = remote, local
         version_code = max(local.versionCode, remote.versionCode)
+        name = _sym_str(local.name, remote.name)
+        lang = _sym_str(local.lang, remote.lang)
+        raw_repo = _sym_opt_str(norm_local_repo, norm_remote_repo)
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
-    name = _pick_non_blank(winner.name, loser.name) or ""
-    lang = _pick_non_blank(winner.lang, loser.lang) or ""
-    raw_repo = _pick_non_blank(winner.repoUrl, loser.repoUrl)
     repo_url = normalize_repo_url(raw_repo) if raw_repo is not None and raw_repo.strip() != "" else raw_repo
-
     return SyncExtensionV1(
-        pkgName=normalize_pkg_name(winner.pkgName or loser.pkgName),
+        pkgName=normalize_pkg_name(_sym_str(local.pkgName, remote.pkgName)),
         name=name,
         lang=lang,
         repoUrl=repo_url,
         versionCode=version_code,
         updatedAt=max(local.updatedAt, remote.updatedAt),
-        extra=_merge_extra(loser.extra, winner.extra),
+        extra=merged_extra,
     )
 
 
 def merge_chapter(local: SyncChapterV1, remote: SyncChapterV1) -> SyncChapterV1:
-    """Merge two chapter records using lastModifiedAt or monotonic fallback."""
-    if local.lastModifiedAt == 0 and remote.lastModifiedAt == 0:
-        read = local.read or remote.read
-        bookmark = local.bookmark or remote.bookmark
-        last_page_read = max(local.lastPageRead, remote.lastPageRead)
-        meta_winner, meta_loser = remote, local
-    elif local.lastModifiedAt != remote.lastModifiedAt:
+    """Symmetrically merge two chapter records using lastModifiedAt or monotonic fallback."""
+    if local.lastModifiedAt != remote.lastModifiedAt:
         if local.lastModifiedAt > remote.lastModifiedAt:
             meta_winner, meta_loser = local, remote
         else:
@@ -1087,23 +1262,30 @@ def merge_chapter(local: SyncChapterV1, remote: SyncChapterV1) -> SyncChapterV1:
         read = meta_winner.read
         bookmark = meta_winner.bookmark
         last_page_read = meta_winner.lastPageRead
+        name = meta_winner.name if meta_winner.name.strip() != "" else meta_loser.name
+        scanlator = _pick_non_blank(meta_winner.scanlator, meta_loser.scanlator)
+        chapter_number = (
+            meta_winner.chapterNumber if meta_winner.chapterNumber != -1.0 else meta_loser.chapterNumber
+        )
+        source_order = meta_winner.sourceOrder if meta_winner.sourceOrder != 0 else meta_loser.sourceOrder
+        merged_extra = _merge_extra(meta_loser.extra, meta_winner.extra)
     else:
         read = local.read or remote.read
         bookmark = local.bookmark or remote.bookmark
         last_page_read = max(local.lastPageRead, remote.lastPageRead)
-        meta_winner, meta_loser = remote, local
-
-    name = meta_winner.name if meta_winner.name.strip() != "" else meta_loser.name
-    scanlator = _pick_non_blank(meta_winner.scanlator, meta_loser.scanlator)
-    chapter_number = (
-        meta_winner.chapterNumber if meta_winner.chapterNumber != -1.0 else meta_loser.chapterNumber
-    )
-    source_order = meta_winner.sourceOrder if meta_winner.sourceOrder != 0 else meta_loser.sourceOrder
-    date_fetch = max(local.dateFetch, remote.dateFetch)
-    date_upload = meta_winner.dateUpload if meta_winner.dateUpload > 0 else meta_loser.dateUpload
+        name = _sym_str(local.name, remote.name)
+        scanlator = _sym_opt_str(local.scanlator, remote.scanlator)
+        if local.chapterNumber != -1.0 and remote.chapterNumber != -1.0:
+            chapter_number = min(local.chapterNumber, remote.chapterNumber)
+        elif local.chapterNumber != -1.0:
+            chapter_number = local.chapterNumber
+        else:
+            chapter_number = remote.chapterNumber
+        source_order = _sym_int_nonzero(local.sourceOrder, remote.sourceOrder)
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
     return SyncChapterV1(
-        url=meta_winner.url,
+        url=_sym_str(local.url, remote.url),
         name=name,
         scanlator=scanlator,
         read=read,
@@ -1111,19 +1293,32 @@ def merge_chapter(local: SyncChapterV1, remote: SyncChapterV1) -> SyncChapterV1:
         lastPageRead=last_page_read,
         chapterNumber=chapter_number,
         sourceOrder=source_order,
-        dateFetch=date_fetch,
-        dateUpload=date_upload,
+        dateFetch=max(local.dateFetch, remote.dateFetch),
+        dateUpload=max(local.dateUpload, remote.dateUpload),
         lastModifiedAt=max(local.lastModifiedAt, remote.lastModifiedAt),
-        extra=_merge_extra(meta_loser.extra, meta_winner.extra),
+        extra=merged_extra,
     )
 
 
 def merge_history(local: SyncHistoryV1, remote: SyncHistoryV1) -> SyncHistoryV1:
     return SyncHistoryV1(
-        chapterUrl=remote.chapterUrl or local.chapterUrl,
+        chapterUrl=_sym_str(local.chapterUrl, remote.chapterUrl),
         lastRead=max(local.lastRead, remote.lastRead),
         readDuration=max(local.readDuration, remote.readDuration),
-        extra=_merge_extra(local.extra, remote.extra),
+        extra=_merge_extra_symmetric(local.extra, remote.extra),
+    )
+
+
+def _track_tie_key(t: SyncTrackV1) -> tuple[Any, ...]:
+    return (
+        t.remoteId,
+        t.status,
+        t.totalChapters,
+        t.score,
+        t.title,
+        t.remoteUrl,
+        t.startDate,
+        t.finishDate,
     )
 
 
@@ -1143,18 +1338,23 @@ def merge_track(local: SyncTrackV1, remote: SyncTrackV1) -> SyncTrackV1:
         res = SyncTrackV1.from_dict(local.to_dict())
         res.extra = merged_extra
         return res
-    merged_extra = _merge_extra(local.extra, remote.extra)
-    res = SyncTrackV1.from_dict(remote.to_dict())
-    res.extra = merged_extra
+    if remote.lastChapterRead > local.lastChapterRead:
+        merged_extra = _merge_extra(local.extra, remote.extra)
+        res = SyncTrackV1.from_dict(remote.to_dict())
+        res.extra = merged_extra
+        return res
+    winner = local if _track_tie_key(local) <= _track_tie_key(remote) else remote
+    res = SyncTrackV1.from_dict(winner.to_dict())
+    res.extra = _merge_extra_symmetric(local.extra, remote.extra)
     return res
 
 
 def merge_source(local: SyncSourceV1, remote: SyncSourceV1) -> SyncSourceV1:
-    """Merge two source entries keyed by sourceId; prefer non-blank name, then remote."""
+    """Symmetrically merge two source entries keyed by sourceId; prefer non-blank name, else lexicographic min."""
     return SyncSourceV1(
-        sourceId=remote.sourceId,
-        name=_pick_non_blank(remote.name, local.name) or "",
-        extra=_merge_extra(local.extra, remote.extra),
+        sourceId=local.sourceId if local.sourceId == remote.sourceId else min(local.sourceId, remote.sourceId),
+        name=_sym_str(local.name, remote.name),
+        extra=_merge_extra_symmetric(local.extra, remote.extra),
     )
 
 
@@ -1163,58 +1363,61 @@ def merge_manga(
     remote: SyncMangaV1,
     preserve_remote_android_fields: bool = False,
 ) -> SyncMangaV1:
-    """Merge two manga records keyed by (source, url)."""
+    """Symmetrically merge two manga records keyed by (source, url)."""
     if local.updatedAt > remote.updatedAt:
-        winner, loser = local, remote
-        title = winner.title
-        artist = winner.artist
-        author = winner.author
-        description = winner.description
-        genre = list(winner.genre)
-        status = winner.status
-        thumbnail_url = winner.thumbnailUrl
-        viewer_flags = winner.viewerFlags
-        chapter_flags = winner.chapterFlags
-        favorite = winner.favorite
-        categories = list(winner.categories)
-        notes = winner.notes
-        excluded_scanlators = list(winner.excludedScanlators)
-        update_strategy = winner.updateStrategy
-        initialized = winner.initialized
+        title = local.title
+        artist = local.artist
+        author = local.author
+        description = local.description
+        genre = list(local.genre)
+        status = local.status
+        thumbnail_url = local.thumbnailUrl
+        viewer_flags = local.viewerFlags
+        chapter_flags = local.chapterFlags
+        favorite = local.favorite
+        categories = list(local.categories)
+        notes = local.notes
+        excluded_scanlators = list(local.excludedScanlators)
+        update_strategy = local.updateStrategy
+        initialized = local.initialized
+        merged_extra = _merge_extra(remote.extra, local.extra)
     elif remote.updatedAt > local.updatedAt:
-        winner, loser = remote, local
-        title = winner.title
-        artist = winner.artist
-        author = winner.author
-        description = winner.description
-        genre = list(winner.genre)
-        status = winner.status
-        thumbnail_url = winner.thumbnailUrl
-        viewer_flags = winner.viewerFlags
-        chapter_flags = winner.chapterFlags
-        favorite = winner.favorite
-        categories = list(winner.categories)
-        notes = winner.notes
-        excluded_scanlators = list(winner.excludedScanlators)
-        update_strategy = winner.updateStrategy
-        initialized = winner.initialized
+        title = remote.title
+        artist = remote.artist
+        author = remote.author
+        description = remote.description
+        genre = list(remote.genre)
+        status = remote.status
+        thumbnail_url = remote.thumbnailUrl
+        viewer_flags = remote.viewerFlags
+        chapter_flags = remote.chapterFlags
+        favorite = remote.favorite
+        categories = list(remote.categories)
+        notes = remote.notes
+        excluded_scanlators = list(remote.excludedScanlators)
+        update_strategy = remote.updateStrategy
+        initialized = remote.initialized
+        merged_extra = _merge_extra(local.extra, remote.extra)
     else:
-        winner, loser = remote, local
-        title = winner.title if winner.title.strip() != "" else loser.title
-        artist = _pick_non_blank(winner.artist, loser.artist)
-        author = _pick_non_blank(winner.author, loser.author)
-        description = _pick_non_blank(winner.description, loser.description)
-        genre = _pick_non_empty_list(winner.genre, loser.genre)
-        status = winner.status if winner.status != 0 else loser.status
-        thumbnail_url = _pick_non_blank(winner.thumbnailUrl, loser.thumbnailUrl)
-        viewer_flags = winner.viewerFlags if winner.viewerFlags != 0 else loser.viewerFlags
-        chapter_flags = winner.chapterFlags if winner.chapterFlags != 0 else loser.chapterFlags
-        favorite = winner.favorite
-        categories = _pick_non_empty_list(winner.categories, loser.categories)
-        notes = _pick_non_blank(winner.notes, loser.notes)
-        excluded_scanlators = _pick_non_empty_list(winner.excludedScanlators, loser.excludedScanlators)
-        update_strategy = winner.updateStrategy if winner.updateStrategy != 0 else loser.updateStrategy
+        title = _sym_str(local.title, remote.title)
+        artist = _sym_opt_str(local.artist, remote.artist)
+        author = _sym_opt_str(local.author, remote.author)
+        description = _sym_opt_str(local.description, remote.description)
+        genre = _sym_str_list(local.genre, remote.genre)
+        status = _sym_int_nonzero(local.status, remote.status)
+        thumbnail_url = _sym_opt_str(local.thumbnailUrl, remote.thumbnailUrl)
+        viewer_flags = _sym_int_nonzero(local.viewerFlags, remote.viewerFlags)
+        chapter_flags = _sym_int_nonzero(local.chapterFlags, remote.chapterFlags)
+        favorite = local.favorite or remote.favorite
+        categories = _sym_str_list(sorted(set(local.categories)), sorted(set(remote.categories)))
+        notes = _sym_opt_str(local.notes, remote.notes)
+        excluded_scanlators = _sym_str_list(
+            sorted(set(local.excludedScanlators)),
+            sorted(set(remote.excludedScanlators)),
+        )
+        update_strategy = _sym_int_nonzero(local.updateStrategy, remote.updateStrategy)
         initialized = local.initialized or remote.initialized
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
     if preserve_remote_android_fields:
         # Suwayomi does not model Mihon viewerFlags or chapterFlags; preserve Android values verbatim.
@@ -1263,24 +1466,143 @@ def merge_manga(
         chapterFlags=chapter_flags,
         categories=categories,
         updatedAt=max(local.updatedAt, remote.updatedAt),
-        chapters=sorted(chapter_map.values(), key=lambda c: c.url),
+        chapters=sorted(chapter_map.values(), key=lambda c: (c.sourceOrder, c.url)),
         history=sorted(history_map.values(), key=lambda h: h.chapterUrl),
         tracks=sorted(track_map.values(), key=lambda t: t.trackerId),
         notes=notes,
         excludedScanlators=excluded_scanlators,
         updateStrategy=update_strategy,
         initialized=initialized,
-        extra=_merge_extra(loser.extra, winner.extra),
+        extra=merged_extra,
     )
 
 
 def merge_unified_work(local: SyncUnifiedWorkV1, remote: SyncUnifiedWorkV1) -> SyncUnifiedWorkV1:
+    """Symmetrically merge two SyncUnifiedWorkV1 records by updatedAt with lexicographic tie-break."""
     if local.updatedAt > remote.updatedAt:
+        res = SyncUnifiedWorkV1.from_dict(local.to_dict())
+        res.sources = sorted(res.sources, key=lambda s: (s.priority, s.source, s.url))
+        res.extra = _merge_extra(remote.extra, local.extra)
+        return res
+    if remote.updatedAt > local.updatedAt:
+        res = SyncUnifiedWorkV1.from_dict(remote.to_dict())
+        res.sources = sorted(res.sources, key=lambda s: (s.priority, s.source, s.url))
+        res.extra = _merge_extra(local.extra, remote.extra)
+        return res
+
+    src_map: dict[tuple[int, str], SyncWorkSourceV1] = {}
+    for ws in list(local.sources) + list(remote.sources):
+        k = (ws.source, ws.url)
+        existing = src_map.get(k)
+        if existing is None:
+            src_map[k] = SyncWorkSourceV1.from_dict(ws.to_dict())
+        else:
+            src_map[k] = SyncWorkSourceV1(
+                source=ws.source,
+                url=ws.url,
+                priority=min(existing.priority, ws.priority),
+                extra=_merge_extra_symmetric(existing.extra, ws.extra),
+            )
+    return SyncUnifiedWorkV1(
+        primarySource=local.primarySource,
+        primaryUrl=local.primaryUrl,
+        downloadMode=_sym_str(local.downloadMode, remote.downloadMode),
+        checkAllSources=local.checkAllSources or remote.checkAllSources,
+        updatedAt=max(local.updatedAt, remote.updatedAt),
+        sources=sorted(src_map.values(), key=lambda s: (s.priority, s.source, s.url)),
+        extra=_merge_extra_symmetric(local.extra, remote.extra),
+    )
+
+
+def merge_panel_bookmark(local: SyncPanelBookmarkV1, remote: SyncPanelBookmarkV1) -> SyncPanelBookmarkV1:
+    """Symmetrically merge two SyncPanelBookmarkV1 records keyed by bookmarkKey."""
+    if local.createdAt > remote.createdAt:
         winner, loser = local, remote
-    else:
+        merged_extra = _merge_extra(loser.extra, winner.extra)
+        return SyncPanelBookmarkV1(
+            bookmarkKey=winner.bookmarkKey,
+            source=winner.source,
+            mangaUrl=winner.mangaUrl,
+            chapterUrl=winner.chapterUrl,
+            pageIndex=winner.pageIndex,
+            note=_pick_non_blank(winner.note, loser.note),
+            mangaTitle=_pick_non_blank(winner.mangaTitle, loser.mangaTitle),
+            chapterTitle=_pick_non_blank(winner.chapterTitle, loser.chapterTitle),
+            createdAt=winner.createdAt,
+            snapshotFileName=_pick_non_blank(winner.snapshotFileName, loser.snapshotFileName),
+            snapshotSha256=_pick_non_blank(winner.snapshotSha256, loser.snapshotSha256),
+            extra=merged_extra,
+        )
+    if remote.createdAt > local.createdAt:
         winner, loser = remote, local
-    res = SyncUnifiedWorkV1.from_dict(winner.to_dict())
-    res.extra = _merge_extra(loser.extra, winner.extra)
+        merged_extra = _merge_extra(loser.extra, winner.extra)
+        return SyncPanelBookmarkV1(
+            bookmarkKey=winner.bookmarkKey,
+            source=winner.source,
+            mangaUrl=winner.mangaUrl,
+            chapterUrl=winner.chapterUrl,
+            pageIndex=winner.pageIndex,
+            note=_pick_non_blank(winner.note, loser.note),
+            mangaTitle=_pick_non_blank(winner.mangaTitle, loser.mangaTitle),
+            chapterTitle=_pick_non_blank(winner.chapterTitle, loser.chapterTitle),
+            createdAt=winner.createdAt,
+            snapshotFileName=_pick_non_blank(winner.snapshotFileName, loser.snapshotFileName),
+            snapshotSha256=_pick_non_blank(winner.snapshotSha256, loser.snapshotSha256),
+            extra=merged_extra,
+        )
+    return SyncPanelBookmarkV1(
+        bookmarkKey=_sym_str(local.bookmarkKey, remote.bookmarkKey),
+        source=min(local.source, remote.source),
+        mangaUrl=_sym_str(local.mangaUrl, remote.mangaUrl),
+        chapterUrl=_sym_str(local.chapterUrl, remote.chapterUrl),
+        pageIndex=min(local.pageIndex, remote.pageIndex),
+        note=_sym_opt_str(local.note, remote.note),
+        mangaTitle=_sym_opt_str(local.mangaTitle, remote.mangaTitle),
+        chapterTitle=_sym_opt_str(local.chapterTitle, remote.chapterTitle),
+        createdAt=local.createdAt,
+        snapshotFileName=_sym_opt_str(local.snapshotFileName, remote.snapshotFileName),
+        snapshotSha256=_sym_opt_str(local.snapshotSha256, remote.snapshotSha256),
+        extra=_merge_extra_symmetric(local.extra, remote.extra),
+    )
+
+
+def _merge_tombstone_entry(
+    tombstones: dict[Any, int],
+    extras: dict[Any, dict[str, Any]],
+    key: Any,
+    deleted_at: int,
+    extra: dict[str, Any],
+) -> None:
+    prev = tombstones.get(key)
+    if prev is None or deleted_at > prev:
+        tombstones[key] = deleted_at
+        extras[key] = _merge_extra(extras.get(key, {}), extra)
+    elif deleted_at == prev:
+        extras[key] = _merge_extra_symmetric(extras.get(key, {}), extra)
+
+
+def canonicalize_envelope(envelope: SyncEnvelopeV1) -> SyncEnvelopeV1:
+    """Return a deep copy of ``envelope`` with all arrays in canonical deterministic order."""
+    res = SyncEnvelopeV1.from_dict(envelope.to_dict())
+    res.categories.sort(key=lambda c: c.name)
+    res.deletedCategories.sort(key=lambda tb: tb.name)
+    for m in res.manga:
+        m.chapters.sort(key=lambda c: (c.sourceOrder, c.url))
+        m.history.sort(key=lambda h: h.chapterUrl)
+        m.tracks.sort(key=lambda t: t.trackerId)
+    res.manga.sort(key=lambda m: (m.source, m.url))
+    res.deletedManga.sort(key=lambda tb: (tb.source, tb.url))
+    for w in res.unifiedWorks:
+        w.sources.sort(key=lambda s: (s.priority, s.source, s.url))
+    res.unifiedWorks.sort(key=lambda w: (w.primarySource, w.primaryUrl))
+    res.deletedUnifiedWorks.sort(key=lambda tb: (tb.primarySource, tb.primaryUrl))
+    res.panelBookmarks.sort(key=lambda b: b.bookmarkKey)
+    res.deletedPanelBookmarks.sort(key=lambda tb: tb.bookmarkKey)
+    res.extensionRepos.sort(key=lambda r: normalize_repo_url(r.indexUrl))
+    res.deletedExtensionRepos.sort(key=lambda tb: normalize_repo_url(tb.indexUrl))
+    res.extensions.sort(key=lambda e: normalize_pkg_name(e.pkgName))
+    res.deletedExtensions.sort(key=lambda tb: normalize_pkg_name(tb.pkgName))
+    res.sources.sort(key=lambda s: s.sourceId)
     return res
 
 
@@ -1293,35 +1615,18 @@ def merge_envelopes(
     platform: str = "windows",
     preserve_remote_android_only: bool = False,
 ) -> SyncEnvelopeV1:
-    """Deterministically merge local and remote SyncEnvelopeV1 payloads."""
+    """Deterministically and symmetrically merge local and remote SyncEnvelopeV1 payloads."""
     # Extension repos & tombstones (keyed by normalized indexUrl)
     repo_tombstones: dict[str, int] = {}
     repo_tb_extra: dict[str, dict[str, Any]] = {}
-    for tb in local.deletedExtensionRepos:
+    for tb in list(local.deletedExtensionRepos) + list(remote.deletedExtensionRepos):
         key = normalize_repo_url(tb.indexUrl)
         if not key:
             continue
-        if tb.deletedAt >= repo_tombstones.get(key, -1):
-            repo_tombstones[key] = tb.deletedAt
-            repo_tb_extra[key] = _merge_extra(repo_tb_extra.get(key, {}), tb.extra)
-    for tb in remote.deletedExtensionRepos:
-        key = normalize_repo_url(tb.indexUrl)
-        if not key:
-            continue
-        if tb.deletedAt >= repo_tombstones.get(key, -1):
-            repo_tombstones[key] = tb.deletedAt
-            repo_tb_extra[key] = _merge_extra(repo_tb_extra.get(key, {}), tb.extra)
+        _merge_tombstone_entry(repo_tombstones, repo_tb_extra, key, tb.deletedAt, tb.extra)
 
     repo_map: dict[str, SyncExtensionRepoV1] = {}
-    for repo in local.extensionRepos:
-        key = normalize_repo_url(repo.indexUrl)
-        if not key:
-            continue
-        existing = repo_map.get(key)
-        repo_map[key] = (
-            merge_extension_repo(existing, repo) if existing else SyncExtensionRepoV1.from_dict(repo.to_dict())
-        )
-    for repo in remote.extensionRepos:
+    for repo in list(local.extensionRepos) + list(remote.extensionRepos):
         key = normalize_repo_url(repo.indexUrl)
         if not key:
             continue
@@ -1343,29 +1648,14 @@ def merge_envelopes(
     # Installed extensions & tombstones (keyed by trimmed pkgName)
     ext_tombstones: dict[str, int] = {}
     ext_tb_extra: dict[str, dict[str, Any]] = {}
-    for tb in local.deletedExtensions:
+    for tb in list(local.deletedExtensions) + list(remote.deletedExtensions):
         key = normalize_pkg_name(tb.pkgName)
         if not key:
             continue
-        if tb.deletedAt >= ext_tombstones.get(key, -1):
-            ext_tombstones[key] = tb.deletedAt
-            ext_tb_extra[key] = _merge_extra(ext_tb_extra.get(key, {}), tb.extra)
-    for tb in remote.deletedExtensions:
-        key = normalize_pkg_name(tb.pkgName)
-        if not key:
-            continue
-        if tb.deletedAt >= ext_tombstones.get(key, -1):
-            ext_tombstones[key] = tb.deletedAt
-            ext_tb_extra[key] = _merge_extra(ext_tb_extra.get(key, {}), tb.extra)
+        _merge_tombstone_entry(ext_tombstones, ext_tb_extra, key, tb.deletedAt, tb.extra)
 
     ext_map: dict[str, SyncExtensionV1] = {}
-    for ext in local.extensions:
-        key = normalize_pkg_name(ext.pkgName)
-        if not key:
-            continue
-        existing = ext_map.get(key)
-        ext_map[key] = merge_extension(existing, ext) if existing else SyncExtensionV1.from_dict(ext.to_dict())
-    for ext in remote.extensions:
+    for ext in list(local.extensions) + list(remote.extensions):
         key = normalize_pkg_name(ext.pkgName)
         if not key:
             continue
@@ -1393,11 +1683,7 @@ def merge_envelopes(
         merged_priority = list(remote.extensionStorePriority)
         merged_priority_updated_at = remote.extensionStorePriorityUpdatedAt
     else:
-        merged_priority = (
-            list(remote.extensionStorePriority)
-            if remote.extensionStorePriority
-            else list(local.extensionStorePriority)
-        )
+        merged_priority = _sym_str_list(local.extensionStorePriority, remote.extensionStorePriority)
         merged_priority_updated_at = max(
             local.extensionStorePriorityUpdatedAt,
             remote.extensionStorePriorityUpdatedAt,
@@ -1406,20 +1692,11 @@ def merge_envelopes(
     # Categories & tombstones
     cat_tombstones: dict[str, int] = {}
     cat_tb_extra: dict[str, dict[str, Any]] = {}
-    for tb in local.deletedCategories:
-        if tb.deletedAt >= cat_tombstones.get(tb.name, -1):
-            cat_tombstones[tb.name] = tb.deletedAt
-            cat_tb_extra[tb.name] = _merge_extra(cat_tb_extra.get(tb.name, {}), tb.extra)
-    for tb in remote.deletedCategories:
-        if tb.deletedAt >= cat_tombstones.get(tb.name, -1):
-            cat_tombstones[tb.name] = tb.deletedAt
-            cat_tb_extra[tb.name] = _merge_extra(cat_tb_extra.get(tb.name, {}), tb.extra)
+    for tb in list(local.deletedCategories) + list(remote.deletedCategories):
+        _merge_tombstone_entry(cat_tombstones, cat_tb_extra, tb.name, tb.deletedAt, tb.extra)
 
     cat_map: dict[str, SyncCategoryV1] = {}
-    for cat in local.categories:
-        existing = cat_map.get(cat.name)
-        cat_map[cat.name] = merge_category(existing, cat) if existing else SyncCategoryV1.from_dict(cat.to_dict())
-    for cat in remote.categories:
+    for cat in list(local.categories) + list(remote.categories):
         existing = cat_map.get(cat.name)
         cat_map[cat.name] = merge_category(existing, cat) if existing else SyncCategoryV1.from_dict(cat.to_dict())
 
@@ -1444,16 +1721,9 @@ def merge_envelopes(
     # Manga & tombstones
     manga_tombstones: dict[tuple[int, str], int] = {}
     manga_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
-    for tb in local.deletedManga:
+    for tb in list(local.deletedManga) + list(remote.deletedManga):
         key = (tb.source, tb.url)
-        if tb.deletedAt >= manga_tombstones.get(key, -1):
-            manga_tombstones[key] = tb.deletedAt
-            manga_tb_extra[key] = _merge_extra(manga_tb_extra.get(key, {}), tb.extra)
-    for tb in remote.deletedManga:
-        key = (tb.source, tb.url)
-        if tb.deletedAt >= manga_tombstones.get(key, -1):
-            manga_tombstones[key] = tb.deletedAt
-            manga_tb_extra[key] = _merge_extra(manga_tb_extra.get(key, {}), tb.extra)
+        _merge_tombstone_entry(manga_tombstones, manga_tb_extra, key, tb.deletedAt, tb.extra)
 
     manga_map: dict[tuple[int, str], SyncMangaV1] = {}
     for m in local.manga:
@@ -1477,6 +1747,9 @@ def merge_envelopes(
     surviving_manga_tombstones: dict[tuple[int, str], int] = dict(manga_tombstones)
     for key in sorted(manga_map.keys()):
         manga = manga_map[key]
+        manga.chapters.sort(key=lambda c: (c.sourceOrder, c.url))
+        manga.history.sort(key=lambda h: h.chapterUrl)
+        manga.tracks.sort(key=lambda t: t.trackerId)
         deleted_at = surviving_manga_tombstones.get(key)
         if deleted_at is not None and deleted_at > manga.updatedAt:
             continue
@@ -1486,37 +1759,41 @@ def merge_envelopes(
     # Unified works & Panel bookmarks
     if preserve_remote_android_only:
         # Windows Sync Bridge preserves Android-only structures verbatim.
-        surviving_works = [SyncUnifiedWorkV1.from_dict(w.to_dict()) for w in remote.unifiedWorks]
-        surviving_work_tombstones_list = [
-            SyncWorkTombstoneV1.from_dict(tb.to_dict()) for tb in remote.deletedUnifiedWorks
-        ]
-        surviving_bookmarks = [SyncPanelBookmarkV1.from_dict(b.to_dict()) for b in remote.panelBookmarks]
-        surviving_bookmark_tombstones_list = [
-            SyncBookmarkTombstoneV1.from_dict(tb.to_dict()) for tb in remote.deletedPanelBookmarks
-        ]
+        surviving_works = sorted(
+            [SyncUnifiedWorkV1.from_dict(w.to_dict()) for w in remote.unifiedWorks],
+            key=lambda w: (w.primarySource, w.primaryUrl),
+        )
+        for w in surviving_works:
+            w.sources.sort(key=lambda s: (s.priority, s.source, s.url))
+        surviving_work_tombstones_list = sorted(
+            [SyncWorkTombstoneV1.from_dict(tb.to_dict()) for tb in remote.deletedUnifiedWorks],
+            key=lambda tb: (tb.primarySource, tb.primaryUrl),
+        )
+        surviving_bookmarks = sorted(
+            [SyncPanelBookmarkV1.from_dict(b.to_dict()) for b in remote.panelBookmarks],
+            key=lambda b: b.bookmarkKey,
+        )
+        surviving_bookmark_tombstones_list = sorted(
+            [SyncBookmarkTombstoneV1.from_dict(tb.to_dict()) for tb in remote.deletedPanelBookmarks],
+            key=lambda tb: tb.bookmarkKey,
+        )
     else:
         work_tombstones: dict[tuple[int, str], int] = {}
         work_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
-        for tb in local.deletedUnifiedWorks:
+        for tb in list(local.deletedUnifiedWorks) + list(remote.deletedUnifiedWorks):
             key = (tb.primarySource, tb.primaryUrl)
-            if tb.deletedAt >= work_tombstones.get(key, -1):
-                work_tombstones[key] = tb.deletedAt
-                work_tb_extra[key] = _merge_extra(work_tb_extra.get(key, {}), tb.extra)
-        for tb in remote.deletedUnifiedWorks:
-            key = (tb.primarySource, tb.primaryUrl)
-            if tb.deletedAt >= work_tombstones.get(key, -1):
-                work_tombstones[key] = tb.deletedAt
-                work_tb_extra[key] = _merge_extra(work_tb_extra.get(key, {}), tb.extra)
+            _merge_tombstone_entry(work_tombstones, work_tb_extra, key, tb.deletedAt, tb.extra)
 
         work_map: dict[tuple[int, str], SyncUnifiedWorkV1] = {}
-        for w in local.unifiedWorks:
+        for w in list(local.unifiedWorks) + list(remote.unifiedWorks):
             key = (w.primarySource, w.primaryUrl)
             existing = work_map.get(key)
-            work_map[key] = merge_unified_work(existing, w) if existing else SyncUnifiedWorkV1.from_dict(w.to_dict())
-        for w in remote.unifiedWorks:
-            key = (w.primarySource, w.primaryUrl)
-            existing = work_map.get(key)
-            work_map[key] = merge_unified_work(existing, w) if existing else SyncUnifiedWorkV1.from_dict(w.to_dict())
+            if existing:
+                work_map[key] = merge_unified_work(existing, w)
+            else:
+                copied = SyncUnifiedWorkV1.from_dict(w.to_dict())
+                copied.sources.sort(key=lambda s: (s.priority, s.source, s.url))
+                work_map[key] = copied
 
         surviving_works = []
         surviving_work_tombstones: dict[tuple[int, str], int] = dict(work_tombstones)
@@ -1539,24 +1816,17 @@ def merge_envelopes(
 
         bm_tombstones: dict[str, int] = {}
         bm_tb_extra: dict[str, dict[str, Any]] = {}
-        for tb in local.deletedPanelBookmarks:
-            if tb.deletedAt >= bm_tombstones.get(tb.bookmarkKey, -1):
-                bm_tombstones[tb.bookmarkKey] = tb.deletedAt
-                bm_tb_extra[tb.bookmarkKey] = _merge_extra(bm_tb_extra.get(tb.bookmarkKey, {}), tb.extra)
-        for tb in remote.deletedPanelBookmarks:
-            if tb.deletedAt >= bm_tombstones.get(tb.bookmarkKey, -1):
-                bm_tombstones[tb.bookmarkKey] = tb.deletedAt
-                bm_tb_extra[tb.bookmarkKey] = _merge_extra(bm_tb_extra.get(tb.bookmarkKey, {}), tb.extra)
+        for tb in list(local.deletedPanelBookmarks) + list(remote.deletedPanelBookmarks):
+            _merge_tombstone_entry(bm_tombstones, bm_tb_extra, tb.bookmarkKey, tb.deletedAt, tb.extra)
 
         bm_map: dict[str, SyncPanelBookmarkV1] = {}
-        for bm in local.panelBookmarks:
-            bm_map[bm.bookmarkKey] = SyncPanelBookmarkV1.from_dict(bm.to_dict())
-        for bm in remote.panelBookmarks:
+        for bm in list(local.panelBookmarks) + list(remote.panelBookmarks):
             existing = bm_map.get(bm.bookmarkKey)
-            merged_bm = SyncPanelBookmarkV1.from_dict(bm.to_dict())
-            if existing is not None:
-                merged_bm.extra = _merge_extra(existing.extra, merged_bm.extra)
-            bm_map[bm.bookmarkKey] = merged_bm
+            bm_map[bm.bookmarkKey] = (
+                merge_panel_bookmark(existing, bm)
+                if existing
+                else SyncPanelBookmarkV1.from_dict(bm.to_dict())
+            )
 
         surviving_bookmarks = []
         surviving_bm_tombstones: dict[str, int] = dict(bm_tombstones)
@@ -1576,14 +1846,9 @@ def merge_envelopes(
             for k in sorted(surviving_bm_tombstones.keys())
         ]
 
-    # Sources (union keyed by sourceId; prefer non-blank name, then remote)
+    # Sources (union keyed by sourceId; prefer non-blank name, else lexicographic min)
     source_map: dict[int, SyncSourceV1] = {}
-    for src in local.sources:
-        existing = source_map.get(src.sourceId)
-        source_map[src.sourceId] = (
-            merge_source(existing, src) if existing else SyncSourceV1.from_dict(src.to_dict())
-        )
-    for src in remote.sources:
+    for src in list(local.sources) + list(remote.sources):
         existing = source_map.get(src.sourceId)
         source_map[src.sourceId] = (
             merge_source(existing, src) if existing else SyncSourceV1.from_dict(src.to_dict())
@@ -1593,10 +1858,14 @@ def merge_envelopes(
     resolved_now = _now_ms() if now_ms is None else now_ms
     resolved_device_id = local.lastWriterDeviceId if device_id is None else device_id
 
-    if preserve_remote_android_only or remote.updatedAt >= local.updatedAt:
+    if preserve_remote_android_only:
+        merged_extra = _merge_extra(local.extra, remote.extra)
+    elif local.updatedAt > remote.updatedAt:
+        merged_extra = _merge_extra(remote.extra, local.extra)
+    elif remote.updatedAt > local.updatedAt:
         merged_extra = _merge_extra(local.extra, remote.extra)
     else:
-        merged_extra = _merge_extra(remote.extra, local.extra)
+        merged_extra = _merge_extra_symmetric(local.extra, remote.extra)
 
     return SyncEnvelopeV1(
         schemaVersion=SCHEMA_VERSION,
@@ -1651,6 +1920,90 @@ def merge_envelopes(
     )
 
 
+def reduce_envelopes(
+    envelopes: list[SyncEnvelopeV1],
+    *,
+    now_ms: int | None = None,
+    device_id: str = "",
+    platform: str = "windows",
+) -> SyncEnvelopeV1:
+    """Commutative, associative, idempotent N-way reduction of remote SyncEnvelopeV1 payloads.
+
+    NEVER uses ``preserve_remote_android_only`` chaining across remote files so that
+    categories, manga, unifiedWorks, panelBookmarks, and all tombstones converge to the
+    exact same state regardless of input ordering.
+    """
+    if not envelopes:
+        return SyncEnvelopeV1(
+            schemaVersion=SCHEMA_VERSION,
+            updatedAt=0 if now_ms is None else now_ms,
+            lastWriterDeviceId=device_id,
+            lastWriterPlatform=platform,
+        )
+
+    # Track exact per-category privacy/shelfKind timestamps across all inputs so
+    # 3-way mixtures of True / False / None remain strictly associative.
+    max_true_ts: dict[str, int] = {}
+    max_false_ts: dict[str, int] = {}
+    best_shelf: dict[str, tuple[int, str]] = {}
+    for env in envelopes:
+        for cat in env.categories:
+            if cat.isHiddenVault is True:
+                prev_t = max_true_ts.get(cat.name)
+                if prev_t is None or cat.updatedAt > prev_t:
+                    max_true_ts[cat.name] = cat.updatedAt
+            elif cat.isHiddenVault is False:
+                prev_f = max_false_ts.get(cat.name)
+                if prev_f is None or cat.updatedAt > prev_f:
+                    max_false_ts[cat.name] = cat.updatedAt
+            if cat.shelfKind is not None and cat.shelfKind.strip() != "":
+                prev_sk = best_shelf.get(cat.name)
+                if prev_sk is None or cat.updatedAt > prev_sk[0] or (
+                    cat.updatedAt == prev_sk[0] and cat.shelfKind < prev_sk[1]
+                ):
+                    best_shelf[cat.name] = (cat.updatedAt, cat.shelfKind)
+
+    acc = canonicalize_envelope(envelopes[0])
+    # Resolve single-envelope self-tombstones & duplicate keys cleanly via idempotent merge.
+    acc = merge_envelopes(
+        acc,
+        acc,
+        now_ms=0,
+        device_id=device_id,
+        platform=platform,
+        preserve_remote_android_only=False,
+    )
+    for env in envelopes[1:]:
+        acc = merge_envelopes(
+            acc,
+            env,
+            now_ms=0,
+            device_id=device_id,
+            platform=platform,
+            preserve_remote_android_only=False,
+        )
+
+    for cat in acc.categories:
+        t_ts = max_true_ts.get(cat.name)
+        f_ts = max_false_ts.get(cat.name)
+        if t_ts is not None:
+            cat.isHiddenVault = False if (f_ts is not None and f_ts > t_ts) else True
+        elif f_ts is not None:
+            cat.isHiddenVault = False
+        else:
+            cat.isHiddenVault = None
+        if cat.name in best_shelf:
+            cat.shelfKind = best_shelf[cat.name][1]
+        else:
+            cat.shelfKind = None
+
+    if now_ms is not None:
+        acc.updatedAt = max(acc.updatedAt, now_ms)
+    acc.lastWriterDeviceId = device_id
+    acc.lastWriterPlatform = platform
+    return canonicalize_envelope(acc)
+
+
 def merge_windows_with_remote(
     local: SyncEnvelopeV1,
     remote: SyncEnvelopeV1,
@@ -1677,8 +2030,8 @@ def merge_windows_with_remote(
 
 def envelopes_content_equal(a: SyncEnvelopeV1, b: SyncEnvelopeV1) -> bool:
     """Return True if two envelopes have identical synced content ignoring envelope metadata."""
-    da = a.to_dict()
-    db = b.to_dict()
+    da = canonicalize_envelope(a).to_dict()
+    db = canonicalize_envelope(b).to_dict()
     for meta_key in ("updatedAt", "lastWriterDeviceId", "lastWriterPlatform"):
         da.pop(meta_key, None)
         db.pop(meta_key, None)

@@ -1,6 +1,7 @@
 // TachiMeowmi Desktop v2 — Hash Router & App Shell Lifecycle
 
 import { store } from './state.js';
+import { vaultBridge } from './graphql.js';
 import { renderHomeView } from './views/home.js';
 import { renderUpdatesView } from './views/updates.js';
 import { renderBrowseView } from './views/browse.js';
@@ -11,6 +12,14 @@ import { renderMoreView } from './views/more.js';
 
 let currentCleanup = null;
 let renderToken = 0;
+let currentVaultState = {
+    enabled: false,
+    hasPin: false,
+    isUnlocked: false,
+    acceptedLocalDbCaveat: false,
+    hiddenCategoryNames: [],
+    hiddenMangaKeys: [],
+};
 
 function parseRoute(rawHash) {
     const cleaned = String(rawHash || '#home').replace(/^#\/?/, '').trim();
@@ -244,6 +253,15 @@ function renderModeBanner() {
             </div>
         `);
     }
+    if (currentVaultState?.enabled && currentVaultState?.isUnlocked) {
+        pills.push(`
+            <div class="mode-pill is-vault" role="status">
+                <span class="mode-pill-dot" aria-hidden="true"></span>
+                <span class="mode-pill-label">Vault Unlocked</span>
+                <button type="button" class="mode-pill-btn" data-lock-vault>Lock Vault</button>
+            </div>
+        `);
+    }
 
     if (pills.length === 0) {
         root.hidden = true;
@@ -261,12 +279,61 @@ function renderModeBanner() {
             }
         });
     });
+    root.querySelector('[data-lock-vault]')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        try {
+            const res = await vaultBridge.lock();
+            if (res?.ok && res?.vault) {
+                currentVaultState = res.vault;
+                window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: currentVaultState }));
+                store.showToast('Vault locked.', 'info');
+            } else {
+                const statusRes = await vaultBridge.getStatus();
+                currentVaultState = statusRes.vault;
+                window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: currentVaultState }));
+                store.showToast(res?.error || 'Could not lock Vault.', 'error');
+            }
+        } catch (err) {
+            store.showToast(err?.message || 'Could not lock Vault.', 'error');
+        } finally {
+            renderModeBanner();
+        }
+    });
+}
+
+async function refreshVaultStatus() {
+    try {
+        const res = await vaultBridge.getStatus();
+        currentVaultState = res.vault;
+    } catch {
+        currentVaultState = {
+            enabled: false,
+            hasPin: false,
+            isUnlocked: false,
+            acceptedLocalDbCaveat: false,
+            hiddenCategoryNames: [],
+            hiddenMangaKeys: [],
+        };
+    }
+    renderModeBanner();
+}
+
+function handleVaultChanged(event) {
+    if (event?.detail && typeof event.detail === 'object') {
+        currentVaultState = event.detail;
+        renderModeBanner();
+    } else {
+        void refreshVaultStatus();
+    }
 }
 
 function bootstrap() {
     store.setTheme(store.getTheme());
     renderModeBanner();
     window.addEventListener('tachimeowmi:settings-changed', renderModeBanner);
+    window.addEventListener('tachimeowmi:vault-changed', handleVaultChanged);
+    void refreshVaultStatus();
     if (!window.location.hash) {
         window.location.replace('#home');
     }

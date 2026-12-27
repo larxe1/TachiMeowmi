@@ -526,7 +526,7 @@ class MeowmiSyncMergerTest {
         keiyoushi.updatedAt shouldBe 2_000L
 
         val tieRepo = merged.extensionRepos.first { it.indexUrl == "https://tie.example.com/index.min.json" }
-        tieRepo.name shouldBe "Remote Tie"
+        tieRepo.name shouldBe "Local Tie"
         tieRepo.signingKey shouldBe "local-key"
         tieRepo.isLegacy shouldBe true
         tieRepo.extensionListUrl shouldBe "https://tie.example.com/list.json"
@@ -651,7 +651,7 @@ class MeowmiSyncMergerTest {
         )
         tiePrefersNonEmpty.extensionStorePriority shouldContainExactly listOf("key-local")
 
-        val tiePrefersRemoteWhenBothNonEmpty = MeowmiSyncMerger.merge(
+        val tiePrefersMinWhenBothNonEmpty = MeowmiSyncMerger.merge(
             local = SyncEnvelopeV1(
                 extensionStorePriority = listOf("key-local"),
                 extensionStorePriorityUpdatedAt = 3_000L,
@@ -661,7 +661,7 @@ class MeowmiSyncMergerTest {
                 extensionStorePriorityUpdatedAt = 3_000L,
             ),
         )
-        tiePrefersRemoteWhenBothNonEmpty.extensionStorePriority shouldContainExactly listOf("key-remote")
+        tiePrefersMinWhenBothNonEmpty.extensionStorePriority shouldContainExactly listOf("key-local")
     }
 
     @Test
@@ -828,7 +828,7 @@ class MeowmiSyncMergerTest {
         val merged = MeowmiSyncMerger.merge(local = local, remote = remote)
         merged.sources shouldContainExactly listOf(
             SyncSourceV1(sourceId = 100L, name = "Local Only Source"),
-            SyncSourceV1(sourceId = 200L, name = "Remote Name"),
+            SyncSourceV1(sourceId = 200L, name = "Local Name"),
             SyncSourceV1(sourceId = 300L, name = "Remote Resolved Name"),
             SyncSourceV1(sourceId = 400L, name = "Remote Only Source"),
         )
@@ -950,8 +950,8 @@ class MeowmiSyncMergerTest {
             initialized shouldBe true
         }
         byUrl.getValue("/m/tie-both-filled").apply {
-            notes shouldBe "Remote note"
-            excludedScanlators shouldContainExactly listOf("RemoteScan")
+            notes shouldBe "Local note"
+            excludedScanlators shouldContainExactly listOf("LocalScan")
             updateStrategy shouldBe 1
             initialized shouldBe true
         }

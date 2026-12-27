@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -207,10 +208,27 @@ val MeowmiSyncJson: Json = Json {
 }
 
 object MeowmiSyncCodec {
-    const val SYNC_FILE_NAME = "tachimeowmi_sync_v1.json.gz"
+    const val SUPPORTED_SCHEMA_VERSION = 1
+    const val LEGACY_SYNC_FILE_NAME = "tachimeowmi_sync_v1.json.gz"
+    const val SYNC_FILE_NAME = LEGACY_SYNC_FILE_NAME
+    const val DEVICE_SYNC_FILE_PREFIX = "tachimeowmi_device_"
+    const val DEVICE_SYNC_FILE_SUFFIX = ".json.gz"
     const val PANEL_FILE_PREFIX = "meowmi_panel_"
     const val PANEL_FILE_SUFFIX = ".jpg"
     const val MAX_PANEL_BLOB_BYTES = 2 * 1024 * 1024
+
+    fun deviceSyncFileName(deviceId: String): String {
+        val normalized = deviceId.trim().lowercase(Locale.ROOT)
+        return "$DEVICE_SYNC_FILE_PREFIX$normalized$DEVICE_SYNC_FILE_SUFFIX"
+    }
+
+    fun isLegacySyncFileName(name: String): Boolean = name == LEGACY_SYNC_FILE_NAME
+
+    fun isDeviceSyncFileName(name: String): Boolean =
+        name.startsWith(DEVICE_SYNC_FILE_PREFIX) && name.endsWith(DEVICE_SYNC_FILE_SUFFIX)
+
+    fun isSyncEnvelopeFileName(name: String): Boolean =
+        isLegacySyncFileName(name) || name.contains(DEVICE_SYNC_FILE_PREFIX)
 
     fun gzipCompress(bytes: ByteArray): ByteArray {
         val output = ByteArrayOutputStream()
@@ -279,4 +297,7 @@ object MeowmiSyncCodec {
     fun normalizeRepoUrl(indexUrl: String): String = indexUrl.trim().trimEnd('/')
 
     fun normalizePkgName(pkgName: String): String = pkgName.trim()
+
+    fun normalizeAccountEmail(email: String?): String? =
+        email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
 }

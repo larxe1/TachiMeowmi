@@ -1,4 +1,11 @@
-import { api, resolveAssetUrl } from '../graphql.js';
+import {
+    api,
+    filterMangasByVault,
+    getMangaVaultKey,
+    isMangaHiddenByVault,
+    resolveAssetUrl,
+    vaultBridge,
+} from '../graphql.js';
 import { store } from '../state.js';
 
 const KEIYOUSHI_STORE_URL = 'https://github.com/keiyoushi/extensions/raw/repo/index.pb';
@@ -49,6 +56,70 @@ export async function renderBrowseView(container, params = {}) {
     let extensions = [];
     let stores = [];
     let library = [];
+    let vaultState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: [],
+    };
+    let libraryById = new Map();
+    let libraryByKey = new Map();
+
+    function indexLibrary(items) {
+        libraryById = new Map();
+        libraryByKey = new Map();
+        for (const m of items) {
+            if (!m) continue;
+            if (m.id !== undefined && m.id !== null) {
+                libraryById.set(String(m.id), m);
+            }
+            const key = getMangaVaultKey(m);
+            if (key) {
+                libraryByKey.set(key, m);
+            }
+        }
+    }
+
+    function filterVisibleSourceMangas(list) {
+        if (!Array.isArray(list)) return [];
+        if (vaultState?.isUnlocked === true) return list;
+        return list.filter((m) => {
+            if (!m) return false;
+            if (isMangaHiddenByVault(m, vaultState)) return false;
+            const fullById = m.id !== undefined && m.id !== null ? libraryById.get(String(m.id)) : null;
+            if (fullById && isMangaHiddenByVault(fullById, vaultState)) return false;
+            const key = getMangaVaultKey(m);
+            const fullByKey = key ? libraryByKey.get(key) : null;
+            if (fullByKey && isMangaHiddenByVault(fullByKey, vaultState)) return false;
+            return true;
+        });
+    }
+
+    function onVaultChanged(event) {
+        if (destroyed) return;
+        const apply = (nextVault) => {
+            vaultState = nextVault;
+            if (migrateManga && isMangaHiddenByVault(migrateManga, vaultState)) {
+                migrateManga = null;
+                migrateResults = [];
+            }
+            if (activeTab === 'sources') {
+                void renderSourcesTab();
+            } else if (activeTab === 'migrate') {
+                void renderMigrateTab();
+            }
+        };
+        if (event?.detail && typeof event.detail === 'object') {
+            apply(event.detail);
+        } else {
+            void vaultBridge.getStatus().then((res) => {
+                if (destroyed) return;
+                apply(res.vault);
+            });
+        }
+    }
 
     // Sources tab state
     let sourceFilter = '';
@@ -288,10 +359,14 @@ export async function renderBrowseView(container, params = {}) {
             if (!entry.mangas.length) {
                 return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No matches</div>`;
             }
+            const visibleMangas = filterVisibleSourceMangas(entry.mangas);
+            if (!visibleMangas.length) {
+                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No matches</div>`;
+            }
             return `
               <div style="padding:12px 0;border-top:1px solid var(--outline-variant);">
-                <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${name} <span class="tnum" style="color:var(--ink-muted);font-weight:400;">(${entry.mangas.length})</span></div>
-                <div class="manga-grid">${entry.mangas.map(renderSourceMangaCard).join('')}</div>
+                <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${name} <span class="tnum" style="color:var(--ink-muted);font-weight:400;">(${visibleMangas.length})</span></div>
+                <div class="manga-grid">${visibleMangas.map(renderSourceMangaCard).join('')}</div>
               </div>`;
         }).join('');
     }
@@ -330,6 +405,7 @@ export async function renderBrowseView(container, params = {}) {
     function renderSourceBrowser(body) {
         const src = selectedSource;
         const srcName = store.escapeHtml(src.displayName || src.name || 'Source');
+        const visibleSourceItems = filterVisibleSourceMangas(sourceItems);
         body.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
             <div style="display:flex;align-items:center;gap:10px;min-width:0;">
@@ -350,9 +426,9 @@ export async function renderBrowseView(container, params = {}) {
             <button type="submit" class="btn-primary">Search</button>
           </form>
 
-          ${sourceItems.length === 0 && !sourceLoading
+          ${visibleSourceItems.length === 0 && !sourceLoading
               ? `<div class="empty-state"><p style="color:var(--ink-muted);">No entries found.</p></div>`
-              : `<div class="manga-grid">${sourceItems.map(renderSourceMangaCard).join('')}</div>`}
+              : `<div class="manga-grid">${visibleSourceItems.map(renderSourceMangaCard).join('')}</div>`}
 
           <div style="display:flex;justify-content:center;padding:22px 0;">
             ${sourceLoading
@@ -645,6 +721,7 @@ export async function renderBrowseView(container, params = {}) {
                 ]);
                 if (destroyed) return;
                 library = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+                indexLibrary(library);
                 sources = Array.isArray(srcRes) ? srcRes : (srcRes?.nodes || []);
             } catch (err) {
                 body.innerHTML = `<div class="empty-state"><p style="color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Could not load migrate data.')}</p></div>`;
@@ -652,8 +729,9 @@ export async function renderBrowseView(container, params = {}) {
             }
         }
 
+        const visibleLibrary = filterMangasByVault(library, vaultState);
         const libSourceMap = new Map();
-        for (const m of library) {
+        for (const m of visibleLibrary) {
             const sid = String(m.sourceId || m.source?.id || 'unknown');
             if (!libSourceMap.has(sid)) {
                 libSourceMap.set(sid, {
@@ -750,14 +828,15 @@ export async function renderBrowseView(container, params = {}) {
             if (entry.status === 'error') {
                 return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--error);">${name} · ${store.escapeHtml(entry.error)}</div>`;
             }
-            if (!entry.mangas.length) {
+            const visibleMatches = filterVisibleSourceMangas(entry.mangas);
+            if (!visibleMatches.length) {
                 return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No match</div>`;
             }
             return `
               <div style="padding:12px 0;border-top:1px solid var(--outline-variant);">
                 <div style="font-size:13px;font-weight:600;margin-bottom:8px;">${name}</div>
                 <div style="display:flex;flex-direction:column;gap:8px;">
-                  ${entry.mangas.slice(0, 4).map((m) => {
+                  ${visibleMatches.slice(0, 4).map((m) => {
                       const cover = resolveAssetUrl(m.thumbnailUrl);
                       return `
                         <div style="display:flex;align-items:center;gap:10px;">
@@ -829,6 +908,18 @@ export async function renderBrowseView(container, params = {}) {
         else renderMigrateTab();
     });
 
+    const [initVaultRes, initLibRes] = await Promise.all([
+        vaultBridge.getStatus().catch(() => ({ vault: vaultState })),
+        api.getLibrary().catch(() => []),
+    ]);
+    if (destroyed) return () => {};
+    if (initVaultRes?.vault) vaultState = initVaultRes.vault;
+    const initLib = Array.isArray(initLibRes) ? initLibRes : (initLibRes?.nodes || []);
+    if (initLib.length > 0) {
+        library = initLib;
+        indexLibrary(library);
+    }
+
     if (activeTab === 'extensions') {
         await renderExtensionsTab(true);
     } else if (activeTab === 'migrate') {
@@ -851,12 +942,14 @@ export async function renderBrowseView(container, params = {}) {
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
     }
 
     return () => {
         destroyed = true;
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
+            window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
         }
     };
 }

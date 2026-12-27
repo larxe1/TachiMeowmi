@@ -144,7 +144,7 @@ class MeowmiChapterBackupNamingTest {
     }
 
     @Test
-    fun `drive client resumable upload download to file and delete treat 204 and 404 as success`(
+    fun `drive client resumable upload download to file and trashDriveFile uses PATCH only`(
         @TempDir tempDir: Path,
     ) = runTest {
         val sourceFile = File(tempDir.toFile(), "chapter.cbz")
@@ -153,6 +153,9 @@ class MeowmiChapterBackupNamingTest {
 
         val received = ByteArrayOutputStream()
         val uploadCalls = AtomicInteger(0)
+        val trashPatchCalls = AtomicInteger(0)
+        val expectedMangaKey = "1|/m/test"
+        val expectedChapterHash = "abc123def456"
 
         val okClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
@@ -185,7 +188,9 @@ class MeowmiChapterBackupNamingTest {
                             body = responseJson,
                         )
                     }
-                    request.method == "GET" && request.url.encodedPath == "/drive/v3/files/cbz-id-1" -> {
+                    request.method == "GET" &&
+                        request.url.encodedPath == "/drive/v3/files/cbz-id-1" &&
+                        request.url.queryParameter("alt") == "media" -> {
                         Response.Builder()
                             .request(request)
                             .protocol(Protocol.HTTP_1_1)
@@ -194,16 +199,31 @@ class MeowmiChapterBackupNamingTest {
                             .body(payload.toResponseBody(MeowmiDriveClient.CBZ_MIME_TYPE.toMediaType()))
                             .build()
                     }
-                    request.method == "DELETE" && request.url.encodedPath == "/drive/v3/files/cbz-id-1" -> {
-                        Response.Builder()
-                            .request(request)
-                            .protocol(Protocol.HTTP_1_1)
-                            .code(204)
-                            .message("No Content")
-                            .body("".toResponseBody("text/plain".toMediaType()))
-                            .build()
+                    request.method == "GET" && request.url.encodedPath == "/drive/v3/files/cbz-id-1" -> {
+                        val meta = """
+                            {
+                              "id": "cbz-id-1",
+                              "name": "Ch. 001.cbz",
+                              "trashed": false,
+                              "capabilities": { "canTrash": true },
+                              "appProperties": {
+                                "${MeowmiChapterBackupManager.PROP_ROLE}":
+                                    "${MeowmiChapterBackupManager.ROLE_CHAPTER_CBZ}",
+                                "${MeowmiChapterBackupManager.PROP_MANGA_KEY}": "$expectedMangaKey",
+                                "${MeowmiChapterBackupManager.PROP_CHAPTER_HASH}": "$expectedChapterHash"
+                              }
+                            }
+                        """.trimIndent()
+                        jsonResponse(request, 200, meta)
                     }
-                    request.method == "DELETE" && request.url.encodedPath == "/drive/v3/files/missing-id" -> {
+                    request.method == "PATCH" && request.url.encodedPath == "/drive/v3/files/cbz-id-1" -> {
+                        trashPatchCalls.incrementAndGet()
+                        val buf = Buffer()
+                        request.body?.writeTo(buf)
+                        buf.readUtf8() shouldBe """{"trashed":true}"""
+                        jsonResponse(request, 200, """{"id":"cbz-id-1","trashed":true}""")
+                    }
+                    request.method == "GET" && request.url.encodedPath == "/drive/v3/files/missing-id" -> {
                         jsonResponse(request, 404, """{"error":{"code":404,"message":"File not found"}}""")
                     }
                     else -> error("Unexpected request: ${request.method} ${request.url}")
@@ -229,8 +249,11 @@ class MeowmiChapterBackupNamingTest {
         client.downloadDriveFileToFile("tok", "cbz-id-1", destFile).getOrThrow()
         destFile.readBytes().contentEquals(payload) shouldBe true
 
-        client.deleteDriveFile("tok", "cbz-id-1").isSuccess shouldBe true
-        client.deleteDriveFile("tok", "missing-id").isSuccess shouldBe true
+        client.trashDriveFile("tok", "cbz-id-1", expectedMangaKey, expectedChapterHash) shouldBe
+            DriveTrashResult.Trashed("cbz-id-1")
+        trashPatchCalls.get() shouldBe 1
+        client.trashDriveFile("tok", "missing-id", expectedMangaKey, expectedChapterHash) shouldBe
+            DriveTrashResult.NotFound
     }
 
     private fun jsonResponse(request: Request, code: Int, body: String): Response {

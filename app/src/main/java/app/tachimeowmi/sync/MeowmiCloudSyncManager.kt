@@ -11,6 +11,7 @@ import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.PanelBookmarkRecord
+import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.data.SyncEntityType
 import app.tachimeowmi.data.SyncSnapshotRecord
@@ -48,6 +49,7 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.DeleteCategory
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
+import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.category.model.NewCategory
 import tachiyomi.domain.category.repository.CategoryRepository
 import tachiyomi.domain.chapter.model.Chapter
@@ -110,6 +112,7 @@ data class CloudSyncUiState(
     val accountDisplayName: String? = null,
     val lastSyncedAt: Long = 0L,
     val lastError: String? = null,
+    val oldWriterWarning: String? = null,
     val statusDetail: String? = null,
     val autoSyncEnabled: Boolean = true,
     val autoSyncIntervalHours: Int = 6,
@@ -119,7 +122,7 @@ data class CloudSyncUiState(
     val syncMultiSourceLinks: Boolean = true,
     val syncPanelBookmarks: Boolean = true,
     val backupDownloadedChapters: Boolean = false,
-    val deleteDriveBackupOnLocalDelete: Boolean = true,
+    val deleteDriveBackupOnLocalDelete: Boolean = false,
     val backupWifiOnly: Boolean = true,
     val hasDriveFileAccess: Boolean = false,
     val lastCounts: SyncCounts = SyncCounts(),
@@ -305,6 +308,7 @@ class MeowmiCloudSyncManager(
                     lastCounts = SyncCounts(),
                     hasDriveFileAccess = false,
                     lastError = null,
+                    oldWriterWarning = null,
                     statusDetail = null,
                     pendingMissingExtensions = emptyList(),
                     isInstallingPendingExtensions = false,
@@ -686,9 +690,11 @@ class MeowmiCloudSyncManager(
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun setDeleteDriveBackupOnLocalDelete(enabled: Boolean) {
-        preferences.deleteDriveBackupOnLocalDelete = enabled
-        _state.update { it.copy(deleteDriveBackupOnLocalDelete = enabled) }
+        // Automatic local-to-cloud deletion is disabled by policy (cloudDeletePolicyVersion = 2).
+        preferences.deleteDriveBackupOnLocalDelete = false
+        _state.update { it.copy(deleteDriveBackupOnLocalDelete = false) }
     }
 
     fun setBackupWifiOnly(enabled: Boolean) {
@@ -808,23 +814,25 @@ class MeowmiCloudSyncManager(
 
             _state.update { it.copy(statusDetail = "Merging with Google Drive") }
 
-            val retryResult = driveClient.syncWithEtagRetry(
+            val activeAccountEmail = preferences.accountEmail
+            val activeDeviceId = preferences.deviceId
+            val retryResult = driveClient.syncPerDevice(
                 accessToken = accessToken,
-                fileName = MeowmiSyncCodec.SYNC_FILE_NAME,
-                knownFileId = preferences.lastDriveFileId,
+                deviceId = activeDeviceId,
+                knownLocalFileId = preferences.getDeviceSyncFileId(activeAccountEmail, activeDeviceId),
+                previousLegacyFingerprints = preferences.getLegacySyncFileFingerprints(activeAccountEmail),
                 maxAttempts = MeowmiDriveClient.DEFAULT_MAX_ETAG_ATTEMPTS,
-            ) { remote ->
-                val baseRemote = remote ?: SyncEnvelopeV1()
+            ) { remoteReduced ->
                 val rawMerged = MeowmiSyncMerger.merge(
                     local = collected.envelope,
-                    remote = baseRemote,
-                    writerDeviceId = preferences.deviceId,
+                    remote = remoteReduced,
+                    writerDeviceId = activeDeviceId,
                     writerPlatform = PLATFORM_ANDROID,
                     now = now,
                 )
                 applyScopePreservation(
                     merged = rawMerged,
-                    remote = baseRemote,
+                    remote = remoteReduced,
                     syncLibrary = syncLibrary,
                     syncShelves = syncShelves,
                     syncWorks = syncWorks,
@@ -833,8 +841,9 @@ class MeowmiCloudSyncManager(
             }
 
             when (retryResult) {
-                is DriveSyncRetryResult.Success -> {
+                is DrivePerDeviceSyncResult.Success -> {
                     _state.update { it.copy(statusDetail = "Applying merged changes locally") }
+                    // Apply locally and advance snapshots/tombstones ONLY after upload HTTP 200/201 succeeds.
                     val pendingMissing = applyMergedToLocal(
                         merged = retryResult.mergedEnvelope,
                         accessToken = accessToken,
@@ -850,7 +859,16 @@ class MeowmiCloudSyncManager(
                     if (revivalToken > 0L) {
                         pendingBackupRestoreRevivalAt.compareAndSet(revivalToken, 0L)
                     }
-                    preferences.lastDriveFileId = retryResult.fileId
+                    preferences.setDeviceSyncFileId(
+                        accountEmail = activeAccountEmail,
+                        fileId = retryResult.localDeviceFileId,
+                        deviceId = activeDeviceId,
+                    )
+                    preferences.setLegacySyncFileFingerprints(
+                        accountEmail = activeAccountEmail,
+                        fingerprints = retryResult.legacyFingerprints,
+                    )
+                    preferences.oldWriterWarning = retryResult.oldWriterWarning
                     preferences.lastSyncedAt = completedAt
                     preferences.lastCounts = counts
 
@@ -862,17 +880,31 @@ class MeowmiCloudSyncManager(
                             lastCounts = counts,
                             pendingMissingExtensions = pendingMissing,
                             lastError = null,
+                            oldWriterWarning = retryResult.oldWriterWarning,
                             statusDetail = null,
                             pendingResolution = null,
                         )
                     }
                     logcat(LogPriority.INFO) {
                         "Cloud sync ($reason) succeeded in ${retryResult.attempts} attempt(s): " +
-                            "$counts, pendingMissingExtensions=${pendingMissing.size}"
+                            "file=${retryResult.localDeviceFileName}, $counts, " +
+                            "pendingMissingExtensions=${pendingMissing.size}, " +
+                            "oldWriterWarning=${retryResult.oldWriterWarning != null}"
                     }
                     Result.success(counts)
                 }
-                DriveSyncRetryResult.Unauthorized -> {
+                is DrivePerDeviceSyncResult.Paused -> {
+                    // Retain local tombstones and sync snapshots untouched when remote decode/schema pauses sync.
+                    _state.update {
+                        it.copy(
+                            phase = SyncPhase.ERROR,
+                            lastError = retryResult.reason,
+                            statusDetail = null,
+                        )
+                    }
+                    Result.failure(retryResult.cause ?: IllegalStateException(retryResult.reason))
+                }
+                DrivePerDeviceSyncResult.Unauthorized -> {
                     val message = "Google Drive authorization expired. Reconnect to resume syncing."
                     _state.update {
                         it.copy(
@@ -883,7 +915,7 @@ class MeowmiCloudSyncManager(
                     }
                     Result.failure(DriveUnauthorizedException(message))
                 }
-                is DriveSyncRetryResult.ConflictExhausted -> {
+                is DrivePerDeviceSyncResult.ConflictExhausted -> {
                     val message = "Cloud sync conflicted with another device after ${retryResult.attempts} attempts. " +
                         "Tap Sync now to retry."
                     _state.update {
@@ -895,7 +927,7 @@ class MeowmiCloudSyncManager(
                     }
                     Result.failure(IllegalStateException(message))
                 }
-                is DriveSyncRetryResult.Failed -> {
+                is DrivePerDeviceSyncResult.Failed -> {
                     _state.update {
                         it.copy(
                             phase = SyncPhase.ERROR,
@@ -1116,6 +1148,21 @@ class MeowmiCloudSyncManager(
                     }
                 }
             }
+        } else if (syncLibrary) {
+            // Option B Vault boundary: even when syncShelves is false, preserve hidden Vault category
+            // metadata so Vault favorites are never exported without their Vault protection.
+            val localCategories = getCategories.await().filterNot { it.isSystemCategory }
+            val shelfMetaById = metaDatabase.getAllShelfCategoryMeta()
+            val prevCatSnapshots = snapshotByType[SyncEntityType.CATEGORY].orEmpty()
+            syncCategories.addAll(
+                collectVaultProtectedCategories(
+                    localCategories = localCategories,
+                    shelfMetaById = shelfMetaById,
+                    prevCatSnapshots = prevCatSnapshots,
+                    categoryMetaHashes = categoryMetaHashes,
+                    now = now,
+                ),
+            )
         }
 
         // 2. Favorite Manga, Chapters, History, Tracks, Sources
@@ -1555,19 +1602,14 @@ class MeowmiCloudSyncManager(
         syncShelves: Boolean,
         syncWorks: Boolean,
         syncBookmarks: Boolean,
-    ): SyncEnvelopeV1 {
-        return merged.copy(
-            categories = if (syncShelves) merged.categories else remote.categories,
-            deletedCategories = if (syncShelves) merged.deletedCategories else remote.deletedCategories,
-            manga = if (syncLibrary) merged.manga else remote.manga,
-            deletedManga = if (syncLibrary) merged.deletedManga else remote.deletedManga,
-            sources = if (syncLibrary) merged.sources else remote.sources,
-            unifiedWorks = if (syncWorks) merged.unifiedWorks else remote.unifiedWorks,
-            deletedUnifiedWorks = if (syncWorks) merged.deletedUnifiedWorks else remote.deletedUnifiedWorks,
-            panelBookmarks = if (syncBookmarks) merged.panelBookmarks else remote.panelBookmarks,
-            deletedPanelBookmarks = if (syncBookmarks) merged.deletedPanelBookmarks else remote.deletedPanelBookmarks,
-        )
-    }
+    ): SyncEnvelopeV1 = Companion.applyScopePreservation(
+        merged = merged,
+        remote = remote,
+        syncLibrary = syncLibrary,
+        syncShelves = syncShelves,
+        syncWorks = syncWorks,
+        syncBookmarks = syncBookmarks,
+    )
 
     private suspend fun applyMergedToLocal(
         merged: SyncEnvelopeV1,
@@ -2721,9 +2763,12 @@ class MeowmiCloudSyncManager(
         flags: Long,
         shelfKind: String?,
         isHiddenVault: Boolean?,
-    ): String {
-        return MeowmiSyncCodec.sha256Hex("$order|$flags|${shelfKind.orEmpty()}|${isHiddenVault ?: ""}")
-    }
+    ): String = Companion.computeCategoryHash(
+        order = order,
+        flags = flags,
+        shelfKind = shelfKind,
+        isHiddenVault = isHiddenVault,
+    )
 
     private fun computeMangaMetaHash(
         title: String,
@@ -2809,6 +2854,7 @@ class MeowmiCloudSyncManager(
             accountEmail = preferences.accountEmail,
             accountDisplayName = preferences.accountDisplayName,
             lastSyncedAt = preferences.lastSyncedAt,
+            oldWriterWarning = preferences.oldWriterWarning,
             autoSyncEnabled = preferences.autoSyncEnabled,
             autoSyncIntervalHours = preferences.autoSyncIntervalHours,
             autoSyncOnOpen = preferences.autoSyncOnOpen,
@@ -2844,6 +2890,96 @@ class MeowmiCloudSyncManager(
         const val STALE_SYNC_THRESHOLD_MS = 15L * 60L * 1000L
         private const val EXTENSION_INSTALL_TIMEOUT_MS = 60_000L
         private const val INTERACTIVE_EXTENSION_INSTALL_TIMEOUT_MS = 90_000L
+
+        internal fun computeCategoryHash(
+            order: Long,
+            flags: Long,
+            shelfKind: String?,
+            isHiddenVault: Boolean?,
+        ): String {
+            return MeowmiSyncCodec.sha256Hex("$order|$flags|${shelfKind.orEmpty()}|${isHiddenVault ?: ""}")
+        }
+
+        internal fun collectVaultProtectedCategories(
+            localCategories: List<Category>,
+            shelfMetaById: Map<Long, ShelfCategoryMeta>,
+            prevCatSnapshots: Map<String, Long>,
+            categoryMetaHashes: Map<String, String>,
+            now: Long,
+        ): List<SyncCategoryV1> {
+            val protected = mutableListOf<SyncCategoryV1>()
+            for (category in localCategories) {
+                val shelfMeta = shelfMetaById[category.id] ?: continue
+                if (!shelfMeta.isHiddenVault) continue
+                val shelfKindName = shelfMeta.shelfKind.name
+                val currentHash = computeCategoryHash(
+                    order = category.order,
+                    flags = category.flags,
+                    shelfKind = shelfKindName,
+                    isHiddenVault = true,
+                )
+                val updatedAt = resolveEntityUpdatedAt(
+                    prevUpdatedAt = prevCatSnapshots[category.name],
+                    prevHash = categoryMetaHashes[category.name],
+                    currentHash = currentHash,
+                    now = now,
+                )
+                protected.add(
+                    SyncCategoryV1(
+                        name = category.name,
+                        order = category.order,
+                        flags = category.flags,
+                        shelfKind = shelfKindName,
+                        isHiddenVault = true,
+                        updatedAt = updatedAt,
+                    ),
+                )
+            }
+            return protected.sortedBy { it.name }
+        }
+
+        internal fun applyScopePreservation(
+            merged: SyncEnvelopeV1,
+            remote: SyncEnvelopeV1,
+            syncLibrary: Boolean,
+            syncShelves: Boolean,
+            syncWorks: Boolean,
+            syncBookmarks: Boolean,
+        ): SyncEnvelopeV1 {
+            val preservedCategories = if (syncShelves) {
+                merged.categories
+            } else {
+                // Keep remote categories and also preserve any Vault-flagged category metadata
+                // emitted when syncLibrary is enabled with syncShelves disabled.
+                val byName = LinkedHashMap<String, SyncCategoryV1>()
+                for (cat in remote.categories) {
+                    byName[cat.name] = cat
+                }
+                if (syncLibrary) {
+                    for (cat in merged.categories) {
+                        if (cat.isHiddenVault == true) {
+                            byName[cat.name] = cat
+                        }
+                    }
+                }
+                byName.values.sortedBy { it.name }
+            }
+            return merged.copy(
+                categories = preservedCategories,
+                deletedCategories = if (syncShelves) merged.deletedCategories else remote.deletedCategories,
+                manga = if (syncLibrary) merged.manga else remote.manga,
+                deletedManga = if (syncLibrary) merged.deletedManga else remote.deletedManga,
+                sources = if (syncLibrary) merged.sources else remote.sources,
+                unifiedWorks = if (syncWorks) merged.unifiedWorks else remote.unifiedWorks,
+                deletedUnifiedWorks = if (syncWorks) merged.deletedUnifiedWorks else remote.deletedUnifiedWorks,
+                panelBookmarks = if (syncBookmarks) merged.panelBookmarks else remote.panelBookmarks,
+                deletedPanelBookmarks = if (syncBookmarks) {
+                    merged.deletedPanelBookmarks
+                } else {
+                    remote.deletedPanelBookmarks
+                },
+            )
+        }
 
         internal fun resolveEntityUpdatedAt(
             prevUpdatedAt: Long?,

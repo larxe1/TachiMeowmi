@@ -1,4 +1,13 @@
-import { api, driveBridge, resolveAssetUrl, synopsisBridge, syncBridge } from '../graphql.js';
+import {
+    api,
+    driveBridge,
+    filterCategoriesByVault,
+    isMangaHiddenByVault,
+    resolveAssetUrl,
+    synopsisBridge,
+    syncBridge,
+    vaultBridge,
+} from '../graphql.js';
 import { store } from '../state.js';
 
 const PLAY_ICON = `
@@ -247,6 +256,15 @@ export async function renderMangaView(container, params = {}) {
     let sortNewestFirst = true;
     let syncStatus = null;
     let driveBackupMap = new Map();
+    let hydratedUnlockedExtras = false;
+    let vaultState = {
+        enabled: false,
+        hasPin: false,
+        isUnlocked: false,
+        acceptedLocalDbCaveat: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: [],
+    };
 
     // Auto-synopsis state
     let resolvedSynopsis = '';
@@ -670,17 +688,19 @@ export async function renderMangaView(container, params = {}) {
     container.innerHTML = `<div class="section-card" style="padding:36px;text-align:center;color:var(--ink-muted);">Loading series...</div>`;
 
     try {
-        const [mRes, cRes, tRes] = await Promise.all([
+        const [mRes, cRes, tRes, vRes] = await Promise.all([
             api.getManga(mangaId),
             api.getCategories().catch(() => []),
             api.getTrackers().catch(() => []),
+            vaultBridge.getStatus().catch(() => ({ vault: vaultState })),
         ]);
         if (destroyed) return () => {};
         manga = mRes;
         categories = Array.isArray(cRes) ? cRes : (cRes?.nodes || []);
         trackers = Array.isArray(tRes) ? tRes : [];
+        if (vRes?.vault) vaultState = vRes.vault;
 
-        if (manga && (manga.initialized === false || getChapters(manga).length === 0)) {
+        if (manga && !isMangaHiddenByVault(manga, vaultState) && (manga.initialized === false || getChapters(manga).length === 0)) {
             try {
                 const refreshed = await api.refreshManga(mangaId);
                 if (!destroyed && refreshed) manga = refreshed;
@@ -851,19 +871,8 @@ export async function renderMangaView(container, params = {}) {
                     if (ch.isDownloaded) {
                         await api.deleteDownloads([chId]);
                         ch.isDownloaded = false;
-                        const driveEntry = driveBackupMap.get(chId);
-                        if (
-                            driveEntry
-                            && syncStatus?.backupDownloadedChapters
-                            && syncStatus?.deleteDriveBackupOnLocalDelete
-                        ) {
-                            const delRes = await driveBridge.deleteChapterBackup({ fileId: driveEntry.id }).catch(() => null);
-                            if (delRes?.ok) {
-                                driveBackupMap.delete(chId);
-                                store.showToast('Download and Google Drive backup deleted.', 'info');
-                            } else {
-                                store.showToast('Download deleted, but could not remove Google Drive backup.', 'warning');
-                            }
+                        if (driveBackupMap.has(chId)) {
+                            store.showToast('Download deleted. Google Drive copy kept.', 'info');
                         } else {
                             store.showToast('Download deleted.', 'info');
                         }
@@ -882,7 +891,7 @@ export async function renderMangaView(container, params = {}) {
 
     function openCategoriesModal() {
         const assigned = new Set((manga.categories?.nodes || manga.categories || []).map((c) => Number(c.id)));
-        const customCats = categories.filter((c) => Number(c.id) !== 0);
+        const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
         store.openModal(`
           <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Set Categories</h2>
           ${customCats.length === 0
@@ -931,8 +940,83 @@ export async function renderMangaView(container, params = {}) {
         }
     }
 
+    function renderVaultGate() {
+        const canUnlock = Boolean(vaultState?.enabled && !vaultState?.isUnlocked);
+        container.innerHTML = `
+          <section class="vault-gate" role="region" aria-label="Vault locked">
+            <h1 class="vault-gate-title">Vault Protected Series</h1>
+            <p class="vault-gate-body">
+              ${canUnlock
+                  ? 'This series is hidden by your Windows Vault. Enter your PIN to unlock and view it.'
+                  : 'This series is hidden because your Windows Vault is locked or unavailable. Open More to configure or unlock the Vault.'}
+            </p>
+            ${canUnlock
+                ? `<form class="vault-gate-form" id="vault-gate-form" autocomplete="off">
+                    <input class="input-field" id="vault-gate-pin" type="password" minlength="4" maxlength="16" placeholder="Enter Vault PIN" autocomplete="current-password" required/>
+                    <div class="vault-gate-error" id="vault-gate-error" role="alert"></div>
+                    <div class="vault-gate-actions">
+                      <a class="btn-secondary" href="#home" style="text-decoration:none;">Back to Home</a>
+                      <button type="submit" class="btn-primary" id="vault-gate-submit">Unlock Vault</button>
+                    </div>
+                  </form>`
+                : `<div class="vault-gate-actions">
+                    <a class="btn-secondary" href="#home" style="text-decoration:none;">Back to Home</a>
+                    <a class="btn-primary" href="#more" style="text-decoration:none;">Open Vault Settings</a>
+                  </div>`}
+          </section>
+        `;
+
+        const form = container.querySelector('#vault-gate-form');
+        if (form) {
+            const pinInput = container.querySelector('#vault-gate-pin');
+            const errEl = container.querySelector('#vault-gate-error');
+            const submitBtn = container.querySelector('#vault-gate-submit');
+            pinInput?.focus();
+            form.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const pin = pinInput?.value || '';
+                if (pin.length < 4 || pin.length > 16) {
+                    if (errEl) errEl.textContent = 'PIN must be between 4 and 16 characters.';
+                    return;
+                }
+                if (submitBtn) submitBtn.disabled = true;
+                if (errEl) errEl.textContent = '';
+                try {
+                    const res = await vaultBridge.unlock(pin);
+                    if (pinInput) pinInput.value = '';
+                    if (!res?.ok || !res?.vault) {
+                        if (errEl) errEl.textContent = res?.error || 'Incorrect PIN or Vault unavailable.';
+                        if (submitBtn) submitBtn.disabled = false;
+                        return;
+                    }
+                    vaultState = res.vault;
+                    window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: vaultState }));
+                    store.showToast('Vault unlocked.', 'success');
+                    render();
+                } catch (err) {
+                    if (pinInput) pinInput.value = '';
+                    if (errEl) errEl.textContent = err?.message || 'Could not unlock Vault.';
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        }
+    }
+
+    function ensureUnlockedExtras() {
+        if (destroyed || !manga || isMangaHiddenByVault(manga, vaultState) || hydratedUnlockedExtras) {
+            return;
+        }
+        hydratedUnlockedExtras = true;
+        void refreshDriveBackups();
+        void hydrateAutoSynopsis();
+    }
+
     function render() {
         if (destroyed || !manga) return;
+        if (isMangaHiddenByVault(manga, vaultState)) {
+            renderVaultGate();
+            return;
+        }
         const cover = resolveAssetUrl(manga.thumbnailUrl);
         const title = store.escapeHtml(manga.title || 'Untitled');
         const authors = [manga.author, manga.artist && manga.artist !== manga.author ? manga.artist : null].filter(Boolean).join(' · ');
@@ -1098,13 +1182,33 @@ export async function renderMangaView(container, params = {}) {
         renderSynopsisArea();
         renderTrackingSection();
         renderChapterList();
+        ensureUnlockedExtras();
+    }
+
+    function onVaultChanged(event) {
+        if (destroyed) return;
+        if (event?.detail && typeof event.detail === 'object') {
+            vaultState = event.detail;
+            render();
+        } else {
+            void vaultBridge.getStatus().then((res) => {
+                if (destroyed) return;
+                vaultState = res.vault;
+                render();
+            });
+        }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
     }
 
     render();
-    void refreshDriveBackups();
-    void hydrateAutoSynopsis();
 
     return () => {
         destroyed = true;
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
+        }
     };
 }

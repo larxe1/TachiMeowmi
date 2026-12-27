@@ -1,7 +1,8 @@
 package app.tachimeowmi.sync
 
 /**
- * Pure deterministic conflict-resolution and tombstone merge engine for `tachimeowmi_sync_v1.json.gz`.
+ * Pure deterministic, commutative, associative, and idempotent N-way merge engine for
+ * `tachimeowmi_sync_v1.json.gz` and `tachimeowmi_device_<installId>.json.gz`.
  *
  * Implements the exact cross-platform rules shared with the Windows Suwayomi Sync Bridge:
  * - Tombstones beat older items (`deletedAt > updatedAt`); items with `updatedAt >= deletedAt` revive.
@@ -9,9 +10,92 @@ package app.tachimeowmi.sync
  *   chapters never clobbers category edits and vice versa.
  * - Chapters merge by `lastModifiedAt` when distinct, or monotonically (`read ||`, `bookmark ||`,
  *   `max(lastPageRead)`) when both timestamps are `0L` or equal.
- * - Android-only nullable category fields (`shelfKind`, `isHiddenVault`) are never overwritten by `null`.
+ * - `SyncCategoryV1.isHiddenVault`: privacy wins ambiguity (`true` beats `null`/`false` on equal
+ *   `updatedAt`, and `null` never clears `true` even with a newer `updatedAt`). Only explicit `false`
+ *   with strictly newer `updatedAt` clears `true`.
+ * - Equal-timestamp scalar tie-breaks are symmetric so N-way reduction converges identically in any order.
  */
 object MeowmiSyncMerger {
+
+    fun reduceEnvelopes(envelopes: List<SyncEnvelopeV1>): SyncEnvelopeV1 {
+        if (envelopes.isEmpty()) return SyncEnvelopeV1()
+
+        // Track exact per-category privacy and shelfKind timestamps across all inputs so
+        // 3-way mixtures of true / false / null remain strictly associative.
+        val maxTrueTs = LinkedHashMap<String, Long>()
+        val maxFalseTs = LinkedHashMap<String, Long>()
+        val bestShelf = LinkedHashMap<String, Pair<Long, String>>()
+        for (env in envelopes) {
+            for (cat in env.categories) {
+                when (cat.isHiddenVault) {
+                    true -> {
+                        val prevT = maxTrueTs[cat.name]
+                        if (prevT == null || cat.updatedAt > prevT) {
+                            maxTrueTs[cat.name] = cat.updatedAt
+                        }
+                    }
+                    false -> {
+                        val prevF = maxFalseTs[cat.name]
+                        if (prevF == null || cat.updatedAt > prevF) {
+                            maxFalseTs[cat.name] = cat.updatedAt
+                        }
+                    }
+                    null -> Unit
+                }
+                val cleanShelf = cat.shelfKind?.takeIf { it.isNotBlank() }
+                if (cleanShelf != null) {
+                    val prevSk = bestShelf[cat.name]
+                    if (
+                        prevSk == null ||
+                        cat.updatedAt > prevSk.first ||
+                        (cat.updatedAt == prevSk.first && cleanShelf < prevSk.second)
+                    ) {
+                        bestShelf[cat.name] = cat.updatedAt to cleanShelf
+                    }
+                }
+            }
+        }
+
+        val first = envelopes.first()
+        var acc = merge(
+            local = first,
+            remote = first,
+            writerDeviceId = first.lastWriterDeviceId,
+            writerPlatform = first.lastWriterPlatform,
+            now = first.updatedAt,
+        )
+        for (index in 1 until envelopes.size) {
+            val next = envelopes[index]
+            val (writerDeviceId, writerPlatform) = when {
+                next.updatedAt > acc.updatedAt -> next.lastWriterDeviceId to next.lastWriterPlatform
+                acc.updatedAt > next.updatedAt -> acc.lastWriterDeviceId to acc.lastWriterPlatform
+                else -> minOf(acc.lastWriterDeviceId, next.lastWriterDeviceId) to
+                    minOf(acc.lastWriterPlatform, next.lastWriterPlatform)
+            }
+            acc = merge(
+                local = acc,
+                remote = next,
+                writerDeviceId = writerDeviceId,
+                writerPlatform = writerPlatform,
+                now = maxOf(acc.updatedAt, next.updatedAt),
+            )
+        }
+
+        val resolvedCategories = acc.categories.map { cat ->
+            val tTs = maxTrueTs[cat.name]
+            val fTs = maxFalseTs[cat.name]
+            val resolvedHidden = when {
+                tTs != null -> !(fTs != null && fTs > tTs)
+                fTs != null -> false
+                else -> null
+            }
+            cat.copy(
+                isHiddenVault = resolvedHidden,
+                shelfKind = bestShelf[cat.name]?.second,
+            )
+        }
+        return acc.copy(categories = resolvedCategories)
+    }
 
     fun merge(
         local: SyncEnvelopeV1,
@@ -68,7 +152,7 @@ object MeowmiSyncMerger {
         )
 
         return SyncEnvelopeV1(
-            schemaVersion = 1,
+            schemaVersion = MeowmiSyncCodec.SUPPORTED_SCHEMA_VERSION,
             updatedAt = maxOf(now, local.updatedAt, remote.updatedAt),
             lastWriterDeviceId = writerDeviceId,
             lastWriterPlatform = writerPlatform,
@@ -102,32 +186,23 @@ object MeowmiSyncMerger {
             tombstones[tomb.name] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByName = localCategories.associateBy { it.name }
-        val remoteByName = remoteCategories.associateBy { it.name }
-        val allNames = (localByName.keys + remoteByName.keys)
+        val combined = LinkedHashMap<String, SyncCategoryV1>()
+        for (cat in localCategories + remoteCategories) {
+            val prev = combined[cat.name]
+            combined[cat.name] = if (prev == null) cat else mergeCategory(prev, cat)
+        }
 
         val surviving = mutableListOf<SyncCategoryV1>()
-        for (name in allNames) {
-            val a = localByName[name]
-            val b = remoteByName[name]
-            val merged = when {
-                a != null && b != null -> mergeCategory(local = a, remote = b)
-                a != null -> a
-                else -> b!!
-            }
+        for ((name, merged) in combined) {
             val deletedAt = tombstones[name]
             if (deletedAt != null && deletedAt > merged.updatedAt) {
-                // Deleted after latest update; keep tombstone.
                 continue
             }
-            // Item survives (or was revived with updatedAt >= deletedAt).
             tombstones.remove(name)
             surviving.add(merged)
         }
 
-        val sortedCategories = surviving.sortedWith(
-            compareBy<SyncCategoryV1>({ it.order }, { it.name }),
-        )
+        val sortedCategories = surviving.sortedBy { it.name }
         val sortedTombstones = tombstones.entries
             .map { (name, deletedAt) -> SyncCategoryTombstoneV1(name = name, deletedAt = deletedAt) }
             .sortedBy { it.name }
@@ -135,19 +210,40 @@ object MeowmiSyncMerger {
         return sortedCategories to sortedTombstones
     }
 
-    private fun mergeCategory(local: SyncCategoryV1, remote: SyncCategoryV1): SyncCategoryV1 {
-        val (winner, fallback) = if (local.updatedAt > remote.updatedAt) {
-            local to remote
-        } else {
-            remote to local
+    private fun mergeCategory(a: SyncCategoryV1, b: SyncCategoryV1): SyncCategoryV1 {
+        val mergedOrder = when {
+            a.updatedAt > b.updatedAt -> a.order
+            b.updatedAt > a.updatedAt -> b.order
+            else -> minOf(a.order, b.order)
+        }
+        val mergedFlags = when {
+            a.updatedAt > b.updatedAt -> a.flags
+            b.updatedAt > a.updatedAt -> b.flags
+            else -> maxOf(a.flags, b.flags)
+        }
+        val aShelf = a.shelfKind?.takeIf { it.isNotBlank() }
+        val bShelf = b.shelfKind?.takeIf { it.isNotBlank() }
+        val mergedShelfKind = when {
+            a.updatedAt > b.updatedAt -> aShelf ?: bShelf
+            b.updatedAt > a.updatedAt -> bShelf ?: aShelf
+            else -> preferNonBlankNullableMin(aShelf, bShelf)
+        }
+        val mergedHiddenVault = when {
+            a.updatedAt > b.updatedAt -> a.isHiddenVault ?: b.isHiddenVault
+            b.updatedAt > a.updatedAt -> b.isHiddenVault ?: a.isHiddenVault
+            else -> when {
+                a.isHiddenVault == true || b.isHiddenVault == true -> true
+                a.isHiddenVault == false || b.isHiddenVault == false -> false
+                else -> null
+            }
         }
         return SyncCategoryV1(
-            name = winner.name,
-            order = winner.order,
-            flags = winner.flags,
-            shelfKind = winner.shelfKind ?: fallback.shelfKind,
-            isHiddenVault = winner.isHiddenVault ?: fallback.isHiddenVault,
-            updatedAt = maxOf(local.updatedAt, remote.updatedAt),
+            name = a.name,
+            order = mergedOrder,
+            flags = mergedFlags,
+            shelfKind = mergedShelfKind,
+            isHiddenVault = mergedHiddenVault,
+            updatedAt = maxOf(a.updatedAt, b.updatedAt),
         )
     }
 
@@ -164,19 +260,16 @@ object MeowmiSyncMerger {
             tombstones[key] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByKey = localManga.associateBy { it.source to it.url }
-        val remoteByKey = remoteManga.associateBy { it.source to it.url }
-        val allKeys = (localByKey.keys + remoteByKey.keys)
+        val combined = LinkedHashMap<Pair<Long, String>, SyncMangaV1>()
+        for (item in localManga + remoteManga) {
+            val key = item.source to item.url
+            val normalized = normalizeManga(item)
+            val prev = combined[key]
+            combined[key] = if (prev == null) normalized else mergeManga(prev, normalized)
+        }
 
         val surviving = mutableListOf<SyncMangaV1>()
-        for (key in allKeys) {
-            val a = localByKey[key]
-            val b = remoteByKey[key]
-            val merged = when {
-                a != null && b != null -> mergeManga(local = a, remote = b)
-                a != null -> normalizeManga(a)
-                else -> normalizeManga(b!!)
-            }
+        for ((key, merged) in combined) {
             val deletedAt = tombstones[key]
             if (deletedAt != null && deletedAt > merged.updatedAt) {
                 continue
@@ -265,20 +358,26 @@ object MeowmiSyncMerger {
                 initialized = remote.initialized
             }
             else -> {
-                title = preferNonBlankOrRemote(local.title, remote.title)
-                artist = preferNonBlankNullableOrRemote(local.artist, remote.artist)
-                author = preferNonBlankNullableOrRemote(local.author, remote.author)
-                description = preferNonBlankNullableOrRemote(local.description, remote.description)
-                genre = preferNonEmptyOrRemote(local.genre, remote.genre)
-                status = if (remote.status != 0L) remote.status else local.status
-                thumbnailUrl = preferNonBlankNullableOrRemote(local.thumbnailUrl, remote.thumbnailUrl)
-                favorite = remote.favorite
-                viewerFlags = if (remote.viewerFlags != 0L) remote.viewerFlags else local.viewerFlags
-                chapterFlags = if (remote.chapterFlags != 0L) remote.chapterFlags else local.chapterFlags
-                categories = preferNonEmptyOrRemote(local.categories, remote.categories)
-                notes = preferNonBlankNullableOrRemote(local.notes, remote.notes)
-                excludedScanlators = preferNonEmptyOrRemote(local.excludedScanlators, remote.excludedScanlators)
-                updateStrategy = if (remote.updateStrategy != 0) remote.updateStrategy else local.updateStrategy
+                title = preferNonBlankMin(local.title, remote.title)
+                artist = preferNonBlankNullableMin(local.artist, remote.artist)
+                author = preferNonBlankNullableMin(local.author, remote.author)
+                description = preferNonBlankNullableMin(local.description, remote.description)
+                genre = preferNonEmptyMinList(local.genre, remote.genre)
+                status = preferNonZeroMin(local.status, remote.status)
+                thumbnailUrl = preferNonBlankNullableMin(local.thumbnailUrl, remote.thumbnailUrl)
+                favorite = local.favorite || remote.favorite
+                viewerFlags = preferNonZeroMin(local.viewerFlags, remote.viewerFlags)
+                chapterFlags = preferNonZeroMin(local.chapterFlags, remote.chapterFlags)
+                categories = preferNonEmptyMinList(
+                    local.categories.distinct().sorted(),
+                    remote.categories.distinct().sorted(),
+                )
+                notes = preferNonBlankNullableMin(local.notes, remote.notes)
+                excludedScanlators = preferNonEmptyMinList(
+                    local.excludedScanlators.distinct().sorted(),
+                    remote.excludedScanlators.distinct().sorted(),
+                )
+                updateStrategy = preferNonZeroMin(local.updateStrategy.toLong(), remote.updateStrategy.toLong()).toInt()
                 initialized = local.initialized || remote.initialized
             }
         }
@@ -313,19 +412,12 @@ object MeowmiSyncMerger {
         localChapters: List<SyncChapterV1>,
         remoteChapters: List<SyncChapterV1>,
     ): List<SyncChapterV1> {
-        val localByUrl = localChapters.associateBy { it.url }
-        val remoteByUrl = remoteChapters.associateBy { it.url }
-        val allUrls = (localByUrl.keys + remoteByUrl.keys)
-
-        return allUrls.map { url ->
-            val a = localByUrl[url]
-            val b = remoteByUrl[url]
-            when {
-                a != null && b != null -> mergeChapter(local = a, remote = b)
-                a != null -> a
-                else -> b!!
-            }
-        }.sortedWith(compareBy<SyncChapterV1>({ it.sourceOrder }, { it.url }))
+        val combined = LinkedHashMap<String, SyncChapterV1>()
+        for (ch in localChapters + remoteChapters) {
+            val prev = combined[ch.url]
+            combined[ch.url] = if (prev == null) ch else mergeChapter(prev, ch)
+        }
+        return combined.values.sortedWith(compareBy<SyncChapterV1>({ it.sourceOrder }, { it.url }))
     }
 
     private fun mergeChapter(local: SyncChapterV1, remote: SyncChapterV1): SyncChapterV1 {
@@ -333,46 +425,60 @@ object MeowmiSyncMerger {
         val bookmark: Boolean
         val lastPageRead: Long
         val lastModifiedAt: Long
+        val name: String
+        val scanlator: String?
+        val chapterNumber: Double
+        val sourceOrder: Long
 
         when {
-            local.lastModifiedAt != remote.lastModifiedAt -> {
-                if (local.lastModifiedAt > remote.lastModifiedAt) {
-                    read = local.read
-                    bookmark = local.bookmark
-                    lastPageRead = local.lastPageRead
-                    lastModifiedAt = local.lastModifiedAt
-                } else {
-                    read = remote.read
-                    bookmark = remote.bookmark
-                    lastPageRead = remote.lastPageRead
-                    lastModifiedAt = remote.lastModifiedAt
-                }
+            local.lastModifiedAt > remote.lastModifiedAt -> {
+                read = local.read
+                bookmark = local.bookmark
+                lastPageRead = local.lastPageRead
+                lastModifiedAt = local.lastModifiedAt
+                name = local.name.ifBlank { remote.name }
+                scanlator = local.scanlator?.takeIf { it.isNotBlank() }
+                    ?: remote.scanlator?.takeIf { it.isNotBlank() }
+                chapterNumber = if (local.chapterNumber >= 0.0) local.chapterNumber else remote.chapterNumber
+                sourceOrder = if (local.sourceOrder != 0L) local.sourceOrder else remote.sourceOrder
+            }
+            remote.lastModifiedAt > local.lastModifiedAt -> {
+                read = remote.read
+                bookmark = remote.bookmark
+                lastPageRead = remote.lastPageRead
+                lastModifiedAt = remote.lastModifiedAt
+                name = remote.name.ifBlank { local.name }
+                scanlator = remote.scanlator?.takeIf { it.isNotBlank() }
+                    ?: local.scanlator?.takeIf { it.isNotBlank() }
+                chapterNumber = if (remote.chapterNumber >= 0.0) remote.chapterNumber else local.chapterNumber
+                sourceOrder = if (remote.sourceOrder != 0L) remote.sourceOrder else local.sourceOrder
             }
             else -> {
-                // Both 0L or exact tie > 0L: monotonic progress merge.
                 read = local.read || remote.read
                 bookmark = local.bookmark || remote.bookmark
                 lastPageRead = maxOf(local.lastPageRead, remote.lastPageRead)
                 lastModifiedAt = local.lastModifiedAt
+                name = preferNonBlankMin(local.name, remote.name)
+                scanlator = preferNonBlankNullableMin(local.scanlator, remote.scanlator)
+                chapterNumber = when {
+                    local.chapterNumber >= 0.0 && remote.chapterNumber >= 0.0 ->
+                        minOf(local.chapterNumber, remote.chapterNumber)
+                    local.chapterNumber >= 0.0 -> local.chapterNumber
+                    else -> remote.chapterNumber
+                }
+                sourceOrder = preferNonZeroMin(local.sourceOrder, remote.sourceOrder)
             }
-        }
-
-        val (preferred, other) = if (local.lastModifiedAt > remote.lastModifiedAt) {
-            local to remote
-        } else {
-            remote to local
         }
 
         return SyncChapterV1(
             url = local.url,
-            name = preferred.name.ifBlank { other.name },
-            scanlator = preferred.scanlator?.takeIf { it.isNotBlank() }
-                ?: other.scanlator?.takeIf { it.isNotBlank() },
+            name = name,
+            scanlator = scanlator,
             read = read,
             bookmark = bookmark,
             lastPageRead = lastPageRead,
-            chapterNumber = if (preferred.chapterNumber >= 0.0) preferred.chapterNumber else other.chapterNumber,
-            sourceOrder = if (preferred.sourceOrder != 0L) preferred.sourceOrder else other.sourceOrder,
+            chapterNumber = chapterNumber,
+            sourceOrder = sourceOrder,
             dateFetch = maxOf(local.dateFetch, remote.dateFetch),
             dateUpload = maxOf(local.dateUpload, remote.dateUpload),
             lastModifiedAt = lastModifiedAt,
@@ -403,28 +509,41 @@ object MeowmiSyncMerger {
         localTracks: List<SyncTrackV1>,
         remoteTracks: List<SyncTrackV1>,
     ): List<SyncTrackV1> {
-        val localByTracker = localTracks.associateBy { it.trackerId }
-        val remoteByTracker = remoteTracks.associateBy { it.trackerId }
-        val allTrackerIds = (localByTracker.keys + remoteByTracker.keys)
-
-        return allTrackerIds.map { trackerId ->
-            val a = localByTracker[trackerId]
-            val b = remoteByTracker[trackerId]
-            when {
-                a != null && b != null -> mergeTrack(local = a, remote = b)
-                a != null -> a
-                else -> b!!
-            }
-        }.sortedBy { it.trackerId }
+        val combined = LinkedHashMap<Long, SyncTrackV1>()
+        for (tr in localTracks + remoteTracks) {
+            val prev = combined[tr.trackerId]
+            combined[tr.trackerId] = if (prev == null) tr else mergeTrack(prev, tr)
+        }
+        return combined.values.sortedBy { it.trackerId }
     }
 
-    private fun mergeTrack(local: SyncTrackV1, remote: SyncTrackV1): SyncTrackV1 {
+    private fun mergeTrack(a: SyncTrackV1, b: SyncTrackV1): SyncTrackV1 {
         return when {
-            local.updatedAt > remote.updatedAt -> local
-            remote.updatedAt > local.updatedAt -> remote
-            local.lastChapterRead > remote.lastChapterRead -> local
-            else -> remote
+            a.updatedAt > b.updatedAt -> a
+            b.updatedAt > a.updatedAt -> b
+            a.lastChapterRead > b.lastChapterRead -> a
+            b.lastChapterRead > a.lastChapterRead -> b
+            compareTrackTieKey(a, b) <= 0 -> a
+            else -> b
         }
+    }
+
+    private fun compareTrackTieKey(a: SyncTrackV1, b: SyncTrackV1): Int {
+        var cmp = a.remoteId.compareTo(b.remoteId)
+        if (cmp != 0) return cmp
+        cmp = a.status.compareTo(b.status)
+        if (cmp != 0) return cmp
+        cmp = a.totalChapters.compareTo(b.totalChapters)
+        if (cmp != 0) return cmp
+        cmp = a.score.compareTo(b.score)
+        if (cmp != 0) return cmp
+        cmp = a.title.compareTo(b.title)
+        if (cmp != 0) return cmp
+        cmp = a.remoteUrl.compareTo(b.remoteUrl)
+        if (cmp != 0) return cmp
+        cmp = a.startDate.compareTo(b.startDate)
+        if (cmp != 0) return cmp
+        return a.finishDate.compareTo(b.finishDate)
     }
 
     private fun mergeUnifiedWorks(
@@ -440,40 +559,24 @@ object MeowmiSyncMerger {
             tombstones[key] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByKey = localWorks.associateBy { it.primarySource to it.primaryUrl }
-        val remoteByKey = remoteWorks.associateBy { it.primarySource to it.primaryUrl }
-        val allKeys = (localByKey.keys + remoteByKey.keys)
+        val combined = LinkedHashMap<Pair<Long, String>, SyncUnifiedWorkV1>()
+        for (work in localWorks + remoteWorks) {
+            val key = work.primarySource to work.primaryUrl
+            val normalized = work.copy(
+                sources = work.sources.sortedWith(
+                    compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
+                ),
+            )
+            val prev = combined[key]
+            combined[key] = if (prev == null) {
+                normalized
+            } else {
+                mergeUnifiedWork(prev, normalized)
+            }
+        }
 
         val surviving = mutableListOf<SyncUnifiedWorkV1>()
-        for (key in allKeys) {
-            val a = localByKey[key]
-            val b = remoteByKey[key]
-            val merged = when {
-                a != null && b != null -> {
-                    val winner = when {
-                        a.updatedAt > b.updatedAt -> a
-                        b.updatedAt > a.updatedAt -> b
-                        b.sources.isNotEmpty() -> b
-                        else -> a
-                    }
-                    winner.copy(
-                        updatedAt = maxOf(a.updatedAt, b.updatedAt),
-                        sources = winner.sources.sortedWith(
-                            compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
-                        ),
-                    )
-                }
-                a != null -> a.copy(
-                    sources = a.sources.sortedWith(
-                        compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
-                    ),
-                )
-                else -> b!!.copy(
-                    sources = b.sources.sortedWith(
-                        compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
-                    ),
-                )
-            }
+        for ((key, merged) in combined) {
             val deletedAt = tombstones[key]
             if (deletedAt != null && deletedAt > merged.updatedAt) {
                 continue
@@ -498,6 +601,50 @@ object MeowmiSyncMerger {
         return sortedWorks to sortedTombstones
     }
 
+    private fun mergeUnifiedWork(
+        local: SyncUnifiedWorkV1,
+        remote: SyncUnifiedWorkV1,
+    ): SyncUnifiedWorkV1 {
+        if (local.updatedAt > remote.updatedAt) {
+            return local.copy(
+                sources = local.sources.sortedWith(
+                    compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
+                ),
+            )
+        }
+        if (remote.updatedAt > local.updatedAt) {
+            return remote.copy(
+                sources = remote.sources.sortedWith(
+                    compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
+                ),
+            )
+        }
+        val srcMap = LinkedHashMap<Pair<Long, String>, SyncWorkSourceV1>()
+        for (ws in local.sources + remote.sources) {
+            val key = ws.source to ws.url
+            val prev = srcMap[key]
+            srcMap[key] = if (prev == null) {
+                ws
+            } else {
+                SyncWorkSourceV1(
+                    source = ws.source,
+                    url = ws.url,
+                    priority = minOf(prev.priority, ws.priority),
+                )
+            }
+        }
+        return SyncUnifiedWorkV1(
+            primarySource = local.primarySource,
+            primaryUrl = local.primaryUrl,
+            downloadMode = preferNonBlankMin(local.downloadMode, remote.downloadMode),
+            checkAllSources = local.checkAllSources || remote.checkAllSources,
+            updatedAt = maxOf(local.updatedAt, remote.updatedAt),
+            sources = srcMap.values.sortedWith(
+                compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
+            ),
+        )
+    }
+
     private fun mergePanelBookmarks(
         localBookmarks: List<SyncPanelBookmarkV1>,
         remoteBookmarks: List<SyncPanelBookmarkV1>,
@@ -510,31 +657,18 @@ object MeowmiSyncMerger {
             tombstones[tomb.bookmarkKey] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByKey = localBookmarks.associateBy { it.bookmarkKey }
-        val remoteByKey = remoteBookmarks.associateBy { it.bookmarkKey }
-        val allKeys = (localByKey.keys + remoteByKey.keys)
+        val combined = LinkedHashMap<String, SyncPanelBookmarkV1>()
+        for (bm in localBookmarks + remoteBookmarks) {
+            val prev = combined[bm.bookmarkKey]
+            combined[bm.bookmarkKey] = if (prev == null) {
+                bm
+            } else {
+                mergePanelBookmark(prev, bm)
+            }
+        }
 
         val surviving = mutableListOf<SyncPanelBookmarkV1>()
-        for (key in allKeys) {
-            val a = localByKey[key]
-            val b = remoteByKey[key]
-            val merged = when {
-                a != null && b != null -> SyncPanelBookmarkV1(
-                    bookmarkKey = a.bookmarkKey,
-                    source = a.source,
-                    mangaUrl = a.mangaUrl,
-                    chapterUrl = a.chapterUrl,
-                    pageIndex = a.pageIndex,
-                    note = preferNonBlankNullableOrRemote(a.note, b.note),
-                    mangaTitle = preferNonBlankNullableOrRemote(a.mangaTitle, b.mangaTitle),
-                    chapterTitle = preferNonBlankNullableOrRemote(a.chapterTitle, b.chapterTitle),
-                    createdAt = maxOf(a.createdAt, b.createdAt),
-                    snapshotFileName = preferNonBlankNullableOrRemote(a.snapshotFileName, b.snapshotFileName),
-                    snapshotSha256 = preferNonBlankNullableOrRemote(a.snapshotSha256, b.snapshotSha256),
-                )
-                a != null -> a
-                else -> b!!
-            }
+        for ((key, merged) in combined) {
             val deletedAt = tombstones[key]
             if (deletedAt != null && deletedAt > merged.createdAt) {
                 continue
@@ -543,15 +677,47 @@ object MeowmiSyncMerger {
             surviving.add(merged)
         }
 
-        val sortedBookmarks = surviving.sortedWith(
-            compareByDescending<SyncPanelBookmarkV1> { it.createdAt }
-                .thenBy { it.bookmarkKey },
-        )
+        val sortedBookmarks = surviving.sortedBy { it.bookmarkKey }
         val sortedTombstones = tombstones.entries
             .map { (key, deletedAt) -> SyncBookmarkTombstoneV1(bookmarkKey = key, deletedAt = deletedAt) }
             .sortedBy { it.bookmarkKey }
 
         return sortedBookmarks to sortedTombstones
+    }
+
+    private fun mergePanelBookmark(
+        local: SyncPanelBookmarkV1,
+        remote: SyncPanelBookmarkV1,
+    ): SyncPanelBookmarkV1 {
+        if (local.createdAt != remote.createdAt) {
+            val (winner, loser) = if (local.createdAt > remote.createdAt) local to remote else remote to local
+            return SyncPanelBookmarkV1(
+                bookmarkKey = winner.bookmarkKey,
+                source = winner.source,
+                mangaUrl = winner.mangaUrl,
+                chapterUrl = winner.chapterUrl,
+                pageIndex = winner.pageIndex,
+                note = winner.note?.takeIf { it.isNotBlank() } ?: loser.note,
+                mangaTitle = winner.mangaTitle?.takeIf { it.isNotBlank() } ?: loser.mangaTitle,
+                chapterTitle = winner.chapterTitle?.takeIf { it.isNotBlank() } ?: loser.chapterTitle,
+                createdAt = winner.createdAt,
+                snapshotFileName = winner.snapshotFileName?.takeIf { it.isNotBlank() } ?: loser.snapshotFileName,
+                snapshotSha256 = winner.snapshotSha256?.takeIf { it.isNotBlank() } ?: loser.snapshotSha256,
+            )
+        }
+        return SyncPanelBookmarkV1(
+            bookmarkKey = preferNonBlankMin(local.bookmarkKey, remote.bookmarkKey),
+            source = minOf(local.source, remote.source),
+            mangaUrl = preferNonBlankMin(local.mangaUrl, remote.mangaUrl),
+            chapterUrl = preferNonBlankMin(local.chapterUrl, remote.chapterUrl),
+            pageIndex = minOf(local.pageIndex, remote.pageIndex),
+            note = preferNonBlankNullableMin(local.note, remote.note),
+            mangaTitle = preferNonBlankNullableMin(local.mangaTitle, remote.mangaTitle),
+            chapterTitle = preferNonBlankNullableMin(local.chapterTitle, remote.chapterTitle),
+            createdAt = local.createdAt,
+            snapshotFileName = preferNonBlankNullableMin(local.snapshotFileName, remote.snapshotFileName),
+            snapshotSha256 = preferNonBlankNullableMin(local.snapshotSha256, remote.snapshotSha256),
+        )
     }
 
     private fun mergeExtensionRepos(
@@ -568,34 +734,17 @@ object MeowmiSyncMerger {
             tombstones[key] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByUrl = LinkedHashMap<String, SyncExtensionRepoV1>()
-        for (repo in localRepos) {
+        val combined = LinkedHashMap<String, SyncExtensionRepoV1>()
+        for (repo in localRepos + remoteRepos) {
             val key = MeowmiSyncCodec.normalizeRepoUrl(repo.indexUrl)
             if (key.isEmpty()) continue
             val normalized = normalizeExtensionRepo(repo, key)
-            val prev = localByUrl[key]
-            localByUrl[key] = if (prev == null) normalized else mergeExtensionRepo(prev, normalized)
+            val prev = combined[key]
+            combined[key] = if (prev == null) normalized else mergeExtensionRepo(prev, normalized)
         }
 
-        val remoteByUrl = LinkedHashMap<String, SyncExtensionRepoV1>()
-        for (repo in remoteRepos) {
-            val key = MeowmiSyncCodec.normalizeRepoUrl(repo.indexUrl)
-            if (key.isEmpty()) continue
-            val normalized = normalizeExtensionRepo(repo, key)
-            val prev = remoteByUrl[key]
-            remoteByUrl[key] = if (prev == null) normalized else mergeExtensionRepo(prev, normalized)
-        }
-
-        val allUrls = (localByUrl.keys + remoteByUrl.keys)
         val surviving = mutableListOf<SyncExtensionRepoV1>()
-        for (url in allUrls) {
-            val a = localByUrl[url]
-            val b = remoteByUrl[url]
-            val merged = when {
-                a != null && b != null -> mergeExtensionRepo(local = a, remote = b)
-                a != null -> a
-                else -> b!!
-            }
+        for ((url, merged) in combined) {
             val deletedAt = tombstones[url]
             if (deletedAt != null && deletedAt > merged.updatedAt) {
                 continue
@@ -624,21 +773,39 @@ object MeowmiSyncMerger {
         local: SyncExtensionRepoV1,
         remote: SyncExtensionRepoV1,
     ): SyncExtensionRepoV1 {
-        val (winner, fallback) = if (local.updatedAt > remote.updatedAt) {
-            local to remote
-        } else {
-            remote to local
+        return when {
+            local.updatedAt > remote.updatedAt -> SyncExtensionRepoV1(
+                indexUrl = MeowmiSyncCodec.normalizeRepoUrl(local.indexUrl),
+                name = local.name.ifBlank { remote.name },
+                signingKey = local.signingKey?.takeIf { it.isNotBlank() }
+                    ?: remote.signingKey?.takeIf { it.isNotBlank() },
+                isLegacy = local.isLegacy ?: remote.isLegacy,
+                extensionListUrl = local.extensionListUrl?.takeIf { it.isNotBlank() }
+                    ?: remote.extensionListUrl?.takeIf { it.isNotBlank() },
+                updatedAt = local.updatedAt,
+            )
+            remote.updatedAt > local.updatedAt -> SyncExtensionRepoV1(
+                indexUrl = MeowmiSyncCodec.normalizeRepoUrl(remote.indexUrl),
+                name = remote.name.ifBlank { local.name },
+                signingKey = remote.signingKey?.takeIf { it.isNotBlank() }
+                    ?: local.signingKey?.takeIf { it.isNotBlank() },
+                isLegacy = remote.isLegacy ?: local.isLegacy,
+                extensionListUrl = remote.extensionListUrl?.takeIf { it.isNotBlank() }
+                    ?: local.extensionListUrl?.takeIf { it.isNotBlank() },
+                updatedAt = remote.updatedAt,
+            )
+            else -> SyncExtensionRepoV1(
+                indexUrl = MeowmiSyncCodec.normalizeRepoUrl(local.indexUrl),
+                name = preferNonBlankMin(local.name, remote.name),
+                signingKey = preferNonBlankNullableMin(local.signingKey, remote.signingKey),
+                isLegacy = when {
+                    local.isLegacy != null && remote.isLegacy != null -> local.isLegacy && remote.isLegacy
+                    else -> local.isLegacy ?: remote.isLegacy
+                },
+                extensionListUrl = preferNonBlankNullableMin(local.extensionListUrl, remote.extensionListUrl),
+                updatedAt = local.updatedAt,
+            )
         }
-        return SyncExtensionRepoV1(
-            indexUrl = MeowmiSyncCodec.normalizeRepoUrl(winner.indexUrl),
-            name = winner.name.ifBlank { fallback.name },
-            signingKey = winner.signingKey?.takeIf { it.isNotBlank() }
-                ?: fallback.signingKey?.takeIf { it.isNotBlank() },
-            isLegacy = winner.isLegacy ?: fallback.isLegacy,
-            extensionListUrl = winner.extensionListUrl?.takeIf { it.isNotBlank() }
-                ?: fallback.extensionListUrl?.takeIf { it.isNotBlank() },
-            updatedAt = maxOf(local.updatedAt, remote.updatedAt),
-        )
     }
 
     private fun mergeExtensions(
@@ -655,34 +822,17 @@ object MeowmiSyncMerger {
             tombstones[key] = if (prev == null) tomb.deletedAt else maxOf(prev, tomb.deletedAt)
         }
 
-        val localByPkg = LinkedHashMap<String, SyncExtensionV1>()
-        for (ext in localExtensions) {
+        val combined = LinkedHashMap<String, SyncExtensionV1>()
+        for (ext in localExtensions + remoteExtensions) {
             val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
             if (key.isEmpty()) continue
             val normalized = normalizeExtension(ext, key)
-            val prev = localByPkg[key]
-            localByPkg[key] = if (prev == null) normalized else mergeExtension(prev, normalized)
+            val prev = combined[key]
+            combined[key] = if (prev == null) normalized else mergeExtension(prev, normalized)
         }
 
-        val remoteByPkg = LinkedHashMap<String, SyncExtensionV1>()
-        for (ext in remoteExtensions) {
-            val key = MeowmiSyncCodec.normalizePkgName(ext.pkgName)
-            if (key.isEmpty()) continue
-            val normalized = normalizeExtension(ext, key)
-            val prev = remoteByPkg[key]
-            remoteByPkg[key] = if (prev == null) normalized else mergeExtension(prev, normalized)
-        }
-
-        val allPkgs = (localByPkg.keys + remoteByPkg.keys)
         val surviving = mutableListOf<SyncExtensionV1>()
-        for (pkg in allPkgs) {
-            val a = localByPkg[pkg]
-            val b = remoteByPkg[pkg]
-            val merged = when {
-                a != null && b != null -> mergeExtension(local = a, remote = b)
-                a != null -> a
-                else -> b!!
-            }
+        for ((pkg, merged) in combined) {
             val deletedAt = tombstones[pkg]
             if (deletedAt != null && deletedAt > merged.updatedAt) {
                 continue
@@ -710,27 +860,34 @@ object MeowmiSyncMerger {
         local: SyncExtensionV1,
         remote: SyncExtensionV1,
     ): SyncExtensionV1 {
-        val (winner, fallback) = when {
-            local.updatedAt > remote.updatedAt -> local to remote
-            remote.updatedAt > local.updatedAt -> remote to local
-            local.versionCode > remote.versionCode -> local to remote
-            else -> remote to local
+        val localRepo = local.repoUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
+        val remoteRepo = remote.repoUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
+        return when {
+            local.updatedAt > remote.updatedAt -> SyncExtensionV1(
+                pkgName = MeowmiSyncCodec.normalizePkgName(local.pkgName),
+                name = local.name.ifBlank { remote.name },
+                lang = local.lang.ifBlank { remote.lang },
+                repoUrl = localRepo ?: remoteRepo,
+                versionCode = if (local.versionCode > 0L) local.versionCode else remote.versionCode,
+                updatedAt = local.updatedAt,
+            )
+            remote.updatedAt > local.updatedAt -> SyncExtensionV1(
+                pkgName = MeowmiSyncCodec.normalizePkgName(remote.pkgName),
+                name = remote.name.ifBlank { local.name },
+                lang = remote.lang.ifBlank { local.lang },
+                repoUrl = remoteRepo ?: localRepo,
+                versionCode = if (remote.versionCode > 0L) remote.versionCode else local.versionCode,
+                updatedAt = remote.updatedAt,
+            )
+            else -> SyncExtensionV1(
+                pkgName = MeowmiSyncCodec.normalizePkgName(local.pkgName),
+                name = preferNonBlankMin(local.name, remote.name),
+                lang = preferNonBlankMin(local.lang, remote.lang),
+                repoUrl = preferNonBlankNullableMin(localRepo, remoteRepo),
+                versionCode = maxOf(local.versionCode, remote.versionCode),
+                updatedAt = local.updatedAt,
+            )
         }
-        val winnerRepo = winner.repoUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
-        val fallbackRepo = fallback.repoUrl?.let(MeowmiSyncCodec::normalizeRepoUrl)?.takeIf { it.isNotBlank() }
-        val mergedVersionCode = if (local.updatedAt != remote.updatedAt) {
-            if (winner.versionCode > 0L) winner.versionCode else fallback.versionCode
-        } else {
-            maxOf(local.versionCode, remote.versionCode)
-        }
-        return SyncExtensionV1(
-            pkgName = MeowmiSyncCodec.normalizePkgName(winner.pkgName),
-            name = winner.name.ifBlank { fallback.name },
-            lang = winner.lang.ifBlank { fallback.lang },
-            repoUrl = winnerRepo ?: fallbackRepo,
-            versionCode = mergedVersionCode,
-            updatedAt = maxOf(local.updatedAt, remote.updatedAt),
-        )
     }
 
     private fun mergeExtensionStorePriority(
@@ -743,7 +900,7 @@ object MeowmiSyncMerger {
         val mergedPriority = when {
             localUpdatedAt > remoteUpdatedAt -> localPriority
             remoteUpdatedAt > localUpdatedAt -> remotePriority
-            else -> preferNonEmptyOrRemote(localPriority, remotePriority)
+            else -> preferNonEmptyMinList(localPriority, remotePriority)
         }
         return mergedPriority to mergedUpdatedAt
     }
@@ -752,41 +909,19 @@ object MeowmiSyncMerger {
         localSources: List<SyncSourceV1>,
         remoteSources: List<SyncSourceV1>,
     ): List<SyncSourceV1> {
-        val localById = LinkedHashMap<Long, SyncSourceV1>()
-        for (src in localSources) {
-            val prev = localById[src.sourceId]
-            localById[src.sourceId] = if (prev == null) {
+        val combined = LinkedHashMap<Long, SyncSourceV1>()
+        for (src in localSources + remoteSources) {
+            val prev = combined[src.sourceId]
+            combined[src.sourceId] = if (prev == null) {
                 src
             } else {
                 SyncSourceV1(
                     sourceId = src.sourceId,
-                    name = preferNonBlankOrRemote(prev.name, src.name),
+                    name = preferNonBlankMin(prev.name, src.name),
                 )
             }
         }
-        val remoteById = LinkedHashMap<Long, SyncSourceV1>()
-        for (src in remoteSources) {
-            val prev = remoteById[src.sourceId]
-            remoteById[src.sourceId] = if (prev == null) {
-                src
-            } else {
-                SyncSourceV1(
-                    sourceId = src.sourceId,
-                    name = preferNonBlankOrRemote(prev.name, src.name),
-                )
-            }
-        }
-        val allIds = localById.keys + remoteById.keys
-        return allIds.map { sourceId ->
-            val local = localById[sourceId]
-            val remote = remoteById[sourceId]
-            val name = when {
-                local != null && remote != null -> preferNonBlankOrRemote(local.name, remote.name)
-                local != null -> local.name
-                else -> remote!!.name
-            }
-            SyncSourceV1(sourceId = sourceId, name = name)
-        }.sortedBy { it.sourceId }
+        return combined.values.sortedBy { it.sourceId }
     }
 
     private fun earliestPositive(a: Long, b: Long): Long {
@@ -797,27 +932,49 @@ object MeowmiSyncMerger {
         }
     }
 
-    private fun preferNonBlankOrRemote(local: String, remote: String): String {
+    private fun preferNonZeroMin(a: Long, b: Long): Long {
         return when {
-            remote.isNotBlank() -> remote
-            local.isNotBlank() -> local
-            else -> remote
+            a != 0L && b != 0L -> minOf(a, b)
+            a != 0L -> a
+            else -> b
         }
     }
 
-    private fun preferNonBlankNullableOrRemote(local: String?, remote: String?): String? {
+    private fun preferNonBlankMin(a: String, b: String): String {
         return when {
-            !remote.isNullOrBlank() -> remote
-            !local.isNullOrBlank() -> local
-            else -> remote ?: local
+            a.isNotBlank() && b.isNotBlank() -> minOf(a, b)
+            a.isNotBlank() -> a
+            b.isNotBlank() -> b
+            else -> minOf(a, b)
         }
     }
 
-    private fun <T> preferNonEmptyOrRemote(local: List<T>, remote: List<T>): List<T> {
+    private fun preferNonBlankNullableMin(a: String?, b: String?): String? {
+        val aClean = a?.takeIf { it.isNotBlank() }
+        val bClean = b?.takeIf { it.isNotBlank() }
         return when {
-            remote.isNotEmpty() -> remote
-            local.isNotEmpty() -> local
-            else -> remote
+            aClean != null && bClean != null -> minOf(aClean, bClean)
+            aClean != null -> aClean
+            bClean != null -> bClean
+            else -> a ?: b
         }
+    }
+
+    private fun preferNonEmptyMinList(a: List<String>, b: List<String>): List<String> {
+        return when {
+            a.isNotEmpty() && b.isNotEmpty() -> if (compareStringLists(a, b) <= 0) a else b
+            a.isNotEmpty() -> a
+            b.isNotEmpty() -> b
+            else -> emptyList()
+        }
+    }
+
+    private fun compareStringLists(a: List<String>, b: List<String>): Int {
+        val minSize = minOf(a.size, b.size)
+        for (i in 0 until minSize) {
+            val cmp = a[i].compareTo(b[i])
+            if (cmp != 0) return cmp
+        }
+        return a.size.compareTo(b.size)
     }
 }

@@ -2,6 +2,8 @@ package app.tachimeowmi.sync
 
 import android.content.Context
 import app.tachimeowmi.data.DriveChapterBackupRecord
+import app.tachimeowmi.data.DriveTrashIntentItemRecord
+import app.tachimeowmi.data.DriveTrashIntentRecord
 import app.tachimeowmi.data.MeowmiMetaDatabase
 import com.hippo.unifile.UniFile
 import dev.zacsweers.metro.AppScope
@@ -37,6 +39,7 @@ import java.io.FileOutputStream
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
@@ -113,38 +116,77 @@ class MeowmiChapterBackupManager(
         )
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun onChaptersDeletedLocally(manga: Manga, chapters: List<Chapter>) {
-        if (!preferences.backupDownloadedChapters || !preferences.deleteDriveBackupOnLocalDelete) return
-        if (!preferences.isSignedIn || chapters.isEmpty()) return
-        val hashes = chapters
-            .map { chapter -> computeChapterHash(manga.source, manga.url, chapter.url) }
-            .distinct()
-        if (hashes.isEmpty()) return
-        MeowmiChapterBackupWorker.enqueueDeleteChapters(
-            context = appContext,
-            chapterHashes = hashes,
-        )
+        // Automatic local-to-cloud deletion is disabled by policy (cloudDeletePolicyVersion = 2).
     }
 
+    @Suppress("UNUSED_PARAMETER")
     suspend fun onMangaDeletedLocally(manga: Manga) {
-        if (!preferences.backupDownloadedChapters || !preferences.deleteDriveBackupOnLocalDelete) return
-        if (!preferences.isSignedIn) return
-        val chapters = runCatching { chapterRepository.getChapterByMangaId(manga.id) }.getOrDefault(emptyList())
-        val mangaKeyProp = computeMangaKeyProp(manga.source, manga.url)
-        val hashes = LinkedHashSet<String>()
-        for (chapter in chapters) {
-            hashes.add(computeChapterHash(manga.source, manga.url, chapter.url))
+        // Automatic local-to-cloud deletion is disabled by policy (cloudDeletePolicyVersion = 2).
+    }
+
+    suspend fun enqueueExplicitTrashIntent(chapterHashes: List<String>): Result<String> = withContext(Dispatchers.IO) {
+        if (!preferences.isSignedIn) {
+            return@withContext Result.failure(
+                IllegalStateException("Sign in with Google Drive before trashing backups."),
+            )
         }
-        for (record in metaDatabase.getAllDriveChapterBackups()) {
-            if (record.mangaKey == mangaKeyProp) {
-                hashes.add(record.chapterHash)
-            }
+        if (!preferences.hasDriveFileAccess) {
+            return@withContext Result.failure(
+                DriveUnauthorizedException("Grant Google Drive file access before trashing backups."),
+            )
         }
-        if (hashes.isEmpty()) return
-        MeowmiChapterBackupWorker.enqueueDeleteChapters(
-            context = appContext,
-            chapterHashes = hashes.toList(),
+        val activeEmail = MeowmiSyncCodec.normalizeAccountEmail(preferences.accountEmail)
+            ?: return@withContext Result.failure(
+                IllegalStateException("Active Google account email is unavailable."),
+            )
+
+        val items = mutableListOf<DriveTrashIntentItemRecord>()
+        val intentId = UUID.randomUUID().toString().lowercase(Locale.ROOT)
+        for (hash in chapterHashes.distinct()) {
+            if (hash.isBlank()) continue
+            val record = metaDatabase.getDriveChapterBackup(hash) ?: continue
+            if (record.driveFileId.isBlank() || record.mangaKey.isBlank()) continue
+            items.add(
+                DriveTrashIntentItemRecord(
+                    intentId = intentId,
+                    driveFileId = record.driveFileId,
+                    chapterHash = record.chapterHash,
+                    mangaKey = record.mangaKey,
+                    status = MeowmiMetaDatabase.TRASH_ITEM_STATUS_PENDING,
+                ),
+            )
+        }
+        if (items.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("No backed-up Drive chapters matched."))
+        }
+
+        val intent = DriveTrashIntentRecord(
+            intentId = intentId,
+            accountEmail = activeEmail,
+            status = MeowmiMetaDatabase.TRASH_INTENT_STATUS_PENDING,
+            createdAt = System.currentTimeMillis(),
         )
+        metaDatabase.createDriveTrashIntent(intent, items)
+        MeowmiChapterBackupWorker.enqueueTrashIntent(context = appContext, intentId = intentId)
+        Result.success(intentId)
+    }
+
+    suspend fun executeExplicitTrashIntentNow(intentId: String): Result<Int> = withContext(Dispatchers.IO) {
+        val result = executeExplicitTrashIntent(
+            intentId = intentId,
+            activeAccountEmail = preferences.accountEmail,
+            hasDriveFileAccess = preferences.hasDriveFileAccess,
+            metaDatabase = metaDatabase,
+            driveClient = driveClient,
+            acquireToken = { acquireDriveFileAccessToken() },
+            onError = ::handleDriveError,
+        )
+        if (result.isSuccess) {
+            refreshState()
+        }
+        result
     }
 
     fun backupAllExistingDownloads() {
@@ -226,51 +268,10 @@ class MeowmiChapterBackupManager(
         )
     }
 
-    suspend fun deleteChaptersFromDriveNow(chapterHashes: List<String>): Result<Int> = withContext(Dispatchers.IO) {
-        if (!preferences.backupDownloadedChapters || !preferences.deleteDriveBackupOnLocalDelete) {
-            return@withContext Result.success(0)
-        }
-        if (!preferences.isSignedIn || chapterHashes.isEmpty()) {
-            return@withContext Result.success(0)
-        }
-
-        val token = acquireDriveFileAccessToken().getOrElse { error ->
-            return@withContext Result.failure(error)
-        }
-
-        var deletedCount = 0
-        for (chapterHash in chapterHashes.distinct()) {
-            if (chapterHash.isBlank()) continue
-            val localRecord = metaDatabase.getDriveChapterBackup(chapterHash)
-            var fileId = localRecord?.driveFileId
-            if (fileId.isNullOrBlank()) {
-                val remoteLookup = driveClient.findDriveFileByAppProperty(
-                    accessToken = token,
-                    key = PROP_CHAPTER_HASH,
-                    value = chapterHash,
-                )
-                val lookupErr = remoteLookup.exceptionOrNull()
-                if (lookupErr != null) {
-                    handleDriveError(lookupErr)
-                    return@withContext Result.failure(lookupErr)
-                }
-                fileId = remoteLookup.getOrNull()?.id
-            }
-
-            if (!fileId.isNullOrBlank()) {
-                val deleteResult = driveClient.deleteDriveFile(token, fileId)
-                val deleteErr = deleteResult.exceptionOrNull()
-                if (deleteErr != null) {
-                    handleDriveError(deleteErr)
-                    return@withContext Result.failure(deleteErr)
-                }
-                deletedCount++
-            }
-            metaDatabase.deleteDriveChapterBackup(chapterHash)
-        }
-
-        refreshState()
-        Result.success(deletedCount)
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun deleteChaptersFromDriveNow(chapterHashes: List<String>): Result<Int> {
+        // Legacy automatic HTTP DELETE path is retired. Use enqueueExplicitTrashIntent instead.
+        return Result.success(0)
     }
 
     suspend fun backupAllExistingDownloadsNow(): Result<Int> = withContext(Dispatchers.IO) {
@@ -1077,6 +1078,131 @@ class MeowmiChapterBackupManager(
                 rawName
             }
             return "${sanitizeDriveName(withoutExt, MAX_CHAPTER_BASE_NAME_LEN)}.cbz"
+        }
+
+        internal suspend fun executeExplicitTrashIntent(
+            intentId: String,
+            activeAccountEmail: String?,
+            hasDriveFileAccess: Boolean,
+            metaDatabase: MeowmiMetaDatabase,
+            driveClient: MeowmiDriveClient,
+            acquireToken: suspend () -> Result<String>,
+            onError: (Throwable) -> Unit = {},
+            now: Long = System.currentTimeMillis(),
+        ): Result<Int> {
+            val intent = metaDatabase.getDriveTrashIntent(intentId) ?: return Result.success(0)
+            if (intent.status != MeowmiMetaDatabase.TRASH_INTENT_STATUS_PENDING || intent.completedAt != null) {
+                return Result.success(0)
+            }
+
+            val normalizedActive = MeowmiSyncCodec.normalizeAccountEmail(activeAccountEmail)
+            val normalizedIntentEmail = MeowmiSyncCodec.normalizeAccountEmail(intent.accountEmail)
+            if (normalizedActive == null || normalizedActive != normalizedIntentEmail) {
+                val error = IllegalStateException(
+                    "Active Google account does not match the account for this Trash request.",
+                )
+                onError(error)
+                return Result.failure(error)
+            }
+
+            if (!hasDriveFileAccess) {
+                val error = DriveUnauthorizedException(
+                    "Grant Google Drive file access before trashing chapter backups.",
+                )
+                onError(error)
+                return Result.failure(error)
+            }
+
+            val token = acquireToken().getOrElse { error ->
+                onError(error)
+                return Result.failure(error)
+            }
+
+            val items = metaDatabase.getDriveTrashIntentItems(intentId)
+            var trashedCount = 0
+            var deniedCount = 0
+            var failedCount = 0
+
+            for (item in items) {
+                if (item.status != MeowmiMetaDatabase.TRASH_ITEM_STATUS_PENDING) {
+                    continue
+                }
+                when (
+                    val trashResult = driveClient.trashDriveFile(
+                        accessToken = token,
+                        fileId = item.driveFileId,
+                        expectedMangaKey = item.mangaKey,
+                        expectedChapterHash = item.chapterHash,
+                    )
+                ) {
+                    is DriveTrashResult.Trashed -> {
+                        metaDatabase.markTrashItemTrashedAndDeleteBackup(
+                            intentId = intentId,
+                            driveFileId = item.driveFileId,
+                            chapterHash = item.chapterHash,
+                        )
+                        trashedCount++
+                    }
+                    is DriveTrashResult.AlreadyTrashed -> {
+                        metaDatabase.markTrashItemTrashedAndDeleteBackup(
+                            intentId = intentId,
+                            driveFileId = item.driveFileId,
+                            chapterHash = item.chapterHash,
+                            errorMessage = "Already in Google Drive Trash",
+                        )
+                        trashedCount++
+                    }
+                    DriveTrashResult.NotFound -> {
+                        metaDatabase.markTrashItemTrashedAndDeleteBackup(
+                            intentId = intentId,
+                            driveFileId = item.driveFileId,
+                            chapterHash = item.chapterHash,
+                            errorMessage = "File no longer exists on Google Drive",
+                        )
+                        trashedCount++
+                    }
+                    is DriveTrashResult.Denied -> {
+                        // Preserve local drive_chapter_backups record intact on denial or mismatch.
+                        metaDatabase.updateDriveTrashIntentItemStatus(
+                            intentId = intentId,
+                            driveFileId = item.driveFileId,
+                            status = MeowmiMetaDatabase.TRASH_ITEM_STATUS_DENIED,
+                            errorMessage = trashResult.reason,
+                        )
+                        deniedCount++
+                    }
+                    DriveTrashResult.Unauthorized -> {
+                        val error = DriveUnauthorizedException(
+                            "Google Drive authorization expired while trashing backup.",
+                        )
+                        onError(error)
+                        return Result.failure(error)
+                    }
+                    is DriveTrashResult.Failed -> {
+                        // Preserve local drive_chapter_backups record intact on failure.
+                        metaDatabase.updateDriveTrashIntentItemStatus(
+                            intentId = intentId,
+                            driveFileId = item.driveFileId,
+                            status = MeowmiMetaDatabase.TRASH_ITEM_STATUS_FAILED,
+                            errorMessage = trashResult.message,
+                        )
+                        failedCount++
+                    }
+                }
+            }
+
+            val finalStatus = when {
+                deniedCount == 0 && failedCount == 0 -> MeowmiMetaDatabase.TRASH_INTENT_STATUS_COMPLETED
+                trashedCount > 0 -> MeowmiMetaDatabase.TRASH_INTENT_STATUS_PARTIAL
+                deniedCount > 0 && failedCount == 0 -> MeowmiMetaDatabase.TRASH_INTENT_STATUS_DENIED
+                else -> MeowmiMetaDatabase.TRASH_INTENT_STATUS_FAILED
+            }
+            metaDatabase.completeDriveTrashIntent(
+                intentId = intentId,
+                status = finalStatus,
+                completedAt = now,
+            )
+            return Result.success(trashedCount)
         }
     }
 }

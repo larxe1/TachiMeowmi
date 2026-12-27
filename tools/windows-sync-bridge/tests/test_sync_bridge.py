@@ -22,20 +22,27 @@ from drive_client import (
     DRIVE_LIBRARY_ROOT_NAME,
     DriveError,
     DriveNotFoundError,
+    DriveTrashDeniedError,
     ETagConflictError,
     GoogleDriveClient,
     HttpResponse,
+    IncompatibleRemoteSyncError,
+    StateDirLock,
+    SyncLockError,
     _extract_google_error_detail,
     build_chapter_app_properties,
     build_pkce_pair,
     compute_chapter_hash,
     compute_manga_key_prop,
     format_chapter_cbz_name,
+    load_or_create_device_identity,
     sanitize_drive_name,
 )
 from suwayomi_client import (
     BACKUP_UPLOAD_FIELD,
     BACKUP_UPLOAD_FILENAME,
+    ExistingMangaLookup,
+    MangaPresenceStatus,
     SuwayomiChapter,
     SuwayomiClient,
     SuwayomiError,
@@ -52,6 +59,7 @@ from suwayomi_client import (
     plan_suwayomi_updates,
 )
 from sync_merger import (
+    DEVICE_SYNC_PREFIX,
     SYNC_FILENAME,
     SyncBookmarkTombstoneV1,
     SyncCategoryTombstoneV1,
@@ -71,13 +79,103 @@ from sync_merger import (
     SyncUnifiedWorkV1,
     SyncWorkSourceV1,
     SyncWorkTombstoneV1,
+    UnsupportedSchemaVersionError,
     decode_gzip_json,
+    device_sync_filename,
     encode_gzip_json,
+    envelopes_content_equal,
     merge_envelopes,
     merge_windows_with_remote,
     normalize_repo_url,
+    reduce_envelopes,
 )
 import tachimeowmi_sync_bridge as bridge
+
+
+def _make_fake_appdata_transport(initial_files: dict[str, tuple[str, bytes, str, str]] | None = None):
+    """Build an in-memory Drive appDataFolder fake transport supporting multipart POST, PATCH, GET, and pagination.
+
+    ``initial_files`` maps ``file_id -> (name, raw_bytes, etag, modifiedTime)``.
+    """
+    store: dict[str, dict[str, object]] = {}
+    for fid, (name, raw, etag, mtime) in (initial_files or {}).items():
+        store[fid] = {"id": fid, "name": name, "bytes": raw, "etag": etag, "modifiedTime": mtime, "md5Checksum": f"md5-{fid}-{len(raw)}"}
+    counter = [0]
+    log: list[tuple[str, str]] = []
+
+    def _extract_multipart_parts(body: bytes) -> tuple[dict[str, object], bytes]:
+        first_line_end = body.index(b"\r\n")
+        boundary = body[:first_line_end]
+        parts = body.split(boundary)[1:-1]
+        meta_raw = parts[0].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+        payload_raw = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+        return json.loads(meta_raw.decode("utf-8")), payload_raw
+
+    def transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: int,
+    ) -> HttpResponse:
+        log.append((method, url))
+        if method == "GET" and "/files?" in url and "spaces=appDataFolder" in url:
+            files_list = [
+                {
+                    "id": rec["id"],
+                    "name": rec["name"],
+                    "modifiedTime": rec["modifiedTime"],
+                    "md5Checksum": rec["md5Checksum"],
+                    "size": str(len(rec["bytes"])),  # type: ignore[arg-type]
+                }
+                for rec in store.values()
+            ]
+            return HttpResponse(200, {}, json.dumps({"files": files_list}).encode("utf-8"))
+        if method == "GET" and "alt=media" in url:
+            fid = url.split("/files/", 1)[1].split("?", 1)[0]
+            rec = store.get(fid)
+            if rec is None:
+                return HttpResponse(404, {}, b"")
+            return HttpResponse(200, {"ETag": str(rec["etag"])}, rec["bytes"])  # type: ignore[arg-type]
+        if method == "POST" and "uploadType=multipart" in url:
+            meta, payload = _extract_multipart_parts(body or b"")
+            counter[0] += 1
+            fid = f"dev-file-{counter[0]}"
+            etag = f'"etag-{fid}-1"'
+            store[fid] = {
+                "id": fid,
+                "name": str(meta.get("name") or ""),
+                "bytes": payload,
+                "etag": etag,
+                "modifiedTime": f"2026-01-01T00:00:{counter[0]:02d}Z",
+                "md5Checksum": f"md5-{fid}-{len(payload)}",
+            }
+            return HttpResponse(200, {"ETag": etag}, json.dumps({"id": fid, "name": meta.get("name")}).encode("utf-8"))
+        if method == "PATCH" and "uploadType=media" in url:
+            fid = url.split("/files/", 1)[1].split("?", 1)[0]
+            rec = store.get(fid)
+            if rec is None:
+                return HttpResponse(404, {}, b"")
+            if_match = headers.get("If-Match", "")
+            if if_match and if_match != str(rec["etag"]):
+                return HttpResponse(412, {}, b"")
+            counter[0] += 1
+            new_etag = f'"etag-{fid}-{counter[0]}"'
+            rec["bytes"] = body or b""
+            rec["etag"] = new_etag
+            rec["md5Checksum"] = f"md5-{fid}-{len(body or b'')}-{counter[0]}"
+            return HttpResponse(200, {"ETag": new_etag}, json.dumps({"id": fid}).encode("utf-8"))
+        raise AssertionError(f"Unexpected Drive request: {method} {url}")
+
+    return transport, store, log
+
+
+def _complete_collection(nodes: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "totalCount": len(nodes),
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": nodes,
+    }
 
 
 def _decode_pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
@@ -730,9 +828,10 @@ class TestSyncMerger(unittest.TestCase):
             ],
         )
         merged = merge_envelopes(local, remote, now_ms=6000)
+        # Symmetric tie-breakers use lexicographic min on equal timestamps ("Local One" < "Remote One").
         self.assertEqual(
             [(s.sourceId, s.name) for s in merged.sources],
-            [(1, "Remote One"), (2, "Remote Two"), (3, "Local Only"), (4, "Remote Only")],
+            [(1, "Local One"), (2, "Remote Two"), (3, "Local Only"), (4, "Remote Only")],
         )
         by_url = {m.url: m for m in merged.manga}
         self.assertEqual(by_url["/local-wins"].notes, "local note")
@@ -740,8 +839,8 @@ class TestSyncMerger(unittest.TestCase):
         self.assertEqual(by_url["/local-wins"].updateStrategy, 1)
         self.assertTrue(by_url["/local-wins"].initialized)
 
-        self.assertEqual(by_url["/tie"].notes, "remote tie note")
-        self.assertEqual(by_url["/tie"].excludedScanlators, ["RemoteScan"])
+        self.assertEqual(by_url["/tie"].notes, "local tie note")
+        self.assertEqual(by_url["/tie"].excludedScanlators, ["LocalScan"])
         self.assertEqual(by_url["/tie"].updateStrategy, 1)
         self.assertTrue(by_url["/tie"].initialized)
 
@@ -1429,23 +1528,9 @@ class TestSuwayomiClient(unittest.TestCase):
                     SyncMangaV1(source=99, url="/unimported-remote", title="Android Only", favorite=True, updatedAt=5000),
                 ],
             )
-            stored_payload: dict[str, bytes] = {"gz": encode_gzip_json(remote_env)}
-
-            def drive_transport(
-                method: str,
-                url: str,
-                headers: dict[str, str],
-                body: bytes | None,
-                timeout: int,
-            ) -> HttpResponse:
-                if method == "GET" and "/files?" in url:
-                    return HttpResponse(200, {}, json.dumps({"files": [{"id": "sync-1"}]}).encode("utf-8"))
-                if method == "GET" and "alt=media" in url:
-                    return HttpResponse(200, {"ETag": '"etag-1"'}, stored_payload["gz"])
-                if method == "PATCH":
-                    stored_payload["gz"] = body or b""
-                    return HttpResponse(200, {"ETag": '"etag-2"'}, b"{}")
-                raise AssertionError(f"Unexpected {method} {url}")
+            drive_transport, drive_store, _ = _make_fake_appdata_transport(
+                {"sync-1": (SYNC_FILENAME, encode_gzip_json(remote_env), '"etag-1"', "2026-01-01T00:00:00Z")}
+            )
 
             drive = GoogleDriveClient(
                 client_id="cid",
@@ -1455,29 +1540,30 @@ class TestSuwayomiClient(unittest.TestCase):
             )
             drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000})
 
-            local_library = parse_library_response(
-                categories_nodes=[
-                    {"id": 1, "name": "Default", "order": 0, "default": True},
-                    {"id": 2, "name": "Reading", "order": 1, "default": False},
-                ],
-                mangas_nodes=[
-                    {
-                        "id": 10,
-                        "sourceId": "1",
-                        "url": "/local-manga",
-                        "title": "Local",
-                        "inLibrary": True,
-                        "inLibraryAt": "1700000000",
-                        "chapters": {"nodes": []},
-                    }
-                ],
-            )
-
             def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
                 if "TachiMeowmiLibrary" in query:
                     return {
-                        "categories": {"nodes": [{"id": 1, "name": "Default", "order": 0, "default": True}, {"id": 2, "name": "Reading", "order": 1, "default": False}]},
-                        "mangas": {"nodes": [{"id": 10, "sourceId": "1", "url": "/local-manga", "title": "Local", "inLibrary": True, "inLibraryAt": "1700000000", "categories": {"nodes": []}, "chapters": {"nodes": []}, "trackRecords": {"nodes": []}}]},
+                        "categories": _complete_collection(
+                            [
+                                {"id": 1, "name": "Default", "order": 0, "default": True},
+                                {"id": 2, "name": "Reading", "order": 1, "default": False},
+                            ]
+                        ),
+                        "mangas": _complete_collection(
+                            [
+                                {
+                                    "id": 10,
+                                    "sourceId": "1",
+                                    "url": "/local-manga",
+                                    "title": "Local",
+                                    "inLibrary": True,
+                                    "inLibraryAt": "1700000000",
+                                    "categories": {"nodes": []},
+                                    "chapters": _complete_collection([]),
+                                    "trackRecords": {"nodes": []},
+                                }
+                            ]
+                        ),
                     }
                 if "TachiMeowmiExtensionRepos" in query:
                     return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
@@ -1519,7 +1605,9 @@ class TestSuwayomiClient(unittest.TestCase):
 
             # Sync 2: Android-only manga, extension, and repo MUST survive with ZERO tombstones!
             bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=20000)
-            final_env = decode_gzip_json(stored_payload["gz"])
+            device_records = [r for r in drive_store.values() if str(r["name"]).startswith(DEVICE_SYNC_PREFIX)]
+            self.assertEqual(len(device_records), 1)
+            final_env = decode_gzip_json(device_records[0]["bytes"])  # type: ignore[arg-type]
             self.assertEqual(sorted(m.url for m in final_env.manga), ["/local-manga", "/unimported-remote"])
             self.assertEqual(final_env.deletedManga, [])
             self.assertEqual([e.pkgName for e in final_env.extensions], ["eu.missing.ext"])
@@ -1672,23 +1760,9 @@ class TestSuwayomiClient(unittest.TestCase):
                     )
                 ],
             )
-            stored_payload = {"gz": encode_gzip_json(remote_env)}
-
-            def drive_transport(
-                method: str,
-                url: str,
-                headers: dict[str, str],
-                body: bytes | None,
-                timeout: int,
-            ) -> HttpResponse:
-                if method == "GET" and "/files?" in url:
-                    return HttpResponse(200, {}, json.dumps({"files": [{"id": "sync-1"}]}).encode("utf-8"))
-                if method == "GET" and "alt=media" in url:
-                    return HttpResponse(200, {"ETag": '"etag-1"'}, stored_payload["gz"])
-                if method == "PATCH":
-                    stored_payload["gz"] = body or b""
-                    return HttpResponse(200, {"ETag": '"etag-2"'}, b"{}")
-                raise AssertionError(f"Unexpected {method} {url}")
+            drive_transport, _, _ = _make_fake_appdata_transport(
+                {"sync-1": (SYNC_FILENAME, encode_gzip_json(remote_env), '"etag-1"', "2026-01-01T00:00:00Z")}
+            )
 
             drive = GoogleDriveClient(
                 client_id="cid",
@@ -1700,7 +1774,10 @@ class TestSuwayomiClient(unittest.TestCase):
 
             def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
                 if "TachiMeowmiLibrary" in query:
-                    return {"categories": {"nodes": []}, "mangas": {"nodes": []}}
+                    return {
+                        "categories": _complete_collection([]),
+                        "mangas": _complete_collection([]),
+                    }
                 if "TachiMeowmiExtensionRepos" in query:
                     return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
                 if "TachiMeowmiExtensions" in query:
@@ -1874,19 +1951,16 @@ class TestDriveChapterBackup(unittest.TestCase):
     def test_sync_default_backup_off_is_noop_and_missing_scope_warns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            stored_payload = {"gz": encode_gzip_json(SyncEnvelopeV1(lastWriterPlatform="android"))}
-            drive_requests: list[str] = []
-
-            def drive_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
-                drive_requests.append(f"{method} {url}")
-                if method == "GET" and "spaces=appDataFolder" in url:
-                    return HttpResponse(200, {}, json.dumps({"files": [{"id": "sync-1"}]}).encode())
-                if method == "GET" and "alt=media" in url:
-                    return HttpResponse(200, {"ETag": '"e1"'}, stored_payload["gz"])
-                if method == "PATCH":
-                    stored_payload["gz"] = body or b""
-                    return HttpResponse(200, {"ETag": '"e2"'}, b"{}")
-                raise AssertionError(f"Unexpected Drive request: {method} {url}")
+            drive_transport, _, drive_log = _make_fake_appdata_transport(
+                {
+                    "sync-1": (
+                        SYNC_FILENAME,
+                        encode_gzip_json(SyncEnvelopeV1(lastWriterPlatform="android")),
+                        '"e1"',
+                        "2026-01-01T00:00:00Z",
+                    )
+                }
+            )
 
             drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
             drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "scope": DRIVE_APPDATA_SCOPE})
@@ -1894,23 +1968,23 @@ class TestDriveChapterBackup(unittest.TestCase):
             def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
                 if "TachiMeowmiLibrary" in query:
                     return {
-                        "categories": {"nodes": []},
-                        "mangas": {
-                            "nodes": [
+                        "categories": _complete_collection([]),
+                        "mangas": _complete_collection(
+                            [
                                 {
                                     "id": 1,
                                     "sourceId": "10",
                                     "url": "/m/1",
                                     "title": "Demo",
                                     "inLibrary": True,
-                                    "chapters": {
-                                        "nodes": [
+                                    "chapters": _complete_collection(
+                                        [
                                             {"id": 100, "url": "/c/1", "name": "Ch 1", "chapterNumber": 1.0, "isDownloaded": True}
                                         ]
-                                    },
+                                    ),
                                 }
                             ]
-                        },
+                        ),
                     }
                 if "TachiMeowmiExtensionRepos" in query:
                     return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
@@ -1931,7 +2005,7 @@ class TestDriveChapterBackup(unittest.TestCase):
             res_off = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=1000)
             self.assertFalse(dl_called)
             self.assertEqual(res_off["summary"]["warnings"], [])
-            self.assertFalse(any("spaces=drive" in r for r in drive_requests))
+            self.assertFalse(any("spaces=drive" in u for _, u in drive_log))
 
             # Enabled without drive.file scope: warns cleanly and does not fail sync.
             res_no_scope = bridge.run_sync_once(
@@ -1947,7 +2021,7 @@ class TestDriveChapterBackup(unittest.TestCase):
                 res_no_scope["summary"]["warnings"],
             )
 
-    def test_sync_dedupes_android_upload_uploads_new_and_delete_toggle(self) -> None:
+    def test_sync_dedupes_android_upload_uploads_new_and_never_auto_deletes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
             ch1_hash = compute_chapter_hash(10, "/m/1", "/c/1")
@@ -1988,8 +2062,8 @@ class TestDriveChapterBackup(unittest.TestCase):
                     return HttpResponse(200, {"Location": "https://upload.example/s1"}, b"")
                 if method == "PUT" and url == "https://upload.example/s1":
                     return HttpResponse(200, {}, json.dumps({"id": "pc-file-2", "name": "Ch. 002 - Second.cbz"}).encode())
-                if method == "DELETE":
-                    deleted_files.append(url.rsplit("/", 1)[-1])
+                if method in {"DELETE", "PATCH"}:
+                    deleted_files.append(f"{method}:{url.rsplit('/', 1)[-1]}")
                     return HttpResponse(204, {}, b"")
                 raise AssertionError(f"Unexpected {method} {url}")
 
@@ -2047,20 +2121,7 @@ class TestDriveChapterBackup(unittest.TestCase):
             self.assertEqual(backups[ch1_hash]["driveFileId"], "android-file-1")
             self.assertEqual(backups[ch2_hash]["driveFileId"], "pc-file-2")
 
-            # Add an unrelated manga entry in backups (NOT present in lib.mangas) — must NOT be deleted!
-            other_hash = compute_chapter_hash(99, "/other", "/c/99")
-            backups[other_hash] = {
-                "driveFileId": "other-file-99",
-                "folderId": "other-folder",
-                "mangaKey": "99|/other",
-                "chapterUrl": "/c/99",
-                "fileName": "Ch. 099.cbz",
-                "sizeBytes": 123,
-                "uploadedAtMs": 500,
-            }
-            (state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).write_text(json.dumps(backups), encoding="utf-8")
-
-            # Mark ch2 as deleted locally (is_downloaded=False) and ch1 still downloaded.
+            # Mark ch2 as deleted locally (is_downloaded=False): Phase 1A NEVER auto-deletes even if flag=True!
             lib_after_delete = SuwayomiLibraryData(
                 mangas=[
                     SuwayomiManga(
@@ -2075,21 +2136,7 @@ class TestDriveChapterBackup(unittest.TestCase):
                     )
                 ]
             )
-
-            # With deleteDriveBackupOnLocalDelete=False -> nothing deleted!
-            r_keep = bridge.sync_downloaded_chapters_to_drive(
-                drive,
-                suwayomi,
-                lib_after_delete,
-                {"backupDownloadedChapters": True, "deleteDriveBackupOnLocalDelete": False},
-                state_dir,
-                now_ms=2000,
-            )
-            self.assertEqual(r_keep["deleted"], 0)
-            self.assertEqual(deleted_files, [])
-
-            # With deleteDriveBackupOnLocalDelete=True -> ONLY ch2 deleted; ch1 & other manga kept!
-            r_del = bridge.sync_downloaded_chapters_to_drive(
+            r_no_del = bridge.sync_downloaded_chapters_to_drive(
                 drive,
                 suwayomi,
                 lib_after_delete,
@@ -2097,12 +2144,1162 @@ class TestDriveChapterBackup(unittest.TestCase):
                 state_dir,
                 now_ms=3000,
             )
-            self.assertEqual(r_del["deleted"], 1)
-            self.assertEqual(deleted_files, ["pc-file-2"])
+            self.assertEqual(r_no_del["deleted"], 0)
+            self.assertEqual(deleted_files, [])
             backups_final = json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8"))
             self.assertIn(ch1_hash, backups_final)
-            self.assertNotIn(ch2_hash, backups_final)
-            self.assertIn(other_hash, backups_final)
+            self.assertIn(ch2_hash, backups_final)
+
+
+class TestPhase1ACloudDeletePolicy(unittest.TestCase):
+    def test_legacy_true_config_migrates_to_policy_v2_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            cfg_path = state_dir / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "googleClientId": "cid-1",
+                        "deleteDriveBackupOnLocalDelete": True,
+                        "backupDownloadedChapters": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = bridge._load_config(state_dir)
+            self.assertEqual(loaded["cloudDeletePolicyVersion"], 2)
+            self.assertFalse(loaded["deleteDriveBackupOnLocalDelete"])
+            self.assertFalse(loaded["windowsVaultEnabled"])
+            persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["cloudDeletePolicyVersion"], 2)
+            self.assertFalse(persisted["deleteDriveBackupOnLocalDelete"])
+
+            # Also verify cloudDeletePolicyVersion = 1 triggers migration.
+            cfg_path.write_text(
+                json.dumps({"cloudDeletePolicyVersion": 1, "deleteDriveBackupOnLocalDelete": True}),
+                encoding="utf-8",
+            )
+            loaded_v1 = bridge._load_config(state_dir)
+            self.assertEqual(loaded_v1["cloudDeletePolicyVersion"], 2)
+            self.assertFalse(loaded_v1["deleteDriveBackupOnLocalDelete"])
+
+    def test_missing_chapter_not_downloaded_and_incomplete_scan_cause_zero_drive_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            ch_hash = compute_chapter_hash(10, "/m/1", "/c/1")
+            backups = {
+                ch_hash: {
+                    "driveFileId": "drv-cbz-1",
+                    "folderId": "folder-1",
+                    "mangaKey": "10|/m/1",
+                    "chapterUrl": "/c/1",
+                    "fileName": "Ch. 001.cbz",
+                    "sizeBytes": 100,
+                    "uploadedAtMs": 1000,
+                }
+            }
+            (state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).write_text(
+                json.dumps(backups), encoding="utf-8"
+            )
+
+            mutations: list[tuple[str, str]] = []
+
+            def strict_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                mutations.append((method, url))
+                raise AssertionError(f"Zero Drive mutations allowed, got {method} {url}")
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=strict_transport, clock=lambda: 1000.0)
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "email": "user@example.com",
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+            suwayomi = SuwayomiClient()
+
+            # 1) Missing chapter row in Suwayomi
+            lib_missing_ch = SuwayomiLibraryData(
+                mangas=[SuwayomiManga(id=1, source_id=10, url="/m/1", title="M1", chapters=[])]
+            )
+            r1 = bridge.sync_downloaded_chapters_to_drive(
+                drive, suwayomi, lib_missing_ch, {"deleteDriveBackupOnLocalDelete": True}, state_dir, now_ms=2000
+            )
+            self.assertEqual(r1["deleted"], 0)
+            self.assertEqual(mutations, [])
+
+            # 2) Present but not downloaded
+            lib_not_dl = SuwayomiLibraryData(
+                mangas=[
+                    SuwayomiManga(
+                        id=1,
+                        source_id=10,
+                        url="/m/1",
+                        title="M1",
+                        chapters=[SuwayomiChapter(id=11, url="/c/1", name="Ch 1", is_downloaded=False)],
+                    )
+                ]
+            )
+            r2 = bridge.sync_downloaded_chapters_to_drive(
+                drive, suwayomi, lib_not_dl, {"deleteDriveBackupOnLocalDelete": True}, state_dir, now_ms=3000
+            )
+            self.assertEqual(r2["deleted"], 0)
+            self.assertEqual(mutations, [])
+
+            # 3) Incomplete scan (mangas_complete=False) with a new downloaded chapter -> zero Drive mutations
+            lib_incomplete = SuwayomiLibraryData(
+                mangas=[
+                    SuwayomiManga(
+                        id=1,
+                        source_id=10,
+                        url="/m/1",
+                        title="M1",
+                        chapters=[SuwayomiChapter(id=12, url="/c/2", name="Ch 2", is_downloaded=True)],
+                    )
+                ],
+                mangas_complete=False,
+            )
+            r3 = bridge.sync_downloaded_chapters_to_drive(
+                drive, suwayomi, lib_incomplete, {"backupDownloadedChapters": True}, state_dir, now_ms=4000
+            )
+            self.assertEqual((r3["uploaded"], r3["deleted"]), (0, 0))
+            self.assertEqual(mutations, [])
+
+            # Local backup record remains intact.
+            stored = json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8"))
+            self.assertIn(ch_hash, stored)
+
+    def test_trash_drive_file_revalidates_all_guards_uses_patch_never_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            ch_hash = compute_chapter_hash(10, "/m/1", "/c/1")
+            manga_key = compute_manga_key_prop(10, "/m/1")
+            local_backups = {
+                ch_hash: {
+                    "driveFileId": "drv-cbz-1",
+                    "folderId": "folder-1",
+                    "mangaKey": manga_key,
+                    "chapterUrl": "/c/1",
+                    "fileName": "Ch. 001.cbz",
+                    "sizeBytes": 123,
+                    "uploadedAtMs": 1000,
+                }
+            }
+            (state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).write_text(
+                json.dumps(local_backups), encoding="utf-8"
+            )
+
+            file_meta: dict[str, object] = {
+                "id": "drv-cbz-1",
+                "name": "Ch. 001.cbz",
+                "trashed": False,
+                "capabilities": {"canTrash": True},
+                "appProperties": {
+                    "tachimeowmiRole": "chapter_cbz",
+                    "tachimeowmiMangaKey": manga_key,
+                    "tachimeowmiChapterHash": ch_hash,
+                },
+            }
+            requests_seen: list[tuple[str, str, bytes | None]] = []
+
+            def transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                requests_seen.append((method, url, body))
+                self.assertNotEqual(method, "DELETE", "HTTP DELETE must NEVER be called!")
+                if method == "GET" and "/files/drv-cbz-1" in url:
+                    self.assertIn("capabilities%28canTrash%29", url)
+                    self.assertIn("appProperties", url)
+                    return HttpResponse(200, {}, json.dumps(file_meta).encode("utf-8"))
+                if method == "PATCH" and "/files/drv-cbz-1" in url:
+                    payload = json.loads((body or b"{}").decode("utf-8"))
+                    self.assertEqual(payload, {"trashed": True})
+                    return HttpResponse(200, {}, json.dumps({"id": "drv-cbz-1", "name": "Ch. 001.cbz", "trashed": True}).encode("utf-8"))
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=transport, clock=lambda: 1000.0)
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "email": "owner@example.com",
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+
+            # Guard 1: account mismatch -> zero HTTP calls, local backup preserved.
+            with self.assertRaises(DriveTrashDeniedError):
+                bridge.trash_chapter_backup(drive, state_dir, ch_hash, expected_account_email="other@example.com")
+            self.assertEqual(requests_seen, [])
+            self.assertIn(ch_hash, json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8")))
+
+            # Guard 2: appDataFolder forbidden -> zero HTTP calls.
+            with self.assertRaises(DriveTrashDeniedError):
+                drive.trash_drive_file("appDataFolder", "owner@example.com", manga_key, ch_hash)
+            self.assertEqual(requests_seen, [])
+
+            # Guard 3: canTrash=False -> zero PATCH, local backup preserved intact!
+            file_meta["capabilities"] = {"canTrash": False}
+            with self.assertRaises(DriveTrashDeniedError):
+                bridge.trash_chapter_backup(drive, state_dir, ch_hash, expected_account_email="owner@example.com")
+            self.assertEqual([m for m, _, _ in requests_seen], ["GET"])
+            self.assertIn(ch_hash, json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8")))
+
+            # Guard 4: wrong role -> denied, no PATCH.
+            requests_seen.clear()
+            file_meta["capabilities"] = {"canTrash": True}
+            file_meta["appProperties"] = {
+                "tachimeowmiRole": "sync_envelope",
+                "tachimeowmiMangaKey": manga_key,
+                "tachimeowmiChapterHash": ch_hash,
+            }
+            with self.assertRaises(DriveTrashDeniedError):
+                drive.trash_drive_file("drv-cbz-1", "owner@example.com", manga_key, ch_hash)
+            self.assertEqual([m for m, _, _ in requests_seen], ["GET"])
+
+            # Guard 5: wrong hash or mangaKey -> denied, no PATCH.
+            requests_seen.clear()
+            file_meta["appProperties"] = {
+                "tachimeowmiRole": "chapter_cbz",
+                "tachimeowmiMangaKey": manga_key,
+                "tachimeowmiChapterHash": "deadbeef",
+            }
+            with self.assertRaises(DriveTrashDeniedError):
+                drive.trash_drive_file("drv-cbz-1", "owner@example.com", manga_key, ch_hash)
+            self.assertEqual([m for m, _, _ in requests_seen], ["GET"])
+
+            # Guard 6: already trashed -> denied, no PATCH.
+            requests_seen.clear()
+            file_meta["trashed"] = True
+            file_meta["appProperties"] = {
+                "tachimeowmiRole": "chapter_cbz",
+                "tachimeowmiMangaKey": manga_key,
+                "tachimeowmiChapterHash": ch_hash,
+            }
+            with self.assertRaises(DriveTrashDeniedError):
+                drive.trash_drive_file("drv-cbz-1", "owner@example.com", manga_key, ch_hash)
+            self.assertEqual([m for m, _, _ in requests_seen], ["GET"])
+
+            # Valid explicit trash: GET + PATCH {"trashed": true}, NEVER DELETE, local record removed.
+            requests_seen.clear()
+            file_meta["trashed"] = False
+            res = bridge.trash_chapter_backup(drive, state_dir, ch_hash, expected_account_email="owner@example.com")
+            self.assertTrue(res["trashed"])
+            self.assertEqual([m for m, _, _ in requests_seen], ["GET", "PATCH"])
+            self.assertEqual(
+                json.loads((state_dir / bridge.DRIVE_CHAPTER_BACKUPS_FILENAME).read_text(encoding="utf-8")),
+                {},
+            )
+            # Legacy delete_drive_file must not exist on GoogleDriveClient.
+            self.assertFalse(hasattr(drive, "delete_drive_file"))
+
+
+class TestPhase1BStrictValidationAndCollapseBrake(unittest.TestCase):
+    @staticmethod
+    def _make_manga_node(i: int, *, categories: list[str] | None = None) -> dict[str, object]:
+        return {
+            "id": 1000 + i,
+            "sourceId": "10",
+            "url": f"/m/{i:04d}",
+            "title": f"Manga {i:04d}",
+            "inLibrary": True,
+            "inLibraryAt": "1700000000",
+            "categories": {"nodes": [{"name": c} for c in (categories or [])]},
+            "chapters": _complete_collection([]),
+            "trackRecords": {"nodes": []},
+        }
+
+    @staticmethod
+    def _make_snapshot(count: int, *, ts: int = 5000, vault_indices: set[int] | None = None, identity: str = "http://127.0.0.1:4567") -> dict[str, object]:
+        mangas: dict[str, object] = {}
+        vault_set = vault_indices or set()
+        for i in range(count):
+            cats = ["SecretVault"] if i in vault_set else ["Reading"]
+            title = f"Vault Secret {i:04d}" if i in vault_set else f"Public Title {i:04d}"
+            mangas[f"10|/m/{i:04d}"] = {
+                "metaSig": {
+                    "title": title,
+                    "artist": None,
+                    "author": None,
+                    "description": None,
+                    "genre": [],
+                    "status": 0,
+                    "thumbnailUrl": None,
+                    "favorite": True,
+                    "categories": sorted(cats),
+                    "updateStrategy": 0,
+                },
+                "updatedAt": ts,
+                "chapters": {},
+                "tracks": {},
+            }
+        return {
+            "schemaVersion": 1,
+            "lastSyncedAtMs": ts,
+            "libraryIdentity": identity,
+            "extensionRepos": {},
+            "extensions": {},
+            "categories": {"Reading": {"order": 1, "updatedAt": ts}},
+            "manga": mangas,
+        }
+
+    def test_complete_500_vs_incomplete_499_vs_malformed_and_schema_fallback(self) -> None:
+        all_500 = [self._make_manga_node(i) for i in range(500)]
+        snapshot = self._make_snapshot(500)
+
+        # 1) 500/500 complete -> 0 removals
+        def gql_500(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "TachiMeowmiLibrary" in query:
+                return {"categories": _complete_collection([]), "mangas": _complete_collection(all_500)}
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_500 = SuwayomiClient(graphql_caller=gql_500).fetch_library()
+        self.assertTrue(lib_500.mangas_complete)
+        self.assertTrue(lib_500.categories_complete)
+        env_500 = build_local_envelope(lib_500, snapshot=snapshot, now_ms=10000)
+        self.assertEqual(env_500.deletedManga, [])
+
+        # 2) 499/500 count mismatch (totalCount=500, len=499) -> mangas_complete=False -> 0 removals
+        def gql_499_mismatch(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "TachiMeowmiLibrary" in query:
+                return {
+                    "categories": _complete_collection([]),
+                    "mangas": {
+                        "totalCount": 500,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": all_500[:499],
+                    },
+                }
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_499 = SuwayomiClient(graphql_caller=gql_499_mismatch).fetch_library()
+        self.assertFalse(lib_499.mangas_complete)
+        self.assertEqual(build_local_envelope(lib_499, snapshot=snapshot, now_ms=10000).deletedManga, [])
+
+        # 3) 499/500 with unretrieved hasNextPage=True (missing endCursor) -> mangas_complete=False -> 0 removals
+        def gql_499_has_next(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "TachiMeowmiLibrary" in query:
+                return {
+                    "categories": _complete_collection([]),
+                    "mangas": {
+                        "totalCount": 500,
+                        "pageInfo": {"hasNextPage": True, "endCursor": None},
+                        "nodes": all_500[:499],
+                    },
+                }
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_has_next = SuwayomiClient(graphql_caller=gql_499_has_next).fetch_library()
+        self.assertFalse(lib_has_next.mangas_complete)
+        self.assertEqual(build_local_envelope(lib_has_next, snapshot=snapshot, now_ms=10000).deletedManga, [])
+
+        # 4) Null / malformed node (zero silent skipping!) -> mangas_complete=False -> 0 removals
+        bad_nodes: list[object] = list(all_500[:499]) + [None]
+        def gql_null_node(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "TachiMeowmiLibrary" in query:
+                return {
+                    "categories": _complete_collection([]),
+                    "mangas": {
+                        "totalCount": 500,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": bad_nodes,
+                    },
+                }
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_null = SuwayomiClient(graphql_caller=gql_null_node).fetch_library()
+        self.assertFalse(lib_null.mangas_complete)
+        self.assertEqual(build_local_envelope(lib_null, snapshot=snapshot, now_ms=10000).deletedManga, [])
+
+        # 5) Schema fallback when server rejects totalCount/pageInfo -> marks incomplete cleanly
+        def gql_legacy_schema(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "pageInfo" in query:
+                raise SuwayomiError("Suwayomi GraphQL error: Cannot query field 'pageInfo' on type 'MangaNodeList'.")
+            if "TachiMeowmiLibraryLegacy" in query:
+                return {"categories": {"nodes": []}, "mangas": {"nodes": all_500[:10]}}
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_legacy = SuwayomiClient(graphql_caller=gql_legacy_schema).fetch_library()
+        self.assertFalse(lib_legacy.mangas_complete)
+        self.assertFalse(lib_legacy.categories_complete)
+        self.assertEqual(len(lib_legacy.incomplete_chapter_manga_keys), 10)
+
+        # 6) Successful multi-page pagination (mangas + nested chapters) -> complete=True
+        def gql_paginated(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            if "TachiMeowmiLibrary" in query:
+                m0 = self._make_manga_node(0)
+                m0["chapters"] = {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": True, "endCursor": "ch-cur-1"},
+                    "nodes": [{"id": 1, "url": "/c/1", "name": "Ch 1"}],
+                }
+                return {
+                    "categories": _complete_collection([{"id": 1, "name": "Reading", "order": 1, "default": False}]),
+                    "mangas": {
+                        "totalCount": 2,
+                        "pageInfo": {"hasNextPage": True, "endCursor": "m-cur-1"},
+                        "nodes": [m0],
+                    },
+                }
+            if "TachiMeowmiMangasPage" in query:
+                self.assertEqual((variables or {}).get("after"), "m-cur-1")
+                return {
+                    "mangas": {
+                        "totalCount": 2,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [self._make_manga_node(1)],
+                    }
+                }
+            if "TachiMeowmiChaptersPage" in query:
+                self.assertEqual((variables or {}).get("after"), "ch-cur-1")
+                return {
+                    "chapters": {
+                        "totalCount": 2,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{"id": 2, "url": "/c/2", "name": "Ch 2"}],
+                    }
+                }
+            return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+        lib_paged = SuwayomiClient(graphql_caller=gql_paginated).fetch_library()
+        self.assertTrue(lib_paged.mangas_complete)
+        self.assertTrue(lib_paged.categories_complete)
+        self.assertEqual(lib_paged.incomplete_chapter_manga_keys, set())
+        self.assertEqual(len(lib_paged.mangas), 2)
+        self.assertEqual([c.url for c in lib_paged.mangas[0].chapters], ["/c/1", "/c/2"])
+
+    def test_find_existing_mangas_tristate_and_real_single_removal(self) -> None:
+        responses: dict[str, object] = {
+            "/absent": {"mangas": {"nodes": [{"id": 1, "sourceId": "10", "url": "/absent", "title": "A"}]}},
+            "/null": {"mangas": {"nodes": [{"id": 2, "sourceId": "10", "url": "/null", "title": "N", "inLibrary": None}]}},
+            "/nonbool": {"mangas": {"nodes": [{"id": 3, "sourceId": "10", "url": "/nonbool", "title": "NB", "inLibrary": 0}]}},
+            "/true": {"mangas": {"nodes": [{"id": 4, "sourceId": "10", "url": "/true", "title": "T", "inLibrary": True}]}},
+            "/conflict": {
+                "mangas": {
+                    "nodes": [
+                        {"id": 5, "sourceId": "10", "url": "/conflict", "title": "C1", "inLibrary": False},
+                        {"id": 6, "sourceId": "10", "url": "/conflict", "title": "C2", "inLibrary": True},
+                    ]
+                }
+            },
+            "/empty": {"mangas": {"nodes": []}},
+            "/false": {"mangas": {"nodes": [{"id": 7, "sourceId": "10", "url": "/false", "title": "F", "inLibrary": False}]}},
+        }
+
+        def caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            url = str((variables or {}).get("url") or "")
+            if url == "/error":
+                raise SuwayomiError("boom")
+            return responses[url]  # type: ignore[return-value]
+
+        client = SuwayomiClient(graphql_caller=caller)
+        keys = [
+            (10, "/absent"),
+            (10, "/null"),
+            (10, "/nonbool"),
+            (10, "/true"),
+            (10, "/conflict"),
+            (10, "/error"),
+            (10, "/empty"),
+            (10, "/false"),
+        ]
+        res = client.find_existing_mangas(keys)
+        self.assertEqual(res[(10, "/absent")].status, MangaPresenceStatus.UNKNOWN)
+        self.assertEqual(res[(10, "/null")].status, MangaPresenceStatus.UNKNOWN)
+        self.assertEqual(res[(10, "/nonbool")].status, MangaPresenceStatus.UNKNOWN)
+        self.assertEqual(res[(10, "/true")].status, MangaPresenceStatus.IN_LIBRARY_TRUE)
+        self.assertEqual(res[(10, "/conflict")].status, MangaPresenceStatus.UNKNOWN)
+        self.assertEqual(res[(10, "/error")].status, MangaPresenceStatus.UNKNOWN)
+        self.assertEqual(res[(10, "/empty")].status, MangaPresenceStatus.NOT_FOUND)
+        self.assertEqual(res[(10, "/false")].status, MangaPresenceStatus.EXPLICIT_FALSE)
+
+        # End-to-end: 10 titles in snapshot -> 2 missing from complete scan:
+        # /m/0008 has UNKNOWN -> kept untouched (zero removal tombstone AND zero re-import!)
+        # /m/0009 has EXPLICIT_FALSE -> exactly 1 removal tombstone!
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            snap = self._make_snapshot(10, ts=5000)
+            (state_dir / "sync_snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+
+            remote_env = SyncEnvelopeV1(
+                lastWriterPlatform="android",
+                manga=[SyncMangaV1(source=10, url=f"/m/{i:04d}", title=f"Manga {i:04d}", updatedAt=5000) for i in range(10)],
+            )
+            drive_transport, drive_store, _ = _make_fake_appdata_transport(
+                {"rem-1": (device_sync_filename("11111111-1111-4111-8111-111111111111"), encode_gzip_json(remote_env), '"e1"', "2026-01-01T00:00:00Z")}
+            )
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "email": "user@example.com"})
+
+            import_calls: list[bytes] = []
+            present_8 = [self._make_manga_node(i) for i in range(8)]
+
+            def e2e_gql(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {"categories": _complete_collection([]), "mangas": _complete_collection(present_8)}
+                if "FindManga" in query:
+                    u = str((variables or {}).get("url") or "")
+                    if u == "/m/0008":
+                        return {"mangas": {"nodes": [{"id": 1008, "sourceId": "10", "url": "/m/0008", "title": "M8", "inLibrary": None}]}}
+                    if u == "/m/0009":
+                        return {"mangas": {"nodes": [{"id": 1009, "sourceId": "10", "url": "/m/0009", "title": "M9", "inLibrary": False}]}}
+                    return {"mangas": {"nodes": []}}
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            suwayomi = SuwayomiClient(
+                graphql_caller=e2e_gql,
+                multipart_caller=lambda u, h, b, t: (import_calls.append(b) or (200, b"{}")),
+            )
+            res_sync = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=10000)
+            self.assertFalse(res_sync["paused"])
+            self.assertEqual(import_calls, [])  # /m/0008 (UNKNOWN) was NOT re-imported!
+
+            pc_file = next(r for r in drive_store.values() if r["id"] != "rem-1")
+            written_env = decode_gzip_json(pc_file["bytes"])  # type: ignore[arg-type]
+            self.assertEqual([(tb.source, tb.url) for tb in written_env.deletedManga], [(10, "/m/0009")])
+            self.assertIn("/m/0008", {m.url for m in written_env.manga})
+
+    def test_collapse_brake_500_to_0_500_to_1_wrong_library_vault_samples_and_token_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            # 500 titles in snapshot where indices 0..4 are Vault titles.
+            snap = self._make_snapshot(500, ts=5000, vault_indices={0, 1, 2, 3, 4})
+            (state_dir / "sync_snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+            (state_dir / bridge.VAULT_HIDDEN_CATEGORIES_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "hiddenCategoryNames": ["SecretVault"],
+                        "hiddenMangaKeys": [f"10|/m/{i:04d}" for i in range(5)],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            drive_transport, drive_store, drive_log = _make_fake_appdata_transport(
+                {"rem-1": (SYNC_FILENAME, encode_gzip_json(SyncEnvelopeV1()), '"e1"', "2026-01-01T00:00:00Z")}
+            )
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "email": "Reader@Example.com"})
+
+            current_nodes: list[dict[str, object]] = []
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {"categories": _complete_collection([]), "mangas": _complete_collection(current_nodes)}
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            suwayomi = SuwayomiClient(graphql_caller=gql_caller)
+
+            # 1) 500 -> 0 zero-out pauses with pending_removal_review.json & ZERO Vault titles in samples!
+            r_zero1 = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=10000)
+            self.assertTrue(r_zero1["paused"])
+            self.assertEqual(r_zero1["pauseReason"], "zero_out")
+            self.assertEqual(drive_log, [])  # Zero Drive writes while paused!
+
+            review_path = state_dir / bridge.PENDING_REMOVAL_REVIEW_FILENAME
+            self.assertTrue(review_path.is_file())
+            review1 = json.loads(review_path.read_text(encoding="utf-8"))
+            self.assertEqual(review1["accountEmail"], "reader@example.com")
+            self.assertEqual(review1["snapshotTimestamp"], 5000)
+            self.assertEqual(review1["currentCount"], 0)
+            self.assertEqual(len(review1["sampleNonVaultTitles"]), 5)
+            for title in review1["sampleNonVaultTitles"]:
+                self.assertNotIn("Vault", title)
+                self.assertTrue(title.startswith("Public Title"))
+
+            # 2) Second empty scan is NEVER treated as consent!
+            r_zero2 = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=11000)
+            self.assertTrue(r_zero2["paused"])
+            self.assertEqual(r_zero2["pauseReason"], "zero_out")
+            self.assertEqual(drive_log, [])
+
+            # 3) 500 -> 1 triggers large_drop AND changes candidate set, invalidating the old token!
+            current_nodes = [self._make_manga_node(5)]
+            r_mismatch = bridge.run_sync_once(
+                drive,
+                suwayomi,
+                state_dir=state_dir,
+                now_ms=12000,
+                confirm_removal_token=review1["token"],
+            )
+            self.assertTrue(r_mismatch["paused"])
+            self.assertEqual(r_mismatch["pauseReason"], "large_drop")
+            self.assertEqual(drive_log, [])
+            review2 = json.loads(review_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(review2["token"], review1["token"])
+
+            # 4) Wrong library (5 completely different titles -> 0 overlap) pauses with wrong_library!
+            current_nodes = [self._make_manga_node(900 + i) for i in range(5)]
+            r_wrong = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=13000)
+            self.assertTrue(r_wrong["paused"])
+            self.assertEqual(r_wrong["pauseReason"], "wrong_library")
+            self.assertEqual(drive_log, [])
+
+            # 5) Explicit confirm with matching token executes pending removals and clears review file!
+            current_nodes = [self._make_manga_node(5)]
+            r_refresh = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=14000)
+            valid_token = r_refresh["pendingRemovalReview"]["token"]
+            r_confirmed = bridge.run_sync_once(
+                drive,
+                suwayomi,
+                state_dir=state_dir,
+                now_ms=15000,
+                confirm_removal_token=valid_token,
+            )
+            self.assertFalse(r_confirmed["paused"])
+            self.assertFalse(review_path.exists())
+            pc_file = next(r for r in drive_store.values() if r["id"] != "rem-1")
+            written_env = decode_gzip_json(pc_file["bytes"])  # type: ignore[arg-type]
+            # 494 non-vault missing titles removed (500 - 5 withheld vault - 1 remaining present).
+            self.assertEqual(len(written_env.deletedManga), 494)
+
+    def test_incomplete_scan2_preserves_prior_trusted_snapshot_and_skips_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            prior_snap = self._make_snapshot(2, ts=5000)
+            (state_dir / "sync_snapshot.json").write_text(json.dumps(prior_snap), encoding="utf-8")
+
+            drive_transport, _, drive_log = _make_fake_appdata_transport(
+                {"rem-1": (SYNC_FILENAME, encode_gzip_json(SyncEnvelopeV1()), '"e1"', "2026-01-01T00:00:00Z")}
+            )
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+
+            lib_calls = [0]
+            two_nodes = [self._make_manga_node(0), self._make_manga_node(1)]
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    lib_calls[0] += 1
+                    # Scan 1 and mid-sync fetch are complete; Scan 2 (3rd call) is incomplete (1/2)!
+                    if lib_calls[0] <= 2:
+                        return {
+                            "categories": _complete_collection([{"id": 1, "name": "Reading", "order": 1, "default": False}]),
+                            "mangas": _complete_collection(two_nodes),
+                        }
+                    return {
+                        "categories": {"totalCount": 1, "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": []},
+                        "mangas": {"totalCount": 2, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [two_nodes[0]]},
+                    }
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            suwayomi = SuwayomiClient(graphql_caller=gql_caller)
+            bridge.run_sync_once(
+                drive,
+                suwayomi,
+                state_dir=state_dir,
+                now_ms=10000,
+                config={"backupDownloadedChapters": True},
+            )
+            saved_snap = json.loads((state_dir / "sync_snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_snap["manga"], prior_snap["manga"])
+            self.assertEqual(saved_snap["categories"], prior_snap["categories"])
+            self.assertFalse(any("spaces=drive" in u for _, u in drive_log))
+
+
+class TestPhase1CVaultBoundary(unittest.TestCase):
+    def test_vault_and_mixed_manga_withheld_by_default_and_synced_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            remote_env = SyncEnvelopeV1(
+                lastWriterPlatform="android",
+                categories=[
+                    SyncCategoryV1(name="Reading", order=1, isHiddenVault=False, updatedAt=5000),
+                    SyncCategoryV1(name="PrivateShelf", order=2, isHiddenVault=True, updatedAt=5000),
+                ],
+                manga=[
+                    SyncMangaV1(source=1, url="/public", title="Public", categories=["Reading"], updatedAt=5000),
+                    SyncMangaV1(source=1, url="/vault-only", title="Vault Only", categories=["PrivateShelf"], updatedAt=5000),
+                    SyncMangaV1(
+                        source=1,
+                        url="/mixed",
+                        title="Mixed Privacy",
+                        categories=["Reading", "PrivateShelf"],
+                        updatedAt=5000,
+                    ),
+                    SyncMangaV1(
+                        source=1,
+                        url="/prior-vault",
+                        title="Prior Local Vault",
+                        categories=["PrivateShelf"],
+                        updatedAt=5000,
+                    ),
+                ],
+            )
+            drive_transport, drive_store, _ = _make_fake_appdata_transport(
+                {"rem-1": (SYNC_FILENAME, encode_gzip_json(remote_env), '"e1"', "2026-01-01T00:00:00Z")}
+            )
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens(
+                {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expires_at": 9000,
+                    "scope": f"{DRIVE_APPDATA_SCOPE} {DRIVE_FILE_SCOPE}",
+                }
+            )
+
+            # Suppose /prior-vault was previously imported locally before Vault Option B was off.
+            prior_local_nodes = [
+                {
+                    "id": 20,
+                    "sourceId": "1",
+                    "url": "/prior-vault",
+                    "title": "Prior Local Vault",
+                    "inLibrary": True,
+                    "categories": {"nodes": [{"name": "PrivateShelf"}]},
+                    "chapters": _complete_collection(
+                        [{"id": 200, "url": "/c/1", "name": "Ch 1", "chapterNumber": 1.0, "isDownloaded": True}]
+                    ),
+                    "trackRecords": {"nodes": []},
+                }
+            ]
+            created_cats: list[str] = []
+            removed_in_lib: list[tuple[int, bool]] = []
+            imported_urls: list[str] = []
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {
+                        "categories": _complete_collection(
+                            [{"id": 2, "name": "PrivateShelf", "order": 2, "default": False}]
+                        ),
+                        "mangas": _complete_collection(prior_local_nodes),
+                    }
+                if "FindManga" in query:
+                    return {"mangas": {"nodes": []}}
+                if "createCategory" in query:
+                    name = str(((variables or {}).get("input") or {}).get("name") or "")  # type: ignore[union-attr]
+                    created_cats.append(name)
+                    return {"createCategory": {"category": {"id": 99, "name": name}}}
+                if "updateManga(" in query:
+                    inp = (variables or {}).get("input") or {}
+                    removed_in_lib.append((int(inp["id"]), bool(inp["patch"]["inLibrary"])))  # type: ignore[index]
+                    return {}
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            def capture_import(url: str, headers: dict[str, str], body: bytes, timeout: int) -> tuple[int, bytes]:
+                marker = b"Content-Type: application/gzip\r\n\r\n"
+                start = body.index(marker) + len(marker)
+                end = body.rindex(b"\r\n--")
+                root = _decode_pb_fields(gzip.decompress(body[start:end]))
+                for f, w, v in root:
+                    if f == 1 and w == 2:
+                        mf = _decode_pb_fields(v)  # type: ignore[arg-type]
+                        imported_urls.append(next(x for fn, _, x in mf if fn == 2).decode("utf-8"))  # type: ignore[union-attr]
+                return 200, b"{}"
+
+            suwayomi = SuwayomiClient(
+                graphql_caller=gql_caller,
+                multipart_caller=capture_import,
+                binary_get_caller=lambda u, h, t: (_ for _ in ()).throw(AssertionError("Vault chapter must NOT be backed up!")),
+            )
+
+            # Default config (windowsVaultEnabled=False):
+            bridge.run_sync_once(
+                drive,
+                suwayomi,
+                state_dir=state_dir,
+                now_ms=10000,
+                config={"backupDownloadedChapters": True},
+            )
+            # Vault & mixed manga NOT imported; only /public imported.
+            self.assertEqual(imported_urls, ["/public"])
+            # Vault category NOT created; only Reading created.
+            self.assertEqual(created_cats, ["Reading"])
+            # Prior local Vault manga NOT purged!
+            self.assertEqual(removed_in_lib, [])
+            # ZERO deletion tombstones for withheld Vault entities!
+            pc_file = next(r for r in drive_store.values() if r["id"] != "rem-1")
+            written_env = decode_gzip_json(pc_file["bytes"])  # type: ignore[arg-type]
+            self.assertEqual(written_env.deletedManga, [])
+            self.assertEqual(written_env.deletedCategories, [])
+
+            # vault_hidden_categories.json written with sorted deduplicated entries.
+            vault_json = json.loads((state_dir / bridge.VAULT_HIDDEN_CATEGORIES_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(vault_json["hiddenCategoryNames"], ["PrivateShelf"])
+            self.assertEqual(
+                vault_json["hiddenMangaKeys"],
+                ["1|/mixed", "1|/prior-vault", "1|/vault-only"],
+            )
+
+            # With windowsVaultEnabled=True: Vault & mixed manga ARE planned for import!
+            plan_enabled = plan_suwayomi_updates(
+                SuwayomiLibraryData(),
+                remote_env,
+                windows_vault_enabled=True,
+            )
+            self.assertEqual(sorted(plan_enabled.categories_to_create), ["PrivateShelf", "Reading"])
+            self.assertEqual(
+                sorted(m.url for m in plan_enabled.missing_manga_to_import),
+                ["/mixed", "/prior-vault", "/public", "/vault-only"],
+            )
+
+
+class TestPhase1DPerDeviceAndConvergence(unittest.TestCase):
+    def test_distinct_uuid_install_ids_clone_rotation_and_state_dir_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            d1, d2 = Path(tmp1), Path(tmp2)
+            # Identical hostnames/machine_id in two fresh state dirs -> distinct UUID v4 installIds!
+            id1 = load_or_create_device_identity(d1, machine_id="same-host", now_ms=1000)
+            id2 = load_or_create_device_identity(d2, machine_id="same-host", now_ms=1000)
+            self.assertNotEqual(id1["installId"], id2["installId"])
+            self.assertNotIn("same-host", id1["installId"])
+            self.assertTrue(device_sync_filename(id1["installId"]).startswith("tachimeowmi_device_"))
+
+            # Stable reload in same dir keeps identical installId.
+            id1_again = load_or_create_device_identity(d1, machine_id="same-host", now_ms=2000)
+            self.assertEqual(id1_again["installId"], id1["installId"])
+            self.assertFalse(id1_again["rotated"])
+
+            # Cloned state dir (copied device_identity.json to d2) rotates installId automatically!
+            (d2 / "device_identity.json").write_text(
+                (d1 / "device_identity.json").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            rotated = load_or_create_device_identity(d2, machine_id="same-host", now_ms=3000)
+            self.assertTrue(rotated["rotated"])
+            self.assertNotEqual(rotated["installId"], id1["installId"])
+
+            # Different machine fingerprint on same path also rotates installId!
+            rotated_host = load_or_create_device_identity(d1, machine_id="different-host", now_ms=4000)
+            self.assertTrue(rotated_host["rotated"])
+            self.assertNotEqual(rotated_host["installId"], id1["installId"])
+
+            # Single-writer sync.lock blocks concurrent live writer, and recovers from stale lock.
+            with StateDirLock(d1):
+                with self.assertRaises(SyncLockError):
+                    StateDirLock(d1).acquire()
+            # Stale lock (ancient timestamp) is safely recovered.
+            (d1 / "sync.lock").write_text(
+                json.dumps({"pid": 999999, "host": "other-box", "createdAt": 1.0, "token": "stale"}),
+                encoding="utf-8",
+            )
+            with StateDirLock(d1, stale_after_seconds=60.0, clock=lambda: 1000.0):
+                self.assertTrue((d1 / "sync.lock").is_file())
+            self.assertFalse((d1 / "sync.lock").exists())
+
+    def test_commutative_associative_idempotent_nway_reduction(self) -> None:
+        # Case 1: X hidden @100 vs Y public @99 (plus Z Windows None @200) -> True in ALL 6 permutations & 2nd sync!
+        cat_x = SyncEnvelopeV1(
+            categories=[SyncCategoryV1(name="Secret", order=6, flags=1, shelfKind="READING", isHiddenVault=True, updatedAt=100)],
+            panelBookmarks=[
+                SyncPanelBookmarkV1(bookmarkKey="bm-a", source=1, mangaUrl="/m", chapterUrl="/c", createdAt=50),
+                SyncPanelBookmarkV1(bookmarkKey="bm-b", source=1, mangaUrl="/m", chapterUrl="/c", createdAt=50),
+            ],
+            deletedPanelBookmarks=[SyncBookmarkTombstoneV1(bookmarkKey="bm-a", deletedAt=120)],
+        )
+        cat_y = SyncEnvelopeV1(
+            categories=[SyncCategoryV1(name="Secret", order=2, flags=4, shelfKind="CUSTOM", isHiddenVault=False, updatedAt=99)],
+            panelBookmarks=[
+                SyncPanelBookmarkV1(bookmarkKey="bm-a", source=1, mangaUrl="/m", chapterUrl="/c", createdAt=50),
+                SyncPanelBookmarkV1(bookmarkKey="bm-b", source=1, mangaUrl="/m", chapterUrl="/c", createdAt=50),
+            ],
+            deletedPanelBookmarks=[SyncBookmarkTombstoneV1(bookmarkKey="bm-b", deletedAt=130)],
+        )
+        cat_z_win = SyncEnvelopeV1(
+            categories=[SyncCategoryV1(name="Secret", order=5, flags=0, shelfKind=None, isHiddenVault=None, updatedAt=200)],
+        )
+
+        # Pairwise X vs Y in both orders + 2nd idempotent sync
+        xy = reduce_envelopes([cat_x, cat_y])
+        yx = reduce_envelopes([cat_y, cat_x])
+        self.assertTrue(envelopes_content_equal(xy, yx))
+        self.assertEqual(xy.categories[0].isHiddenVault, True)
+        # Both independent bookmark removals survive in both orders!
+        self.assertEqual(xy.panelBookmarks, [])
+        self.assertEqual([tb.bookmarkKey for tb in xy.deletedPanelBookmarks], ["bm-a", "bm-b"])
+        # 2nd idempotent sync
+        xy2 = reduce_envelopes([xy, cat_x, cat_y])
+        self.assertTrue(envelopes_content_equal(xy, xy2))
+
+        # 3-way with Windows None @200 across all permutations -> still isHiddenVault=True!
+        import itertools
+
+        results_3way = [reduce_envelopes(list(perm)) for perm in itertools.permutations([cat_x, cat_y, cat_z_win])]
+        for r in results_3way:
+            self.assertEqual(r.categories[0].isHiddenVault, True)
+            self.assertTrue(envelopes_content_equal(r, results_3way[0]))
+
+        # Equal-timestamp tie-breakers: category.order 6 vs 2 -> 2; flags 1 vs 4 -> 4; shelfKind "CUSTOM" < "READING"
+        eq_a = SyncEnvelopeV1(
+            categories=[SyncCategoryV1(name="Shelf", order=6, flags=1, shelfKind="READING", isHiddenVault=True, updatedAt=500)],
+            manga=[
+                SyncMangaV1(
+                    source=1,
+                    url="/m",
+                    title="Zeta",
+                    updatedAt=500,
+                    chapters=[
+                        SyncChapterV1(url="/c2", sourceOrder=2),
+                        SyncChapterV1(url="/c1", sourceOrder=1),
+                    ],
+                )
+            ],
+        )
+        eq_b = SyncEnvelopeV1(
+            categories=[SyncCategoryV1(name="Shelf", order=2, flags=4, shelfKind="CUSTOM", isHiddenVault=False, updatedAt=500)],
+            manga=[SyncMangaV1(source=1, url="/m", title="Alpha", updatedAt=500)],
+        )
+        ab = reduce_envelopes([eq_a, eq_b])
+        ba = reduce_envelopes([eq_b, eq_a])
+        self.assertTrue(envelopes_content_equal(ab, ba))
+        self.assertEqual(ab.categories[0].order, 2)
+        self.assertEqual(ab.categories[0].flags, 4)
+        self.assertEqual(ab.categories[0].shelfKind, "CUSTOM")
+        self.assertEqual(ab.categories[0].isHiddenVault, True)
+        self.assertEqual(ab.manga[0].title, "Alpha")
+        self.assertEqual([c.url for c in ab.manga[0].chapters], ["/c1", "/c2"])
+        self.assertTrue(envelopes_content_equal(ab, reduce_envelopes([ab, eq_a, eq_b])))
+
+        # Kotlin-Python parity checks:
+        # 1) Blank/whitespace shelfKind treated as absent (None)
+        blank_sk = SyncEnvelopeV1(categories=[SyncCategoryV1(name="S", shelfKind="   ", updatedAt=900)])
+        real_sk = SyncEnvelopeV1(categories=[SyncCategoryV1(name="S", shelfKind="READING", updatedAt=100)])
+        self.assertEqual(reduce_envelopes([blank_sk, real_sk]).categories[0].shelfKind, "READING")
+        self.assertEqual(reduce_envelopes([real_sk, blank_sk]).categories[0].shelfKind, "READING")
+        self.assertIsNone(reduce_envelopes([blank_sk]).categories[0].shelfKind)
+
+        # 2) Equal-updatedAt manga categories & excludedScanlators normalized via sorted(set(...))
+        m_unsorted_a = SyncEnvelopeV1(
+            manga=[SyncMangaV1(source=1, url="/u", categories=["Z", "A", "A"], excludedScanlators=["S2", "S1"], updatedAt=500)]
+        )
+        m_unsorted_b = SyncEnvelopeV1(
+            manga=[SyncMangaV1(source=1, url="/u", categories=["B"], excludedScanlators=["S1", "S3"], updatedAt=500)]
+        )
+        m_ab = reduce_envelopes([m_unsorted_a, m_unsorted_b])
+        m_ba = reduce_envelopes([m_unsorted_b, m_unsorted_a])
+        self.assertTrue(envelopes_content_equal(m_ab, m_ba))
+        self.assertEqual(m_ab.manga[0].categories, ["A", "Z"])
+        self.assertEqual(m_ab.manga[0].excludedScanlators, ["S1", "S2"])
+
+        # 3) Equal-updatedAt extension uses max(versionCode) + symmetric lex min on name/lang/repoUrl
+        ext_hi_vc = SyncEnvelopeV1(
+            extensions=[SyncExtensionV1(pkgName="ext.x", name="Zeta", lang="ja", repoUrl="https://z.example/", versionCode=20, updatedAt=500)]
+        )
+        ext_lo_vc = SyncEnvelopeV1(
+            extensions=[SyncExtensionV1(pkgName="ext.x", name="Alpha", lang="en", repoUrl="https://a.example", versionCode=10, updatedAt=500)]
+        )
+        ext_ab = reduce_envelopes([ext_hi_vc, ext_lo_vc])
+        ext_ba = reduce_envelopes([ext_lo_vc, ext_hi_vc])
+        self.assertTrue(envelopes_content_equal(ext_ab, ext_ba))
+        self.assertEqual(ext_ab.extensions[0].versionCode, 20)
+        self.assertEqual(ext_ab.extensions[0].name, "Alpha")
+        self.assertEqual(ext_ab.extensions[0].lang, "en")
+        self.assertEqual(ext_ab.extensions[0].repoUrl, "https://a.example")
+
+        # 4) Chapter dateUpload always takes max(local.dateUpload, remote.dateUpload) even when lastModifiedAt differs
+        ch_newer = SyncEnvelopeV1(
+            manga=[SyncMangaV1(source=1, url="/c", chapters=[SyncChapterV1(url="/ch1", dateUpload=100, lastModifiedAt=900)])]
+        )
+        ch_older = SyncEnvelopeV1(
+            manga=[SyncMangaV1(source=1, url="/c", chapters=[SyncChapterV1(url="/ch1", dateUpload=500, lastModifiedAt=100)])]
+        )
+        self.assertEqual(reduce_envelopes([ch_newer, ch_older]).manga[0].chapters[0].dateUpload, 500)
+        self.assertEqual(reduce_envelopes([ch_older, ch_newer]).manga[0].chapters[0].dateUpload, 500)
+
+    def test_concurrent_two_devices_converge_and_lost_upload_response_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            base_m = SyncMangaV1(source=1, url="/base", title="Base", updatedAt=100)
+            phone_m = SyncMangaV1(source=2, url="/phone", title="Phone", updatedAt=200)
+            phone_env = SyncEnvelopeV1(lastWriterPlatform="android", manga=[base_m, phone_m])
+            phone_fname = device_sync_filename("22222222-2222-4222-8222-222222222222")
+
+            base_transport, drive_store, _ = _make_fake_appdata_transport(
+                {"phone-file": (phone_fname, encode_gzip_json(phone_env), '"p1"', "2026-01-01T00:00:01Z")}
+            )
+            fail_first_post = [True]
+
+            def flaky_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                resp = base_transport(method, url, headers, body, timeout)
+                if method == "POST" and "uploadType=multipart" in url and fail_first_post[0]:
+                    # Simulate server actually storing the upload, then network dropping the HTTP response!
+                    fail_first_post[0] = False
+                    raise DriveError("Simulated lost upload response after commit")
+                return resp
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=flaky_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "email": "user@example.com"})
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {
+                        "categories": _complete_collection([]),
+                        "mangas": _complete_collection(
+                            [
+                                {
+                                    "id": 1,
+                                    "sourceId": "1",
+                                    "url": "/base",
+                                    "title": "Base",
+                                    "inLibrary": True,
+                                    "chapters": _complete_collection([]),
+                                },
+                                {
+                                    "id": 3,
+                                    "sourceId": "3",
+                                    "url": "/pc",
+                                    "title": "PC",
+                                    "inLibrary": True,
+                                    "chapters": _complete_collection([]),
+                                },
+                            ]
+                        ),
+                    }
+                if "FindManga" in query:
+                    return {"mangas": {"nodes": []}}
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            suwayomi = SuwayomiClient(
+                graphql_caller=gql_caller,
+                multipart_caller=lambda u, h, b, t: (200, b"{}"),
+            )
+
+            # Attempt 1: lost upload response -> raises DriveError, snapshot NOT created/advanced!
+            with self.assertRaises(DriveError):
+                bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=300)
+            self.assertFalse((state_dir / "sync_snapshot.json").exists())
+
+            # Attempt 2: converges to Base + Phone + PC without any If-Match conflict on phone's file!
+            res = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=400)
+            self.assertEqual(res["mangaCount"], 3)
+            self.assertTrue((state_dir / "sync_snapshot.json").is_file())
+            pc_files = [r for r in drive_store.values() if r["id"] != "phone-file"]
+            self.assertEqual(len(pc_files), 1)
+            merged_env = decode_gzip_json(pc_files[0]["bytes"])  # type: ignore[arg-type]
+            self.assertEqual(sorted(m.url for m in merged_env.manga), ["/base", "/pc", "/phone"])
+            # Phone's own file was NEVER overwritten by PC.
+            self.assertEqual(
+                sorted(m.url for m in decode_gzip_json(drive_store["phone-file"]["bytes"]).manga),  # type: ignore[arg-type]
+                ["/base", "/phone"],
+            )
+
+    def test_duplicate_legacy_files_multipage_enumeration_old_writer_warning_and_corrupt_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            leg1 = SyncEnvelopeV1(manga=[SyncMangaV1(source=1, url="/leg1", title="Leg 1", updatedAt=100)])
+            leg2 = SyncEnvelopeV1(manga=[SyncMangaV1(source=2, url="/leg2", title="Leg 2", updatedAt=200)])
+            dev_other = SyncEnvelopeV1(manga=[SyncMangaV1(source=3, url="/other", title="Other", updatedAt=300)])
+
+            files_store: dict[str, dict[str, object]] = {
+                "leg-1": {"id": "leg-1", "name": SYNC_FILENAME, "bytes": encode_gzip_json(leg1), "etag": '"e1"', "md5Checksum": "md5-1", "modifiedTime": "2026-01-01T00:00:01Z"},
+                "leg-2": {"id": "leg-2", "name": SYNC_FILENAME, "bytes": encode_gzip_json(leg2), "etag": '"e2"', "md5Checksum": "md5-2", "modifiedTime": "2026-01-01T00:00:02Z"},
+                "dev-other": {"id": "dev-other", "name": device_sync_filename("33333333-3333-4333-8333-333333333333"), "bytes": encode_gzip_json(dev_other), "etag": '"e3"', "md5Checksum": "md5-3", "modifiedTime": "2026-01-01T00:00:03Z"},
+            }
+            created_counter = [0]
+
+            def paged_transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                if method == "GET" and "spaces=appDataFolder" in url:
+                    all_list = [
+                        {k: v for k, v in rec.items() if k in {"id", "name", "modifiedTime", "md5Checksum"}}
+                        for rec in files_store.values()
+                    ]
+                    if "pageToken=page2" in url:
+                        return HttpResponse(200, {}, json.dumps({"files": all_list[2:]}).encode("utf-8"))
+                    return HttpResponse(
+                        200,
+                        {},
+                        json.dumps({"nextPageToken": "page2", "files": all_list[:2]}).encode("utf-8"),
+                    )
+                if method == "GET" and "alt=media" in url:
+                    fid = url.split("/files/", 1)[1].split("?", 1)[0]
+                    rec = files_store[fid]
+                    return HttpResponse(200, {"ETag": str(rec["etag"])}, rec["bytes"])  # type: ignore[arg-type]
+                if method == "POST" and "uploadType=multipart" in url:
+                    first_end = (body or b"").index(b"\r\n")
+                    boundary = (body or b"")[:first_end]
+                    parts = (body or b"").split(boundary)[1:-1]
+                    meta = json.loads(parts[0].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n").decode("utf-8"))
+                    payload = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+                    created_counter[0] += 1
+                    fid = f"pc-dev-{created_counter[0]}"
+                    files_store[fid] = {
+                        "id": fid,
+                        "name": meta["name"],
+                        "bytes": payload,
+                        "etag": '"pc-e1"',
+                        "md5Checksum": "md5-pc-1",
+                        "modifiedTime": "2026-01-01T00:00:10Z",
+                    }
+                    return HttpResponse(200, {"ETag": '"pc-e1"'}, json.dumps({"id": fid, "name": meta["name"]}).encode("utf-8"))
+                if method == "PATCH" and "uploadType=media" in url:
+                    fid = url.split("/files/", 1)[1].split("?", 1)[0]
+                    self.assertNotIn(fid, {"leg-1", "leg-2"}, "Legacy files MUST NEVER be overwritten!")
+                    files_store[fid]["bytes"] = body or b""
+                    files_store[fid]["etag"] = '"pc-e2"'
+                    return HttpResponse(200, {"ETag": '"pc-e2"'}, json.dumps({"id": fid}).encode("utf-8"))
+                raise AssertionError(f"Unexpected {method} {url}")
+
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=paged_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "email": "user@example.com"})
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {"categories": _complete_collection([]), "mangas": _complete_collection([])}
+                if "FindManga" in query:
+                    return {"mangas": {"nodes": []}}
+                return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}, "extensions": {"nodes": []}}
+
+            suwayomi = SuwayomiClient(
+                graphql_caller=gql_caller,
+                multipart_caller=lambda u, h, b, t: (200, b"{}"),
+            )
+
+            # Sync 1: enumerates both pages & both duplicate legacy files + other device file.
+            r1 = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=1000)
+            self.assertEqual(r1["summary"]["remoteFilesMerged"], 3)
+            self.assertIsNone(r1["summary"]["oldWriterWarning"])
+            pc_env1 = decode_gzip_json(files_store["pc-dev-1"]["bytes"])  # type: ignore[arg-type]
+            self.assertEqual(sorted(m.url for m in pc_env1.manga), ["/leg1", "/leg2", "/other"])
+
+            # Now an older app writes a new manga into legacy leg-1!
+            leg1_updated = SyncEnvelopeV1(
+                manga=[
+                    SyncMangaV1(source=1, url="/leg1", title="Leg 1", updatedAt=100),
+                    SyncMangaV1(source=4, url="/from-old-app", title="Old App Add", updatedAt=2000),
+                ]
+            )
+            files_store["leg-1"]["bytes"] = encode_gzip_json(leg1_updated)
+            files_store["leg-1"]["md5Checksum"] = "md5-1-changed"
+            files_store["leg-1"]["modifiedTime"] = "2026-01-01T00:05:00Z"
+
+            # Sync 2: merges /from-old-app (zero lost data!) AND records oldWriterWarning!
+            r2 = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=3000)
+            self.assertIsNotNone(r2["summary"]["oldWriterWarning"])
+            self.assertIn("legacy", r2["summary"]["oldWriterWarning"].lower())
+            pc_env2 = decode_gzip_json(files_store["pc-dev-1"]["bytes"])  # type: ignore[arg-type]
+            self.assertEqual(sorted(m.url for m in pc_env2.manga), ["/from-old-app", "/leg1", "/leg2", "/other"])
+
+            # Corrupt remote file pauses cleanly & preserves all originals untouched.
+            snapshot_before = (state_dir / "sync_snapshot.json").read_text(encoding="utf-8")
+            pc_bytes_before = files_store["pc-dev-1"]["bytes"]
+            files_store["bad-gz"] = {
+                "id": "bad-gz",
+                "name": device_sync_filename("44444444-4444-4444-8444-444444444444"),
+                "bytes": b"\x1f\x8bnot-valid-gzip",
+                "etag": '"bad"',
+                "md5Checksum": "md5-bad",
+                "modifiedTime": "2026-01-01T00:06:00Z",
+            }
+            with self.assertRaises(IncompatibleRemoteSyncError):
+                bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=4000)
+            self.assertEqual((state_dir / "sync_snapshot.json").read_text(encoding="utf-8"), snapshot_before)
+            self.assertEqual(files_store["pc-dev-1"]["bytes"], pc_bytes_before)
+
+            # schemaVersion=2 remote file also pauses cleanly & preserves all originals untouched.
+            files_store["bad-gz"]["bytes"] = gzip.compress(json.dumps({"schemaVersion": 2}).encode("utf-8"))
+            with self.assertRaises(IncompatibleRemoteSyncError):
+                bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=5000)
+            self.assertEqual((state_dir / "sync_snapshot.json").read_text(encoding="utf-8"), snapshot_before)
+            self.assertEqual(files_store["pc-dev-1"]["bytes"], pc_bytes_before)
 
 
 if __name__ == "__main__":
