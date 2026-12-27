@@ -5,6 +5,8 @@ import kotlinx.coroutines.flow.Flow
 import mihon.domain.extension.model.ExtensionStore
 
 interface ExtensionStoreRepository {
+    suspend fun fetch(indexUrl: String): Result<ExtensionStore>
+
     suspend fun insert(indexUrl: String): Result<Unit>
 
     suspend fun insertFromPreference(indexUrl: String, name: String)

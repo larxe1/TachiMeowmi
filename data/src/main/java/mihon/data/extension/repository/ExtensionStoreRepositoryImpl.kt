@@ -53,6 +53,10 @@ class ExtensionStoreRepositoryImpl(
             replay = 1,
         )
 
+    override suspend fun fetch(indexUrl: String): Result<ExtensionStore> {
+        return service.fetch(indexUrl)
+    }
+
     override suspend fun insert(indexUrl: String): Result<Unit> {
         return service.fetch(indexUrl).mapCatching { upsert(it) }
     }

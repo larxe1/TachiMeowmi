@@ -31,6 +31,8 @@ fun ExtensionStoresScreen(
     onOpenDiscord: (ExtensionStore) -> Unit,
     onClickDelete: (ExtensionStore) -> Unit,
     onClickRefresh: () -> Unit,
+    onMoveUp: (ExtensionStore) -> Unit,
+    onMoveDown: (ExtensionStore) -> Unit,
     navigateUp: () -> Unit,
 ) {
     val lazyListState = rememberLazyListState()
@@ -67,9 +69,12 @@ fun ExtensionStoresScreen(
 
         ExtensionStoresContent(
             repos = state.stores,
+            overlapsBySigningKey = state.overlapsBySigningKey,
             lazyListState = lazyListState,
             paddingValues = paddingValues + topSmallPaddingValues +
                 PaddingValues(horizontal = MaterialTheme.padding.medium),
+            onMoveUp = onMoveUp,
+            onMoveDown = onMoveDown,
             onCopy = onCopy,
             onOpenWebsite = onOpenWebsite,
             onOpenDiscord = onOpenDiscord,

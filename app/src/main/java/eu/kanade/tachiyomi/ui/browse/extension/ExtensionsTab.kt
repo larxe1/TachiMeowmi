@@ -85,6 +85,8 @@ fun extensionsTab(
                     }
                 },
                 onInstallExtension = extensionsViewModel::installExtension,
+                onInstallExtensionOffer = extensionsViewModel::installExtensionOffer,
+                onOpenExtensionStores = { navigator.push(ExtensionStoresScreen()) },
                 onOpenExtension = { navigator.push(ExtensionDetailsScreen(it.pkgName)) },
                 onTrustExtension = { extensionsViewModel.trustExtension(it) },
                 onUninstallExtension = { extensionsViewModel.uninstallExtension(it) },

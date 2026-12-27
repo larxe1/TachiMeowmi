@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +49,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.data.MeowmiSampleDataManager
+import app.tachimeowmi.extension.ImportWizardStoreChoice
+import app.tachimeowmi.extension.MeowmiKnownStores
+import app.tachimeowmi.extension.MeowmiStoreOverlap
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metro.AppScope
@@ -57,6 +61,7 @@ import dev.zacsweers.metro.binding
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import dev.zacsweers.metrox.viewmodel.metroViewModel
 import eu.kanade.domain.base.BasePreferences
+import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
 import eu.kanade.presentation.util.Screen
@@ -96,6 +101,7 @@ import tachiyomi.domain.manga.interactor.GetFavorites
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
+import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -199,10 +205,11 @@ object MeowmiImportWizardScreen : Screen() {
                         stepNumber = 2,
                         title = stringResource(
                             R.string.meowmi_browse_import_step_2_title,
-                            state.missingExtensions.size,
+                            state.missingExtensions.size + state.storeChoices.size,
                         ),
                         completed = !state.isLoading &&
                             state.missingExtensions.isEmpty() &&
+                            state.storeChoices.isEmpty() &&
                             state.unmatchedStubCount == 0,
                     ) {
                         if (state.isLoading) {
@@ -211,13 +218,13 @@ object MeowmiImportWizardScreen : Screen() {
                                 strokeWidth = 2.dp,
                             )
                         } else {
-                            if (state.missingExtensions.isEmpty()) {
+                            if (state.missingExtensions.isEmpty() && state.storeChoices.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.meowmi_browse_import_step_2_none),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MeowmiHealthColors.healthy(),
                                 )
-                            } else {
+                            } else if (state.missingExtensions.isNotEmpty()) {
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     state.missingExtensions.take(MAX_VISIBLE_MISSING).forEach { ext ->
                                         Text(
@@ -235,6 +242,49 @@ object MeowmiImportWizardScreen : Screen() {
                                                 fontFeatureSettings = "tnum",
                                             ),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (state.storeChoices.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = mokoStringResource(MR.strings.meowmi_import_choose_store_title),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        TextButton(
+                                            onClick = viewModel::useStoreOrderForChoices,
+                                            enabled = !state.isInstalling,
+                                        ) {
+                                            Text(
+                                                text = mokoStringResource(MR.strings.meowmi_import_use_store_order),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = mokoStringResource(MR.strings.meowmi_import_choose_store_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    val offerActionsEnabled = !state.isInstalling && !state.isRefreshingIndex
+                                    state.storeChoices.forEach { choice ->
+                                        ImportStoreChoiceCard(
+                                            choice = choice,
+                                            actionsEnabled = offerActionsEnabled,
+                                            onInstallOffer = viewModel::installSingleOffer,
                                         )
                                     }
                                 }
@@ -437,6 +487,104 @@ object MeowmiImportWizardScreen : Screen() {
 }
 
 @Composable
+private fun ImportStoreChoiceCard(
+    choice: ImportWizardStoreChoice,
+    actionsEnabled: Boolean,
+    onInstallOffer: (Extension.Available) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "${choice.displayName} (${choice.lang.uppercase()})",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            choice.offers.forEachIndexed { index, offer ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                    )
+                }
+                ImportStoreOfferRow(
+                    offer = offer,
+                    enabled = actionsEnabled,
+                    onInstall = { onInstallOffer(offer) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportStoreOfferRow(
+    offer: Extension.Available,
+    enabled: Boolean,
+    onInstall: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = offer.store.name,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = mokoStringResource(
+                    MR.strings.ext_store_picker_meta,
+                    offer.versionName,
+                    MeowmiStoreOverlap.formatLibVersion(offer.libVersion),
+                ),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = mokoStringResource(
+                    MeowmiKnownStores.descriptionFor(offer.store.signingKey).shortDescription,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        FilledTonalButton(
+            onClick = onInstall,
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = mokoStringResource(MR.strings.ext_install),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun TrackerConnectionChip(status: TrackerStatusItem) {
     val dotColor = if (status.isConnected) {
         MeowmiHealthColors.healthy()
@@ -588,6 +736,7 @@ class MeowmiImportWizardViewModel(
     private val downloadCache: DownloadCache,
     private val downloadManager: DownloadManager,
     private val basePreferences: BasePreferences,
+    private val sourcePreferences: SourcePreferences,
     private val getFavorites: GetFavorites,
     private val trackerManager: TrackerManager,
 ) : ViewModel() {
@@ -615,10 +764,16 @@ class MeowmiImportWizardViewModel(
             refreshLibraryRestoreStatus()
         }
         viewModelScope.launch(Dispatchers.IO) {
-            combine(
+            val extensionsFlow = combine(
                 extensionManager.availableExtensionsFlow,
                 extensionManager.loadedExtensionsFlow,
+                extensionManager.notLoadedExtensionsFlow,
+            ) { _, _, _ -> Unit }
+            val priorityFlow = combine(
+                sourcePreferences.extensionStorePriority.changes(),
+                sourcePreferences.extensionStorePriorityCustomized.changes(),
             ) { _, _ -> Unit }
+            combine(extensionsFlow, priorityFlow) { _, _ -> Unit }
                 .collect {
                     refreshMissingExtensions()
                 }
@@ -695,24 +850,32 @@ class MeowmiImportWizardViewModel(
         val stubs = sourceManager.getStubSources()
         val stubIds = stubs.map { it.id }.toSet()
         val available = extensionManager.availableExtensionsFlow.value
-        val matched = available
-            .filter { ext -> ext.sources.any { it.id in stubIds } }
-            .groupBy { it.pkgName }
-            .values
-            .map { listings ->
-                listings.maxWith(compareBy<Extension.Available> { it.versionCode }.thenBy { it.libVersion })
-            }
-            .sortedBy { it.name.lowercase() }
-
-        val matchedSourceIds = matched.flatMap { ext -> ext.sources.map { it.id } }.toSet()
-        val unmatchedCount = stubIds.count { it !in matchedSourceIds }
+        val loaded = extensionManager.getLoadedExtensions()
+        val notLoaded = extensionManager.getNotLoadedExtensions()
+        val installedPkgNames = (loaded + notLoaded).mapTo(HashSet()) { it.pkgName }
+        val partition = MeowmiStoreOverlap.partitionImportWizardOffers(
+            stubIds = stubIds,
+            available = available,
+            installedPkgNames = installedPkgNames,
+            priorityOrder = sourcePreferences.extensionStorePriority.get(),
+            priorityCustomized = sourcePreferences.extensionStorePriorityCustomized.get(),
+        )
 
         _state.update {
             it.copy(
                 isLoading = false,
-                missingExtensions = matched,
-                unmatchedStubCount = unmatchedCount,
+                missingExtensions = partition.readyToInstall,
+                storeChoices = partition.needsStoreChoice,
+                unmatchedStubCount = partition.unmatchedStubCount,
             )
+        }
+    }
+
+    fun useStoreOrderForChoices() {
+        if (_state.value.isInstalling) return
+        viewModelScope.launch(Dispatchers.IO) {
+            sourcePreferences.extensionStorePriorityCustomized.set(true)
+            refreshMissingExtensions()
         }
     }
 
@@ -730,21 +893,36 @@ class MeowmiImportWizardViewModel(
     }
 
     fun installAllMissing() {
-        val targets = _state.value.missingExtensions
-        if (targets.isEmpty() || _state.value.isInstalling) return
+        installOffers(_state.value.missingExtensions)
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val previousInstaller = basePreferences.extensionInstaller.get()
-            var installed = 0
-            var failed = 0
-            _state.update {
-                it.copy(
+    fun installSingleOffer(offer: Extension.Available) {
+        installOffers(listOf(offer))
+    }
+
+    private fun installOffers(targets: List<Extension.Available>) {
+        if (targets.isEmpty()) return
+        var started = false
+        _state.update { current ->
+            if (current.isInstalling) {
+                started = false
+                current
+            } else {
+                started = true
+                current.copy(
                     isInstalling = true,
                     installProgress = 0 to targets.size,
                     currentInstallName = "",
                     lastInstallSummary = null,
                 )
             }
+        }
+        if (!started) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val previousInstaller = basePreferences.extensionInstaller.get()
+            var installed = 0
+            var failed = 0
             try {
                 if (previousInstaller != BasePreferences.ExtensionInstaller.PRIVATE) {
                     basePreferences.extensionInstaller.set(BasePreferences.ExtensionInstaller.PRIVATE)
@@ -863,6 +1041,7 @@ class MeowmiImportWizardViewModel(
         val backupRestoredAt: Long = 0L,
         val restoredLibraryCount: Int = 0,
         val missingExtensions: List<Extension.Available> = emptyList(),
+        val storeChoices: List<ImportWizardStoreChoice> = emptyList(),
         val unmatchedStubCount: Int = 0,
         val isRefreshingIndex: Boolean = false,
         val isInstalling: Boolean = false,

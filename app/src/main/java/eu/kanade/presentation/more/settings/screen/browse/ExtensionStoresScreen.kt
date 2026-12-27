@@ -33,12 +33,11 @@ class ExtensionStoresScreen(
             url?.let { viewModel.addFromDeeplink(url) }
         }
 
-        if (state is ExtensionStoreScreenState.Loading) {
+        val successState = state as? ExtensionStoreScreenState.Success
+        if (successState == null) {
             LoadingScreen()
             return
         }
-
-        val successState = state as ExtensionStoreScreenState.Success
 
         ExtensionStoresScreen(
             state = successState,
@@ -48,6 +47,8 @@ class ExtensionStoresScreen(
             onOpenDiscord = { it.contact.discord?.let(context::openInBrowser) },
             onClickDelete = { viewModel.showDialog(ExtensionStoreDialog.Delete(it)) },
             onClickRefresh = { viewModel.refreshRepos() },
+            onMoveUp = viewModel::moveStoreUp,
+            onMoveDown = viewModel::moveStoreDown,
             navigateUp = navigator::pop,
         )
 
@@ -60,6 +61,8 @@ class ExtensionStoresScreen(
                     storeIndexUrls = successState.stores.map { it.indexUrl }.toSet(),
                     processing = dialog.processing,
                     errorMessage = dialog.errorMessage,
+                    samePublisherName = dialog.samePublisherName,
+                    onInputChanged = viewModel::clearDialogError,
                 )
             }
             is ExtensionStoreDialog.Delete -> {
@@ -68,6 +71,7 @@ class ExtensionStoresScreen(
                     onDelete = { viewModel.deleteRepo(dialog.store.indexUrl) },
                     storeName = dialog.store.name,
                     storeIndexUrl = dialog.store.indexUrl,
+                    installedExtensionCount = successState.installedCountByIndexUrl[dialog.store.indexUrl] ?: 0,
                 )
             }
             is ExtensionStoreDialog.Confirm -> {
@@ -78,6 +82,7 @@ class ExtensionStoresScreen(
                     storeAlreadyExists = dialog.alreadyExists,
                     processing = dialog.processing,
                     errorMessage = dialog.errorMessage,
+                    samePublisherName = dialog.samePublisherName,
                 )
             }
         }

@@ -419,6 +419,37 @@
     <string name="extensionStoresScreen.storeDescription.uchiyomi.detail">One extension that opens a self-hosted Uchiyomi library with an API token. Reading progress is not sent back to the server.</string>
     <string name="extensionStoresScreen.storeDescription.unknown">Custom store. No description available.</string>
     <string name="extensionStoresScreen.storeDescription.unknown.detail">This store is not in TachiMeowmi\'s reviewed list. Check who publishes it before installing anything from it.</string>
+    <string name="extensionStoresScreen.storeOverlap.sharedWith">Shares %1$d extensions with %2$s</string>
+    <string name="extensionStoresScreen.storeOverlap.samePublisher">Same publisher as %1$s. Nothing new will appear.</string>
+    <string name="extensionStoresScreen.deleteStore.installedWarning">%1$d installed extensions come from this store and will stop updating.</string>
+    <string name="extensionStoresScreen.priority.hint">Higher stores are preferred when multiple stores list the same extension.</string>
+    <string name="extensionStoresScreen.priority.rank">#%1$d</string>
+    <string name="extensionStoresScreen.priority.moveUp">Move store up</string>
+    <string name="extensionStoresScreen.priority.moveDown">Move store down</string>
+    <string name="ext_stores_count">%1$d stores</string>
+    <string name="ext_newer_build_in">Newer build in %1$s</string>
+    <string name="ext_store_picker_title">Choose a store</string>
+    <string name="ext_store_picker_preferred">Preferred</string>
+    <string name="ext_store_picker_meta">v%1$s • Lib %2$s</string>
+    <string name="meowmi_import_choose_store_title">Choose a store</string>
+    <string name="meowmi_import_choose_store_hint">Offered by multiple stores. Pick one below, or use your store order.</string>
+    <string name="meowmi_import_use_store_order">Use store order</string>
+    <string name="ext_switch_store">Switch store</string>
+    <string name="ext_switch_store_title">Switch extension store</string>
+    <string name="ext_switch_store_backup_first">Create backup first</string>
+    <string name="ext_switch_store_compatible">All library sources match this store\'s build. Check saved source settings and logins afterwards.</string>
+    <string name="ext_switch_store_missing_sources_warning">%1$d library entries use %2$d source(s) missing from this build. Back up first or migrate them afterwards.</string>
+    <string name="ext_switch_store_uninstalling">Removing current build…</string>
+    <string name="ext_switch_store_uninstalling_shared">Confirm uninstall in Android to continue switching…</string>
+    <string name="ext_switch_store_installing">Installing from %1$s…</string>
+    <string name="ext_switch_store_verifying">Verifying sources from %1$s…</string>
+    <string name="ext_switch_store_done">Switched to %1$s (%2$d sources loaded). Check saved source settings and logins if needed.</string>
+    <string name="ext_switch_store_done_migrate_note">Some previous sources are not in this build. Use Migrate if any library entries need re-linking.</string>
+    <string name="ext_switch_store_error_uninstall">Could not finish removing the previous build. Nothing was switched.</string>
+    <string name="ext_switch_store_error_install">Could not install the build from %1$s. You can retry or install it from Browse.</string>
+    <string name="ext_switch_store_error_verify">Installed from %1$s, but sources have not finished loading yet.</string>
+    <string name="ext_switch_store_error_not_loaded">Installed from %1$s, but the extension did not load. Check Browse &gt; Extensions for details.</string>
+    <string name="ext_switch_store_done_button">Done</string>
 
       <!-- Reader section -->
     <string name="pref_fullscreen">Fullscreen</string>

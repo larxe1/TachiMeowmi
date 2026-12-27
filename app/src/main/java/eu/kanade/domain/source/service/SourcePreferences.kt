@@ -13,6 +13,7 @@ import tachiyomi.core.common.preference.getEnum
 import tachiyomi.core.common.preference.getEnumSet
 import tachiyomi.core.common.preference.getLongArray
 import tachiyomi.domain.library.model.LibraryDisplayMode
+import java.util.Locale
 
 @Inject
 @SingleIn(AppScope::class)
@@ -67,6 +68,23 @@ class SourcePreferences(
     val hideInLibraryItems: Preference<Boolean> = preferenceStore.getBoolean("browse_hide_in_library_items", false)
 
     val extensionRepos: Preference<Set<String>> = preferenceStore.getStringSet("extension_repos", emptySet())
+
+    val extensionStorePriority: Preference<List<String>> = preferenceStore.getObjectFromString(
+        key = "meowmi_extension_store_priority",
+        defaultValue = emptyList(),
+        serializer = { keys -> keys.joinToString(",") },
+        deserializer = { raw ->
+            raw.split(",")
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        },
+    )
+
+    val extensionStorePriorityCustomized: Preference<Boolean> = preferenceStore.getBoolean(
+        key = "meowmi_extension_store_priority_customized",
+        defaultValue = false,
+    )
 
     val extensionUpdatesCount: Preference<Int> = preferenceStore.getInt("ext_updates_count", 0)
 

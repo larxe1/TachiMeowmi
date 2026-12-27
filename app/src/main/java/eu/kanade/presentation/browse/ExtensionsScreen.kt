@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,6 +51,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tachimeowmi.data.SourceHealthRecord
 import app.tachimeowmi.data.SourceHealthStatus
+import app.tachimeowmi.extension.AvailableRowMeta
+import app.tachimeowmi.extension.MeowmiKnownStores
+import app.tachimeowmi.extension.MeowmiStoreOverlap
 import app.tachimeowmi.ui.migration.MeowmiBatchMigrateScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -121,11 +125,14 @@ fun ExtensionScreen(
     onMigrateSource: ((Long) -> Unit)? = null,
     onSelectContentFilter: ((ExtensionContentFilter) -> Unit)? = null,
     onSelectInstalledSort: ((InstalledExtensionSort) -> Unit)? = null,
+    onInstallExtensionOffer: ((Extension.Available) -> Unit)? = null,
+    onOpenExtensionStores: (() -> Unit)? = null,
 ) {
     val navigator = LocalNavigator.currentOrThrow
     val needsFallbackViewModel = onCheckSources == null ||
         onSelectContentFilter == null ||
-        onSelectInstalledSort == null
+        onSelectInstalledSort == null ||
+        onInstallExtensionOffer == null
     val fallbackViewModel = if (needsFallbackViewModel) metroViewModel<ExtensionsViewModel>() else null
     val handleCheckSources: () -> Unit = onCheckSources ?: {
         fallbackViewModel?.checkInstalledSources()
@@ -139,6 +146,13 @@ fun ExtensionScreen(
     val handleSelectInstalledSort: (InstalledExtensionSort) -> Unit = onSelectInstalledSort ?: { sort ->
         fallbackViewModel?.setInstalledSort(sort)
         Unit
+    }
+    val handleInstallExtensionOffer: (Extension.Available) -> Unit = onInstallExtensionOffer ?: { offer ->
+        fallbackViewModel?.installExtensionOffer(offer)
+        Unit
+    }
+    val handleOpenExtensionStores: () -> Unit = onOpenExtensionStores ?: {
+        navigator.push(ExtensionStoresScreen())
     }
     val openBrowseSettings: () -> Unit = {
         navigator.push(BrowseSettingsShortcutScreen())
@@ -178,7 +192,7 @@ fun ExtensionScreen(
                             EmptyScreenAction(
                                 stringRes = MR.strings.extensionStores,
                                 icon = MaterialSymbols.Rounded.Settings,
-                                onClick = { navigator.push(ExtensionStoresScreen()) },
+                                onClick = handleOpenExtensionStores,
                             ),
                         ),
                     )
@@ -201,6 +215,8 @@ fun ExtensionScreen(
                     onMigrateSource = handleMigrateSource,
                     onSelectContentFilter = handleSelectContentFilter,
                     onSelectInstalledSort = handleSelectInstalledSort,
+                    onInstallExtensionOffer = handleInstallExtensionOffer,
+                    onOpenExtensionStores = handleOpenExtensionStores,
                     onOpenBrowseSettings = openBrowseSettings,
                 )
             }
@@ -236,10 +252,13 @@ private fun ExtensionContent(
     onMigrateSource: (Long) -> Unit,
     onSelectContentFilter: (ExtensionContentFilter) -> Unit,
     onSelectInstalledSort: (InstalledExtensionSort) -> Unit,
+    onInstallExtensionOffer: (Extension.Available) -> Unit,
+    onOpenExtensionStores: () -> Unit,
     onOpenBrowseSettings: () -> Unit,
 ) {
     val context = LocalContext.current
     var notLoadedState by remember { mutableStateOf<Extension.NotLoaded?>(null) }
+    var storePickerMeta by remember { mutableStateOf<AvailableRowMeta?>(null) }
     val installGranted = rememberRequestPackageInstallsPermissionState(initialValue = true)
     val hasInstalledExtensions = remember(state.items) {
         state.items.keys.any {
@@ -265,6 +284,7 @@ private fun ExtensionContent(
             CheckSourcesRow(
                 isProbing = state.isProbingHealth,
                 progress = state.probeProgress,
+                onClickOpenStores = onOpenExtensionStores,
                 onClickCheck = onCheckSources,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -398,9 +418,20 @@ private fun ExtensionContent(
                         }
                     },
                     onClickMigrate = onMigrateSource,
+                    onClickStorePicker = { meta -> storePickerMeta = meta },
                 )
             }
         }
+    }
+    storePickerMeta?.let { meta ->
+        ExtensionStorePickerDialog(
+            meta = meta,
+            onSelectOffer = { offer ->
+                onInstallExtensionOffer(offer)
+                storePickerMeta = null
+            },
+            onDismissRequest = { storePickerMeta = null },
+        )
     }
     notLoadedState?.let { extension ->
         val dismiss = { notLoadedState = null }
@@ -433,17 +464,31 @@ private fun ExtensionContent(
 private fun CheckSourcesRow(
     isProbing: Boolean,
     progress: Pair<Int, Int>?,
+    onClickOpenStores: () -> Unit,
     onClickCheck: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.End,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
     ) {
+        OutlinedButton(
+            onClick = onClickOpenStores,
+            modifier = Modifier.weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = stringResource(MR.strings.extensionStores),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         FilledTonalButton(
             onClick = onClickCheck,
             enabled = !isProbing,
+            modifier = Modifier.weight(1f, fill = false),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
         ) {
             if (isProbing) {
@@ -654,9 +699,10 @@ private fun ExtensionItem(
     onClickItemAction: (Extension) -> Unit,
     onClickItemSecondaryAction: (Extension) -> Unit,
     onClickMigrate: (Long) -> Unit,
+    onClickStorePicker: (AvailableRowMeta) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val (extension, installStep) = item
+    val (extension, installStep, offerMeta) = item
     val store = when (extension) {
         is Extension.Available -> extension.store
         is Extension.Installed -> extension.store
@@ -695,6 +741,8 @@ private fun ExtensionItem(
                 health = health,
                 maxSpeedKbps = maxSpeedKbps,
                 libraryCount = libraryCount,
+                offerMeta = offerMeta,
+                onClickStorePicker = onClickStorePicker,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -709,6 +757,8 @@ private fun ExtensionItemContent(
     health: SourceHealthRecord?,
     maxSpeedKbps: Int,
     libraryCount: Int,
+    offerMeta: AvailableRowMeta?,
+    onClickStorePicker: (AvailableRowMeta) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -739,6 +789,8 @@ private fun ExtensionItemContent(
             health = health,
             maxSpeedKbps = maxSpeedKbps,
             libraryCount = libraryCount,
+            offerMeta = offerMeta,
+            onClickStorePicker = onClickStorePicker,
         )
     }
 }
@@ -785,6 +837,8 @@ private fun ExtensionItemMetadata(
     health: SourceHealthRecord?,
     maxSpeedKbps: Int,
     libraryCount: Int,
+    offerMeta: AvailableRowMeta?,
+    onClickStorePicker: (AvailableRowMeta) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     FlowRow(
@@ -842,6 +896,49 @@ private fun ExtensionItemMetadata(
             )
         }
 
+        if (offerMeta != null && offerMeta.storeCount > 1) {
+            val primaryColor = MaterialTheme.colorScheme.primary
+            Surface(
+                onClick = { onClickStorePicker(offerMeta) },
+                shape = MaterialTheme.shapes.small,
+                color = primaryColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.35f)),
+            ) {
+                Text(
+                    text = stringResource(MR.strings.ext_stores_count, offerMeta.storeCount),
+                    modifier = Modifier.padding(horizontal = MaterialTheme.padding.small, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = primaryColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            offerMeta.newerAlternative?.let { newerOffer ->
+                val warningColor = MeowmiHealthColors.warning()
+                Surface(
+                    onClick = { onClickStorePicker(offerMeta) },
+                    shape = MaterialTheme.shapes.small,
+                    color = warningColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, warningColor.copy(alpha = 0.35f)),
+                ) {
+                    Text(
+                        text = stringResource(MR.strings.ext_newer_build_in, newerOffer.store.name),
+                        modifier = Modifier.padding(horizontal = MaterialTheme.padding.small, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = warningColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        val contentWarning = if (extension is Extension.Available && offerMeta != null) {
+            offerMeta.strictestWarning
+        } else {
+            extension.contentWarning
+        }
         val notable = listOfNotNull(
             when (installStep) {
                 InstallStep.Pending -> MR.strings.ext_pending
@@ -856,7 +953,7 @@ private fun ExtensionItemMetadata(
                     androidStringResource(R.string.meowmi_browse_ext_removed) to MeowmiHealthColors.dead()
                 else -> null
             },
-            extension.contentWarning.label?.let { stringResource(it.title) to it.color },
+            contentWarning.label?.let { stringResource(it.title) to it.color },
             (extension as? Extension.Loaded)
                 ?.takeIf { !it.isShared }
                 ?.let {
@@ -1076,6 +1173,132 @@ private fun ExtensionNotLoadedDialog(
         },
         onDismissRequest = onDismissRequest,
     )
+}
+
+@Composable
+private fun ExtensionStorePickerDialog(
+    meta: AvailableRowMeta,
+    onSelectOffer: (Extension.Available) -> Unit,
+    onDismissRequest: () -> Unit,
+) {
+    AlertDialog(
+        title = {
+            Text(text = stringResource(MR.strings.ext_store_picker_title))
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val preferredKey = MeowmiKnownStores.normalizeSigningKey(meta.preferredOffer.store.signingKey)
+                meta.allOffers.forEach { offer ->
+                    val isPreferred = MeowmiKnownStores.normalizeSigningKey(offer.store.signingKey) == preferredKey
+                    StorePickerOfferCard(
+                        offer = offer,
+                        isPreferred = isPreferred,
+                        onInstall = { onSelectOffer(offer) },
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(text = stringResource(MR.strings.action_cancel))
+            }
+        },
+        onDismissRequest = onDismissRequest,
+    )
+}
+
+@Composable
+private fun StorePickerOfferCard(
+    offer: Extension.Available,
+    isPreferred: Boolean,
+    onInstall: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val borderColor = if (isPreferred) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+    }
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+                verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall / 2),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = offer.store.name,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (isPreferred) {
+                    ExtensionPill(
+                        text = stringResource(MR.strings.ext_store_picker_preferred),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+                verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall / 2),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(
+                        MR.strings.ext_store_picker_meta,
+                        offer.versionName,
+                        MeowmiStoreOverlap.formatLibVersion(offer.libVersion),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val (ratingRes, ratingColor) = when (offer.contentWarning) {
+                    ContentWarning.SAFE -> MR.strings.ext_content_warning_safe to MeowmiHealthColors.healthy()
+                    ContentWarning.MIXED -> MR.strings.ext_content_warning_mixed to MaterialTheme.colorScheme.primary
+                    ContentWarning.NSFW -> MR.strings.ext_content_warning_nsfw to MaterialTheme.colorScheme.error
+                }
+                ExtensionPill(
+                    text = stringResource(ratingRes),
+                    color = ratingColor,
+                )
+            }
+
+            val storeDescription = MeowmiKnownStores.descriptionFor(offer.store.signingKey)
+            Text(
+                text = stringResource(storeDescription.detailDescription),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                FilledTonalButton(
+                    onClick = onInstall,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(MR.strings.ext_install),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

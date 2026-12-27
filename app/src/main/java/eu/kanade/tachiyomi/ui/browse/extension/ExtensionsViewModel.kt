@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
 import app.tachimeowmi.data.SourceHealthRecord
 import app.tachimeowmi.data.SourceHealthStatus
+import app.tachimeowmi.extension.AvailableRowMeta
 import dev.icerock.moko.resources.StringResource
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
@@ -61,6 +62,7 @@ class ExtensionsViewModel(
 ) : ViewModel() {
 
     private val currentDownloads = MutableStateFlow<Map<String, InstallStep>>(hashMapOf())
+    private val latestOfferMeta = MutableStateFlow<Map<String, AvailableRowMeta>>(emptyMap())
 
     // Public so BrowseTab's search bar can observe it without subscribing to the whole state.
     val searchQuery: StateFlow<String?>
@@ -95,8 +97,25 @@ class ExtensionsViewModel(
         )
     }
 
-    private fun extensionMapper(map: Map<String, InstallStep>): (Extension) -> ExtensionUiModel.Item = {
-        ExtensionUiModel.Item(it, map[it.pkgName] ?: InstallStep.Idle)
+    private fun extensionMapper(
+        downloads: Map<String, InstallStep>,
+        offerMetaMap: Map<String, AvailableRowMeta>,
+    ): (Extension) -> ExtensionUiModel.Item = { ext ->
+        if (ext is Extension.Available) {
+            val meta = offerMetaMap[ext.pkgName]
+            val downloadKey = meta?.basePkgName ?: ext.pkgName
+            ExtensionUiModel.Item(
+                extension = ext,
+                installStep = downloads[downloadKey] ?: InstallStep.Idle,
+                offerMeta = meta,
+            )
+        } else {
+            ExtensionUiModel.Item(
+                extension = ext,
+                installStep = downloads[ext.pkgName] ?: InstallStep.Idle,
+                offerMeta = null,
+            )
+        }
     }
 
     @Suppress("LocalVariableName")
@@ -104,21 +123,39 @@ class ExtensionsViewModel(
         searchQuery
             // No query is the common case on every open, so don't delay it
             .debounce { if (it.isNullOrEmpty()) Duration.ZERO else 0.25.seconds }
-            .map { searchQueryPredicate(it ?: "") },
+            .map { rawQuery ->
+                val query = rawQuery ?: ""
+                query to searchQueryPredicate(query)
+            },
         currentDownloads,
-        getExtensions.subscribe(),
+        getExtensions.subscribeWithOfferMeta().onEach { latestOfferMeta.value = it.offerMetaByRowKey },
         filterSortState,
-    ) { predicate, downloads, (_updates, _loaded, _available, _notLoaded), filterSort ->
+    ) { (rawQuery, predicate), downloads, extensionsWithMeta, filterSort ->
+        val (_updates, _loaded, _available, _notLoaded) = extensionsWithMeta.extensions
+        val offerMetaMap = extensionsWithMeta.offerMetaByRowKey
+        val subqueries = parseSearchSubqueries(rawQuery)
+        val mapper = extensionMapper(downloads, offerMetaMap)
         val contentPredicate: (Extension) -> Boolean = { ext ->
-            predicate(ext) && matchesContentFilter(ext, filterSort.contentFilter)
+            val offerMeta = if (ext is Extension.Available) offerMetaMap[ext.pkgName] else null
+            val matchesSearch = predicate(ext) || (
+                ext is Extension.Available &&
+                    offerMeta != null &&
+                    matchesOfferSubqueries(ext, offerMeta, subqueries)
+                )
+            val warning = if (ext is Extension.Available && offerMeta != null) {
+                offerMeta.strictestWarning
+            } else {
+                ext.contentWarning
+            }
+            matchesSearch && matchesContentWarningFilter(warning, filterSort.contentFilter)
         }
         buildMap {
-            val updates = _updates.filter(contentPredicate).map(extensionMapper(downloads))
+            val updates = _updates.filter(contentPredicate).map(mapper)
             if (updates.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_updates_pending), updates)
             }
 
-            val notLoaded = _notLoaded.filter(contentPredicate).map(extensionMapper(downloads))
+            val notLoaded = _notLoaded.filter(contentPredicate).map(mapper)
             if (notLoaded.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_not_loaded), notLoaded)
             }
@@ -128,7 +165,7 @@ class ExtensionsViewModel(
                 sort = filterSort.installedSort,
                 healthMap = filterSort.healthMap,
                 libraryCountBySourceId = filterSort.libraryCountBySourceId,
-            ).map(extensionMapper(downloads))
+            ).map(mapper)
             if (loaded.isNotEmpty()) {
                 put(ExtensionUiModel.Header.Resource(MR.strings.ext_installed), loaded)
             }
@@ -139,7 +176,7 @@ class ExtensionsViewModel(
                 .toSortedMap(LocaleHelper.comparator)
                 .map { (lang, exts) ->
                     ExtensionUiModel.Header.Text(LocaleHelper.getSourceDisplayName(lang, context)) to
-                        exts.map(extensionMapper(downloads))
+                        exts.map(mapper)
                 }
             if (languagesWithExtensions.isNotEmpty()) {
                 putAll(languagesWithExtensions)
@@ -224,9 +261,7 @@ class ExtensionsViewModel(
     }
 
     fun searchQueryPredicate(query: String): (Extension) -> Boolean {
-        val subqueries = query.split(",")
-            .map { it.trim() }
-            .filterNot { it.isBlank() }
+        val subqueries = parseSearchSubqueries(query)
 
         if (subqueries.isEmpty()) return { true }
 
@@ -276,8 +311,15 @@ class ExtensionsViewModel(
     }
 
     fun installExtension(extension: Extension.Available) {
+        val target = latestOfferMeta.value[extension.pkgName]?.preferredOffer ?: extension
         viewModelScope.launch(Dispatchers.IO) {
-            extensionManager.installExtension(extension).collectToInstallUpdate(extension)
+            extensionManager.installExtension(target).collectToInstallUpdate(target)
+        }
+    }
+
+    fun installExtensionOffer(offer: Extension.Available) {
+        viewModelScope.launch(Dispatchers.IO) {
+            extensionManager.installExtension(offer).collectToInstallUpdate(offer)
         }
     }
 
@@ -288,8 +330,13 @@ class ExtensionsViewModel(
     }
 
     fun cancelInstallUpdateExtension(extension: Extension) {
-        extensionManager.cancelInstallUpdateExtension(extension)
-        removeDownloadState(extension)
+        val target = if (extension is Extension.Available) {
+            latestOfferMeta.value[extension.pkgName]?.preferredOffer ?: extension
+        } else {
+            extension
+        }
+        extensionManager.cancelInstallUpdateExtension(target)
+        removeDownloadState(target)
     }
 
     private fun addDownloadState(extension: Extension, installStep: InstallStep) {
@@ -386,11 +433,47 @@ enum class InstalledExtensionSort {
 internal fun matchesContentFilter(
     extension: Extension,
     filter: ExtensionContentFilter,
+): Boolean = matchesContentWarningFilter(extension.contentWarning, filter)
+
+private fun matchesContentWarningFilter(
+    warning: ContentWarning,
+    filter: ExtensionContentFilter,
 ): Boolean = when (filter) {
     ExtensionContentFilter.ALL -> true
-    ExtensionContentFilter.SFW -> extension.contentWarning == ContentWarning.SAFE
-    ExtensionContentFilter.MIXED -> extension.contentWarning == ContentWarning.MIXED
-    ExtensionContentFilter.NSFW -> extension.contentWarning == ContentWarning.NSFW
+    ExtensionContentFilter.SFW -> warning == ContentWarning.SAFE
+    ExtensionContentFilter.MIXED -> warning == ContentWarning.MIXED
+    ExtensionContentFilter.NSFW -> warning == ContentWarning.NSFW
+}
+
+private fun parseSearchSubqueries(query: String): List<String> = query.split(",")
+    .map { it.trim() }
+    .filterNot { it.isBlank() }
+
+private fun matchesOfferSubqueries(
+    ext: Extension.Available,
+    offerMeta: AvailableRowMeta,
+    subqueries: List<String>,
+): Boolean {
+    if (subqueries.isEmpty()) return false
+    val rowSourceIds = ext.sources.mapTo(HashSet()) { it.id }
+    return subqueries.any { subquery ->
+        val idQuery = subquery.toLongOrNull()
+        offerMeta.allOffers.any { offer ->
+            val isSingleSourceOffer = offer.sources.size == 1
+            val singleSourceMatchesRow = isSingleSourceOffer &&
+                offer.sources.single().let { it.id in rowSourceIds || it.lang == ext.lang }
+            (singleSourceMatchesRow && offer.name.contains(subquery, ignoreCase = true)) ||
+                offer.sources.any { source ->
+                    val matchesRow = source.id in rowSourceIds ||
+                        (isSingleSourceOffer && source.lang == ext.lang)
+                    matchesRow && (
+                        source.name.contains(subquery, ignoreCase = true) ||
+                            source.baseUrl.contains(subquery, ignoreCase = true) ||
+                            (idQuery != null && source.id == idQuery)
+                        )
+                }
+        }
+    }
 }
 
 internal fun sortInstalledExtensions(
@@ -445,5 +528,6 @@ object ExtensionUiModel {
     data class Item(
         val extension: Extension,
         val installStep: InstallStep,
+        val offerMeta: AvailableRowMeta? = null,
     )
 }

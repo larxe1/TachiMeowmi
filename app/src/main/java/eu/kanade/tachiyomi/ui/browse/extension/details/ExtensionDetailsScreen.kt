@@ -8,6 +8,8 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
 import eu.kanade.presentation.browse.ExtensionDetailsScreen
+import eu.kanade.presentation.browse.ExtensionDetailsSwitchingScreen
+import eu.kanade.presentation.more.settings.screen.data.CreateBackupScreen
 import eu.kanade.presentation.util.Screen
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.screens.EmptyScreen
@@ -33,6 +35,15 @@ data class ExtensionDetailsScreen(
                 LaunchedEffect(Unit) { navigator.pop() }
                 EmptyScreen(MR.strings.empty_screen)
             }
+            is ExtensionDetailsViewModel.State.Switching -> {
+                ExtensionDetailsSwitchingScreen(
+                    navigateUp = navigator::pop,
+                    switchStoreState = state.switchStoreState,
+                    onCancelSwitchStore = viewModel::cancelSwitchStore,
+                    onRetrySwitchStore = viewModel::retrySwitchStore,
+                    onDismissSwitchStore = viewModel::dismissSwitchStore,
+                )
+            }
             is ExtensionDetailsViewModel.State.Success -> {
                 ExtensionDetailsScreen(
                     navigateUp = navigator::pop,
@@ -44,6 +55,13 @@ data class ExtensionDetailsScreen(
                     onClickUninstall = viewModel::uninstallExtension,
                     onClickSource = viewModel::toggleSource,
                     onClickIncognito = viewModel::toggleIncognito,
+                    onClickSwitchStore = viewModel::openSwitchStoreDialog,
+                    onSelectSwitchStoreTarget = viewModel::selectSwitchStoreTarget,
+                    onConfirmSwitchStore = viewModel::confirmSwitchStore,
+                    onCancelSwitchStore = viewModel::cancelSwitchStore,
+                    onRetrySwitchStore = viewModel::retrySwitchStore,
+                    onDismissSwitchStore = viewModel::dismissSwitchStore,
+                    onClickCreateBackup = { navigator.push(CreateBackupScreen()) },
                 )
             }
         }
