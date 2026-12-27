@@ -1,6 +1,6 @@
 {
-  "version": "1.0.1",
-  "build": 6,
+  "version": "1.0.2",
+  "build": 7,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
-  "releaseNotes": "TachiMeowmi v1.0.1: vertical manga action tiles and easier backup source management, chapter-first migration preview with link, copy, and migrate actions, reliable notification tap routing and single biometric vault prompt, reactive extension content-warning filters with installed sorting and automatic updates for private extensions."
+  "releaseNotes": "TachiMeowmi v1.0.2: extension store descriptions matched by signing key, store priority ordering, one row per extension with a multi-store picker, strictest content rating across overlapping stores, store overlap and removal warnings, Import Wizard multi-store selection, and guided Switch store on Extension Details."
 }
