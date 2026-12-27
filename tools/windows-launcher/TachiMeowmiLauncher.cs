@@ -21,13 +21,17 @@ namespace TachiMeowmiLauncher
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        public const string AppVersion = "2.0.0";
         public const string SuwayomiVersion = "v2.4.2373";
+        public const string SuwayomiUrl = "http://127.0.0.1:4567";
+        public const string SyncApiBase = "http://127.0.0.1:4568";
+        public const string SyncApiPrefix = "http://127.0.0.1:4568/";
+        public const string WebUiZipResource = "desktop-webui.zip";
+        public const string SingleInstanceMutexName = "Local\\TachiMeowmiDesktopLauncher";
         public const string SuwayomiZipUrl =
             "https://github.com/Suwayomi/Suwayomi-Server/releases/download/v2.4.2373/Suwayomi-Server-v2.4.2373-windows-x64.zip";
         public const string PythonEmbedUrl =
             "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip";
-        public const string KeiyoushiStoreUrl =
-            "https://github.com/keiyoushi/extensions/raw/repo/index.pb";
         public const string PlaceholderClientId =
             "YOUR_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com";
         public static readonly string[] BridgeFiles = new string[]
@@ -50,48 +54,71 @@ namespace TachiMeowmiLauncher
 
             try { SetProcessDPIAware(); } catch { }
 
-            if (args != null && args.Length > 0 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
+            if (args != null && args.Length > 0 &&
+                string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
             {
                 return RunSelfTest();
             }
 
-            try
+            bool createdNew;
+            using (Mutex singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
-                BridgeHelper.ExtractBridgeResources();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    "Could not prepare sync helper files:\n" + ex.Message,
-                    "TachiMeowmi",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
+                if (!createdNew)
+                {
+                    try
+                    {
+                        BridgeHelper.OpenReaderWindow(BridgeHelper.GetSuwayomiBaseUrl());
+                    }
+                    catch { }
+                    return 0;
+                }
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new LauncherAppContext());
+                GC.KeepAlive(singleInstanceMutex);
+            }
             return 0;
         }
 
         private static int RunSelfTest()
         {
-            List<string> extracted = BridgeHelper.ExtractBridgeResources();
-            string stateDir = BridgeHelper.GetSyncStateDir();
+            List<string> extracted = new List<string>();
+            bool webUiExtracted = false;
+            string errorMessage = "";
             string suwayomiDir = BridgeHelper.GetSuwayomiDir();
+            string webUiDir = BridgeHelper.GetWebUiDir(suwayomiDir);
+
+            try
+            {
+                extracted = BridgeHelper.ExtractBridgeResources();
+                webUiExtracted = BridgeHelper.ExtractWebUiResource(suwayomiDir);
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+            }
+
             bool suwayomiInstalled = BridgeHelper.IsSuwayomiInstalled(suwayomiDir);
             string pythonExe = BridgeHelper.ResolvePythonExe();
+            bool ok = (extracted.Count == BridgeFiles.Length) && webUiExtracted && string.IsNullOrEmpty(errorMessage);
 
             Dictionary<string, object> result = new Dictionary<string, object>();
-            result["ok"] = (extracted.Count == BridgeFiles.Length);
-            result["extractedCount"] = extracted.Count;
-            result["bridgeDir"] = BridgeHelper.GetBridgeDir();
+            result["ok"] = ok;
+            result["extractedBridgeCount"] = extracted.Count;
             result["extractedFiles"] = extracted;
-            result["stateDir"] = stateDir;
+            result["bridgeDir"] = BridgeHelper.GetBridgeDir();
+            result["webUiExtracted"] = webUiExtracted;
+            result["webUiDir"] = webUiDir;
+            result["stateDir"] = BridgeHelper.GetSyncStateDir();
             result["suwayomiDir"] = suwayomiDir;
             result["suwayomiInstalled"] = suwayomiInstalled;
             result["pythonExe"] = pythonExe ?? "";
             result["pythonFound"] = !string.IsNullOrEmpty(pythonExe);
+            if (!string.IsNullOrEmpty(errorMessage))
+            {
+                result["error"] = errorMessage;
+            }
 
             JavaScriptSerializer serializer = new JavaScriptSerializer();
             string json = serializer.Serialize(result);
@@ -101,12 +128,20 @@ namespace TachiMeowmiLauncher
             File.WriteAllText(Path.Combine(reportDir, "self-test.json"), json, new UTF8Encoding(false));
 
             try { Console.WriteLine(json); } catch { }
-            return (extracted.Count == BridgeFiles.Length) ? 0 : 1;
+            return ok ? 0 : 1;
         }
     }
 
     static class BridgeHelper
     {
+        private const string WebUiStampFileName = ".meowmi-webui.sha256";
+        private static readonly string[] RequiredWebUiFiles = new string[]
+        {
+            "index.html",
+            "styles.css",
+            Path.Combine("js", "app.js")
+        };
+
         public static string GetAppDir()
         {
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -134,6 +169,11 @@ namespace TachiMeowmiLauncher
             return Path.Combine(GetSyncStateDir(), "config.json");
         }
 
+        public static string GetLauncherStatePath()
+        {
+            return Path.Combine(GetSyncStateDir(), "launcher-state.json");
+        }
+
         public static string GetTokensPath()
         {
             return Path.Combine(GetSyncStateDir(), "tokens.json");
@@ -147,6 +187,11 @@ namespace TachiMeowmiLauncher
             }
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return Path.Combine(local, "TachiMeowmi", "suwayomi");
+        }
+
+        public static string GetWebUiDir(string suwayomiDir)
+        {
+            return Path.Combine(suwayomiDir, "data", "webUI");
         }
 
         public static string GetTempDir()
@@ -164,11 +209,47 @@ namespace TachiMeowmiLauncher
             return Path.GetTempPath();
         }
 
+        public static string GetSuwayomiBaseUrl()
+        {
+            Dictionary<string, object> cfg = LoadConfig();
+            string url = cfg.ContainsKey("suwayomiUrl") ? Convert.ToString(cfg["suwayomiUrl"]) : "";
+            return string.IsNullOrWhiteSpace(url) ? Program.SuwayomiUrl : url.Trim().TrimEnd('/');
+        }
+
         public static bool IsSuwayomiInstalled(string suwayomiDir)
         {
             string jar = Path.Combine(suwayomiDir, "bin", "Suwayomi-Server.jar");
             string java = Path.Combine(suwayomiDir, "jre", "bin", "java.exe");
             return File.Exists(jar) && File.Exists(java);
+        }
+
+        public static string GenerateSessionToken()
+        {
+            byte[] bytes = new byte[16];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(bytes);
+            }
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                sb.Append(bytes[i].ToString("x2"));
+            }
+            return sb.ToString();
+        }
+
+        public static bool FixedTimeEquals(string a, string b)
+        {
+            if (a == null || b == null) return false;
+            byte[] ba = Encoding.UTF8.GetBytes(a);
+            byte[] bb = Encoding.UTF8.GetBytes(b);
+            if (ba.Length != bb.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < ba.Length; i++)
+            {
+                diff |= ba[i] ^ bb[i];
+            }
+            return diff == 0;
         }
 
         public static List<string> ExtractBridgeResources()
@@ -186,32 +267,187 @@ namespace TachiMeowmiLauncher
                     {
                         throw new InvalidOperationException("Missing embedded resource: " + fileName);
                     }
-                    byte[] payload;
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        resStream.CopyTo(ms);
-                        payload = ms.ToArray();
-                    }
-
+                    byte[] payload = ReadAllBytes(resStream);
                     string target = Path.Combine(bridgeDir, fileName);
-                    bool needWrite = true;
-                    if (File.Exists(target))
-                    {
-                        byte[] existing = File.ReadAllBytes(target);
-                        if (existing.Length == payload.Length && ComputeSha256(existing) == ComputeSha256(payload))
-                        {
-                            needWrite = false;
-                        }
-                    }
-
-                    if (needWrite)
-                    {
-                        File.WriteAllBytes(target, payload);
-                    }
+                    WriteBytesIfChanged(target, payload);
                     written.Add(fileName);
                 }
             }
             return written;
+        }
+
+        public static bool ExtractWebUiResource(string suwayomiDir)
+        {
+            Assembly asm = Assembly.GetExecutingAssembly();
+            byte[] zipBytes;
+            using (Stream resStream = asm.GetManifestResourceStream(Program.WebUiZipResource))
+            {
+                if (resStream == null)
+                {
+                    throw new InvalidOperationException("Missing embedded resource: " + Program.WebUiZipResource);
+                }
+                zipBytes = ReadAllBytes(resStream);
+            }
+
+            string webUiDir = GetWebUiDir(suwayomiDir);
+            Directory.CreateDirectory(webUiDir);
+
+            string newHash = ComputeSha256(zipBytes);
+            string stampPath = Path.Combine(webUiDir, WebUiStampFileName);
+            bool alreadyCurrent = false;
+            if (File.Exists(stampPath) && VerifyRequiredWebUiFiles(webUiDir))
+            {
+                try
+                {
+                    string existingHash = File.ReadAllText(stampPath, Encoding.UTF8).Trim();
+                    if (string.Equals(existingHash, newHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        alreadyCurrent = true;
+                    }
+                }
+                catch { }
+            }
+
+            if (!alreadyCurrent)
+            {
+                string fullBase = Path.GetFullPath(webUiDir).TrimEnd(Path.DirectorySeparatorChar) +
+                    Path.DirectorySeparatorChar;
+                HashSet<string> expectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                using (MemoryStream ms = new MemoryStream(zipBytes))
+                using (ZipArchive archive = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.FullName)) continue;
+                        if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")) continue;
+
+                        string relPath = entry.FullName
+                            .Replace('/', Path.DirectorySeparatorChar)
+                            .TrimStart(Path.DirectorySeparatorChar);
+                        if (string.IsNullOrEmpty(relPath)) continue;
+
+                        string destPath = Path.GetFullPath(Path.Combine(webUiDir, relPath));
+                        if (!destPath.StartsWith(fullBase, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException("Unsafe zip entry path: " + entry.FullName);
+                        }
+
+                        string parentDir = Path.GetDirectoryName(destPath);
+                        if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+
+                        byte[] entryBytes;
+                        using (Stream entryStream = entry.Open())
+                        {
+                            entryBytes = ReadAllBytes(entryStream);
+                        }
+                        WriteBytesIfChanged(destPath, entryBytes);
+                        expectedFiles.Add(destPath);
+                    }
+                }
+
+                // Preserve sync-config.json and stamp file; remove obsolete files from prior builds.
+                expectedFiles.Add(Path.GetFullPath(Path.Combine(webUiDir, "sync-config.json")));
+                expectedFiles.Add(Path.GetFullPath(stampPath));
+                RemoveStaleWebUiFiles(webUiDir, expectedFiles);
+
+                File.WriteAllText(stampPath, newHash, new UTF8Encoding(false));
+            }
+
+            return VerifyRequiredWebUiFiles(webUiDir);
+        }
+
+        private static bool VerifyRequiredWebUiFiles(string webUiDir)
+        {
+            for (int i = 0; i < RequiredWebUiFiles.Length; i++)
+            {
+                if (!File.Exists(Path.Combine(webUiDir, RequiredWebUiFiles[i])))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void RemoveStaleWebUiFiles(string webUiDir, HashSet<string> expectedFiles)
+        {
+            try
+            {
+                string[] files = Directory.GetFiles(webUiDir, "*", SearchOption.AllDirectories);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string full = Path.GetFullPath(files[i]);
+                    if (!expectedFiles.Contains(full))
+                    {
+                        try { File.Delete(full); } catch { }
+                    }
+                }
+
+                string[] dirs = Directory.GetDirectories(webUiDir, "*", SearchOption.AllDirectories);
+                Array.Sort(dirs, delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    try
+                    {
+                        if (Directory.GetFileSystemEntries(dirs[i]).Length == 0)
+                        {
+                            Directory.Delete(dirs[i]);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        public static void WriteSyncConfig(string suwayomiDir, string sessionToken)
+        {
+            string webUiDir = GetWebUiDir(suwayomiDir);
+            Directory.CreateDirectory(webUiDir);
+
+            Dictionary<string, object> syncCfg = new Dictionary<string, object>();
+            syncCfg["apiBase"] = Program.SyncApiBase;
+            syncCfg["token"] = sessionToken;
+            syncCfg["version"] = Program.AppVersion;
+            syncCfg["suwayomiVersion"] = Program.SuwayomiVersion;
+
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            string json = js.Serialize(syncCfg);
+            File.WriteAllText(Path.Combine(webUiDir, "sync-config.json"), json, new UTF8Encoding(false));
+        }
+
+        private static byte[] ReadAllBytes(Stream stream)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buffer = new byte[16384];
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static void WriteBytesIfChanged(string target, byte[] payload)
+        {
+            if (File.Exists(target))
+            {
+                try
+                {
+                    byte[] existing = File.ReadAllBytes(target);
+                    if (existing.Length == payload.Length && ComputeSha256(existing) == ComputeSha256(payload))
+                    {
+                        return;
+                    }
+                }
+                catch { }
+            }
+            File.WriteAllBytes(target, payload);
         }
 
         private static string ComputeSha256(byte[] data)
@@ -289,7 +525,7 @@ namespace TachiMeowmiLauncher
             Dictionary<string, object> cfg = new Dictionary<string, object>();
             cfg["googleClientId"] = "";
             cfg["googleClientSecret"] = "";
-            cfg["suwayomiUrl"] = "http://127.0.0.1:4567";
+            cfg["suwayomiUrl"] = Program.SuwayomiUrl;
             cfg["suwayomiAuthMode"] = "NONE";
             cfg["suwayomiUsername"] = "";
             cfg["suwayomiPassword"] = "";
@@ -322,11 +558,29 @@ namespace TachiMeowmiLauncher
             string dir = GetSyncStateDir();
             Directory.CreateDirectory(dir);
             Dictionary<string, object> cfg = LoadConfig();
-            cfg["googleClientId"] = (clientId ?? "").Trim();
-            cfg["googleClientSecret"] = (clientSecret ?? "").Trim();
+            string trimmedId = (clientId ?? "").Trim();
+            string trimmedSecret = (clientSecret ?? "").Trim();
+
+            string existingId = cfg.ContainsKey("googleClientId") ? Convert.ToString(cfg["googleClientId"]).Trim() : "";
+            string existingSecret = cfg.ContainsKey("googleClientSecret") ? Convert.ToString(cfg["googleClientSecret"]).Trim() : "";
+
+            cfg["googleClientId"] = trimmedId;
+            if (trimmedSecret.Length > 0)
+            {
+                cfg["googleClientSecret"] = trimmedSecret;
+            }
+            else if (string.Equals(trimmedId, existingId, StringComparison.Ordinal) && existingSecret.Length > 0)
+            {
+                cfg["googleClientSecret"] = existingSecret;
+            }
+            else
+            {
+                cfg["googleClientSecret"] = "";
+            }
+
             if (!cfg.ContainsKey("suwayomiUrl") || string.IsNullOrWhiteSpace(Convert.ToString(cfg["suwayomiUrl"])))
             {
-                cfg["suwayomiUrl"] = "http://127.0.0.1:4567";
+                cfg["suwayomiUrl"] = Program.SuwayomiUrl;
             }
             if (!cfg.ContainsKey("suwayomiAuthMode"))
             {
@@ -342,6 +596,53 @@ namespace TachiMeowmiLauncher
             File.WriteAllText(GetConfigPath(), json, new UTF8Encoding(false));
         }
 
+        public static Dictionary<string, object> LoadLauncherState()
+        {
+            Dictionary<string, object> state = new Dictionary<string, object>();
+            state["autoSync"] = true;
+            state["lastSyncedAt"] = "";
+
+            string path = GetLauncherStatePath();
+            if (!File.Exists(path))
+            {
+                return state;
+            }
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> loaded = js.Deserialize<Dictionary<string, object>>(raw);
+                if (loaded != null)
+                {
+                    if (loaded.ContainsKey("autoSync") && loaded["autoSync"] is bool)
+                    {
+                        state["autoSync"] = (bool)loaded["autoSync"];
+                    }
+                    if (loaded.ContainsKey("lastSyncedAt") && loaded["lastSyncedAt"] != null)
+                    {
+                        state["lastSyncedAt"] = Convert.ToString(loaded["lastSyncedAt"]);
+                    }
+                }
+            }
+            catch { }
+            return state;
+        }
+
+        public static void SaveLauncherState(bool autoSync, string lastSyncedAt)
+        {
+            try
+            {
+                string dir = GetSyncStateDir();
+                Directory.CreateDirectory(dir);
+                Dictionary<string, object> state = new Dictionary<string, object>();
+                state["autoSync"] = autoSync;
+                state["lastSyncedAt"] = lastSyncedAt ?? "";
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                File.WriteAllText(GetLauncherStatePath(), js.Serialize(state), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         public static bool HasValidClientId(Dictionary<string, object> cfg)
         {
             if (!cfg.ContainsKey("googleClientId") || cfg["googleClientId"] == null)
@@ -350,6 +651,14 @@ namespace TachiMeowmiLauncher
             }
             string id = Convert.ToString(cfg["googleClientId"]).Trim();
             return id.Length > 0 && !string.Equals(id, Program.PlaceholderClientId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string MaskClientId(Dictionary<string, object> cfg)
+        {
+            if (!HasValidClientId(cfg)) return "";
+            string id = Convert.ToString(cfg["googleClientId"]).Trim();
+            if (id.Length <= 14) return "***";
+            return id.Substring(0, 6) + "..." + id.Substring(id.Length - 6);
         }
 
         public static bool TestSuwayomiGraphQL(string baseUrl)
@@ -388,7 +697,7 @@ namespace TachiMeowmiLauncher
         public static void DownloadFileWithProgress(string url, string destPath, Action<int, string> onProgress)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "TachiMeowmi-Windows-Launcher/1.0";
+            req.UserAgent = "TachiMeowmi-Windows-Launcher/2.0";
             req.AllowAutoRedirect = true;
             req.Timeout = 60000;
             req.ReadWriteTimeout = 60000;
@@ -408,7 +717,7 @@ namespace TachiMeowmiLauncher
                     {
                         output.Write(buffer, 0, read);
                         readTotal += read;
-                        if (total > 0)
+                        if (total > 0 && onProgress != null)
                         {
                             int pct = (int)Math.Min(100, (readTotal * 100L) / total);
                             if (pct != lastPct)
@@ -461,6 +770,58 @@ namespace TachiMeowmiLauncher
             }
         }
 
+        // Merges extracted Suwayomi-Server into targetDir without wiping data\, webUI\, or TachiMeowmi.exe.
+        public static void ExtractSuwayomiZipMerge(string zipPath, string targetDir)
+        {
+            string tempExtract = Path.Combine(GetTempDir(), "tachimeowmi-suwayomi-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempExtract);
+            try
+            {
+                ZipFile.ExtractToDirectory(zipPath, tempExtract);
+                string sourceRoot = tempExtract;
+                string[] topDirs = Directory.GetDirectories(tempExtract);
+                string[] topFiles = Directory.GetFiles(tempExtract);
+                if (topDirs.Length == 1 && topFiles.Length == 0)
+                {
+                    sourceRoot = topDirs[0];
+                }
+
+                Directory.CreateDirectory(targetDir);
+                string fullSource = Path.GetFullPath(sourceRoot).TrimEnd(Path.DirectorySeparatorChar) +
+                    Path.DirectorySeparatorChar;
+                string dataPrefix = "data" + Path.DirectorySeparatorChar;
+
+                string[] allFiles = Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories);
+                for (int i = 0; i < allFiles.Length; i++)
+                {
+                    string src = allFiles[i];
+                    string rel = Path.GetFullPath(src).Substring(fullSource.Length);
+                    if (string.Equals(rel, "TachiMeowmi.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    string dst = Path.Combine(targetDir, rel);
+                    if (rel.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase) && File.Exists(dst))
+                    {
+                        continue;
+                    }
+                    string dstParent = Path.GetDirectoryName(dst);
+                    if (!string.IsNullOrEmpty(dstParent) && !Directory.Exists(dstParent))
+                    {
+                        Directory.CreateDirectory(dstParent);
+                    }
+                    File.Copy(src, dst, true);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempExtract))
+                {
+                    try { Directory.Delete(tempExtract, true); } catch { }
+                }
+            }
+        }
+
         public static void OpenReaderWindow(string url)
         {
             string[] candidates = new string[]
@@ -491,780 +852,289 @@ namespace TachiMeowmiLauncher
         }
     }
 
-    class CardPanel : Panel
+    class SyncCommandResult
     {
-        public Color FillColor = Color.FromArgb(27, 31, 39);
-        public Color BorderColor = Color.FromArgb(44, 50, 62);
-        public int CornerRadius = 14;
-
-        public CardPanel()
-        {
-            DoubleBuffered = true;
-            BackColor = Color.FromArgb(17, 19, 24);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (GraphicsPath path = CreateRoundRect(rect, CornerRadius))
-            using (SolidBrush fill = new SolidBrush(FillColor))
-            using (Pen border = new Pen(BorderColor, 1f))
-            {
-                e.Graphics.FillPath(fill, path);
-                e.Graphics.DrawPath(border, path);
-            }
-            base.OnPaint(e);
-        }
-
-        public static GraphicsPath CreateRoundRect(Rectangle rect, int radius)
-        {
-            GraphicsPath path = new GraphicsPath();
-            int d = radius * 2;
-            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
+        public bool Ok;
+        public int HttpStatus;
+        public string Error;
+        public string Summary;
+        public Dictionary<string, object> Status;
     }
 
-    class MainForm : Form
+    class SyncService : IDisposable
     {
-        private readonly Color BgCanvas = Color.FromArgb(17, 19, 24);
-        private readonly Color BgCard = Color.FromArgb(27, 31, 39);
-        private readonly Color BgInput = Color.FromArgb(20, 23, 30);
-        private readonly Color BorderSubtle = Color.FromArgb(44, 50, 62);
-        private readonly Color TextPrimary = Color.FromArgb(244, 241, 234);
-        private readonly Color TextMuted = Color.FromArgb(164, 171, 184);
-        private readonly Color AccentGold = Color.FromArgb(224, 164, 88);
-        private readonly Color AccentGoldDark = Color.FromArgb(26, 20, 12);
-        private readonly Color StatusOk = Color.FromArgb(95, 194, 132);
-        private readonly Color StatusWarn = Color.FromArgb(224, 164, 88);
-        private readonly Color StatusErr = Color.FromArgb(232, 118, 112);
-
-        private Label lblStatusPill;
-        private Label lblReaderDetail;
-        private ProgressBar progressBar;
-        private Button btnOpenReader;
-        private Button btnCopyStore;
-
-        private CardPanel cardSync;
-        private Label lblSyncStatus;
-        private Panel panelCredSaved;
-        private Label lblCredSaved;
-        private Button btnEditCreds;
-        private Panel panelCredEdit;
-        private TextBox txtClientId;
-        private TextBox txtClientSecret;
-        private Button btnSaveCreds;
-        private Button btnSignIn;
-        private Button btnSyncNow;
-        private CheckBox chkAutoSync;
-
-        private Button btnMinimizeTray;
-        private NotifyIcon trayIcon;
-        private System.Windows.Forms.Timer autoSyncTimer;
-
-        private Process suwayomiProcess;
+        private readonly object stateLock = new object();
+        private bool autoSync;
         private bool isBusy;
-        private bool credsEditExpanded;
-        private string suwayomiDir;
+        private bool disposed;
+        private string statusText;
+        private string lastSyncedAt;
+        private System.Threading.Timer autoSyncTimer;
 
-        public MainForm()
+        public SyncService()
         {
-            suwayomiDir = BridgeHelper.GetSuwayomiDir();
-            InitializeUi();
-            InitializeTray();
-            RefreshUiState();
+            Dictionary<string, object> state = BridgeHelper.LoadLauncherState();
+            autoSync = (bool)state["autoSync"];
+            lastSyncedAt = Convert.ToString(state["lastSyncedAt"]);
+            statusText = BuildIdleStatusText();
+
+            int intervalMs = 15 * 60 * 1000;
+            autoSyncTimer = new System.Threading.Timer(OnAutoSyncTick, null, intervalMs, intervalMs);
         }
 
-        private void InitializeUi()
-        {
-            Text = "TachiMeowmi";
-            StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            ClientSize = new Size(520, 632);
-            BackColor = BgCanvas;
-            ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-
-            try
-            {
-                Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (appIcon != null)
-                {
-                    Icon = appIcon;
-                }
-            }
-            catch { }
-
-            // Header
-            PictureBox picLogo = new PictureBox();
-            picLogo.Bounds = new Rectangle(24, 22, 46, 46);
-            picLogo.SizeMode = PictureBoxSizeMode.Zoom;
-            picLogo.BackColor = BgCanvas;
-            try
-            {
-                if (Icon != null)
-                {
-                    picLogo.Image = Icon.ToBitmap();
-                }
-            }
-            catch { }
-            Controls.Add(picLogo);
-
-            Label lblTitle = new Label();
-            lblTitle.Text = "TachiMeowmi";
-            lblTitle.Font = new Font("Segoe UI", 17f, FontStyle.Bold);
-            lblTitle.ForeColor = TextPrimary;
-            lblTitle.AutoSize = true;
-            lblTitle.Location = new Point(80, 18);
-            Controls.Add(lblTitle);
-
-            Label lblSubtitle = new Label();
-            lblSubtitle.Text = "Desktop Reader & Google Drive Sync";
-            lblSubtitle.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
-            lblSubtitle.ForeColor = TextMuted;
-            lblSubtitle.AutoSize = true;
-            lblSubtitle.Location = new Point(82, 48);
-            Controls.Add(lblSubtitle);
-
-            lblStatusPill = new Label();
-            lblStatusPill.Text = "Ready";
-            lblStatusPill.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            lblStatusPill.ForeColor = AccentGold;
-            lblStatusPill.BackColor = Color.FromArgb(46, 38, 25);
-            lblStatusPill.TextAlign = ContentAlignment.MiddleCenter;
-            lblStatusPill.Bounds = new Rectangle(372, 28, 124, 28);
-            Controls.Add(lblStatusPill);
-
-            // Card 1: Manga Reader
-            CardPanel cardReader = new CardPanel();
-            cardReader.Bounds = new Rectangle(24, 88, 472, 186);
-            cardReader.FillColor = BgCard;
-            cardReader.BorderColor = BorderSubtle;
-            Controls.Add(cardReader);
-
-            Label lblReaderHeading = new Label();
-            lblReaderHeading.Text = "MANGA READER";
-            lblReaderHeading.Font = new Font("Segoe UI", 8.2f, FontStyle.Bold);
-            lblReaderHeading.ForeColor = AccentGold;
-            lblReaderHeading.AutoSize = true;
-            lblReaderHeading.Location = new Point(20, 16);
-            cardReader.Controls.Add(lblReaderHeading);
-
-            lblReaderDetail = new Label();
-            lblReaderDetail.Text = "Opens your desktop manga library powered by Suwayomi-Server.";
-            lblReaderDetail.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
-            lblReaderDetail.ForeColor = TextMuted;
-            lblReaderDetail.Bounds = new Rectangle(20, 38, 432, 34);
-            cardReader.Controls.Add(lblReaderDetail);
-
-            btnOpenReader = new Button();
-            btnOpenReader.Text = "Open Manga Reader";
-            btnOpenReader.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-            btnOpenReader.FlatStyle = FlatStyle.Flat;
-            btnOpenReader.FlatAppearance.BorderSize = 0;
-            btnOpenReader.BackColor = AccentGold;
-            btnOpenReader.ForeColor = AccentGoldDark;
-            btnOpenReader.Cursor = Cursors.Hand;
-            btnOpenReader.Bounds = new Rectangle(20, 78, 432, 46);
-            btnOpenReader.Click += OnOpenReaderClick;
-            cardReader.Controls.Add(btnOpenReader);
-
-            btnCopyStore = CreateSecondaryButton("Copy Extension Store URL", new Rectangle(20, 134, 432, 34));
-            btnCopyStore.Click += OnCopyStoreClick;
-            cardReader.Controls.Add(btnCopyStore);
-
-            progressBar = new ProgressBar();
-            progressBar.Bounds = new Rectangle(24, 282, 472, 8);
-            progressBar.Visible = false;
-            Controls.Add(progressBar);
-
-            // Card 2: Google Drive Cloud Sync
-            cardSync = new CardPanel();
-            cardSync.Bounds = new Rectangle(24, 298, 472, 272);
-            cardSync.FillColor = BgCard;
-            cardSync.BorderColor = BorderSubtle;
-            Controls.Add(cardSync);
-
-            Label lblSyncHeading = new Label();
-            lblSyncHeading.Text = "GOOGLE DRIVE CLOUD SYNC (OPTIONAL)";
-            lblSyncHeading.Font = new Font("Segoe UI", 8.2f, FontStyle.Bold);
-            lblSyncHeading.ForeColor = AccentGold;
-            lblSyncHeading.AutoSize = true;
-            lblSyncHeading.Location = new Point(20, 16);
-            cardSync.Controls.Add(lblSyncHeading);
-
-            lblSyncStatus = new Label();
-            lblSyncStatus.Text = "Not signed in. Sync keeps this PC and your phone matched.";
-            lblSyncStatus.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
-            lblSyncStatus.ForeColor = TextMuted;
-            lblSyncStatus.Bounds = new Rectangle(20, 38, 432, 36);
-            cardSync.Controls.Add(lblSyncStatus);
-
-            // Collapsed saved credentials row
-            panelCredSaved = new Panel();
-            panelCredSaved.BackColor = BgInput;
-            panelCredSaved.Bounds = new Rectangle(20, 78, 432, 38);
-            cardSync.Controls.Add(panelCredSaved);
-
-            lblCredSaved = new Label();
-            lblCredSaved.Text = "Google Desktop credentials saved locally";
-            lblCredSaved.ForeColor = StatusOk;
-            lblCredSaved.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
-            lblCredSaved.AutoSize = true;
-            lblCredSaved.Location = new Point(12, 10);
-            panelCredSaved.Controls.Add(lblCredSaved);
-
-            btnEditCreds = CreateSecondaryButton("Edit", new Rectangle(356, 5, 66, 28));
-            btnEditCreds.Click += delegate
-            {
-                credsEditExpanded = true;
-                LayoutSyncCard();
-            };
-            panelCredSaved.Controls.Add(btnEditCreds);
-
-            // Expanded credentials panel
-            panelCredEdit = new Panel();
-            panelCredEdit.BackColor = BgInput;
-            panelCredEdit.Bounds = new Rectangle(20, 78, 432, 114);
-            cardSync.Controls.Add(panelCredEdit);
-
-            Label lblCid = new Label();
-            lblCid.Text = "Desktop Client ID";
-            lblCid.ForeColor = TextMuted;
-            lblCid.Font = new Font("Segoe UI", 8.2f, FontStyle.Regular);
-            lblCid.AutoSize = true;
-            lblCid.Location = new Point(10, 8);
-            panelCredEdit.Controls.Add(lblCid);
-
-            txtClientId = new TextBox();
-            txtClientId.BackColor = BgCard;
-            txtClientId.ForeColor = TextPrimary;
-            txtClientId.BorderStyle = BorderStyle.FixedSingle;
-            txtClientId.Bounds = new Rectangle(10, 26, 412, 24);
-            panelCredEdit.Controls.Add(txtClientId);
-
-            Label lblCsec = new Label();
-            lblCsec.Text = "Desktop Client Secret (saved privately in %LOCALAPPDATA%)";
-            lblCsec.ForeColor = TextMuted;
-            lblCsec.Font = new Font("Segoe UI", 8.2f, FontStyle.Regular);
-            lblCsec.AutoSize = true;
-            lblCsec.Location = new Point(10, 56);
-            panelCredEdit.Controls.Add(lblCsec);
-
-            txtClientSecret = new TextBox();
-            txtClientSecret.BackColor = BgCard;
-            txtClientSecret.ForeColor = TextPrimary;
-            txtClientSecret.BorderStyle = BorderStyle.FixedSingle;
-            txtClientSecret.UseSystemPasswordChar = true;
-            txtClientSecret.Bounds = new Rectangle(10, 74, 318, 24);
-            panelCredEdit.Controls.Add(txtClientSecret);
-
-            btnSaveCreds = CreateSecondaryButton("Save", new Rectangle(338, 72, 84, 28));
-            btnSaveCreds.Click += OnSaveCredsClick;
-            panelCredEdit.Controls.Add(btnSaveCreds);
-
-            btnSignIn = CreateSecondaryButton("Sign in with Google", new Rectangle(20, 202, 210, 38));
-            btnSignIn.Click += OnSignInClick;
-            cardSync.Controls.Add(btnSignIn);
-
-            btnSyncNow = CreateSecondaryButton("Sync Now", new Rectangle(242, 202, 210, 38));
-            btnSyncNow.Click += OnSyncNowClick;
-            cardSync.Controls.Add(btnSyncNow);
-
-            chkAutoSync = new CheckBox();
-            chkAutoSync.Text = "Auto-sync every 15 minutes while open";
-            chkAutoSync.ForeColor = TextMuted;
-            chkAutoSync.Checked = true;
-            chkAutoSync.AutoSize = true;
-            chkAutoSync.Location = new Point(22, 246);
-            chkAutoSync.CheckedChanged += OnAutoSyncToggle;
-            cardSync.Controls.Add(chkAutoSync);
-
-            // Footer
-            btnMinimizeTray = CreateSecondaryButton("Minimize to Tray", new Rectangle(24, 584, 152, 32));
-            btnMinimizeTray.Click += delegate { MinimizeToTray(); };
-            Controls.Add(btnMinimizeTray);
-
-            Label lblFooter = new Label();
-            lblFooter.Text = "v1.0.0  |  Suwayomi " + Program.SuwayomiVersion;
-            lblFooter.ForeColor = TextMuted;
-            lblFooter.Font = new Font("Segoe UI", 8.2f, FontStyle.Regular);
-            lblFooter.TextAlign = ContentAlignment.MiddleRight;
-            lblFooter.Bounds = new Rectangle(260, 588, 236, 24);
-            Controls.Add(lblFooter);
-
-            autoSyncTimer = new System.Windows.Forms.Timer();
-            autoSyncTimer.Interval = 15 * 60 * 1000;
-            autoSyncTimer.Tick += OnAutoSyncTick;
-            autoSyncTimer.Start();
-
-            FormClosing += OnFormClosingHandler;
-        }
-
-        private Button CreateSecondaryButton(string text, Rectangle bounds)
-        {
-            Button btn = new Button();
-            btn.Text = text;
-            btn.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            btn.FlatStyle = FlatStyle.Flat;
-            btn.FlatAppearance.BorderSize = 1;
-            btn.FlatAppearance.BorderColor = BorderSubtle;
-            btn.BackColor = Color.FromArgb(36, 41, 51);
-            btn.ForeColor = TextPrimary;
-            btn.Cursor = Cursors.Hand;
-            btn.Bounds = bounds;
-            return btn;
-        }
-
-        private void InitializeTray()
-        {
-            ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("Open Reader", null, delegate { OnOpenReaderClick(this, EventArgs.Empty); });
-            menu.Items.Add("Sync Now", null, delegate { OnSyncNowClick(this, EventArgs.Empty); });
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Show Window", null, delegate { RestoreFromTray(); });
-            menu.Items.Add("Quit", null, delegate { Close(); });
-
-            trayIcon = new NotifyIcon();
-            trayIcon.Text = "TachiMeowmi";
-            trayIcon.Icon = Icon;
-            trayIcon.ContextMenuStrip = menu;
-            trayIcon.Visible = false;
-            trayIcon.DoubleClick += delegate { RestoreFromTray(); };
-        }
-
-        private void MinimizeToTray()
-        {
-            Hide();
-            trayIcon.Visible = true;
-        }
-
-        private void RestoreFromTray()
-        {
-            trayIcon.Visible = false;
-            Show();
-            WindowState = FormWindowState.Normal;
-            Activate();
-        }
-
-        private void RefreshUiState()
+        private string BuildIdleStatusText()
         {
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
-            bool hasClientId = BridgeHelper.HasValidClientId(cfg);
-            bool hasTokens = File.Exists(BridgeHelper.GetTokensPath());
+            bool hasCreds = BridgeHelper.HasValidClientId(cfg);
+            bool signedIn = File.Exists(BridgeHelper.GetTokensPath());
+            if (signedIn) return "Connected to Google Drive.";
+            if (hasCreds) return "Credentials saved. Sign in to connect Google Drive.";
+            return "Add Google Desktop credentials to enable Drive sync.";
+        }
 
-            if (hasClientId && string.IsNullOrEmpty(txtClientId.Text))
-            {
-                txtClientId.Text = Convert.ToString(cfg["googleClientId"]);
-            }
-            if (cfg.ContainsKey("googleClientSecret") && string.IsNullOrEmpty(txtClientSecret.Text))
-            {
-                txtClientSecret.Text = Convert.ToString(cfg["googleClientSecret"]);
-            }
+        public Dictionary<string, object> GetStatusSnapshot()
+        {
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+            bool hasCreds = BridgeHelper.HasValidClientId(cfg);
+            bool signedIn = File.Exists(BridgeHelper.GetTokensPath());
+            string masked = BridgeHelper.MaskClientId(cfg);
 
-            if (!hasClientId)
+            lock (stateLock)
             {
-                credsEditExpanded = true;
-            }
-            LayoutSyncCard();
-
-            if (BridgeHelper.IsSuwayomiInstalled(suwayomiDir))
-            {
-                lblReaderDetail.Text = "Installed at " + suwayomiDir + ". Click below to launch.";
-            }
-            else
-            {
-                lblReaderDetail.Text = "First run will automatically download the reader (~328 MB) once.";
-            }
-
-            if (hasTokens)
-            {
-                lblSyncStatus.Text = "Connected to Google Drive. Click Sync Now anytime.";
-                lblSyncStatus.ForeColor = StatusOk;
-                btnSignIn.Text = "Reconnect Google";
-            }
-            else if (hasClientId)
-            {
-                lblSyncStatus.Text = "Credentials saved. Click Sign in with Google to connect Drive.";
-                lblSyncStatus.ForeColor = TextMuted;
-                btnSignIn.Text = "Sign in with Google";
-            }
-            else
-            {
-                lblSyncStatus.Text = "Optional: paste your Google Desktop Client ID & Secret below.";
-                lblSyncStatus.ForeColor = TextMuted;
-                btnSignIn.Text = "Sign in with Google";
+                Dictionary<string, object> status = new Dictionary<string, object>();
+                status["available"] = true;
+                status["hasCredentials"] = hasCreds;
+                status["isSignedIn"] = signedIn;
+                status["autoSync"] = autoSync;
+                status["isBusy"] = isBusy;
+                status["statusText"] = statusText ?? "";
+                status["lastSyncedAt"] = lastSyncedAt ?? "";
+                status["clientIdMasked"] = masked;
+                return status;
             }
         }
 
-        private void LayoutSyncCard()
+        public SyncCommandResult SaveCredentials(string clientId, string clientSecret)
         {
-            if (credsEditExpanded)
+            SyncCommandResult res = new SyncCommandResult();
+            string trimmedId = (clientId ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmedId) ||
+                string.Equals(trimmedId, Program.PlaceholderClientId, StringComparison.OrdinalIgnoreCase))
             {
-                panelCredSaved.Visible = false;
-                panelCredEdit.Visible = true;
-                btnSignIn.Top = 202;
-                btnSyncNow.Top = 202;
-                chkAutoSync.Top = 246;
-                cardSync.Height = 276;
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Error = "Please enter a valid Google Desktop Client ID.";
+                res.Status = GetStatusSnapshot();
+                return res;
             }
-            else
-            {
-                panelCredSaved.Visible = true;
-                panelCredEdit.Visible = false;
-                btnSignIn.Top = 128;
-                btnSyncNow.Top = 128;
-                chkAutoSync.Top = 176;
-                cardSync.Height = 208;
-            }
-            cardSync.Invalidate();
-        }
 
-        private void SetStatus(string text, Color foreColor)
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action<string, Color>(SetStatus), text, foreColor);
-                return;
-            }
-            lblStatusPill.Text = text;
-            lblStatusPill.ForeColor = foreColor;
-        }
-
-        private void SetBusy(bool busy, bool showProgress)
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action<bool, bool>(SetBusy), busy, showProgress);
-                return;
-            }
-            isBusy = busy;
-            btnOpenReader.Enabled = !busy;
-            btnSignIn.Enabled = !busy;
-            btnSyncNow.Enabled = !busy;
-            btnSaveCreds.Enabled = !busy;
-            progressBar.Visible = showProgress;
-            if (!showProgress)
-            {
-                progressBar.Value = 0;
-            }
-        }
-
-        private void SetProgress(int value, string detail)
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action<int, string>(SetProgress), value, detail);
-                return;
-            }
-            progressBar.Style = ProgressBarStyle.Continuous;
-            progressBar.Value = Math.Max(0, Math.Min(100, value));
-            lblReaderDetail.Text = detail;
-        }
-
-        private void OnCopyStoreClick(object sender, EventArgs e)
-        {
             try
             {
-                Clipboard.SetText(Program.KeiyoushiStoreUrl);
-                string orig = btnCopyStore.Text;
-                btnCopyStore.Text = "Copied! Paste in Suwayomi Settings -> Browse";
-                System.Windows.Forms.Timer reset = new System.Windows.Forms.Timer();
-                reset.Interval = 2200;
-                reset.Tick += delegate
+                BridgeHelper.SaveConfig(trimmedId, clientSecret);
+                lock (stateLock)
                 {
-                    reset.Stop();
-                    reset.Dispose();
-                    btnCopyStore.Text = orig;
-                };
-                reset.Start();
+                    statusText = File.Exists(BridgeHelper.GetTokensPath())
+                        ? "Credentials updated. Connected to Google Drive."
+                        : "Credentials saved. Sign in with Google to connect Drive.";
+                }
+                res.Ok = true;
+                res.HttpStatus = 200;
+                res.Error = null;
+                res.Status = GetStatusSnapshot();
+                return res;
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Could not copy URL: " + ex.Message, "TachiMeowmi");
+                res.Ok = false;
+                res.HttpStatus = 500;
+                res.Error = "Could not save credentials: " + ex.Message;
+                res.Status = GetStatusSnapshot();
+                return res;
             }
         }
 
-        private void OnSaveCredsClick(object sender, EventArgs e)
+        public Dictionary<string, object> SetAutoSync(bool enabled)
         {
-            string cid = txtClientId.Text.Trim();
-            string csec = txtClientSecret.Text.Trim();
-            if (string.IsNullOrEmpty(cid))
+            string savedTime;
+            lock (stateLock)
             {
-                MessageBox.Show("Please enter your Google Desktop Client ID.", "TachiMeowmi",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                autoSync = enabled;
+                savedTime = lastSyncedAt;
             }
-            BridgeHelper.SaveConfig(cid, csec);
-            credsEditExpanded = false;
-            LayoutSyncCard();
-            lblSyncStatus.Text = "Credentials saved privately. Click Sign in with Google.";
-            lblSyncStatus.ForeColor = StatusOk;
-            SetStatus("Ready", AccentGold);
+            BridgeHelper.SaveLauncherState(enabled, savedTime);
+            return GetStatusSnapshot();
         }
 
-        private void OnOpenReaderClick(object sender, EventArgs e)
+        public SyncCommandResult RunBridgeCommand(string command)
         {
-            if (isBusy) return;
-            SetBusy(true, false);
-            SetStatus("Starting...", StatusWarn);
+            SyncCommandResult res = new SyncCommandResult();
+            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
 
-            ThreadPool.QueueUserWorkItem(delegate
+            if (string.Equals(command, "login", StringComparison.Ordinal))
             {
-                try
+                if (!BridgeHelper.HasValidClientId(cfg))
                 {
-                    string baseUrl = GetSuwayomiBaseUrl();
+                    res.Ok = false;
+                    res.HttpStatus = 400;
+                    res.Error = "Save your Google Desktop credentials first.";
+                    res.Summary = "";
+                    res.Status = GetStatusSnapshot();
+                    return res;
+                }
+            }
+            else if (string.Equals(command, "sync", StringComparison.Ordinal))
+            {
+                if (!File.Exists(BridgeHelper.GetTokensPath()))
+                {
+                    res.Ok = false;
+                    res.HttpStatus = 400;
+                    res.Error = "Sign in with Google first.";
+                    res.Summary = "";
+                    res.Status = GetStatusSnapshot();
+                    return res;
+                }
+            }
+            else
+            {
+                res.Ok = false;
+                res.HttpStatus = 400;
+                res.Error = "Unsupported sync command.";
+                res.Summary = "";
+                res.Status = GetStatusSnapshot();
+                return res;
+            }
 
-                    if (!BridgeHelper.IsSuwayomiInstalled(suwayomiDir))
+            lock (stateLock)
+            {
+                if (isBusy)
+                {
+                    res.Ok = false;
+                    res.HttpStatus = 409;
+                    res.Error = "Another sync operation is already running.";
+                    res.Summary = "";
+                    res.Status = GetStatusSnapshotLocked();
+                    return res;
+                }
+                isBusy = true;
+                statusText = (command == "login")
+                    ? "Sign-in window opened in your browser..."
+                    : "Syncing library with Google Drive...";
+            }
+
+            try
+            {
+                BridgeHelper.ExtractBridgeResources();
+                string pythonExe = EnsurePythonEmbeddedOrSystem();
+                string entry = Path.Combine(BridgeHelper.GetBridgeDir(), "tachimeowmi_sync_bridge.py");
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = pythonExe;
+                psi.Arguments = "\"" + entry + "\" " + command;
+                psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                StringBuilder stdout = new StringBuilder();
+                StringBuilder stderr = new StringBuilder();
+                using (Process p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
                     {
-                        SetStatus("Downloading...", StatusWarn);
-                        BeginInvoke(new Action(delegate
-                        {
-                            progressBar.Visible = true;
-                            lblReaderDetail.Text = "Downloading Suwayomi-Server " + Program.SuwayomiVersion + "...";
-                        }));
+                        if (ev.Data != null) stdout.AppendLine(ev.Data);
+                    };
+                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                    {
+                        if (ev.Data != null) stderr.AppendLine(ev.Data);
+                    };
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
 
-                        string zipPath = Path.Combine(BridgeHelper.GetTempDir(), "suwayomi-win-launcher.zip");
-                        BridgeHelper.DownloadFileWithProgress(Program.SuwayomiZipUrl, zipPath,
-                            delegate(int pct, string text)
-                            {
-                                SetProgress(pct, "Downloading reader... " + text);
-                            });
+                    int timeoutMs = (command == "login") ? 180000 : 120000;
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        throw new TimeoutException("The operation timed out. Please try again.");
+                    }
+                    p.WaitForExit();
 
-                        BeginInvoke(new Action(delegate
-                        {
-                            progressBar.Style = ProgressBarStyle.Marquee;
-                            lblReaderDetail.Text = "Extracting reader to " + suwayomiDir + "...";
-                        }));
-
-                        BridgeHelper.ExtractZipFlatten(zipPath, suwayomiDir);
-                        try { File.Delete(zipPath); } catch { }
+                    string summary = PickLastMeaningfulLine(stdout.ToString());
+                    string errText = PickLastMeaningfulLine(stderr.ToString());
+                    if (p.ExitCode != 0)
+                    {
+                        string msg = !string.IsNullOrEmpty(errText) ? errText :
+                            (!string.IsNullOrEmpty(summary) ? summary : "Sync command failed.");
+                        throw new InvalidOperationException(msg);
                     }
 
-                    if (!BridgeHelper.TestSuwayomiGraphQL(baseUrl))
+                    string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    string timeLabel = DateTime.Now.ToString("HH:mm");
+                    string okSummary = !string.IsNullOrEmpty(summary)
+                        ? summary
+                        : ((command == "login") ? "Connected to Google Drive." : "Sync completed at " + timeLabel);
+
+                    bool currentAuto;
+                    string savedTime;
+                    lock (stateLock)
                     {
-                        SetStatus("Starting Reader", StatusWarn);
-                        BeginInvoke(new Action(delegate
+                        statusText = okSummary;
+                        if (command == "sync")
                         {
-                            lblReaderDetail.Text = "Starting background manga engine...";
-                            progressBar.Visible = true;
-                            progressBar.Style = ProgressBarStyle.Marquee;
-                        }));
-
-                        StartSuwayomiHeadless();
-
-                        bool ready = false;
-                        for (int i = 0; i < 45; i++)
-                        {
-                            Thread.Sleep(1000);
-                            if (BridgeHelper.TestSuwayomiGraphQL(baseUrl))
-                            {
-                                ready = true;
-                                break;
-                            }
-                            if (suwayomiProcess != null && suwayomiProcess.HasExited)
-                            {
-                                break;
-                            }
+                            lastSyncedAt = nowIso;
                         }
-
-                        if (!ready)
-                        {
-                            throw new InvalidOperationException(
-                                "The manga reader took too long to start on " + baseUrl + ". Please try again.");
-                        }
+                        currentAuto = autoSync;
+                        savedTime = lastSyncedAt;
+                    }
+                    if (command == "sync")
+                    {
+                        BridgeHelper.SaveLauncherState(currentAuto, savedTime);
                     }
 
-                    BridgeHelper.OpenReaderWindow(baseUrl);
-                    SetStatus("Reader Running", StatusOk);
-                    BeginInvoke(new Action(delegate
-                    {
-                        lblReaderDetail.Text = "Running at " + baseUrl + " (keep this window or tray open).";
-                    }));
+                    res.Ok = true;
+                    res.HttpStatus = 200;
+                    res.Error = null;
+                    res.Summary = okSummary;
                 }
-                catch (Exception ex)
+            }
+            catch (Exception ex)
+            {
+                lock (stateLock)
                 {
-                    SetStatus("Error", StatusErr);
-                    BeginInvoke(new Action(delegate
-                    {
-                        lblReaderDetail.Text = ex.Message;
-                        MessageBox.Show(ex.Message, "TachiMeowmi", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }));
+                    statusText = ex.Message;
                 }
-                finally
+                res.Ok = false;
+                res.HttpStatus = 500;
+                res.Error = ex.Message;
+                res.Summary = "";
+            }
+            finally
+            {
+                lock (stateLock)
                 {
-                    SetBusy(false, false);
+                    isBusy = false;
                 }
-            });
+                res.Status = GetStatusSnapshot();
+            }
+
+            return res;
         }
 
-        private void StartSuwayomiHeadless()
-        {
-            string javaExe = Path.Combine(suwayomiDir, "jre", "bin", "java.exe");
-            string serverJar = Path.Combine(suwayomiDir, "bin", "Suwayomi-Server.jar");
-            string dataDir = Path.Combine(suwayomiDir, "data");
-            Directory.CreateDirectory(dataDir);
-
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = javaExe;
-            psi.Arguments =
-                "-Dsuwayomi.tachidesk.config.server.rootDir=\"" + dataDir + "\" " +
-                "-Dsuwayomi.tachidesk.config.server.initialOpenInBrowserEnabled=false " +
-                "-jar \"" + serverJar + "\"";
-            psi.WorkingDirectory = suwayomiDir;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-
-            suwayomiProcess = Process.Start(psi);
-        }
-
-        private string GetSuwayomiBaseUrl()
+        private Dictionary<string, object> GetStatusSnapshotLocked()
         {
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
-            string url = cfg.ContainsKey("suwayomiUrl") ? Convert.ToString(cfg["suwayomiUrl"]) : "";
-            return string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:4567" : url.Trim().TrimEnd('/');
-        }
-
-        private void OnSignInClick(object sender, EventArgs e)
-        {
-            if (isBusy) return;
-            Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
-            if (!BridgeHelper.HasValidClientId(cfg))
-            {
-                credsEditExpanded = true;
-                LayoutSyncCard();
-                MessageBox.Show(
-                    "Paste your Google Desktop Client ID and click Save first.",
-                    "TachiMeowmi",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
-                return;
-            }
-
-            RunBridgeCommandAsync("login", "Signing in...", "Sign-in window opened in your browser.");
-        }
-
-        private void OnSyncNowClick(object sender, EventArgs e)
-        {
-            if (isBusy) return;
-            if (!File.Exists(BridgeHelper.GetTokensPath()))
-            {
-                MessageBox.Show(
-                    "Please click Sign in with Google first.",
-                    "TachiMeowmi",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
-                return;
-            }
-            RunBridgeCommandAsync("sync", "Syncing...", "Syncing library with Google Drive...");
-        }
-
-        private void OnAutoSyncToggle(object sender, EventArgs e)
-        {
-            autoSyncTimer.Enabled = chkAutoSync.Checked;
-        }
-
-        private void OnAutoSyncTick(object sender, EventArgs e)
-        {
-            if (isBusy || !chkAutoSync.Checked) return;
-            if (!File.Exists(BridgeHelper.GetTokensPath())) return;
-            if (!BridgeHelper.TestSuwayomiGraphQL(GetSuwayomiBaseUrl())) return;
-            RunBridgeCommandAsync("sync", "Auto-Syncing...", "Running scheduled 15-minute sync...");
-        }
-
-        private void RunBridgeCommandAsync(string command, string pillText, string statusText)
-        {
-            SetBusy(true, true);
-            SetStatus(pillText, StatusWarn);
-            BeginInvoke(new Action(delegate
-            {
-                progressBar.Style = ProgressBarStyle.Marquee;
-                lblSyncStatus.Text = statusText;
-                lblSyncStatus.ForeColor = TextMuted;
-            }));
-
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    BridgeHelper.ExtractBridgeResources();
-                    string pythonExe = EnsurePythonEmbeddedOrSystem();
-                    string entry = Path.Combine(BridgeHelper.GetBridgeDir(), "tachimeowmi_sync_bridge.py");
-
-                    ProcessStartInfo psi = new ProcessStartInfo();
-                    psi.FileName = pythonExe;
-                    psi.Arguments = "\"" + entry + "\" " + command;
-                    psi.WorkingDirectory = BridgeHelper.GetBridgeDir();
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    psi.RedirectStandardOutput = true;
-                    psi.RedirectStandardError = true;
-
-                    StringBuilder stdout = new StringBuilder();
-                    StringBuilder stderr = new StringBuilder();
-                    using (Process p = new Process())
-                    {
-                        p.StartInfo = psi;
-                        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
-                        {
-                            if (ev.Data != null) stdout.AppendLine(ev.Data);
-                        };
-                        p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
-                        {
-                            if (ev.Data != null) stderr.AppendLine(ev.Data);
-                        };
-                        p.Start();
-                        p.BeginOutputReadLine();
-                        p.BeginErrorReadLine();
-
-                        int timeoutMs = (command == "login") ? 180000 : 120000;
-                        if (!p.WaitForExit(timeoutMs))
-                        {
-                            try { p.Kill(); } catch { }
-                            throw new TimeoutException("The operation timed out. Please try again.");
-                        }
-                        p.WaitForExit();
-
-                        string summary = PickLastMeaningfulLine(stdout.ToString());
-                        string errText = PickLastMeaningfulLine(stderr.ToString());
-                        if (p.ExitCode != 0)
-                        {
-                            string msg = !string.IsNullOrEmpty(errText) ? errText :
-                                         (!string.IsNullOrEmpty(summary) ? summary : "Sync command failed.");
-                            throw new InvalidOperationException(msg);
-                        }
-
-                        string timeText = DateTime.Now.ToString("HH:mm");
-                        string okMsg = !string.IsNullOrEmpty(summary) ? summary : "Completed at " + timeText;
-                        SetStatus(command == "login" ? "Connected" : "Synced", StatusOk);
-                        BeginInvoke(new Action(delegate
-                        {
-                            lblSyncStatus.Text = okMsg + " (" + timeText + ")";
-                            lblSyncStatus.ForeColor = StatusOk;
-                            btnSignIn.Text = "Reconnect Google";
-                        }));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SetStatus("Error", StatusErr);
-                    BeginInvoke(new Action(delegate
-                    {
-                        lblSyncStatus.Text = ex.Message;
-                        lblSyncStatus.ForeColor = StatusErr;
-                    }));
-                }
-                finally
-                {
-                    SetBusy(false, false);
-                }
-            });
+            Dictionary<string, object> status = new Dictionary<string, object>();
+            status["available"] = true;
+            status["hasCredentials"] = BridgeHelper.HasValidClientId(cfg);
+            status["isSignedIn"] = File.Exists(BridgeHelper.GetTokensPath());
+            status["autoSync"] = autoSync;
+            status["isBusy"] = isBusy;
+            status["statusText"] = statusText ?? "";
+            status["lastSyncedAt"] = lastSyncedAt ?? "";
+            status["clientIdMasked"] = BridgeHelper.MaskClientId(cfg);
+            return status;
         }
 
         private string EnsurePythonEmbeddedOrSystem()
@@ -1275,19 +1145,13 @@ namespace TachiMeowmiLauncher
                 return existing;
             }
 
-            SetStatus("Setting up...", StatusWarn);
-            BeginInvoke(new Action(delegate
+            lock (stateLock)
             {
-                lblSyncStatus.Text = "Downloading portable Python helper (~11 MB, one-time)...";
-                progressBar.Style = ProgressBarStyle.Continuous;
-            }));
+                statusText = "Downloading portable Python helper (~11 MB, one-time)...";
+            }
 
             string zipPath = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-py-embed.zip");
-            BridgeHelper.DownloadFileWithProgress(Program.PythonEmbedUrl, zipPath,
-                delegate(int pct, string text)
-                {
-                    SetProgress(pct, "Downloading sync helper... " + text);
-                });
+            BridgeHelper.DownloadFileWithProgress(Program.PythonEmbedUrl, zipPath, null);
 
             string embedDir = BridgeHelper.GetPythonEmbedDir();
             BridgeHelper.ExtractZipFlatten(zipPath, embedDir);
@@ -1299,6 +1163,19 @@ namespace TachiMeowmiLauncher
                 throw new InvalidOperationException("Portable Python setup did not complete cleanly.");
             }
             return embedExe;
+        }
+
+        private void OnAutoSyncTick(object state)
+        {
+            bool shouldRun;
+            lock (stateLock)
+            {
+                shouldRun = !disposed && autoSync && !isBusy;
+            }
+            if (!shouldRun) return;
+            if (!File.Exists(BridgeHelper.GetTokensPath())) return;
+            if (!BridgeHelper.TestSuwayomiGraphQL(BridgeHelper.GetSuwayomiBaseUrl())) return;
+            RunBridgeCommand("sync");
         }
 
         private static string PickLastMeaningfulLine(string text)
@@ -1316,27 +1193,815 @@ namespace TachiMeowmiLauncher
             return "";
         }
 
-        private void OnFormClosingHandler(object sender, FormClosingEventArgs e)
+        public void Dispose()
         {
+            lock (stateLock)
+            {
+                disposed = true;
+            }
+            if (autoSyncTimer != null)
+            {
+                autoSyncTimer.Dispose();
+                autoSyncTimer = null;
+            }
+        }
+    }
+
+    class SyncHttpServer : IDisposable
+    {
+        private const string AllowedOrigin = "http://127.0.0.1:4567";
+        private const int MaxBodyBytes = 65536;
+
+        private readonly string prefix;
+        private readonly string sessionToken;
+        private readonly SyncService syncService;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private HttpListener listener;
+        private Thread acceptThread;
+        private volatile bool running;
+
+        public SyncHttpServer(string prefix, string sessionToken, SyncService syncService)
+        {
+            this.prefix = prefix;
+            this.sessionToken = sessionToken;
+            this.syncService = syncService;
+        }
+
+        public void Start()
+        {
+            if (running) return;
+            listener = new HttpListener();
+            listener.Prefixes.Add(prefix);
+            listener.Start();
+            running = true;
+
+            acceptThread = new Thread(AcceptLoop);
+            acceptThread.IsBackground = true;
+            acceptThread.Name = "TachiMeowmiSyncApi";
+            acceptThread.Start();
+        }
+
+        private void AcceptLoop()
+        {
+            while (running)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = listener.GetContext();
+                }
+                catch
+                {
+                    if (!running) break;
+                    continue;
+                }
+
+                ThreadPool.QueueUserWorkItem(HandleRequestCallback, ctx);
+            }
+        }
+
+        private void HandleRequestCallback(object state)
+        {
+            HttpListenerContext ctx = (HttpListenerContext)state;
+            try
+            {
+                HandleRequest(ctx);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    Dictionary<string, object> err = new Dictionary<string, object>();
+                    err["ok"] = false;
+                    err["error"] = ex.Message;
+                    WriteJson(ctx.Response, 500, err);
+                }
+                catch { }
+            }
+        }
+
+        private void HandleRequest(HttpListenerContext ctx)
+        {
+            HttpListenerRequest req = ctx.Request;
+            HttpListenerResponse resp = ctx.Response;
+
+            string origin = req.Headers["Origin"];
+            bool originPresent = !string.IsNullOrEmpty(origin);
+            bool originAllowed = originPresent && string.Equals(origin, AllowedOrigin, StringComparison.Ordinal);
+
+            if (originAllowed)
+            {
+                resp.Headers["Access-Control-Allow-Origin"] = AllowedOrigin;
+                resp.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Meowmi-Token";
+                resp.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                resp.Headers["Vary"] = "Origin";
+            }
+
+            resp.Headers["Cache-Control"] = "no-store";
+            resp.Headers["X-Content-Type-Options"] = "nosniff";
+
+            string method = (req.HttpMethod ?? "").ToUpperInvariant();
+            if (method == "OPTIONS")
+            {
+                if (!originAllowed)
+                {
+                    WriteError(resp, 403, "Origin not allowed.");
+                    return;
+                }
+                resp.StatusCode = 204;
+                resp.Close();
+                return;
+            }
+
+            if (originPresent && !originAllowed)
+            {
+                WriteError(resp, 403, "Origin not allowed.");
+                return;
+            }
+
+            string providedToken = req.Headers["X-Meowmi-Token"];
+            if (!BridgeHelper.FixedTimeEquals(providedToken, sessionToken))
+            {
+                WriteError(resp, 403, "Invalid or missing token.");
+                return;
+            }
+
+            string path = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/').ToLowerInvariant();
+            if (method == "GET" && path == "/sync/status")
+            {
+                WriteJson(resp, 200, syncService.GetStatusSnapshot());
+                return;
+            }
+
+            if (method == "POST" && path == "/sync/credentials")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    Dictionary<string, object> bad = new Dictionary<string, object>();
+                    bad["ok"] = false;
+                    bad["error"] = "Invalid JSON payload.";
+                    bad["status"] = syncService.GetStatusSnapshot();
+                    WriteJson(resp, 400, bad);
+                    return;
+                }
+
+                string clientId = body.ContainsKey("clientId") && body["clientId"] != null
+                    ? Convert.ToString(body["clientId"]) : "";
+                string clientSecret = body.ContainsKey("clientSecret") && body["clientSecret"] != null
+                    ? Convert.ToString(body["clientSecret"]) : "";
+
+                SyncCommandResult res = syncService.SaveCredentials(clientId, clientSecret);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                payload["error"] = res.Error;
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/sync/login")
+            {
+                SyncCommandResult res = syncService.RunBridgeCommand("login");
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                payload["error"] = res.Error;
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/sync/run")
+            {
+                SyncCommandResult res = syncService.RunBridgeCommand("sync");
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = res.Ok;
+                payload["error"] = res.Error;
+                payload["summary"] = res.Summary ?? "";
+                payload["status"] = res.Status;
+                WriteJson(resp, res.HttpStatus, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/sync/autosync")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null || !body.ContainsKey("enabled") || !(body["enabled"] is bool))
+                {
+                    Dictionary<string, object> bad = new Dictionary<string, object>();
+                    bad["ok"] = false;
+                    bad["error"] = "Expected boolean field 'enabled'.";
+                    bad["status"] = syncService.GetStatusSnapshot();
+                    WriteJson(resp, 400, bad);
+                    return;
+                }
+
+                bool enabled = (bool)body["enabled"];
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["status"] = syncService.SetAutoSync(enabled);
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            WriteError(resp, 404, "Endpoint not found.");
+        }
+
+        private Dictionary<string, object> ReadJsonBody(HttpListenerRequest req)
+        {
+            if (req.ContentLength64 > MaxBodyBytes)
+            {
+                return null;
+            }
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buffer = new byte[4096];
+                    int total = 0;
+                    int read;
+                    while ((read = req.InputStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        total += read;
+                        if (total > MaxBodyBytes)
+                        {
+                            return null;
+                        }
+                        ms.Write(buffer, 0, read);
+                    }
+                    string raw = Encoding.UTF8.GetString(ms.ToArray()).Trim();
+                    if (raw.Length == 0) return null;
+                    return serializer.Deserialize<Dictionary<string, object>>(raw);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void WriteError(HttpListenerResponse resp, int statusCode, string message)
+        {
+            Dictionary<string, object> err = new Dictionary<string, object>();
+            err["ok"] = false;
+            err["error"] = message;
+            WriteJson(resp, statusCode, err);
+        }
+
+        private void WriteJson(HttpListenerResponse resp, int statusCode, object payload)
+        {
+            string json = serializer.Serialize(payload);
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            resp.StatusCode = statusCode;
+            resp.ContentType = "application/json; charset=utf-8";
+            resp.ContentLength64 = bytes.Length;
+            using (Stream output = resp.OutputStream)
+            {
+                output.Write(bytes, 0, bytes.Length);
+            }
+            resp.Close();
+        }
+
+        public void Dispose()
+        {
+            running = false;
+            if (listener != null)
+            {
+                try { listener.Stop(); } catch { }
+                try { listener.Close(); } catch { }
+                listener = null;
+            }
+        }
+    }
+
+    class GoldProgressBar : Control
+    {
+        private readonly Color TrackColor = Color.FromArgb(34, 39, 51);
+        private readonly Color FillColor = Color.FromArgb(224, 164, 88);
+        private readonly System.Windows.Forms.Timer animTimer;
+        private int value;
+        private bool indeterminate = true;
+        private float marqueePos;
+
+        public GoldProgressBar()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            BackColor = Color.FromArgb(17, 19, 24);
+            animTimer = new System.Windows.Forms.Timer();
+            animTimer.Interval = 28;
+            animTimer.Tick += OnAnimTick;
+            animTimer.Start();
+        }
+
+        public bool Indeterminate
+        {
+            get { return indeterminate; }
+            set
+            {
+                if (indeterminate == value) return;
+                indeterminate = value;
+                if (indeterminate)
+                {
+                    marqueePos = 0f;
+                    animTimer.Start();
+                }
+                else
+                {
+                    animTimer.Stop();
+                }
+                Invalidate();
+            }
+        }
+
+        public int Value
+        {
+            get { return value; }
+            set
+            {
+                int clamped = Math.Max(0, Math.Min(100, value));
+                if (this.value == clamped && !indeterminate) return;
+                this.value = clamped;
+                Invalidate();
+            }
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            marqueePos += 0.032f;
+            if (marqueePos > 1.35f) marqueePos = -0.35f;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush track = new SolidBrush(TrackColor))
+            {
+                e.Graphics.FillRectangle(track, 0, 0, Width, Height);
+            }
+
+            using (SolidBrush fill = new SolidBrush(FillColor))
+            {
+                if (indeterminate)
+                {
+                    int segW = Math.Max(48, Width / 3);
+                    int segX = (int)(marqueePos * Width);
+                    int drawX = Math.Max(0, segX);
+                    int drawRight = Math.Min(Width, segX + segW);
+                    if (drawRight > drawX)
+                    {
+                        e.Graphics.FillRectangle(fill, drawX, 0, drawRight - drawX, Height);
+                    }
+                }
+                else if (value > 0)
+                {
+                    int fillW = (int)Math.Round((value / 100.0) * Width);
+                    if (fillW > 0)
+                    {
+                        e.Graphics.FillRectangle(fill, 0, 0, Math.Min(Width, fillW), Height);
+                    }
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && animTimer != null)
+            {
+                animTimer.Stop();
+                animTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    class SplashForm : Form
+    {
+        private readonly Color BgCard = Color.FromArgb(17, 19, 24);
+        private readonly Color BorderColor = Color.FromArgb(38, 43, 56);
+        private readonly Color TextPrimary = Color.FromArgb(245, 240, 230);
+        private readonly Color TextMuted = Color.FromArgb(165, 171, 184);
+
+        private Label lblStatus;
+        private GoldProgressBar progressBar;
+
+        public SplashForm(Icon appIcon)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = true;
+            Text = "TachiMeowmi";
+            ClientSize = new Size(360, 148);
+            BackColor = BgCard;
+            ForeColor = TextPrimary;
+            DoubleBuffered = true;
+            Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+
+            if (appIcon != null)
+            {
+                Icon = appIcon;
+            }
+
+            PictureBox picLogo = new PictureBox();
+            picLogo.Bounds = new Rectangle(24, 24, 44, 44);
+            picLogo.SizeMode = PictureBoxSizeMode.Zoom;
+            picLogo.BackColor = BgCard;
+            if (appIcon != null)
+            {
+                try { picLogo.Image = appIcon.ToBitmap(); } catch { }
+            }
+            Controls.Add(picLogo);
+
+            Label lblTitle = new Label();
+            lblTitle.Text = "TachiMeowmi";
+            lblTitle.Font = new Font("Segoe UI", 15f, FontStyle.Bold);
+            lblTitle.ForeColor = TextPrimary;
+            lblTitle.BackColor = BgCard;
+            lblTitle.UseMnemonic = false;
+            lblTitle.Bounds = new Rectangle(80, 23, 256, 28);
+            Controls.Add(lblTitle);
+
+            Label lblSubtitle = new Label();
+            lblSubtitle.Text = "Desktop Manga Reader";
+            lblSubtitle.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            lblSubtitle.ForeColor = TextMuted;
+            lblSubtitle.BackColor = BgCard;
+            lblSubtitle.UseMnemonic = false;
+            lblSubtitle.Bounds = new Rectangle(81, 51, 255, 18);
+            Controls.Add(lblSubtitle);
+
+            lblStatus = new Label();
+            lblStatus.Text = "Opening TachiMeowmi...";
+            lblStatus.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+            lblStatus.ForeColor = TextMuted;
+            lblStatus.BackColor = BgCard;
+            lblStatus.UseMnemonic = false;
+            lblStatus.AutoEllipsis = true;
+            lblStatus.Bounds = new Rectangle(24, 86, 312, 20);
+            Controls.Add(lblStatus);
+
+            progressBar = new GoldProgressBar();
+            progressBar.Bounds = new Rectangle(24, 116, 312, 6);
+            progressBar.Indeterminate = true;
+            Controls.Add(progressBar);
+        }
+
+        public void SetStatus(string text, bool indeterminate, int percent)
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(new Action<string, bool, int>(SetStatus), text, indeterminate, percent);
+                }
+                catch { }
+                return;
+            }
+            lblStatus.Text = text ?? "";
+            progressBar.Indeterminate = indeterminate;
+            if (!indeterminate)
+            {
+                progressBar.Value = percent;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (Pen border = new Pen(BorderColor, 1f))
+            {
+                e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            }
+        }
+    }
+
+    class LauncherAppContext : ApplicationContext
+    {
+        private readonly string suwayomiDir;
+        private readonly string baseUrl;
+        private readonly Icon appIcon;
+
+        private SplashForm splash;
+        private NotifyIcon trayIcon;
+        private SyncService syncService;
+        private SyncHttpServer httpServer;
+        private Process suwayomiProcess;
+        private volatile bool isQuitting;
+
+        public LauncherAppContext()
+        {
+            suwayomiDir = BridgeHelper.GetSuwayomiDir();
+            baseUrl = BridgeHelper.GetSuwayomiBaseUrl();
+            try
+            {
+                appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+                appIcon = SystemIcons.Application;
+            }
+
+            InitializeTray();
+
+            splash = new SplashForm(appIcon);
+            splash.Shown += OnSplashShown;
+            splash.Show();
+        }
+
+        private void InitializeTray()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("Open TachiMeowmi", null, delegate { OpenReader(); });
+            menu.Items.Add("Sync Now", null, delegate { TriggerTraySync(); });
+            menu.Items.Add("Quit TachiMeowmi", null, delegate { Quit(); });
+
+            trayIcon = new NotifyIcon();
+            trayIcon.Text = "TachiMeowmi";
+            trayIcon.Icon = appIcon;
+            trayIcon.ContextMenuStrip = menu;
+            trayIcon.Visible = false;
+            trayIcon.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    OpenReader();
+                }
+            };
+        }
+
+        private void OnSplashShown(object sender, EventArgs e)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                RunStartupSequence();
+            });
+        }
+
+        private void RunStartupSequence()
+        {
+            try
+            {
+                UpdateSplash("Opening TachiMeowmi...", true, 0);
+
+                // 1. Extract embedded Python bridge scripts.
+                BridgeHelper.ExtractBridgeResources();
+
+                // 2. Extract embedded custom editorial WebUI and write per-session sync config.
+                bool webUiReady = BridgeHelper.ExtractWebUiResource(suwayomiDir);
+                if (!webUiReady)
+                {
+                    throw new InvalidOperationException("Embedded TachiMeowmi WebUI files could not be extracted.");
+                }
+                string sessionToken = BridgeHelper.GenerateSessionToken();
+                BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
+
+                // 3. Download and extract Suwayomi-Server v2.4.2373 on first run.
+                if (!BridgeHelper.IsSuwayomiInstalled(suwayomiDir))
+                {
+                    UpdateSplash("Downloading manga engine...", false, 0);
+                    string zipPath = Path.Combine(BridgeHelper.GetTempDir(), "suwayomi-win-launcher.zip");
+                    BridgeHelper.DownloadFileWithProgress(Program.SuwayomiZipUrl, zipPath,
+                        delegate(int pct, string progressText)
+                        {
+                            UpdateSplash("Downloading manga engine... " + progressText, false, pct);
+                        });
+
+                    UpdateSplash("Extracting manga engine...", true, 0);
+                    BridgeHelper.ExtractSuwayomiZipMerge(zipPath, suwayomiDir);
+                    try { File.Delete(zipPath); } catch { }
+                }
+
+                // 4. Start Suwayomi-Server silently with CUSTOM WebUI and wait up to 45s.
+                if (!BridgeHelper.TestSuwayomiGraphQL(baseUrl))
+                {
+                    UpdateSplash("Starting manga engine...", true, 0);
+                    StartSuwayomiHeadless();
+
+                    bool ready = false;
+                    for (int i = 0; i < 45; i++)
+                    {
+                        if (isQuitting) return;
+                        Thread.Sleep(1000);
+                        if (BridgeHelper.TestSuwayomiGraphQL(baseUrl))
+                        {
+                            ready = true;
+                            break;
+                        }
+                        if (suwayomiProcess != null && suwayomiProcess.HasExited)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (!ready)
+                    {
+                        throw new InvalidOperationException(
+                            "The manga engine took too long to start on " + baseUrl + ". Please try again.");
+                    }
+                }
+
+                // 5. Start locked-down loopback Sync Bridge HTTP API on 127.0.0.1:4568.
+                syncService = new SyncService();
+                try
+                {
+                    httpServer = new SyncHttpServer(Program.SyncApiPrefix, sessionToken, syncService);
+                    httpServer.Start();
+                }
+                catch
+                {
+                    if (httpServer != null)
+                    {
+                        httpServer.Dispose();
+                        httpServer = null;
+                    }
+                }
+
+                // 6. Open standalone Reader window, close splash, stay quietly in tray.
+                PostToUi(delegate
+                {
+                    if (isQuitting) return;
+                    trayIcon.Visible = true;
+                    CloseSplash();
+                    OpenReader();
+                });
+            }
+            catch (Exception ex)
+            {
+                PostToUi(delegate
+                {
+                    CloseSplash();
+                    MessageBox.Show(
+                        ex.Message,
+                        "TachiMeowmi",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    Quit();
+                });
+            }
+        }
+
+        private void StartSuwayomiHeadless()
+        {
+            string javaExe = Path.Combine(suwayomiDir, "jre", "bin", "java.exe");
+            string serverJar = Path.Combine(suwayomiDir, "bin", "Suwayomi-Server.jar");
+            string dataDir = Path.Combine(suwayomiDir, "data");
+            Directory.CreateDirectory(dataDir);
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = javaExe;
+            psi.Arguments =
+                "-Dsuwayomi.tachidesk.config.server.rootDir=\"" + dataDir + "\" " +
+                "-Dsuwayomi.tachidesk.config.server.initialOpenInBrowserEnabled=false " +
+                "-Dsuwayomi.tachidesk.config.server.webUIFlavor=CUSTOM " +
+                "-Dsuwayomi.tachidesk.config.server.systemTrayEnabled=false " +
+                "-jar \"" + serverJar + "\"";
+            psi.WorkingDirectory = suwayomiDir;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+
+            suwayomiProcess = Process.Start(psi);
+        }
+
+        private void OpenReader()
+        {
+            try
+            {
+                BridgeHelper.OpenReaderWindow(baseUrl);
+            }
+            catch (Exception ex)
+            {
+                ShowTrayNotice("Could not open reader: " + ex.Message, ToolTipIcon.Error);
+            }
+        }
+
+        private void TriggerTraySync()
+        {
+            if (syncService == null) return;
+            if (!File.Exists(BridgeHelper.GetTokensPath()))
+            {
+                ShowTrayNotice("Sign in to Google Drive in TachiMeowmi Settings to sync.", ToolTipIcon.Info);
+                OpenReader();
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SyncCommandResult result = syncService.RunBridgeCommand("sync");
+                if (result.Ok)
+                {
+                    string msg = !string.IsNullOrEmpty(result.Summary) ? result.Summary : "Library synced.";
+                    ShowTrayNotice(msg, ToolTipIcon.Info);
+                }
+                else
+                {
+                    string err = !string.IsNullOrEmpty(result.Error) ? result.Error : "Sync failed.";
+                    ShowTrayNotice(err, ToolTipIcon.Warning);
+                }
+            });
+        }
+
+        private void ShowTrayNotice(string message, ToolTipIcon icon)
+        {
+            PostToUi(delegate
+            {
+                if (trayIcon == null || isQuitting) return;
+                trayIcon.BalloonTipTitle = "TachiMeowmi";
+                trayIcon.BalloonTipText = message;
+                trayIcon.BalloonTipIcon = icon;
+                trayIcon.ShowBalloonTip(3500);
+            });
+        }
+
+        private void UpdateSplash(string text, bool indeterminate, int percent)
+        {
+            SplashForm form = splash;
+            if (form != null && !form.IsDisposed)
+            {
+                form.SetStatus(text, indeterminate, percent);
+            }
+        }
+
+        private void CloseSplash()
+        {
+            if (splash != null)
+            {
+                try
+                {
+                    splash.Shown -= OnSplashShown;
+                    splash.Close();
+                    splash.Dispose();
+                }
+                catch { }
+                splash = null;
+            }
+        }
+
+        private void PostToUi(Action action)
+        {
+            SplashForm target = splash;
+            if (target != null && target.IsHandleCreated && !target.IsDisposed)
+            {
+                try
+                {
+                    target.BeginInvoke(action);
+                    return;
+                }
+                catch { }
+            }
+
+            if (trayIcon != null && trayIcon.ContextMenuStrip != null &&
+                trayIcon.ContextMenuStrip.IsHandleCreated && !trayIcon.ContextMenuStrip.IsDisposed)
+            {
+                try
+                {
+                    trayIcon.ContextMenuStrip.BeginInvoke(action);
+                    return;
+                }
+                catch { }
+            }
+
+            action();
+        }
+
+        private void Quit()
+        {
+            if (isQuitting) return;
+            isQuitting = true;
+
+            CloseSplash();
+
+            if (httpServer != null)
+            {
+                httpServer.Dispose();
+                httpServer = null;
+            }
+            if (syncService != null)
+            {
+                syncService.Dispose();
+                syncService = null;
+            }
             if (trayIcon != null)
             {
                 trayIcon.Visible = false;
                 trayIcon.Dispose();
                 trayIcon = null;
             }
-            if (autoSyncTimer != null)
-            {
-                autoSyncTimer.Stop();
-                autoSyncTimer.Dispose();
-            }
             if (suwayomiProcess != null && !suwayomiProcess.HasExited)
             {
                 try
                 {
                     suwayomiProcess.Kill();
+                    suwayomiProcess.WaitForExit(3000);
                 }
                 catch { }
+                suwayomiProcess = null;
             }
+
+            ExitThread();
         }
     }
 }

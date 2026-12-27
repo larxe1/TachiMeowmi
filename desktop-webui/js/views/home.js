@@ -1,0 +1,342 @@
+import { api, resolveAssetUrl } from '../graphql.js';
+import { store } from '../state.js';
+
+const CAT_BOOK_SVG = `
+<svg viewBox="0 0 120 88" width="108" height="80" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M60 28C51 22 40 20 29 20L22 10C20.2 7.4 17 8.4 16.8 11.8V56C16.8 59.5 19.2 62 22.8 62.4C37 63.8 49 66.8 60 72" stroke="var(--ink)"/>
+  <path d="M60 28C69 22 80 20 91 20L98 10C99.8 7.4 103 8.4 103.2 11.8V56C103.2 59.5 100.8 62 97.2 62.4C83 63.8 71 66.8 60 72" stroke="var(--ink)"/>
+  <path d="M60 28V72" stroke="var(--ink)"/>
+  <path d="M56 71V83L60 79.2L64 83V71" fill="var(--primary)" stroke="var(--primary)"/>
+  <path d="M21 15L26 21" stroke="var(--primary)" stroke-width="2.2"/>
+  <path d="M99 15L94 21" stroke="var(--primary)" stroke-width="2.2"/>
+  <path d="M28 36H48M28 45H44M72 36H92M72 45H88" opacity="0.45"/>
+</svg>`;
+
+const DL_CHECK_ICON = `
+<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3.5 8.5l3 3 6-6.5"/>
+</svg>`;
+
+const PLAY_ICON = `
+<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+  <path d="M4.5 2.8l8.5 5.2-8.5 5.2V2.8z"/>
+</svg>`;
+
+const SEARCH_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+  <circle cx="9" cy="9" r="5.5"/>
+  <path d="M13.2 13.2L17 17"/>
+</svg>`;
+
+function toEpochMs(value) {
+    if (!value) return 0;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    // Suwayomi returns unix seconds on some timestamps and ms on others.
+    return n < 1e12 ? n * 1000 : n;
+}
+
+function getContinueReadingManga(mangas) {
+    let best = null;
+    let bestTs = 0;
+    for (const manga of mangas) {
+        const ch = manga.lastReadChapter;
+        if (!ch || !ch.id) continue;
+        const ts = toEpochMs(ch.lastReadAt);
+        if (ts > bestTs) {
+            bestTs = ts;
+            best = manga;
+        }
+    }
+    return best;
+}
+
+function getChapterProgress(ch) {
+    if (!ch) return { pct: 0, label: '' };
+    const pageCount = Number(ch.pageCount) || 0;
+    const lastPage = Number(ch.lastPageRead) || 0;
+    const chLabel = ch.chapterNumber > 0
+        ? `Ch. ${store.formatChapterNum(ch.chapterNumber)}`
+        : (ch.name || 'Latest chapter');
+    if (pageCount > 0) {
+        const current = Math.min(pageCount, Math.max(1, lastPage + 1));
+        const pct = Math.round((current / pageCount) * 100);
+        return { pct, label: `${chLabel} · ${pct}%` };
+    }
+    return { pct: 0, label: chLabel };
+}
+
+function renderContinueHero(manga) {
+    if (!manga || !manga.lastReadChapter) return '';
+    const ch = manga.lastReadChapter;
+    const cover = resolveAssetUrl(manga.thumbnailUrl);
+    const { pct, label } = getChapterProgress(ch);
+    const readTime = store.formatRelativeTime(toEpochMs(ch.lastReadAt));
+    const escTitle = store.escapeHtml(manga.title || 'Untitled');
+    const escSub = store.escapeHtml(readTime ? `${label} · ${readTime}` : label);
+    const chTitle = ch.name ? store.escapeHtml(ch.name) : '';
+
+    return `
+    <section class="continue-hero" aria-label="Continue reading">
+      <a href="#manga/${encodeURIComponent(manga.id)}" style="display:block;">
+        ${cover
+            ? `<img class="continue-cover" src="${store.escapeHtml(cover)}" alt="${escTitle}" loading="eager"/>`
+            : `<div class="continue-cover"></div>`}
+      </a>
+      <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
+        <div style="font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--primary);">Continue Reading</div>
+        <a href="#manga/${encodeURIComponent(manga.id)}" style="color:inherit;text-decoration:none;min-width:0;">
+          <div style="font-size:19px;font-weight:600;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escTitle}</div>
+        </a>
+        <div class="tnum" style="font-size:13px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          ${escSub}${chTitle && !label.includes(ch.name) ? ` · ${chTitle}` : ''}
+        </div>
+        <div class="progress-bar" style="margin-top:4px;max-width:340px;">
+          <div class="progress-bar-fill" style="width:${Math.max(4, Math.min(100, pct))}%;"></div>
+        </div>
+      </div>
+      <button type="button" class="btn-primary" data-resume-manga="${manga.id}" data-resume-chapter="${ch.id}" style="flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;">
+        ${PLAY_ICON}
+        <span>Resume</span>
+      </button>
+    </section>`;
+}
+
+function renderMangaCard(manga) {
+    const cover = resolveAssetUrl(manga.thumbnailUrl);
+    const title = store.escapeHtml(manga.title || 'Untitled');
+    const unread = Number(manga.unreadCount) || 0;
+    const downloaded = Number(manga.downloadCount) || 0;
+
+    return `
+    <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" style="text-decoration:none;color:inherit;min-width:0;">
+      <div class="manga-cover-wrap">
+        ${cover
+            ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy"/>`
+            : `<div class="manga-cover-placeholder">No Cover</div>`}
+        ${unread > 0
+            ? `<span class="badge-unread tnum" title="${unread} unread">${unread}</span>`
+            : ''}
+        ${downloaded > 0
+            ? `<span class="badge-downloaded" title="${downloaded} downloaded" aria-label="${downloaded} downloaded">${DL_CHECK_ICON}</span>`
+            : ''}
+      </div>
+      <div class="manga-title">${title}</div>
+    </a>`;
+}
+
+function renderEmptyLibrary() {
+    return `
+    <div class="empty-state">
+      ${CAT_BOOK_SVG}
+      <h2 style="margin:8px 0 4px;font-size:22px;font-weight:600;">Your library is empty</h2>
+      <p style="margin:0 0 16px;color:var(--ink-muted);font-size:14px;">Install an extension store and add your first series.</p>
+      <a class="btn-primary" href="#browse/extensions" style="text-decoration:none;">Browse Extensions</a>
+    </div>`;
+}
+
+export async function renderHomeView(container) {
+    let destroyed = false;
+    let activeCategoryId = 'all';
+    let searchQuery = '';
+    let sortBy = 'lastRead';
+    let mangas = [];
+    let categories = [];
+
+    container.innerHTML = `
+      <div class="page-header">
+        <h1>Home</h1>
+      </div>
+      <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading library...</div>
+    `;
+
+    try {
+        const [libRes, catRes] = await Promise.all([
+            api.getLibrary(),
+            api.getCategories(),
+        ]);
+        if (destroyed) return () => {};
+        mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+        categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
+    } catch (err) {
+        if (destroyed) return () => {};
+        container.innerHTML = `
+          <div class="page-header">
+            <h1>Home</h1>
+          </div>
+          <div class="empty-state">
+            <h2 style="margin:0 0 8px;">Could not load library</h2>
+            <p style="margin:0 0 16px;color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Unable to reach local server.')}</p>
+            <button type="button" class="btn-primary" id="home-retry-btn">Retry</button>
+          </div>`;
+        container.querySelector('#home-retry-btn')?.addEventListener('click', () => {
+            renderHomeView(container);
+        });
+        return () => { destroyed = true; };
+    }
+
+    function getCategoryCount(catId) {
+        if (catId === 'all') return mangas.length;
+        return mangas.filter((m) => {
+            const nodes = m.categories?.nodes || m.categories || [];
+            if (nodes.length === 0 && Number(catId) === 0) return true;
+            return nodes.some((c) => String(c.id) === String(catId));
+        }).length;
+    }
+
+    function getFilteredAndSorted() {
+        const q = searchQuery.trim().toLowerCase();
+        const filtered = mangas.filter((m) => {
+            if (activeCategoryId !== 'all') {
+                const nodes = m.categories?.nodes || m.categories || [];
+                const inDefault = nodes.length === 0 && Number(activeCategoryId) === 0;
+                const inCat = nodes.some((c) => String(c.id) === String(activeCategoryId));
+                if (!inDefault && !inCat) return false;
+            }
+            if (q) {
+                const hay = [m.title, m.author, m.artist, m.source?.displayName]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+
+        filtered.sort((a, b) => {
+            switch (sortBy) {
+                case 'title':
+                    return (a.title || '').localeCompare(b.title || '');
+                case 'unread':
+                    return (Number(b.unreadCount) || 0) - (Number(a.unreadCount) || 0)
+                        || (a.title || '').localeCompare(b.title || '');
+                case 'added':
+                    return toEpochMs(b.inLibraryAt) - toEpochMs(a.inLibraryAt)
+                        || (a.title || '').localeCompare(b.title || '');
+                case 'lastRead':
+                default: {
+                    const ta = toEpochMs(a.lastReadChapter?.lastReadAt);
+                    const tb = toEpochMs(b.lastReadChapter?.lastReadAt);
+                    if (tb !== ta) return tb - ta;
+                    return (a.title || '').localeCompare(b.title || '');
+                }
+            }
+        });
+        return filtered;
+    }
+
+    function updateGrid() {
+        const gridEl = container.querySelector('#home-grid-container');
+        if (!gridEl) return;
+        const list = getFilteredAndSorted();
+        if (list.length === 0) {
+            gridEl.innerHTML = `
+              <div class="empty-state" style="padding:48px 16px;">
+                <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No matching titles</h3>
+                <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Try a different shelf or search term.</p>
+                <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
+              </div>`;
+            gridEl.querySelector('#home-reset-filters')?.addEventListener('click', () => {
+                activeCategoryId = 'all';
+                searchQuery = '';
+                const input = container.querySelector('#home-search');
+                if (input) input.value = '';
+                updateChips();
+                updateGrid();
+            });
+            return;
+        }
+        gridEl.innerHTML = `<div class="manga-grid">${list.map(renderMangaCard).join('')}</div>`;
+    }
+
+    function updateChips() {
+        const row = container.querySelector('#home-chip-row');
+        if (!row) return;
+        row.querySelectorAll('.chip').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.catId === String(activeCategoryId));
+        });
+    }
+
+    function renderFull() {
+        if (mangas.length === 0) {
+            container.innerHTML = `
+              <div class="page-header">
+                <h1>Home</h1>
+              </div>
+              ${renderEmptyLibrary()}`;
+            return;
+        }
+
+        const continueManga = getContinueReadingManga(mangas);
+        const visibleCats = categories
+            .filter((c) => c && (getCategoryCount(c.id) > 0 || Number(c.id) !== 0))
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+
+        const chipsHtml = [
+            `<button type="button" class="chip active" data-cat-id="all">All <span class="tnum" style="opacity:0.75;margin-left:4px;">${mangas.length}</span></button>`,
+            ...visibleCats.map((c) => {
+                const count = getCategoryCount(c.id);
+                return `<button type="button" class="chip" data-cat-id="${store.escapeHtml(String(c.id))}">${store.escapeHtml(c.name || 'Shelf')} <span class="tnum" style="opacity:0.75;margin-left:4px;">${count}</span></button>`;
+            }),
+        ].join('');
+
+        container.innerHTML = `
+          <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div style="min-width:0;">
+              <h1 style="margin:0;">Home</h1>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <label style="position:relative;display:inline-flex;align-items:center;">
+                <span style="position:absolute;left:12px;display:inline-flex;color:var(--ink-muted);pointer-events:none;">${SEARCH_ICON}</span>
+                <input id="home-search" class="search-input" type="search" placeholder="Filter library" value="${store.escapeHtml(searchQuery)}" style="padding-left:36px;min-width:210px;" aria-label="Filter library"/>
+              </label>
+              <select id="home-sort" class="search-input" aria-label="Sort library" style="min-width:148px;cursor:pointer;">
+                <option value="lastRead"${sortBy === 'lastRead' ? ' selected' : ''}>Last Read</option>
+                <option value="title"${sortBy === 'title' ? ' selected' : ''}>Title A-Z</option>
+                <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>
+                <option value="added"${sortBy === 'added' ? ' selected' : ''}>Recently Added</option>
+              </select>
+            </div>
+          </div>
+
+          ${continueManga ? renderContinueHero(continueManga) : ''}
+
+          <div class="chip-row" id="home-chip-row" role="tablist" aria-label="Shelves" style="margin:16px 0 18px;">
+            ${chipsHtml}
+          </div>
+
+          <div id="home-grid-container"></div>
+        `;
+
+        container.querySelector('[data-resume-manga]')?.addEventListener('click', (e) => {
+            const btn = e.currentTarget;
+            store.navigate(`#reader/${btn.dataset.resumeManga}/${btn.dataset.resumeChapter}`);
+        });
+
+        container.querySelector('#home-search')?.addEventListener('input', (e) => {
+            searchQuery = e.target.value || '';
+            updateGrid();
+        });
+
+        container.querySelector('#home-sort')?.addEventListener('change', (e) => {
+            sortBy = e.target.value || 'lastRead';
+            updateGrid();
+        });
+
+        container.querySelector('#home-chip-row')?.addEventListener('click', (e) => {
+            const chip = e.target.closest('.chip');
+            if (!chip) return;
+            activeCategoryId = chip.dataset.catId || 'all';
+            updateChips();
+            updateGrid();
+        });
+
+        updateGrid();
+    }
+
+    renderFull();
+
+    return () => {
+        destroyed = true;
+    };
+}

@@ -1,0 +1,901 @@
+// TachiMeowmi Desktop v2 — Suwayomi v2.4.2373 GraphQL & Local Sync Bridge Client
+
+const GRAPHQL_ENDPOINT = '/api/graphql';
+const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
+const SYNC_CONFIG_ENDPOINT = '/sync-config.json';
+
+const ALLOWED_SOURCE_MANGA_TYPES = new Set(['POPULAR', 'LATEST', 'SEARCH']);
+const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob):/i;
+
+const OFFLINE_SYNC_STATUS = {
+    available: false,
+    hasCredentials: false,
+    isSignedIn: false,
+    autoSync: false,
+    isBusy: false,
+    statusText: 'Standalone mode',
+    lastSyncedAt: '',
+    clientIdMasked: '',
+};
+
+/**
+ * Normalizes Suwayomi relative proxy asset URLs and rejects unsafe schemes or external hotlinks.
+ */
+export function resolveAssetUrl(url) {
+    if (typeof url !== 'string') return '';
+    // eslint-disable-next-line no-control-regex
+    const cleaned = url.replace(/[\u0000-\u001F\u007F]+/g, '').trim();
+    if (!cleaned) return '';
+    if (UNSAFE_SCHEME_RE.test(cleaned)) return '';
+    if (cleaned.startsWith('//')) return '';
+
+    if (cleaned.startsWith('/')) {
+        return cleaned;
+    }
+
+    if (/^https?:\/\//i.test(cleaned)) {
+        try {
+            const parsed = new URL(cleaned);
+            const currentOrigin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
+            const isLocalOrigin =
+                parsed.origin === currentOrigin ||
+                parsed.hostname === '127.0.0.1' ||
+                parsed.hostname === 'localhost';
+            if (isLocalOrigin && parsed.pathname.startsWith('/api/')) {
+                return `${parsed.pathname}${parsed.search}`;
+            }
+        } catch {
+            return '';
+        }
+    }
+
+    return '';
+}
+
+/**
+ * Executes a GraphQL operation against Suwayomi's /api/graphql endpoint.
+ */
+export async function gql(query, variables = {}) {
+    const response = await fetch(GRAPHQL_ENDPOINT, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
+    });
+
+    if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+            const text = await response.text();
+            if (text) {
+                const maybeJson = JSON.parse(text);
+                if (Array.isArray(maybeJson.errors) && maybeJson.errors.length > 0) {
+                    detail = maybeJson.errors.map((e) => e.message || 'GraphQL error').join('; ');
+                } else {
+                    detail = `${detail}: ${text.slice(0, 180)}`;
+                }
+            }
+        } catch {
+            // Keep default HTTP status detail.
+        }
+        throw new Error(detail);
+    }
+
+    const payload = await response.json();
+    if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+        const message = payload.errors.map((e) => e.message || 'GraphQL error').join('; ');
+        throw new Error(message);
+    }
+
+    return payload?.data ?? {};
+}
+
+function buildPatchLiteral(patch, spec) {
+    const parts = [];
+    for (const [key, kind] of Object.entries(spec)) {
+        if (!patch || !Object.prototype.hasOwnProperty.call(patch, key) || patch[key] === undefined) {
+            continue;
+        }
+        const value = patch[key];
+        if (kind === 'boolean') {
+            parts.push(`${key}: ${Boolean(value)}`);
+        } else if (kind === 'int') {
+            const parsed = Math.trunc(Number(value));
+            if (Number.isFinite(parsed)) {
+                parts.push(`${key}: ${parsed}`);
+            }
+        }
+    }
+    return parts.join(', ');
+}
+
+function normalizeIntId(value) {
+    const parsed = Number.parseInt(String(value), 10);
+    if (!Number.isFinite(parsed)) {
+        throw new Error(`Invalid numeric ID: ${value}`);
+    }
+    return parsed;
+}
+
+const LIBRARY_QUERY = `
+query LibraryMangas {
+    mangas(condition: { inLibrary: true }) {
+        nodes {
+            id
+            title
+            artist
+            author
+            description
+            genre
+            status
+            thumbnailUrl
+            inLibrary
+            inLibraryAt
+            sourceId
+            url
+            unreadCount
+            downloadCount
+            bookmarkCount
+            lastReadChapter {
+                id
+                name
+                chapterNumber
+                lastReadAt
+                lastPageRead
+                pageCount
+            }
+            latestUploadedChapter {
+                id
+                name
+                chapterNumber
+                uploadDate
+            }
+            categories {
+                nodes {
+                    id
+                    name
+                }
+            }
+            source {
+                id
+                displayName
+                lang
+            }
+        }
+    }
+}`;
+
+const CATEGORIES_QUERY = `
+query Categories {
+    categories {
+        nodes {
+            id
+            name
+            order
+            default
+            mangas {
+                totalCount
+            }
+        }
+    }
+}`;
+
+const MANGA_QUERY = `
+query MangaDetail($id: Int!) {
+    manga(id: $id) {
+        id
+        title
+        artist
+        author
+        description
+        genre
+        status
+        thumbnailUrl
+        inLibrary
+        sourceId
+        url
+        unreadCount
+        downloadCount
+        categories {
+            nodes {
+                id
+                name
+            }
+        }
+        source {
+            id
+            displayName
+            lang
+        }
+        chapters(orderBy: SOURCE_ORDER, orderByType: DESC) {
+            nodes {
+                id
+                name
+                chapterNumber
+                scanlator
+                uploadDate
+                isRead
+                isBookmarked
+                isDownloaded
+                lastPageRead
+                pageCount
+                sourceOrder
+            }
+        }
+    }
+}`;
+
+const RECENT_UPDATES_QUERY = `
+query RecentChapters($first: Int!) {
+    chapters(orderBy: FETCHED_AT, orderByType: DESC, first: $first) {
+        nodes {
+            id
+            name
+            chapterNumber
+            scanlator
+            fetchedAt
+            uploadDate
+            isRead
+            isBookmarked
+            isDownloaded
+            lastPageRead
+            pageCount
+            sourceOrder
+            manga {
+                id
+                title
+                thumbnailUrl
+                inLibrary
+                source {
+                    id
+                    displayName
+                }
+            }
+        }
+    }
+}`;
+
+const SOURCES_QUERY = `
+query Sources {
+    sources {
+        nodes {
+            id
+            name
+            displayName
+            lang
+            iconUrl
+            supportsLatest
+        }
+    }
+}`;
+
+const EXTENSIONS_QUERY = `
+query Extensions {
+    extensions {
+        nodes {
+            pkgName
+            name
+            lang
+            versionName
+            iconUrl
+            isInstalled
+            hasUpdate
+            isObsolete
+            contentWarning
+            storeIndexUrl
+        }
+    }
+}`;
+
+const EXTENSION_STORES_QUERY = `
+query ExtensionStores {
+    extensionStores {
+        nodes {
+            indexUrl
+            name
+            badgeLabel
+            signingKey
+        }
+    }
+}`;
+
+const DOWNLOAD_STATUS_QUERY = `
+query DownloadStatus {
+    downloadStatus {
+        state
+        queue {
+            position
+            progress
+            state
+            tries
+            chapter {
+                id
+                name
+                chapterNumber
+            }
+            manga {
+                id
+                title
+                thumbnailUrl
+            }
+        }
+    }
+}`;
+
+const LIBRARY_UPDATE_STATUS_QUERY = `
+query LibraryUpdateStatus {
+    libraryUpdateStatus {
+        jobsInfo {
+            isRunning
+            totalJobs
+            finishedJobs
+        }
+    }
+}`;
+
+export const api = {
+    async getLibrary() {
+        const data = await gql(LIBRARY_QUERY);
+        return data?.mangas?.nodes ?? [];
+    },
+
+    async getCategories() {
+        const data = await gql(CATEGORIES_QUERY);
+        return data?.categories?.nodes ?? [];
+    },
+
+    async getManga(id) {
+        const data = await gql(MANGA_QUERY, { id: normalizeIntId(id) });
+        return data?.manga ?? null;
+    },
+
+    async refreshManga(id) {
+        const mangaId = normalizeIntId(id);
+        await gql(
+            `mutation RefreshManga($id: Int!) {
+                fetchManga(input: { id: $id }) {
+                    manga { id }
+                }
+                fetchChapters(input: { mangaId: $id }) {
+                    chapters { id }
+                }
+            }`,
+            { id: mangaId },
+        );
+        return this.getManga(mangaId);
+    },
+
+    async getRecentUpdates(first = 80) {
+        const limit = Math.max(1, Math.min(200, Math.trunc(Number(first) || 80)));
+        const data = await gql(RECENT_UPDATES_QUERY, { first: limit });
+        const nodes = data?.chapters?.nodes ?? [];
+        return nodes.filter((ch) => ch?.manga?.inLibrary === true);
+    },
+
+    async getSources() {
+        const data = await gql(SOURCES_QUERY);
+        return data?.sources?.nodes ?? [];
+    },
+
+    async fetchSourceManga(sourceId, type = 'POPULAR', page = 1, query = null) {
+        const normalizedType = String(type || 'POPULAR').toUpperCase();
+        if (!ALLOWED_SOURCE_MANGA_TYPES.has(normalizedType)) {
+            throw new Error(`Unsupported source browse type: ${type}`);
+        }
+        const safePage = Math.max(1, Math.trunc(Number(page) || 1));
+        const hasQuery = normalizedType === 'SEARCH' || (typeof query === 'string' && query.length > 0);
+        const mutation = hasQuery
+            ? `mutation FetchSourceManga($source: LongString!, $page: Int!, $query: String) {
+                fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page, query: $query }) {
+                    hasNextPage
+                    mangas { id title thumbnailUrl inLibrary sourceId }
+                }
+            }`
+            : `mutation FetchSourceManga($source: LongString!, $page: Int!) {
+                fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page }) {
+                    hasNextPage
+                    mangas { id title thumbnailUrl inLibrary sourceId }
+                }
+            }`;
+        const variables = hasQuery
+            ? { source: String(sourceId), page: safePage, query: String(query ?? '') }
+            : { source: String(sourceId), page: safePage };
+        const data = await gql(mutation, variables);
+        return data?.fetchSourceManga ?? { hasNextPage: false, mangas: [] };
+    },
+
+    async getExtensions() {
+        const data = await gql(EXTENSIONS_QUERY);
+        return data?.extensions?.nodes ?? [];
+    },
+
+    async refreshExtensions() {
+        const data = await gql(
+            `mutation RefreshExtensions {
+                fetchExtensions(input: {}) {
+                    extensions {
+                        pkgName
+                        name
+                        lang
+                        versionName
+                        iconUrl
+                        isInstalled
+                        hasUpdate
+                        isObsolete
+                        contentWarning
+                        storeIndexUrl
+                    }
+                }
+            }`,
+        );
+        return data?.fetchExtensions?.extensions ?? [];
+    },
+
+    async updateExtension(pkgName, patch = {}) {
+        const patchLiteral = buildPatchLiteral(patch, {
+            install: 'boolean',
+            uninstall: 'boolean',
+            update: 'boolean',
+        });
+        if (!patchLiteral) {
+            throw new Error('updateExtension requires at least one patch flag.');
+        }
+        const data = await gql(
+            `mutation UpdateExtension($id: String!) {
+                updateExtension(input: { id: $id, patch: { ${patchLiteral} } }) {
+                    extension {
+                        pkgName
+                        name
+                        isInstalled
+                        hasUpdate
+                        versionName
+                    }
+                }
+            }`,
+            { id: String(pkgName) },
+        );
+        return data?.updateExtension?.extension ?? null;
+    },
+
+    async getExtensionStores() {
+        const data = await gql(EXTENSION_STORES_QUERY);
+        return data?.extensionStores?.nodes ?? [];
+    },
+
+    async addExtensionStore(indexUrl) {
+        const data = await gql(
+            `mutation AddExtensionStore($indexUrl: String!) {
+                addExtensionStore(input: { indexUrl: $indexUrl }) {
+                    extensionStore {
+                        indexUrl
+                        name
+                        badgeLabel
+                        signingKey
+                    }
+                }
+            }`,
+            { indexUrl: String(indexUrl).trim() },
+        );
+        return data?.addExtensionStore?.extensionStore ?? null;
+    },
+
+    async removeExtensionStore(indexUrl) {
+        const data = await gql(
+            `mutation RemoveExtensionStore($indexUrl: String!) {
+                removeExtensionStore(input: { indexUrl: $indexUrl }) {
+                    extensionStore {
+                        indexUrl
+                    }
+                }
+            }`,
+            { indexUrl: String(indexUrl) },
+        );
+        return data?.removeExtensionStore?.extensionStore ?? null;
+    },
+
+    async updateManga(id, patch = {}) {
+        const patchLiteral = buildPatchLiteral(patch, {
+            inLibrary: 'boolean',
+        });
+        if (!patchLiteral) {
+            throw new Error('updateManga requires at least one patch field.');
+        }
+        const data = await gql(
+            `mutation UpdateManga($id: Int!) {
+                updateManga(input: { id: $id, patch: { ${patchLiteral} } }) {
+                    manga {
+                        id
+                        inLibrary
+                    }
+                }
+            }`,
+            { id: normalizeIntId(id) },
+        );
+        return data?.updateManga?.manga ?? null;
+    },
+
+    async setMangaCategories(id, categoryIds = []) {
+        const normalizedIds = Array.isArray(categoryIds)
+            ? categoryIds.map((catId) => normalizeIntId(catId))
+            : [];
+        const data = await gql(
+            `mutation SetMangaCategories($id: Int!, $addToCategories: [Int!]) {
+                updateMangaCategories(input: {
+                    id: $id,
+                    patch: { clearCategories: true, addToCategories: $addToCategories }
+                }) {
+                    manga {
+                        id
+                        categories {
+                            nodes {
+                                id
+                                name
+                            }
+                        }
+                    }
+                }
+            }`,
+            { id: normalizeIntId(id), addToCategories: normalizedIds },
+        );
+        return data?.updateMangaCategories?.manga ?? null;
+    },
+
+    async updateChapter(id, patch = {}) {
+        const patchLiteral = buildPatchLiteral(patch, {
+            isRead: 'boolean',
+            isBookmarked: 'boolean',
+            lastPageRead: 'int',
+        });
+        if (!patchLiteral) {
+            throw new Error('updateChapter requires at least one patch field.');
+        }
+        const data = await gql(
+            `mutation UpdateChapter($id: Int!) {
+                updateChapter(input: { id: $id, patch: { ${patchLiteral} } }) {
+                    chapter {
+                        id
+                        isRead
+                        isBookmarked
+                        lastPageRead
+                    }
+                }
+            }`,
+            { id: normalizeIntId(id) },
+        );
+        return data?.updateChapter?.chapter ?? null;
+    },
+
+    async updateChapters(ids = [], patch = {}) {
+        const normalizedIds = Array.isArray(ids) ? ids.map((chId) => normalizeIntId(chId)) : [];
+        if (normalizedIds.length === 0) return [];
+        const patchLiteral = buildPatchLiteral(patch, {
+            isRead: 'boolean',
+            isBookmarked: 'boolean',
+        });
+        if (!patchLiteral) {
+            throw new Error('updateChapters requires at least one patch field.');
+        }
+        const data = await gql(
+            `mutation UpdateChapters($ids: [Int!]!) {
+                updateChapters(input: { ids: $ids, patch: { ${patchLiteral} } }) {
+                    chapters {
+                        id
+                        isRead
+                        isBookmarked
+                    }
+                }
+            }`,
+            { ids: normalizedIds },
+        );
+        return data?.updateChapters?.chapters ?? [];
+    },
+
+    async fetchChapterPages(chapterId) {
+        const data = await gql(
+            `mutation FetchChapterPages($chapterId: Int!) {
+                fetchChapterPages(input: { chapterId: $chapterId }) {
+                    chapter {
+                        id
+                        pageCount
+                    }
+                    pages
+                }
+            }`,
+            { chapterId: normalizeIntId(chapterId) },
+        );
+        return data?.fetchChapterPages ?? { chapter: null, pages: [] };
+    },
+
+    async triggerLibraryUpdate() {
+        const data = await gql(
+            `mutation TriggerLibraryUpdate {
+                updateLibrary(input: {}) {
+                    updateStatus {
+                        isRunning
+                    }
+                }
+            }`,
+        );
+        return data?.updateLibrary?.updateStatus ?? null;
+    },
+
+    async getLibraryUpdateStatus() {
+        const data = await gql(LIBRARY_UPDATE_STATUS_QUERY);
+        return data?.libraryUpdateStatus ?? null;
+    },
+
+    async getDownloadStatus() {
+        const data = await gql(DOWNLOAD_STATUS_QUERY);
+        return data?.downloadStatus ?? null;
+    },
+
+    async enqueueDownloads(ids = []) {
+        const normalizedIds = Array.isArray(ids) ? ids.map((chId) => normalizeIntId(chId)) : [];
+        if (normalizedIds.length === 0) return null;
+        const data = await gql(
+            `mutation EnqueueDownloads($ids: [Int!]!) {
+                enqueueChapterDownloads(input: { ids: $ids }) {
+                    downloadStatus {
+                        state
+                    }
+                }
+            }`,
+            { ids: normalizedIds },
+        );
+        return data?.enqueueChapterDownloads?.downloadStatus ?? null;
+    },
+
+    async deleteDownloads(ids = []) {
+        const normalizedIds = Array.isArray(ids) ? ids.map((chId) => normalizeIntId(chId)) : [];
+        if (normalizedIds.length === 0) return [];
+        const data = await gql(
+            `mutation DeleteDownloads($ids: [Int!]!) {
+                deleteDownloadedChapters(input: { ids: $ids }) {
+                    chapters {
+                        id
+                        isDownloaded
+                    }
+                }
+            }`,
+            { ids: normalizedIds },
+        );
+        return data?.deleteDownloadedChapters?.chapters ?? [];
+    },
+
+    async startDownloader() {
+        const data = await gql(
+            `mutation StartDownloader {
+                startDownloader(input: {}) {
+                    downloadStatus { state }
+                }
+            }`,
+        );
+        return data?.startDownloader?.downloadStatus ?? null;
+    },
+
+    async stopDownloader() {
+        const data = await gql(
+            `mutation StopDownloader {
+                stopDownloader(input: {}) {
+                    downloadStatus { state }
+                }
+            }`,
+        );
+        return data?.stopDownloader?.downloadStatus ?? null;
+    },
+
+    async clearDownloader() {
+        const data = await gql(
+            `mutation ClearDownloader {
+                clearDownloader(input: {}) {
+                    downloadStatus { state }
+                }
+            }`,
+        );
+        return data?.clearDownloader?.downloadStatus ?? null;
+    },
+
+    async createCategory(name) {
+        const data = await gql(
+            `mutation CreateCategory($name: String!) {
+                createCategory(input: { name: $name }) {
+                    category {
+                        id
+                        name
+                        order
+                        default
+                    }
+                }
+            }`,
+            { name: String(name).trim() },
+        );
+        return data?.createCategory?.category ?? null;
+    },
+
+    async renameCategory(id, name) {
+        const data = await gql(
+            `mutation RenameCategory($id: Int!, $name: String!) {
+                updateCategory(input: { id: $id, patch: { name: $name } }) {
+                    category {
+                        id
+                        name
+                        order
+                        default
+                    }
+                }
+            }`,
+            { id: normalizeIntId(id), name: String(name).trim() },
+        );
+        return data?.updateCategory?.category ?? null;
+    },
+
+    async deleteCategory(id) {
+        const data = await gql(
+            `mutation DeleteCategory($categoryId: Int!) {
+                deleteCategory(input: { categoryId: $categoryId }) {
+                    category { id }
+                }
+            }`,
+            { categoryId: normalizeIntId(id) },
+        );
+        return data?.deleteCategory?.category ?? null;
+    },
+
+    async createBackupUrl() {
+        const data = await gql(
+            `mutation CreateBackup {
+                createBackup(input: {}) {
+                    url
+                }
+            }`,
+        );
+        return resolveAssetUrl(data?.createBackup?.url ?? '');
+    },
+
+    async restoreBackupFile(file) {
+        if (!file) {
+            throw new Error('No backup file selected.');
+        }
+        const formData = new FormData();
+        formData.append('backup.proto.gz', file, file.name || 'backup.tachibk');
+
+        const response = await fetch(BACKUP_IMPORT_ENDPOINT, {
+            method: 'POST',
+            body: formData,
+        });
+
+        if (!response.ok) {
+            let detail = '';
+            try {
+                detail = (await response.text()).slice(0, 200);
+            } catch {
+                detail = '';
+            }
+            throw new Error(
+                detail
+                    ? `Backup restore failed (HTTP ${response.status}): ${detail}`
+                    : `Backup restore failed (HTTP ${response.status}). This server version may not support REST import.`,
+            );
+        }
+
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+            return response.json();
+        }
+        return { ok: true };
+    },
+};
+
+let cachedSyncConfigPromise = null;
+
+async function fetchSyncConfig() {
+    try {
+        const response = await fetch(SYNC_CONFIG_ENDPOINT, { cache: 'no-store' });
+        if (!response.ok) return null;
+        const cfg = await response.json();
+        if (!cfg || typeof cfg.apiBase !== 'string' || typeof cfg.token !== 'string') {
+            return null;
+        }
+        return {
+            apiBase: cfg.apiBase.replace(/\/+$/, ''),
+            token: cfg.token,
+            version: cfg.version || '',
+            suwayomiVersion: cfg.suwayomiVersion || '',
+        };
+    } catch {
+        return null;
+    }
+}
+
+async function syncRequest(path, { method = 'GET', body } = {}) {
+    const config = await syncBridge.loadConfig();
+    if (!config) {
+        return {
+            ok: false,
+            offline: true,
+            error: 'Desktop sync bridge is not running.',
+            status: { ...OFFLINE_SYNC_STATUS },
+        };
+    }
+
+    const headers = {
+        Accept: 'application/json',
+        'X-Meowmi-Token': config.token,
+    };
+    const init = { method, headers };
+    if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+    }
+
+    try {
+        const response = await fetch(`${config.apiBase}${path}`, init);
+        const text = await response.text();
+        let data = null;
+        try {
+            data = text ? JSON.parse(text) : null;
+        } catch {
+            data = null;
+        }
+        if (!response.ok) {
+            return {
+                ok: false,
+                offline: false,
+                error: data?.error || `Sync bridge returned HTTP ${response.status}`,
+                status: data?.status || { ...OFFLINE_SYNC_STATUS, available: true },
+            };
+        }
+        return data ?? { ok: true };
+    } catch {
+        return {
+            ok: false,
+            offline: true,
+            error: 'Cannot reach local sync bridge.',
+            status: { ...OFFLINE_SYNC_STATUS },
+        };
+    }
+}
+
+export const syncBridge = {
+    loadConfig(force = false) {
+        if (force || !cachedSyncConfigPromise) {
+            cachedSyncConfigPromise = fetchSyncConfig();
+        }
+        return cachedSyncConfigPromise;
+    },
+
+    async getStatus() {
+        const result = await syncRequest('/sync/status', { method: 'GET' });
+        if (result && result.available === true) {
+            return result;
+        }
+        if (result && result.status && result.status.available === true) {
+            return result.status;
+        }
+        return { ...OFFLINE_SYNC_STATUS };
+    },
+
+    async saveCredentials(clientId, clientSecret) {
+        return syncRequest('/sync/credentials', {
+            method: 'POST',
+            body: { clientId: String(clientId ?? ''), clientSecret: String(clientSecret ?? '') },
+        });
+    },
+
+    async login() {
+        return syncRequest('/sync/login', { method: 'POST' });
+    },
+
+    async runSync() {
+        return syncRequest('/sync/run', { method: 'POST' });
+    },
+
+    async setAutoSync(enabled) {
+        return syncRequest('/sync/autosync', {
+            method: 'POST',
+            body: { enabled: Boolean(enabled) },
+        });
+    },
+};

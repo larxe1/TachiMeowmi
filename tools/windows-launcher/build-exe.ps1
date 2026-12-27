@@ -7,6 +7,7 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
 $BridgeDir = Join-Path $RepoRoot "tools\windows-sync-bridge"
+$WebUiDir = Join-Path $RepoRoot "desktop-webui"
 $SourceCs = Join-Path $ScriptDir "TachiMeowmiLauncher.cs"
 $IconPng = Join-Path $RepoRoot "app\src\main\res\mipmap-xxxhdpi\ic_launcher.png"
 $CscExe = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -17,10 +18,21 @@ if (-not (Test-Path $CscExe)) {
 if (-not (Test-Path $IconPng)) {
     throw "Icon PNG not found at $IconPng"
 }
+if (-not (Test-Path $WebUiDir)) {
+    throw "WebUI directory not found at $WebUiDir"
+}
+
+foreach ($reqFile in @("index.html", "styles.css", "js\app.js")) {
+    $reqPath = Join-Path $WebUiDir $reqFile
+    if (-not (Test-Path $reqPath)) {
+        throw "Required WebUI file missing: $reqPath"
+    }
+}
 
 $TempDir = if (Test-Path "D:\DevTools\temp") { "D:\DevTools\temp" } else { $env:TEMP }
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 $IcoPath = Join-Path $TempDir "tachimeowmi-launcher.ico"
+$WebUiZip = Join-Path $TempDir "desktop-webui.zip"
 
 $OutParent = Split-Path -Parent $OutFile
 if (-not [string]::IsNullOrWhiteSpace($OutParent) -and -not (Test-Path $OutParent)) {
@@ -28,6 +40,8 @@ if (-not [string]::IsNullOrWhiteSpace($OutParent) -and -not (Test-Path $OutParen
 }
 
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function New-PngInIco {
     param(
@@ -99,8 +113,46 @@ function New-PngInIco {
     }
 }
 
-Write-Host "Generating multi-size icon..."
-New-PngInIco -PngPath $IconPng -DestIcoPath $IcoPath -Sizes @(16, 32, 48, 256)
+function New-WebUiZip {
+    param(
+        [string]$SourceDir,
+        [string]$DestZipPath
+    )
+
+    if (Test-Path $DestZipPath) {
+        Remove-Item -Path $DestZipPath -Force
+    }
+
+    $resolvedRoot = (Resolve-Path $SourceDir).Path.TrimEnd('\', '/')
+    $rootPrefixLen = $resolvedRoot.Length + 1
+    $files = Get-ChildItem -Path $resolvedRoot -Recurse -File
+
+    $zip = [System.IO.Compression.ZipFile]::Open($DestZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    $count = 0
+    try {
+        foreach ($file in $files) {
+            $rel = $file.FullName.Substring($rootPrefixLen).Replace('\', '/')
+            $segments = $rel.Split('/')
+            if ($segments -contains "tests") {
+                continue
+            }
+            if ($rel.StartsWith(".")) {
+                continue
+            }
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip,
+                $file.FullName,
+                $rel,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+            $count++
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    return $count
+}
 
 $BridgeFiles = @(
     "tachimeowmi_sync_bridge.py",
@@ -109,37 +161,49 @@ $BridgeFiles = @(
     "suwayomi_client.py"
 )
 
-$CscArgs = @(
-    "/nologo",
-    "/target:winexe",
-    "/optimize+",
-    "/platform:anycpu",
-    "/out:$OutFile",
-    "/win32icon:$IcoPath",
-    "/r:System.dll",
-    "/r:System.Drawing.dll",
-    "/r:System.Windows.Forms.dll",
-    "/r:System.Net.Http.dll",
-    "/r:System.IO.Compression.dll",
-    "/r:System.IO.Compression.FileSystem.dll",
-    "/r:System.Web.Extensions.dll"
-)
+try {
+    Write-Host "Generating multi-size icon..."
+    New-PngInIco -PngPath $IconPng -DestIcoPath $IcoPath -Sizes @(16, 32, 48, 256)
 
-foreach ($f in $BridgeFiles) {
-    $full = Join-Path $BridgeDir $f
-    if (-not (Test-Path $full)) {
-        throw "Bridge file missing: $full"
+    Write-Host "Packaging desktop-webui into $WebUiZip (excluding tests/)..."
+    $webUiCount = New-WebUiZip -SourceDir $WebUiDir -DestZipPath $WebUiZip
+    Write-Host "Packaged $webUiCount WebUI file(s)."
+
+    $CscArgs = @(
+        "/nologo",
+        "/target:winexe",
+        "/optimize+",
+        "/platform:anycpu",
+        "/out:$OutFile",
+        "/win32icon:$IcoPath",
+        "/r:System.dll",
+        "/r:System.Drawing.dll",
+        "/r:System.Windows.Forms.dll",
+        "/r:System.Net.Http.dll",
+        "/r:System.IO.Compression.dll",
+        "/r:System.IO.Compression.FileSystem.dll",
+        "/r:System.Web.Extensions.dll"
+    )
+
+    foreach ($f in $BridgeFiles) {
+        $full = Join-Path $BridgeDir $f
+        if (-not (Test-Path $full)) {
+            throw "Bridge file missing: $full"
+        }
+        $CscArgs += "/resource:$full,$f"
     }
-    $CscArgs += "/resource:$full,$f"
-}
-$CscArgs += $SourceCs
+    $CscArgs += "/resource:$WebUiZip,desktop-webui.zip"
+    $CscArgs += $SourceCs
 
-Write-Host "Compiling $OutFile..."
-& $CscExe @CscArgs
-$ExitCode = $LASTEXITCODE
-Remove-Item -Path $IcoPath -Force -ErrorAction SilentlyContinue
-if ($ExitCode -ne 0) {
-    throw "csc.exe failed with exit code $ExitCode"
-}
+    Write-Host "Compiling $OutFile..."
+    & $CscExe @CscArgs
+    $ExitCode = $LASTEXITCODE
+    if ($ExitCode -ne 0) {
+        throw "csc.exe failed with exit code $ExitCode"
+    }
 
-Write-Host "Built: $OutFile ($((Get-Item $OutFile).Length) bytes)"
+    Write-Host "Built: $OutFile ($((Get-Item $OutFile).Length) bytes)"
+} finally {
+    Remove-Item -Path $IcoPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $WebUiZip -Force -ErrorAction SilentlyContinue
+}
