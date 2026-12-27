@@ -108,6 +108,9 @@ test('syncBridge attaches X-Meowmi-Token header, cache-busts config, and degrade
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
             }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
             return new Response(
                 JSON.stringify({
                     available: true,
@@ -127,11 +130,14 @@ test('syncBridge attaches X-Meowmi-Token header, cache-busts config, and degrade
             const status = await syncBridge.getStatus();
             assert.equal(status.available, true);
             assert.equal(status.isSignedIn, true);
-            assert.equal(calls.length, 2);
+            assert.equal(calls.length, 3);
             assert.match(calls[0].url, /^\/sync-config\.json\?_t=\d+$/);
             assert.equal(calls[0].init.cache, 'no-store');
-            assert.equal(calls[1].url, 'http://127.0.0.1:4568/sync/status');
-            assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'deadbeef1234');
+            assert.match(calls[1].url, /^http:\/\/127\.0\.0\.1:4568\/sync\/handshake\?_t=\d+$/);
+            assert.equal(calls[1].init.cache, 'no-store');
+            assert.equal(calls[1].init.mode, 'cors');
+            assert.equal(calls[2].url, 'http://127.0.0.1:4568/sync/status');
+            assert.equal(calls[2].init.headers['X-Meowmi-Token'], 'deadbeef1234');
         },
     );
 
@@ -164,6 +170,9 @@ test('syncBridge refreshes token once on 403 INVALID_TOKEN and retries cleanly',
                     }),
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
             }
             if (init.headers['X-Meowmi-Token'] === 'stale-token') {
                 return new Response(
@@ -199,9 +208,10 @@ test('syncBridge refreshes token once on 403 INVALID_TOKEN and retries cleanly',
             assert.equal(status.hasCredentials, true);
             assert.equal(status.usingBuiltInCredentials, true);
             assert.equal(Boolean(status.authError), false);
-            assert.equal(calls.length, 4);
-            assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'stale-token');
-            assert.equal(calls[3].init.headers['X-Meowmi-Token'], 'fresh-token');
+            const statusCalls = calls.filter((c) => c.url === 'http://127.0.0.1:4568/sync/status');
+            assert.equal(statusCalls.length, 2);
+            assert.equal(statusCalls[0].init.headers['X-Meowmi-Token'], 'stale-token');
+            assert.equal(statusCalls[1].init.headers['X-Meowmi-Token'], 'fresh-token');
         },
     );
 });
@@ -222,6 +232,9 @@ test('syncBridge does not fabricate Standalone mode on persistent 403', async ()
                     }),
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
             }
             statusCalls += 1;
             return new Response(
@@ -259,6 +272,9 @@ test('syncBridge.logout posts to /sync/logout with X-Meowmi-Token', async () => 
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
             }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
+            }
             return new Response(
                 JSON.stringify({
                     ok: true,
@@ -283,9 +299,10 @@ test('syncBridge.logout posts to /sync/logout with X-Meowmi-Token', async () => 
             const res = await syncBridge.logout();
             assert.equal(res.ok, true);
             assert.equal(res.status.isSignedIn, false);
-            assert.equal(calls[1].url, 'http://127.0.0.1:4568/sync/logout');
-            assert.equal(calls[1].init.method, 'POST');
-            assert.equal(calls[1].init.headers['X-Meowmi-Token'], 'logout-token');
+            const logoutCall = calls.find((c) => c.url === 'http://127.0.0.1:4568/sync/logout');
+            assert.ok(logoutCall);
+            assert.equal(logoutCall.init.method, 'POST');
+            assert.equal(logoutCall.init.headers['X-Meowmi-Token'], 'logout-token');
         },
     );
 });
@@ -307,6 +324,9 @@ test('updaterBridge calls update endpoints with X-Meowmi-Token and retries once 
                     }),
                     { status: 200, headers: { 'Content-Type': 'application/json' } },
                 );
+            }
+            if (url.includes('/sync/handshake')) {
+                return new Response('Not found', { status: 404 });
             }
             if (init.headers['X-Meowmi-Token'] === 'old-tok') {
                 return new Response(
@@ -367,6 +387,162 @@ test('updaterBridge calls update endpoints with X-Meowmi-Token and retries once 
             assert.equal(apiCalls[2].init.headers['X-Meowmi-Token'], 'new-tok');
             assert.equal(apiCalls[3].init.headers['X-Meowmi-Token'], 'new-tok');
             assert.equal(apiCalls[4].init.headers['X-Meowmi-Token'], 'new-tok');
+        },
+    );
+});
+
+test('syncBridge recovers from stale Jetty-cached sync-config.json via /sync/handshake on 403', async () => {
+    const calls = [];
+    let handshakeAvailable = false;
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(
+                    JSON.stringify({
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'stale-jetty-token',
+                        version: '1.0.3',
+                        build: 8,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.startsWith('http://127.0.0.1:4568/sync/handshake')) {
+                if (!handshakeAvailable) {
+                    return new Response('Not found', { status: 404 });
+                }
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'live-handshake-token',
+                        version: '1.0.4',
+                        build: 9,
+                        suwayomiVersion: 'v2.4.2373',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (init.headers['X-Meowmi-Token'] === 'stale-jetty-token') {
+                return new Response(
+                    JSON.stringify({ ok: false, code: 'INVALID_TOKEN', error: 'Invalid or missing token.' }),
+                    { status: 403, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    status: {
+                        available: true,
+                        hasCredentials: true,
+                        isSignedIn: true,
+                        autoSync: true,
+                        isBusy: false,
+                        statusText: 'Ready',
+                        lastSyncedAt: '',
+                        clientIdMasked: '1234...abcd',
+                        lastError: '',
+                        summary: null,
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            // Seed cache with stale token, then enable /sync/handshake to simulate live recovery on 403.
+            await syncBridge.loadConfig(true);
+            handshakeAvailable = true;
+            calls.length = 0;
+
+            const status = await syncBridge.getStatus();
+            assert.equal(status.available, true);
+            assert.equal(status.isSignedIn, true);
+            assert.equal(Boolean(status.authError), false);
+
+            const statusCalls = calls.filter((c) => c.url === 'http://127.0.0.1:4568/sync/status');
+            const handshakeCalls = calls.filter((c) => c.url.startsWith('http://127.0.0.1:4568/sync/handshake'));
+            assert.equal(statusCalls.length, 2);
+            assert.equal(statusCalls[0].init.headers['X-Meowmi-Token'], 'stale-jetty-token');
+            assert.equal(statusCalls[1].init.headers['X-Meowmi-Token'], 'live-handshake-token');
+            assert.equal(handshakeCalls.length, 1);
+            assert.match(handshakeCalls[0].url, /^http:\/\/127\.0\.0\.1:4568\/sync\/handshake\?_t=\d+$/);
+            assert.equal(handshakeCalls[0].init.cache, 'no-store');
+            assert.equal(handshakeCalls[0].init.mode, 'cors');
+            assert.equal(handshakeCalls[0].init.headers['X-Meowmi-Token'], undefined);
+
+            // Subsequent call reuses the live token from cache without another 403 or handshake.
+            calls.length = 0;
+            const secondStatus = await syncBridge.getStatus();
+            assert.equal(secondStatus.available, true);
+            assert.equal(calls.length, 1);
+            assert.equal(calls[0].url, 'http://127.0.0.1:4568/sync/status');
+            assert.equal(calls[0].init.headers['X-Meowmi-Token'], 'live-handshake-token');
+        },
+    );
+});
+
+test('syncBridge falls back to default /sync/handshake when /sync-config.json returns 404', async () => {
+    const freshModule = await import('../js/graphql.js?missing-sync-config=1');
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response('Not found', { status: 404 });
+            }
+            if (url.startsWith('http://127.0.0.1:4568/sync/handshake')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        apiBase: 'http://127.0.0.1:4568',
+                        token: 'handshake-only-token',
+                        version: '1.0.4',
+                        build: 9,
+                        suwayomiVersion: 'v2.4.2373',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    ok: true,
+                    status: {
+                        available: true,
+                        hasCredentials: true,
+                        isSignedIn: true,
+                        autoSync: false,
+                        isBusy: false,
+                        statusText: 'Ready',
+                        lastSyncedAt: '',
+                        clientIdMasked: '5678...efgh',
+                        lastError: '',
+                        summary: null,
+                    },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+        async () => {
+            const cfg = await freshModule.syncBridge.loadConfig();
+            assert.deepEqual(cfg, {
+                apiBase: 'http://127.0.0.1:4568',
+                token: 'handshake-only-token',
+                version: '1.0.4',
+                build: 9,
+                suwayomiVersion: 'v2.4.2373',
+            });
+
+            const status = await freshModule.syncBridge.getStatus();
+            assert.equal(status.available, true);
+            assert.equal(status.isSignedIn, true);
+            assert.equal(calls.length, 3);
+            assert.match(calls[0].url, /^\/sync-config\.json\?_t=\d+$/);
+            assert.match(calls[1].url, /^http:\/\/127\.0\.0\.1:4568\/sync\/handshake\?_t=\d+$/);
+            assert.equal(calls[1].init.cache, 'no-store');
+            assert.equal(calls[1].init.mode, 'cors');
+            assert.equal(calls[2].url, 'http://127.0.0.1:4568/sync/status');
+            assert.equal(calls[2].init.headers['X-Meowmi-Token'], 'handshake-only-token');
         },
     );
 });

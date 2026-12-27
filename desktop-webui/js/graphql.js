@@ -3,6 +3,7 @@
 const GRAPHQL_ENDPOINT = '/api/graphql';
 const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
 const SYNC_CONFIG_ENDPOINT = '/sync-config.json';
+const DEFAULT_BRIDGE_API_BASE = 'http://127.0.0.1:4568';
 
 const ALLOWED_SOURCE_MANGA_TYPES = new Set(['POPULAR', 'LATEST', 'SEARCH']);
 const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob):/i;
@@ -811,27 +812,68 @@ export const api = {
 
 let cachedSyncConfigPromise = null;
 
-async function fetchSyncConfig() {
+function normalizeBridgeConfig(raw, fallbackApiBase = DEFAULT_BRIDGE_API_BASE) {
+    if (!raw || typeof raw.token !== 'string' || !raw.token) {
+        return null;
+    }
+    const rawBase = typeof raw.apiBase === 'string' && raw.apiBase.trim()
+        ? raw.apiBase.trim()
+        : fallbackApiBase;
+    return {
+        apiBase: rawBase.replace(/\/+$/, ''),
+        token: raw.token,
+        version: raw.version || '',
+        build: Number.isFinite(Number(raw.build)) ? Math.trunc(Number(raw.build)) : 0,
+        suwayomiVersion: raw.suwayomiVersion || '',
+    };
+}
+
+async function fetchSyncHandshake(apiBase) {
+    try {
+        const base = (apiBase || DEFAULT_BRIDGE_API_BASE).replace(/\/+$/, '');
+        const response = await fetch(`${base}/sync/handshake?_t=${Date.now()}`, {
+            cache: 'no-store',
+            mode: 'cors',
+            headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) return null;
+        const data = await response.json();
+        if (!data || data.ok !== true || typeof data.token !== 'string' || !data.token) {
+            return null;
+        }
+        return normalizeBridgeConfig(data, base);
+    } catch {
+        return null;
+    }
+}
+
+async function fetchSyncConfig(force = false) {
+    let apiBase = DEFAULT_BRIDGE_API_BASE;
+    let fileConfig = null;
     try {
         const separator = SYNC_CONFIG_ENDPOINT.includes('?') ? '&' : '?';
         const response = await fetch(`${SYNC_CONFIG_ENDPOINT}${separator}_t=${Date.now()}`, {
             cache: 'no-store',
         });
-        if (!response.ok) return null;
-        const cfg = await response.json();
-        if (!cfg || typeof cfg.apiBase !== 'string' || typeof cfg.token !== 'string') {
-            return null;
+        if (response.ok) {
+            const cfg = await response.json();
+            if (cfg && typeof cfg.apiBase === 'string' && cfg.apiBase.trim()) {
+                apiBase = cfg.apiBase.trim().replace(/\/+$/, '');
+            }
+            fileConfig = normalizeBridgeConfig(cfg, apiBase);
         }
-        return {
-            apiBase: cfg.apiBase.replace(/\/+$/, ''),
-            token: cfg.token,
-            version: cfg.version || '',
-            build: Number.isFinite(Number(cfg.build)) ? Math.trunc(Number(cfg.build)) : 0,
-            suwayomiVersion: cfg.suwayomiVersion || '',
-        };
     } catch {
-        return null;
+        fileConfig = null;
     }
+
+    if (force || !fileConfig) {
+        const liveConfig = await fetchSyncHandshake(apiBase);
+        if (liveConfig) {
+            return liveConfig;
+        }
+    }
+
+    return fileConfig;
 }
 
 async function syncRequest(path, { method = 'GET', body } = {}, hasRetried = false) {
@@ -914,7 +956,7 @@ async function syncRequest(path, { method = 'GET', body } = {}, hasRetried = fal
 export const syncBridge = {
     loadConfig(force = false) {
         if (force || !cachedSyncConfigPromise) {
-            cachedSyncConfigPromise = fetchSyncConfig();
+            cachedSyncConfigPromise = fetchSyncConfig(force);
         }
         return cachedSyncConfigPromise;
     },

@@ -318,6 +318,16 @@ namespace TachiMeowmiLauncher
                 errors.Add("IsAllowedOrigin should reject external origin");
             if (SyncHttpServer.IsAllowedOrigin(""))
                 errors.Add("IsAllowedOrigin should reject empty origin");
+            if (!SyncHttpServer.IsHandshakeOriginAllowed("http://127.0.0.1:4567"))
+                errors.Add("IsHandshakeOriginAllowed should allow 127.0.0.1:4567");
+            if (!SyncHttpServer.IsHandshakeOriginAllowed("http://localhost:4567"))
+                errors.Add("IsHandshakeOriginAllowed should allow localhost:4567");
+            if (SyncHttpServer.IsHandshakeOriginAllowed(null))
+                errors.Add("IsHandshakeOriginAllowed should reject null origin");
+            if (SyncHttpServer.IsHandshakeOriginAllowed(""))
+                errors.Add("IsHandshakeOriginAllowed should reject empty origin");
+            if (SyncHttpServer.IsHandshakeOriginAllowed("https://evil.example"))
+                errors.Add("IsHandshakeOriginAllowed should reject external origin");
 
             if (!BridgeHelper.ValidateTokensJson("{\"refresh_token\":\"rt_123\"}"))
                 errors.Add("ValidateTokensJson valid token failed");
@@ -2704,6 +2714,11 @@ namespace TachiMeowmiLauncher
             return false;
         }
 
+        public static bool IsHandshakeOriginAllowed(string origin)
+        {
+            return !string.IsNullOrEmpty(origin) && IsAllowedOrigin(origin);
+        }
+
         public void Start()
         {
             if (running) return;
@@ -2771,7 +2786,8 @@ namespace TachiMeowmiLauncher
                 resp.Headers["Vary"] = "Origin";
             }
 
-            resp.Headers["Cache-Control"] = "no-store";
+            resp.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+            resp.Headers["Pragma"] = "no-cache";
             resp.Headers["X-Content-Type-Options"] = "nosniff";
 
             string method = (req.HttpMethod ?? "").ToUpperInvariant();
@@ -2793,6 +2809,26 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
+            string path = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/').ToLowerInvariant();
+            if (method == "GET" && path == "/sync/handshake")
+            {
+                if (!IsHandshakeOriginAllowed(origin))
+                {
+                    WriteError(resp, 403, "ORIGIN_NOT_ALLOWED", "Origin not allowed.");
+                    return;
+                }
+
+                Dictionary<string, object> handshake = new Dictionary<string, object>();
+                handshake["ok"] = true;
+                handshake["apiBase"] = Program.SyncApiBase;
+                handshake["token"] = sessionToken;
+                handshake["version"] = Program.AppVersion;
+                handshake["build"] = Program.AppBuild;
+                handshake["suwayomiVersion"] = Program.SuwayomiVersion;
+                WriteJson(resp, 200, handshake);
+                return;
+            }
+
             string providedToken = req.Headers["X-Meowmi-Token"];
             if (!BridgeHelper.FixedTimeEquals(providedToken, sessionToken))
             {
@@ -2800,7 +2836,6 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
-            string path = (req.Url != null ? req.Url.AbsolutePath : "").TrimEnd('/').ToLowerInvariant();
             if (method == "GET" && path == "/sync/status")
             {
                 Dictionary<string, object> payload = new Dictionary<string, object>();
@@ -3329,7 +3364,19 @@ namespace TachiMeowmiLauncher
                     try { File.Delete(zipPath); } catch { }
                 }
 
-                // 4. Start Suwayomi-Server silently with CUSTOM WebUI and wait up to 45s.
+                // 4. Start locked-down loopback Sync/Update HTTP API on 127.0.0.1:4568
+                //    and write sync-config.json BEFORE Suwayomi/Jetty starts so it never caches a stale token.
+                string sessionToken = BridgeHelper.GenerateSessionToken();
+                syncService = new SyncService();
+                updateService = new AppUpdateService(Application.ExecutablePath, RestartWithNewExecutable);
+                updateService.StatusChanged += OnUpdateStatusChanged;
+
+                StartHttpServerWithRetry(sessionToken);
+
+                // Write sync-config.json ONLY after httpServer.Start() succeeded.
+                BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
+
+                // 5. Start Suwayomi-Server silently with CUSTOM WebUI and wait up to 45s.
                 if (!BridgeHelper.TestSuwayomiGraphQL(baseUrl))
                 {
                     UpdateSplash("Starting manga engine...", true, 0);
@@ -3357,17 +3404,6 @@ namespace TachiMeowmiLauncher
                             "The manga engine took too long to start on " + baseUrl + ". Please try again.");
                     }
                 }
-
-                // 5. Start locked-down loopback Sync/Update HTTP API on 127.0.0.1:4568 BEFORE writing sync-config.json.
-                string sessionToken = BridgeHelper.GenerateSessionToken();
-                syncService = new SyncService();
-                updateService = new AppUpdateService(Application.ExecutablePath, RestartWithNewExecutable);
-                updateService.StatusChanged += OnUpdateStatusChanged;
-
-                StartHttpServerWithRetry(sessionToken);
-
-                // Write sync-config.json ONLY after httpServer.Start() succeeded.
-                BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
 
                 // 6. Schedule non-blocking background update check ~15 seconds after startup.
                 startupUpdateTimer = new System.Threading.Timer(OnStartupUpdateTimer, null, 15000, Timeout.Infinite);
