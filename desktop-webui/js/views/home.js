@@ -29,6 +29,21 @@ const SEARCH_ICON = `
 const VALID_DENSITIES = new Set(['compact', 'comfortable', 'spacious']);
 const VALID_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
 
+function renderDensityControls(selected) {
+    const buttons = [...VALID_DENSITIES].map((value, i) => {
+        const label = ['Compact', 'Comfortable', 'Spacious'][i] + ' covers';
+        const columns = 4 - i;
+        const size = 24 / columns;
+        const squares = Array.from({ length: columns * columns }, (_, n) =>
+            `<rect x="${(n % columns) * size + 1}" y="${Math.floor(n / columns) * size + 1}" width="${size - 2}" height="${size - 2}" rx="1"/>`,
+        ).join('');
+        return `<button type="button" data-density="${value}" title="${label}" aria-label="${label}" aria-pressed="${value === selected}">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">${squares}</svg>
+        </button>`;
+    });
+    return `<div class="cover-density" role="group" aria-label="Cover size">${buttons.join('')}</div>`;
+}
+
 function toEpochMs(value) {
     if (!value) return 0;
     const n = Number(value);
@@ -96,7 +111,6 @@ function renderContinueHero(manga) {
             : `<div class="continue-cover"></div>`}
       </a>
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
-        <div style="font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--primary);">Continue Reading</div>
         <a href="#manga/${encodeURIComponent(manga.id)}" style="color:inherit;text-decoration:none;min-width:0;">
           <div style="font-size:19px;font-weight:600;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escTitle}</div>
         </a>
@@ -123,10 +137,10 @@ function renderMangaCard(manga, settings) {
     const showDownload = settings.showDownloadBadge && downloaded > 0;
 
     return `
-    <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" style="text-decoration:none;color:inherit;min-width:0;">
+    <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" title="${title}" style="text-decoration:none;color:inherit;min-width:0;">
       <div class="manga-cover-wrap">
         ${cover
-            ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy"/>`
+            ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy"/>`
             : `<div class="manga-cover-placeholder">No Cover</div>`}
         ${showUnread
             ? `<span class="badge-unread tnum" title="${unread} unread">${unread}</span>`
@@ -211,14 +225,15 @@ export async function renderHomeView(container) {
     }
 
     function renderHomeVaultButton() {
-        if (!vaultAvailable) return '';
-        if (vaultState?.enabled && vaultState?.isUnlocked) {
-            return `<button type="button" class="btn-secondary" id="home-vault-btn" data-vault-action="lock">Lock Vault</button>`;
+        const enabled = vaultAvailable && vaultState?.enabled;
+        const unlocked = enabled && vaultState?.isUnlocked;
+        const icon = `<svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="${unlocked ? '#vault-open' : '#vault-closed'}"/></svg>`;
+        if (!enabled) {
+            return `<a class="btn-secondary" id="home-vault-btn" href="#more/vault">${icon}Vault</a>`;
         }
-        if (vaultState?.enabled) {
-            return `<button type="button" class="btn-tonal" id="home-vault-btn" data-vault-action="unlock">Unlock Vault</button>`;
-        }
-        return `<a class="btn-ghost" id="home-vault-btn" href="#more" style="text-decoration:none;">Vault</a>`;
+        return unlocked
+            ? `<button type="button" class="btn-secondary" id="home-vault-btn" data-vault-action="lock">${icon}Lock Vault</button>`
+            : `<button type="button" class="btn-tonal" id="home-vault-btn" data-vault-action="unlock">${icon}Unlock Vault</button>`;
     }
 
     function onSettingsChanged() {
@@ -398,7 +413,9 @@ export async function renderHomeView(container) {
         const row = container.querySelector('#home-chip-row');
         if (!row) return;
         row.querySelectorAll('.chip').forEach((btn) => {
-            btn.classList.toggle('active', btn.dataset.catId === String(activeCategoryId));
+            const selected = btn.dataset.catId === String(activeCategoryId);
+            btn.classList.toggle('active', selected);
+            btn.setAttribute('aria-pressed', String(selected));
         });
     }
 
@@ -425,11 +442,11 @@ export async function renderHomeView(container) {
             .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
 
         const chipsHtml = [
-            `<button type="button" class="chip${activeCategoryId === 'all' ? ' active' : ''}" data-cat-id="all">All <span class="tnum" style="opacity:0.75;margin-left:4px;">${baseList.length}</span></button>`,
+            `<button type="button" class="chip" data-cat-id="all">All <span class="tnum">${baseList.length}</span></button>`,
             ...visibleCats.map((c) => {
                 const count = getCategoryCount(c.id, baseList);
-                const active = String(activeCategoryId) === String(c.id);
-                return `<button type="button" class="chip${active ? ' active' : ''}" data-cat-id="${store.escapeHtml(String(c.id))}">${store.escapeHtml(c.name || 'Shelf')} <span class="tnum" style="opacity:0.75;margin-left:4px;">${count}</span></button>`;
+                const name = store.escapeHtml(c.name || 'Shelf');
+                return `<button type="button" class="chip" data-cat-id="${store.escapeHtml(String(c.id))}" title="${name}"><span class="shelf-name">${name}</span><span class="tnum">${count}</span></button>`;
             }),
         ].join('');
 
@@ -438,29 +455,27 @@ export async function renderHomeView(container) {
             : '';
 
         container.innerHTML = `
-          <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-            <div style="min-width:0;">
-              <h1 style="margin:0;">Home</h1>
-            </div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <label style="position:relative;display:inline-flex;align-items:center;">
-                <span style="position:absolute;left:12px;display:inline-flex;color:var(--ink-muted);pointer-events:none;">${SEARCH_ICON}</span>
-                <input id="home-search" class="search-input" type="search" placeholder="Filter library" value="${store.escapeHtml(searchQuery)}" style="padding-left:36px;min-width:210px;" aria-label="Filter library"/>
+          <div class="page-header home-toolbar">
+              <h1>Home</h1>
+              <label class="library-search">
+                ${SEARCH_ICON}
+                <input id="home-search" class="search-input" type="search" placeholder="Filter library" value="${store.escapeHtml(searchQuery)}" aria-label="Filter library" aria-keyshortcuts="Control+k Meta+k /"/>
+                <kbd aria-hidden="true">Ctrl K</kbd>
               </label>
-              <select id="home-sort" class="search-input" aria-label="Sort library" style="min-width:148px;cursor:pointer;">
+              <select id="home-sort" class="search-input" aria-label="Sort library">
                 <option value="lastRead"${sortBy === 'lastRead' ? ' selected' : ''}>Last Read</option>
                 <option value="title"${sortBy === 'title' ? ' selected' : ''}>Title A-Z</option>
                 <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>
                 <option value="added"${sortBy === 'added' ? ' selected' : ''}>Recently Added</option>
               </select>
               ${homeVaultBtnHtml}
-            </div>
           </div>
 
           ${continueManga ? renderContinueHero(continueManga) : ''}
 
-          <div class="chip-row" id="home-chip-row" role="tablist" aria-label="Shelves" style="margin:16px 0 18px;">
-            ${chipsHtml}
+          <div class="library-options">
+            <div class="chip-row" id="home-chip-row" role="group" aria-label="Shelves">${chipsHtml}</div>
+            ${renderDensityControls(appSettings.libraryGridColumns)}
           </div>
 
           ${dlOnlyNote}
@@ -491,7 +506,14 @@ export async function renderHomeView(container) {
             updateGrid();
         });
 
+        container.querySelector('.cover-density')?.addEventListener('click', (event) => {
+            const density = event.target.closest('[data-density]')?.dataset.density;
+            if (!VALID_DENSITIES.has(density) || density === appSettings.libraryGridColumns) return;
+            store.setAppSettings({ libraryGridColumns: density });
+            container.querySelector(`[data-density="${density}"]`)?.focus({ preventScroll: true });
+        });
         bindHomeVaultButton();
+        updateChips();
         updateGrid();
     }
 

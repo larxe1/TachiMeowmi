@@ -79,6 +79,7 @@ namespace TachiMeowmiLauncher
             }
 
             bool createdNew;
+            using (ReaderActivation activation = new ReaderActivation(SingleInstanceMutexName + ".OpenReader"))
             using (Mutex singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
                 bool ownsMutex = createdNew;
@@ -98,7 +99,7 @@ namespace TachiMeowmiLauncher
                 {
                     try
                     {
-                        BridgeHelper.OpenReaderWindow(BridgeHelper.GetSuwayomiBaseUrl());
+                        activation.Send();
                     }
                     catch { }
                     return 0;
@@ -138,7 +139,12 @@ namespace TachiMeowmiLauncher
                 {
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
-                    Application.Run(new LauncherAppContext(releaseMutex));
+                    DesktopDependencies.Register();
+                    bool external = Array.Exists(args ?? new string[0], delegate(string arg)
+                    {
+                        return string.Equals(arg, "--external-reader", StringComparison.OrdinalIgnoreCase);
+                    });
+                    Application.Run(new LauncherAppContext(releaseMutex, activation, external));
                     GC.KeepAlive(singleInstanceMutex);
                 }
                 finally
@@ -9115,6 +9121,9 @@ namespace TachiMeowmiLauncher
 
     class LauncherAppContext : ApplicationContext
     {
+        private readonly ReaderActivation activation;
+        private bool externalReader;
+        private DesktopReaderHost reader;
         private readonly string suwayomiDir;
         private readonly string baseUrl;
         private readonly Icon appIcon;
@@ -9132,8 +9141,10 @@ namespace TachiMeowmiLauncher
         private Process suwayomiProcess;
         private volatile bool isQuitting;
 
-        public LauncherAppContext(Action releaseMutex)
+        public LauncherAppContext(Action releaseMutex, ReaderActivation activation, bool external)
         {
+            this.activation = activation;
+            this.externalReader = external;
             this.releaseMutex = releaseMutex;
             suwayomiDir = BridgeHelper.GetSuwayomiDir();
             baseUrl = BridgeHelper.GetSuwayomiBaseUrl();
@@ -9165,6 +9176,7 @@ namespace TachiMeowmiLauncher
         {
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Open TachiMeowmi", null, delegate { OpenReader(); });
+            menu.Items.Add("Open in browser", null, delegate { OpenExternalReader(); });
             menu.Items.Add("Sync Now", null, delegate { TriggerTraySync(); });
             updateMenuItem = new ToolStripMenuItem("Check for Updates", null, delegate { TriggerTrayUpdate(); });
             menu.Items.Add(updateMenuItem);
@@ -9275,6 +9287,7 @@ namespace TachiMeowmiLauncher
                     if (isQuitting) return;
                     trayIcon.Visible = true;
                     CloseSplash();
+                    activation.Listen(delegate { PostToUi(OpenReader); });
                     OpenReader();
                 });
             }
@@ -9447,7 +9460,7 @@ namespace TachiMeowmiLauncher
                     int currentPid = Process.GetCurrentProcess().Id;
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = exePath;
-                    psi.Arguments = "--wait-pid " + currentPid;
+                    psi.Arguments = "--wait-pid " + currentPid + (externalReader ? " --external-reader" : "");
                     psi.WorkingDirectory = Path.GetDirectoryName(exePath);
                     psi.UseShellExecute = false;
                     Process.Start(psi);
@@ -9485,6 +9498,41 @@ namespace TachiMeowmiLauncher
 
         private void OpenReader()
         {
+            if (isQuitting) return;
+            if (externalReader || !DesktopReaderHost.IsReaderUrl(baseUrl))
+            {
+                OpenExternalReader();
+                return;
+            }
+            try
+            {
+                if (reader == null || reader.IsDisposed)
+                {
+                    reader = new DesktopReaderHost(baseUrl, BridgeHelper.GetAppDir(), appIcon, ReaderFailed);
+                    reader.SaveNotConfirmed += delegate
+                    {
+                        BridgeHelper.Log("Reader close: the final save was not confirmed.");
+                        if (!isQuitting) ShowTrayNotice("Could not confirm your last reading position.", ToolTipIcon.Warning);
+                    };
+                }
+                reader.Reveal();
+            }
+            catch (Exception ex) { ReaderFailed(ex); }
+        }
+
+        private void ReaderFailed(Exception error)
+        {
+            if (isQuitting || externalReader) return;
+            externalReader = true;
+            if (reader != null && !reader.IsDisposed) reader.Dispose();
+            BridgeHelper.Log("Embedded reader unavailable: " + error.GetType().Name);
+            ShowTrayNotice("The embedded reader is unavailable. Opening the browser instead.", ToolTipIcon.Warning);
+            OpenExternalReader();
+        }
+
+        private void OpenExternalReader()
+        {
+            if (isQuitting) return;
             try
             {
                 BridgeHelper.OpenReaderWindow(baseUrl);
@@ -9593,7 +9641,7 @@ namespace TachiMeowmiLauncher
             action();
         }
 
-        private void Quit()
+        private async void Quit()
         {
             Control marshal = uiMarshal;
             if (marshal != null && marshal.IsHandleCreated && !marshal.IsDisposed && marshal.InvokeRequired)
@@ -9606,6 +9654,11 @@ namespace TachiMeowmiLauncher
             isQuitting = true;
 
             CloseSplash();
+            // Keep both loopback servers alive until the last mutation finishes.
+            if (reader != null && !reader.IsDisposed)
+            {
+                await reader.RequestCloseAsync();
+            }
 
             if (startupUpdateTimer != null)
             {

@@ -86,8 +86,9 @@ function loadDriveProgress(fileId) {
 function saveDriveProgress(fileId, pageIdx) {
     try {
         localStorage.setItem(`tachimeowmi:driveProgress:${fileId}`, String(Math.max(0, Math.trunc(pageIdx))));
+        return true;
     } catch {
-        // Ignore storage errors in restricted contexts.
+        return false;
     }
 }
 
@@ -109,6 +110,45 @@ function isIncognitoEnabled() {
     if (typeof store.getAppSettings !== 'function') return false;
     return Boolean(store.getAppSettings()?.incognitoMode);
 }
+
+// A route can disappear while the preceding GraphQL mutation is still running.
+// Serialize by chapter, not by page number: deliberate rereading is valid.
+const writes = new Map();
+let flushActiveReader = null;
+
+function enqueueProgress(chapterId, patch) {
+    const previous = writes.get(chapterId);
+    const save = async () => {
+        if (isIncognitoEnabled()) return true;
+        try {
+            await api.updateChapter(chapterId, patch);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    const task = previous ? previous.then(save) : save();
+    writes.set(chapterId, task);
+    task.then(() => {
+        if (writes.get(chapterId) === task) writes.delete(chapterId);
+    });
+    return task;
+}
+
+export async function flushReaderProgress() {
+    const active = flushActiveReader?.();
+    const results = await Promise.all([active, ...writes.values()]);
+    return !results.includes(false);
+}
+
+// Listen once, including between routes. No URLs, credentials or library data
+// cross this boundary. The native owner enforces a separate closing deadline.
+const desktopHost = globalThis.window?.chrome?.webview;
+desktopHost?.addEventListener('message', async ({ data }) => {
+    if (typeof data !== 'string' || !/^flush:[a-f0-9]{32}$/.test(data)) return;
+    const ok = await flushReaderProgress();
+    desktopHost.postMessage((ok ? 'saved:' : 'failed:') + data.slice(6));
+});
 
 export async function renderReaderView(container, params = {}) {
     const driveFileId = String(params?.driveFileId || '').trim();
@@ -138,6 +178,7 @@ export async function renderReaderView(container, params = {}) {
     let hudVisible = true;
     let openDrawer = null; // 'controls' | 'chapters' | null
     let persistTimer = null;
+    let pendingProgress = null;
     let scrollRafId = null;
     let lastRafTime = 0;
     let autoScrolling = false;
@@ -246,6 +287,7 @@ export async function renderReaderView(container, params = {}) {
 
     function onSettingsChanged() {
         if (destroyed) return;
+        if (isIncognitoEnabled()) clearPersistTimer();
         updateIncognitoPill();
     }
 
@@ -347,6 +389,7 @@ export async function renderReaderView(container, params = {}) {
     }
 
     function clearPersistTimer() {
+        pendingProgress = null;
         if (persistTimer) {
             clearTimeout(persistTimer);
             persistTimer = null;
@@ -368,34 +411,26 @@ export async function renderReaderView(container, params = {}) {
         return Math.max(0, Math.min(pages.length - 1, raw));
     }
 
-    async function persistProgress(pageIdx, forceRead = false) {
-        if (!currentChapter || pages.length === 0) return;
-        if (isIncognitoEnabled()) {
-            return;
-        }
-        const effectivePage = getEffectivePage(pageIdx);
-        if (isDriveOnlyMode) {
-            saveDriveProgress(driveFileId, effectivePage);
-            return;
-        }
-        const patch = { lastPageRead: effectivePage };
-        if (forceRead || effectivePage >= pages.length - 1) {
-            patch.isRead = true;
-        }
-        try {
-            await api.updateChapter(chapterId, patch);
-        } catch {
-            // Silent during background save.
-        }
-    }
-
     function schedulePersist(pageIdx) {
         clearPersistTimer();
-        persistTimer = setTimeout(() => {
-            persistTimer = null;
-            if (destroyed) return;
-            void persistProgress(pageIdx);
-        }, 450);
+        if (destroyed || !currentChapter || !pages.length || isIncognitoEnabled()) return;
+        // Capture against the displayed source/mode, not a later chapter or spread.
+        const effectivePage = getEffectivePage(pageIdx);
+        pendingProgress = { lastPageRead: effectivePage };
+        if (effectivePage === pages.length - 1) pendingProgress.isRead = true;
+        persistTimer = setTimeout(flushPending, 450);
+    }
+
+    function flushPending() {
+        const patch = pendingProgress;
+        clearPersistTimer();
+        if (!patch || isIncognitoEnabled()) return true;
+        if (isDriveOnlyMode) return saveDriveProgress(driveFileId, patch.lastPageRead);
+        return enqueueProgress(chapterId, patch);
+    }
+
+    function onVisibilityChange() {
+        if (document.hidden) flushPending();
     }
 
     function getAdjacentChapters() {
@@ -633,16 +668,13 @@ export async function renderReaderView(container, params = {}) {
         const target = currentPage + delta * stride;
         const { prev, next } = getAdjacentChapters();
         if (target < 0 && prev) {
-            if (persistTimer) {
-                clearPersistTimer();
-                void persistProgress(currentPage);
-            }
+            flushPending();
             store.navigate(getChapterHash(prev.id));
             return;
         }
         if (target >= pages.length && next) {
-            clearPersistTimer();
-            void persistProgress(pages.length - 1, true).finally(() => {
+            if (pages.length) schedulePersist(pages.length - 1);
+            void Promise.resolve(flushPending()).finally(() => {
                 if (!destroyed) store.navigate(getChapterHash(next.id));
             });
             return;
@@ -1038,6 +1070,9 @@ export async function renderReaderView(container, params = {}) {
         renderDrawer();
     });
 
+    flushActiveReader = flushPending;
+    window.addEventListener('pagehide', flushPending);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown);
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
@@ -1045,13 +1080,17 @@ export async function renderReaderView(container, params = {}) {
     renderStagePages();
 
     return () => {
+        if (destroyed) return;
+        flushPending();
         destroyed = true;
+        if (flushActiveReader === flushPending) flushActiveReader = null;
+        window.removeEventListener('pagehide', flushPending);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('keydown', onKeyDown);
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
         }
         stopAutoScroll(false);
-        clearPersistTimer();
         disconnectObserver();
     };
 }

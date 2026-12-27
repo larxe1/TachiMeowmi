@@ -22,10 +22,101 @@ import {
     vaultBridge,
 } from '../js/graphql.js';
 import { store } from '../js/state.js';
+import { renderMoreView } from '../js/views/more.js';
+import { renderHomeView } from '../js/views/home.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const webuiRoot = path.resolve(__dirname, '..');
+
+test('desktop rail has direct destinations and reuses the four mobile sections', () => {
+    const html = fs.readFileSync(path.join(webuiRoot, 'index.html'), 'utf8');
+    const rail = html.split('</aside>')[0];
+    for (const key of ['bookmarks', 'stats', 'vault', 'settings']) {
+        assert.ok(rail.includes('href="#more/' + key + '"'), key);
+        assert.ok(rail.includes('data-nav="' + key + '"'), key);
+    }
+    assert.match(rail, /data-nav="vault"[^>]*>[\s\S]*?<use href="#vault-closed"/);
+    assert.equal((html.split('class="nav-bottom"')[1].match(/data-nav=/g) || []).length, 4);
+});
+
+test('direct Vault screen uses only Vault status, including offline and disabled states', async (t) => {
+    const status = t.mock.method(vaultBridge, 'getStatus', async () => ({}));
+    const other = t.mock.method(api, 'getCategories', async () => []);
+    const container = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+    for (const [ok, enabled, isUnlocked, expected] of [
+        [false, false, false, 'Offline'], [true, false, false, 'vault-setup-btn'],
+        [true, true, false, 'vault-unlock-btn'], [true, true, true, 'vault-lock-btn'],
+    ]) {
+        status.mock.mockImplementation(async () => ({ ok, vault: { enabled, isUnlocked } }));
+        const cleanup = await renderMoreView(container, { section: 'vault' });
+        try {
+            await new Promise(resolve => setImmediate(resolve));
+            assert.ok(container.innerHTML.includes(expected), expected);
+            assert.equal(container.innerHTML.includes('id="more-sync-card"'), false);
+            assert.equal(container.innerHTML.includes('id="vault-unlock-btn"'), ok && enabled && !isUnlocked);
+            assert.equal(container.innerHTML.includes('id="vault-lock-btn"'), ok && enabled && isUnlocked);
+            if (!ok) assert.doesNotMatch(container.innerHTML, /data-vault-action=/);
+        } finally { cleanup(); }
+    }
+    assert.equal(other.mock.callCount(), 0);
+});
+
+test('Vault retry publishes recovered status to the sidebar', async (t) => {
+    const previous = globalThis.window;
+    globalThis.window = new EventTarget();
+    let retry;
+    const events = [];
+    window.addEventListener('tachimeowmi:vault-changed', event => events.push(event.detail));
+    const vault = { enabled: true, isUnlocked: true };
+    const status = t.mock.method(vaultBridge, 'getStatus', async () => ({ ok: false }));
+    const container = {
+        innerHTML: '',
+        querySelector: selector => selector === '#vault-retry'
+            ? { addEventListener: (_, fn) => { retry = fn; } } : null,
+    };
+    let cleanup;
+    try {
+        cleanup = await renderMoreView(container, { section: 'vault' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.match(container.innerHTML, /Offline/);
+        assert.equal(events.length, 0);
+        status.mock.mockImplementation(async () => ({ ok: true, vault }));
+        await retry();
+        assert.match(container.innerHTML, /id="vault-lock-btn"/);
+        assert.deepEqual(events, [vault]);
+    } finally {
+        cleanup?.();
+        if (previous === undefined) delete globalThis.window;
+        else globalThis.window = previous;
+    }
+});
+
+test('late Vault status cannot replace the next view after navigation', async (t) => {
+    let resolveStatus;
+    const pending = new Promise(resolve => { resolveStatus = resolve; });
+    t.mock.method(vaultBridge, 'getStatus', () => pending);
+    const container = { innerHTML: '', querySelector: () => null };
+    const cleanup = await renderMoreView(container, { section: 'vault' });
+    cleanup();
+    container.innerHTML = 'Next view';
+    resolveStatus({ ok: true, vault: { enabled: true, isUnlocked: true } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(container.innerHTML, 'Next view');
+});
+
+test('empty Home retains an icon shortcut even when the Vault bridge is offline', async (t) => {
+    t.mock.method(api, 'getLibrary', async () => []);
+    t.mock.method(api, 'getCategories', async () => []);
+    t.mock.method(vaultBridge, 'getStatus', async () => ({ ok: false }));
+    const container = { innerHTML: '', querySelector: () => null };
+    const cleanup = await renderHomeView(container);
+    try {
+        assert.match(container.innerHTML, /href="#more\/vault"/);
+        assert.match(container.innerHTML, /<use href="#vault-closed"/);
+        assert.doesNotMatch(container.innerHTML, /data-vault-action=/);
+    } finally { cleanup(); }
+});
 
 function withMockFetch(mockImpl, fn) {
     const originalFetch = globalThis.fetch;

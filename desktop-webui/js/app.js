@@ -98,10 +98,12 @@ function parseRoute(rawHash) {
     return { name: 'home', nav: 'home', params: {} };
 }
 
-function updateActiveNav(navKey) {
+function updateActiveNav(navKey, section) {
     if (!navKey) return;
+    const railKey = navKey === 'more' && ['settings', 'stats', 'bookmarks', 'vault'].includes(section)
+        ? section : navKey;
     document.querySelectorAll('.nav-item[data-nav]').forEach((el) => {
-        const isActive = el.dataset.nav === navKey;
+        const isActive = el.dataset.nav === (el.closest('.nav-rail') ? railKey : navKey);
         el.classList.toggle('active', isActive);
         if (isActive) {
             el.setAttribute('aria-current', 'page');
@@ -153,7 +155,7 @@ async function handleRoute() {
         readerRoot.innerHTML = '';
     } else {
         readerRoot.innerHTML = '';
-        updateActiveNav(route.nav);
+        updateActiveNav(route.nav, route.params.section?.toLowerCase());
         viewRoot.innerHTML = '';
         window.scrollTo(0, 0);
     }
@@ -217,9 +219,7 @@ function handleGlobalSearchShortcut(event) {
 
     if (!isCtrlK && !isSlash) return;
 
-    const input = document.querySelector(
-        '#view-root input[type="search"], #view-root .search-input, #view-root [data-search-input]',
-    );
+    const input = document.querySelector('#view-root input[type="search"], #view-root [data-search-input]');
     if (!input) return;
 
     event.preventDefault();
@@ -230,6 +230,15 @@ function handleGlobalSearchShortcut(event) {
 }
 
 function renderModeBanner() {
+    const vaultLink = document.getElementById('rail-vault');
+    if (vaultLink) {
+        const unlocked = currentVaultState?.enabled && currentVaultState?.isUnlocked;
+        const label = currentVaultState?.enabled ? (unlocked ? 'Vault, unlocked' : 'Vault, locked') : 'Vault';
+        vaultLink.title = label;
+        vaultLink.setAttribute('aria-label', label);
+        vaultLink.querySelector('use').setAttribute('href', unlocked ? '#vault-open' : '#vault-closed');
+        vaultLink.classList.toggle('vault-open', Boolean(unlocked));
+    }
     const root = document.getElementById('mode-banner-root');
     if (!root) return;
 
@@ -302,11 +311,16 @@ function renderModeBanner() {
     });
 }
 
+let vaultRevision = 0;
+
 async function refreshVaultStatus() {
+    const revision = ++vaultRevision;
     try {
         const res = await vaultBridge.getStatus();
+        if (revision !== vaultRevision) return;
         currentVaultState = res.vault;
     } catch {
+        if (revision !== vaultRevision) return;
         currentVaultState = {
             enabled: false,
             hasPin: false,
@@ -321,6 +335,7 @@ async function refreshVaultStatus() {
 
 function handleVaultChanged(event) {
     if (event?.detail && typeof event.detail === 'object') {
+        vaultRevision++;
         currentVaultState = event.detail;
         renderModeBanner();
     } else {

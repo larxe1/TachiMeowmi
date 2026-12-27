@@ -319,7 +319,7 @@ function computeLibraryStats(library = []) {
 
 export async function renderMoreView(container, params = {}) {
     const rawSection = String(params?.section || '').toLowerCase();
-    const activeSection = ['settings', 'stats', 'bookmarks'].includes(rawSection) ? rawSection : '';
+    const activeSection = ['settings', 'stats', 'bookmarks', 'vault'].includes(rawSection) ? rawSection : '';
 
     let destroyed = false;
     let pollTimer = null;
@@ -334,6 +334,7 @@ export async function renderMoreView(container, params = {}) {
     let updateStatus = null;
     let backupStatus = { ...DEFAULT_BACKUP_STATUS };
     let vaultAvailable = false;
+    let vaultRequest = 0;
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -451,6 +452,9 @@ export async function renderMoreView(container, params = {}) {
         if (activeSection === '') {
             rerenderVaultCard();
             rerenderCategoriesCard();
+        } else if (activeSection === 'vault') {
+            vaultRequest++;
+            renderVaultPage();
         } else if (activeSection === 'settings') {
             if (activeSettingsTab === 'sync') {
                 renderSettingsView();
@@ -490,6 +494,7 @@ export async function renderMoreView(container, params = {}) {
             { id: 'settings', label: 'Settings', href: '#more/settings' },
             { id: 'stats', label: 'Stats', href: '#more/stats' },
             { id: 'bookmarks', label: 'Bookmarks', href: '#more/bookmarks' },
+            { id: 'vault', label: 'Vault', href: '#more/vault' },
         ];
         return `
           <div class="more-subnav">
@@ -880,14 +885,38 @@ export async function renderMoreView(container, params = {}) {
           </div>`;
     }
 
+    function renderVaultPage() {
+        if (destroyed) return;
+        container.innerHTML = `
+          ${renderSubNav()}
+          <div class="vault-workspace">
+            ${renderVaultSection('desktop-vault-card')}
+          </div>`;
+        bindVaultEvents(container.querySelector('#desktop-vault-card'));
+        container.querySelector('#vault-retry')?.addEventListener('click', loadVaultPage);
+    }
+
+    async function loadVaultPage() {
+        const request = ++vaultRequest;
+        container.innerHTML = '<div class="page-header"><h1>Vault</h1></div><div role="status">Checking Vault...</div>';
+        const response = await vaultBridge.getStatus().catch(() => null);
+        if (destroyed || request !== vaultRequest) return;
+        vaultAvailable = response?.ok === true;
+        // The shell may still have an offline or older status after a retry.
+        if (vaultAvailable && response.vault) dispatchVaultChanged(response.vault);
+        // A synchronous vault-changed listener already rendered in the browser.
+        if (request === vaultRequest) renderVaultPage();
+    }
+
     function renderVaultSection(cardId = 'more-vault-card') {
+        const standalone = cardId === 'desktop-vault-card';
         const enabled = Boolean(vaultState?.enabled);
         const unlocked = Boolean(vaultState?.isUnlocked);
 
         let badgeLabel = 'Offline';
         let badgeColor = 'var(--ink-muted)';
         let statusLine = 'Start TachiMeowmi.exe to configure Windows Vault.';
-        let actionsHtml = '';
+        let actionsHtml = standalone ? '<button type="button" class="btn-secondary" id="vault-retry">Retry</button>' : '';
 
         if (vaultAvailable) {
             if (!enabled) {
@@ -915,12 +944,13 @@ export async function renderMoreView(container, params = {}) {
         return `
           <section class="vault-card" id="${store.escapeHtml(cardId)}">
             <div class="vault-card-header">
-              <div style="min-width:0;flex:1;">
-                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <span style="font-size:16px;font-weight:600;">Windows Vault</span>
-                  <span class="chip" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${store.escapeHtml(badgeLabel)}</span>
+              <div class="vault-intro">
+                <div class="vault-title">
+                  <svg class="line-icon vault-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="${vaultAvailable && enabled && unlocked ? '#vault-open' : '#vault-closed'}"/></svg>
+                  ${standalone ? '<h1>Windows Vault</h1>' : '<span style="font-size:16px;font-weight:600;">Windows Vault</span>'}
+                  <span class="vault-status" role="status" style="--status-color:${badgeColor};">${store.escapeHtml(badgeLabel)}</span>
                 </div>
-                <div style="font-size:13px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">${store.escapeHtml(statusLine)}</div>
+                <div class="vault-summary">${store.escapeHtml(statusLine)}</div>
               </div>
               <div class="vault-card-actions">${actionsHtml}</div>
             </div>
@@ -2553,6 +2583,12 @@ export async function renderMoreView(container, params = {}) {
     }
 
     // --- ROUTE BY SECTION ---
+    if (activeSection === 'vault') {
+        // Return cleanup immediately so a slow status reply cannot replace a later route.
+        void loadVaultPage();
+        return cleanup;
+    }
+
     if (activeSection === 'settings') {
         container.innerHTML = `
           <div class="page-header"><h1 style="margin:0;">Settings</h1></div>

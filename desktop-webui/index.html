@@ -12,6 +12,16 @@
     <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+    <svg class="icon-library" width="0" height="0" aria-hidden="true" focusable="false">
+        <symbol id="vault-closed" viewBox="0 0 24 24">
+            <rect x="4.5" y="10" width="15" height="11" rx="2.5"/>
+            <path d="M7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 14.5v2.25"/>
+        </symbol>
+        <symbol id="vault-open" viewBox="0 0 24 24">
+            <rect x="4.5" y="10" width="15" height="11" rx="2.5"/>
+            <path d="M7.5 10V7a4.5 4.5 0 0 1 9 0M12 14.5v2.25"/>
+        </symbol>
+    </svg>
     <div id="app-shell" class="app-shell">
         <aside class="nav-rail" aria-label="Primary navigation">
             <a href="#home" class="brand-mark" aria-label="TachiMeowmi Home">
@@ -46,6 +56,41 @@
                         </svg>
                     </span>
                     <span class="nav-label">Browse</span>
+                </a>
+            </nav>
+            <nav class="nav-list rail-library" aria-label="Library tools">
+                <a href="#more/bookmarks" class="nav-item" data-nav="bookmarks">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" class="line-icon">
+                            <path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4Z"/>
+                        </svg>
+                    </span>
+                    <span class="nav-label">Bookmarks</span>
+                </a>
+                <a href="#more/stats" class="nav-item" data-nav="stats">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" class="line-icon">
+                            <path d="M4 20h16M6 16v-5m6 5V4m6 12V8"/>
+                        </svg>
+                    </span>
+                    <span class="nav-label">Stats</span>
+                </a>
+                <a href="#more/vault" class="nav-item" data-nav="vault" id="rail-vault">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg class="line-icon" viewBox="0 0 24 24"><use href="#vault-closed"/></svg>
+                    </span>
+                    <span class="nav-label">Vault</span>
+                </a>
+            </nav>
+            <nav class="nav-list rail-utilities" aria-label="Preferences and tools">
+                <a href="#more/settings" class="nav-item" data-nav="settings">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" class="line-icon">
+                            <path d="M9.6 3.2 10 2h4l.7 2.4 2.1 1.2 2.5-.5 2 3.5-1.8 1.9v3l1.8 1.9-2 3.5-2.5-.5-2.1 1.2L14 22h-4l-.7-2.4-2.1-1.2-2.5.5-2-3.5 1.8-1.9v-3L2.7 8.6l2-3.5 2.5.5 2.1-1.2Z"/>
+                            <circle cx="12" cy="12" r="3.4"/>
+                        </svg>
+                    </span>
+                    <span class="nav-label">Settings</span>
                 </a>
                 <a href="#more" class="nav-item" data-nav="more">
                     <span class="nav-icon" aria-hidden="true">

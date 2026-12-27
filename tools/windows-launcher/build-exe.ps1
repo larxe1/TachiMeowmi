@@ -1,9 +1,22 @@
 param(
     [Alias("OutFile")]
-    [string]$OutputPath = "D:\DevTools\suwayomi\TachiMeowmi.exe"
+    [string]$OutputPath = "D:\DevTools\suwayomi\TachiMeowmi.exe",
+    [string]$WebView2Package,
+    [switch]$DesktopTest,
+    [switch]$NoEmbeddedOAuth
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($DesktopTest -and (-not $PSBoundParameters.ContainsKey("OutputPath") -or
+    (Test-Path -LiteralPath $OutputPath) -or
+    [IO.Path]::GetFileName($OutputPath) -notlike "*.test.exe")) {
+    throw "DesktopTest requires an unused, explicit *.test.exe output path."
+}
+if ($NoEmbeddedOAuth -and (-not $PSBoundParameters.ContainsKey("OutputPath") -or
+    (Test-Path -LiteralPath $OutputPath))) {
+    throw "NoEmbeddedOAuth requires a new, explicit output path."
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
@@ -32,6 +45,7 @@ foreach ($reqFile in @("index.html", "styles.css", "js\app.js")) {
 }
 
 $TempDir = if (Test-Path "D:\DevTools\temp") { "D:\DevTools\temp" } else { $env:TEMP }
+$TempDir = Join-Path $TempDir ("tm-build-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 $IcoPath = Join-Path $TempDir "tachimeowmi-launcher.ico"
 $WebUiZip = Join-Path $TempDir "desktop-webui.zip"
@@ -254,7 +268,38 @@ $BridgeFiles = @(
     "suwayomi_client.py"
 )
 
+function Get-WebView2Files {
+    # Pin both the version and the complete NuGet artifact. No machine-wide install.
+    $version = "1.0.4402.50"
+    $expected = "CE932A5FC2E49A050839434EEC3D31F8FF0B7CB8E2FFCC79CB541B256F4B1F2B"
+    $package = $WebView2Package
+    if (-not $package) {
+        $package = Join-Path $TempDir "webview2.nupkg"
+        $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$version/microsoft.web.webview2.$version.nupkg"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package -TimeoutSec 90
+    }
+    if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $expected) {
+        throw "WebView2 SDK package did not match the pinned SHA-256."
+    }
+    $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $package).Path)
+    try {
+        foreach ($rel in @("lib/net462/Microsoft.Web.WebView2.Core.dll",
+            "lib/net462/Microsoft.Web.WebView2.WinForms.dll",
+            "runtimes/win-x64/native/WebView2Loader.dll",
+            "LICENSE.txt", "NOTICE.txt")) {
+            $entry = $zip.GetEntry($rel)
+            if (!$entry) { throw "Missing WebView2 package file: $rel" }
+            $destination = Join-Path $TempDir $entry.Name
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+            $destination
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 try {
+    $sdk = @(Get-WebView2Files)
     Write-Host "Generating multi-size icon..."
     New-PngInIco -PngPath $IconPng -DestIcoPath $IcoPath -Sizes @(16, 32, 48, 256)
 
@@ -278,7 +323,11 @@ namespace TachiMeowmiLauncher
     [System.IO.File]::WriteAllText($BuiltInVersionCs, $generatedVersionCs, [System.Text.UTF8Encoding]::new($false))
     Write-Host "App version: $($versionInfo.Version) (build $buildNum)"
 
-    $oauth = Resolve-BuiltInDesktopOAuth
+    $oauth = if ($DesktopTest -or $NoEmbeddedOAuth) {
+        @{ ClientId = ""; ClientSecret = ""; Embedded = $false }
+    } else {
+        Resolve-BuiltInDesktopOAuth
+    }
     $escId = ConvertTo-CSharpStringLiteral -Value $oauth.ClientId
     $escSec = ConvertTo-CSharpStringLiteral -Value $oauth.ClientSecret
     $generatedCs = @"
@@ -298,11 +347,12 @@ namespace TachiMeowmiLauncher
         Write-Host "Built-in Desktop OAuth: not embedded"
     }
 
+    $target = if ($DesktopTest) { "exe" } else { "winexe" }
     $CscArgs = @(
         "/nologo",
-        "/target:winexe",
+        "/target:$target",
         "/optimize+",
-        "/platform:anycpu",
+        "/platform:x64",
         "/d:HAS_APP_VERSION_INFO",
         "/out:$OutputPath",
         "/win32icon:$IcoPath",
@@ -323,6 +373,17 @@ namespace TachiMeowmiLauncher
         $CscArgs += "/resource:$full,$f"
     }
     $CscArgs += "/resource:$WebUiZip,desktop-webui.zip"
+    foreach ($lib in $sdk) {
+        $name = [IO.Path]::GetFileName($lib)
+        if ($name -like "Microsoft.Web.WebView2.*.dll") { $CscArgs += "/r:$lib" }
+        $CscArgs += "/resource:$lib,Desktop.$name"
+    }
+    $CscArgs += Join-Path $ScriptDir "DesktopReaderHost.cs"
+    if ($DesktopTest) {
+        $CscArgs += "/d:DESKTOP_TEST"
+        $CscArgs += "/main:TachiMeowmiLauncher.DesktopReaderTests"
+        $CscArgs += Join-Path $ScriptDir "DesktopReaderTests.cs"
+    }
     $CscArgs += $SourceCs
     $CscArgs += $BuiltInOAuthCs
     $CscArgs += $BuiltInVersionCs
@@ -336,8 +397,5 @@ namespace TachiMeowmiLauncher
 
     Write-Host "Built: $OutputPath ($((Get-Item $OutputPath).Length) bytes)"
 } finally {
-    Remove-Item -Path $IcoPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $WebUiZip -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $BuiltInOAuthCs -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $BuiltInVersionCs -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
