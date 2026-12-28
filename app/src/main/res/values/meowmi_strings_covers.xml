@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_covers_fix_action">Fix missing covers</string>
+    <string name="meowmi_covers_fix_summary">Reloads only the covers that are not showing. Working and custom covers are left alone.</string>
+    <string name="meowmi_covers_fix_started">Checking covers…</string>
+    <string name="meowmi_covers_fix_none_missing">All covers are already working</string>
+    <string name="meowmi_covers_fix_all_fixed">Covers fixed: %1$d</string>
+    <string name="meowmi_covers_fix_some_left">Covers fixed: %1$d. Still missing: %2$d (the source may be offline or not installed).</string>
+    <string name="meowmi_covers_fix_failed">Could not check covers. Try again later.</string>
+</resources>

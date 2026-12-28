@@ -46,6 +46,7 @@ fun LibraryToolbar(
     scrollBehavior: TopAppBarScrollBehavior?,
     isVaultUnlocked: Boolean = false,
     onClickVault: (() -> Unit)? = null,
+    onClickFixCovers: (() -> Unit)? = null,
 ) = when {
     selectedCount > 0 -> LibrarySelectionToolbar(
         selectedCount = selectedCount,
@@ -65,6 +66,7 @@ fun LibraryToolbar(
         scrollBehavior = scrollBehavior,
         isVaultUnlocked = isVaultUnlocked,
         onClickVault = onClickVault,
+        onClickFixCovers = onClickFixCovers,
     )
 }
 
@@ -81,6 +83,7 @@ private fun LibraryRegularToolbar(
     scrollBehavior: TopAppBarScrollBehavior?,
     isVaultUnlocked: Boolean,
     onClickVault: (() -> Unit)?,
+    onClickFixCovers: (() -> Unit)?,
 ) {
     val pillAlpha = if (isSystemInDarkTheme()) 0.12f else 0.08f
     SearchToolbar(
@@ -156,6 +159,14 @@ private fun LibraryRegularToolbar(
                             onClick = onClickOpenRandomManga,
                         ),
                     )
+                    if (onClickFixCovers != null) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = androidStringResource(R.string.meowmi_covers_fix_action),
+                                onClick = onClickFixCovers,
+                            ),
+                        )
+                    }
                 },
             )
         },

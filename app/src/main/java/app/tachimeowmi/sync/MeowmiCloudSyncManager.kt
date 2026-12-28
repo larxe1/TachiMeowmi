@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import app.tachimeowmi.covers.MeowmiCoverWorker
 import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiMetaDatabase
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
@@ -891,6 +892,8 @@ class MeowmiCloudSyncManager(
                             "pendingMissingExtensions=${pendingMissing.size}, " +
                             "oldWriterWarning=${retryResult.oldWriterWarning != null}"
                     }
+                    // Titles that just arrived may have no cover yet; repair them and share covers with the desktop.
+                    runCatching { MeowmiCoverWorker.enqueue(appContext, manual = false) }
                     Result.success(counts)
                 }
                 is DrivePerDeviceSyncResult.Paused -> {

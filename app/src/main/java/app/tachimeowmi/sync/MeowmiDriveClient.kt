@@ -290,6 +290,85 @@ class MeowmiDriveClient(
             }
         }
 
+    /**
+     * Lists the names of appDataFolder files that start with [namePrefix] (every page).
+     * Used for small content blobs such as synced covers, where one listing replaces a lookup per file.
+     */
+    suspend fun listAppDataFileNames(
+        accessToken: String,
+        namePrefix: String,
+        maxPages: Int = MAX_LIST_PAGES,
+    ): Result<Set<String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val pageLimit = maxPages.coerceAtLeast(1)
+                val query = "name contains '${escapeDriveQueryValue(namePrefix)}' and trashed=false"
+                val names = LinkedHashSet<String>()
+                val seenPageTokens = HashSet<String>()
+                var pageToken: String? = null
+                var pages = 0
+
+                do {
+                    val urlBuilder = HttpUrl.Builder()
+                        .scheme("https")
+                        .host(DRIVE_API_HOST)
+                        .addPathSegments("drive/v3/files")
+                        .addQueryParameter("spaces", APP_DATA_FOLDER)
+                        .addQueryParameter("q", query)
+                        .addQueryParameter("fields", "nextPageToken,files(name)")
+                        .addQueryParameter("pageSize", "1000")
+                    if (!pageToken.isNullOrBlank()) {
+                        urlBuilder.addQueryParameter("pageToken", pageToken)
+                    }
+
+                    val request = Request.Builder()
+                        .url(urlBuilder.build())
+                        .cacheControl(CacheControl.FORCE_NETWORK)
+                        .header("Authorization", "Bearer $accessToken")
+                        .get()
+                        .build()
+
+                    httpClient.newCall(request).execute().use { response ->
+                        val body = response.body.string()
+                        if (!response.isSuccessful) {
+                            return@withContext Result.failure(
+                                mapDriveHttpFailure(response.code, body, "Drive file name listing failed"),
+                            )
+                        }
+                        val root = MeowmiSyncJson.parseToJsonElement(body).jsonObject
+                        for (element in root["files"]?.jsonArray.orEmpty()) {
+                            val name = element.jsonObject["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                            // Drive matches "contains" loosely, so keep only true prefix matches.
+                            if (name.startsWith(namePrefix)) names.add(name)
+                        }
+                        val nextToken = root["nextPageToken"]?.jsonPrimitive?.contentOrNull
+                            ?.takeIf { it.isNotBlank() }
+                        if (nextToken != null && !seenPageTokens.add(nextToken)) {
+                            return@withContext Result.failure(
+                                IllegalStateException(
+                                    "Drive file name listing failed: repeated nextPageToken cycle detected.",
+                                ),
+                            )
+                        }
+                        pageToken = nextToken
+                    }
+                    pages++
+                } while (pageToken != null && pages < pageLimit)
+
+                if (pageToken != null) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Drive file name listing incomplete: exceeded $pageLimit pages."),
+                    )
+                }
+
+                Result.success(names)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun syncPerDevice(
         accessToken: String,
         deviceId: String,

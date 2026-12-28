@@ -10,6 +10,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -74,6 +75,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "deleteDriveBackupOnLocalDelete": False,
     "cloudDeletePolicyVersion": CLOUD_DELETE_POLICY_VERSION,
     "windowsVaultEnabled": False,
+    "syncCovers": True,
+    "suwayomiDataDir": "",
 }
 
 
@@ -542,6 +545,200 @@ def backup_single_chapter(
     return status, entry
 
 
+# --- Cover images shared by the phone -------------------------------------------------------------
+# The Android app saves one copy of each library cover in the Drive appDataFolder. Some sources cannot
+# be reached from the desktop (blocked by Cloudflare, dead image host, extension not installed), so
+# their covers stay blank here. For those titles only, the bridge copies the phone's cover into the
+# folder Suwayomi serves covers from. It never replaces a cover that already exists.
+COVER_BLOB_PREFIX = "meowmi_cover_v1_"
+COVER_BLOB_SUFFIX = ".bin"
+MAX_COVER_BLOB_BYTES = 2 * 1024 * 1024
+COVER_SYNC_MAX_DOWNLOADS = 30
+COVER_SYNC_TIME_BUDGET_SECONDS = 20.0
+COVER_SYNC_MAX_FAILURES = 3
+# Suwayomi treats any file named "<mangaId>.<anything>" as that title's cover, so a half-written file
+# must not look like one.
+COVER_TEMP_PREFIX = ".meowmi-cover-"
+# Image types the desktop window can show. HEIF and JPEG XL covers are left for Suwayomi to fetch.
+COVER_DESKTOP_EXTENSIONS = frozenset({"jpg", "png", "gif", "webp", "avif"})
+
+
+def cover_blob_filename(source_id: int, manga_url: str) -> str:
+    """Drive file name for a title's cover. Must stay identical to MeowmiCoverSync.coverBlobFileName."""
+    digest = hashlib.sha256(f"{source_id}|{manga_url}".encode("utf-8")).hexdigest()
+    return f"{COVER_BLOB_PREFIX}{digest}{COVER_BLOB_SUFFIX}"
+
+
+def sniff_image_extension(header: bytes) -> str | None:
+    """File extension for the image type in ``header`` (first bytes of a file), or None if not an image."""
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if header[0:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
+    if header[4:8] == b"ftyp":
+        if len(header) < 12:
+            return None
+        major = header[8:12]
+        if major in (b"avif", b"avis"):
+            return "avif"
+        if major in (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis"):
+            return "heif"
+        if major in (b"mif1", b"msf1"):
+            compatible = header[16:]
+            return "avif" if (b"avif" in compatible or b"avis" in compatible) else "heif"
+        return None
+    if header.startswith(b"\xff\x0a") or header.startswith(b"\x00\x00\x00\x0cJXL \r\n\x87\n"):
+        return "jxl"
+    return None
+
+
+def resolve_thumbnails_dir(cfg: dict[str, Any]) -> Path | None:
+    """Folder Suwayomi serves cover files from, or None when it cannot be located.
+
+    Mirrors the launcher: Suwayomi's data lives in ``D:\\DevTools\\suwayomi\\data`` when a D: drive
+    exists, otherwise in ``%LOCALAPPDATA%\\TachiMeowmi\\suwayomi\\data``. ``suwayomiDataDir`` in
+    config.json overrides that. A custom downloads folder set inside Suwayomi is not detected.
+    """
+    override = str(cfg.get("suwayomiDataDir") or "").strip()
+    if override:
+        data_dir = Path(override)
+    elif os.name != "nt":
+        return None
+    elif Path("D:\\").exists():
+        data_dir = Path("D:\\DevTools\\suwayomi\\data")
+    else:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_app_data:
+            return None
+        data_dir = Path(local_app_data) / "TachiMeowmi" / "suwayomi" / "data"
+    if not data_dir.is_dir():
+        return None
+    return data_dir / "downloads" / "thumbnails"
+
+
+def _existing_thumbnail_ids(thumbnails_dir: Path) -> set[str]:
+    """Manga ids that already have a cover file, using Suwayomi's own rule (name starts with "<id>.")."""
+    ids: set[str] = set()
+    try:
+        names = os.listdir(thumbnails_dir)
+    except FileNotFoundError:
+        return ids
+    for name in names:
+        head, dot, _rest = name.partition(".")
+        if dot and head.isdigit():
+            ids.add(head)
+    return ids
+
+
+def _write_cover_file(thumbnails_dir: Path, manga_id: int, extension: str, data: bytes) -> bool:
+    """Save a cover as ``<mangaId>.<extension>``. Returns False if a cover appeared in the meantime."""
+    thumbnails_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = thumbnails_dir / f"{COVER_TEMP_PREFIX}{manga_id}.part"
+    final_path = thumbnails_dir / f"{manga_id}.{extension}"
+    try:
+        temp_path.write_bytes(data)
+        if str(manga_id) in _existing_thumbnail_ids(thumbnails_dir):
+            return False
+        try:
+            # os.rename refuses to replace an existing file on Windows, which is the behaviour wanted here.
+            os.rename(temp_path, final_path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+
+
+def sync_missing_covers_from_drive(
+    drive: GoogleDriveClient,
+    library: SuwayomiLibraryData,
+    thumbnails_dir: Path,
+    *,
+    max_downloads: int = COVER_SYNC_MAX_DOWNLOADS,
+    time_budget_seconds: float = COVER_SYNC_TIME_BUDGET_SECONDS,
+    clock: Any = time.monotonic,
+) -> dict[str, Any]:
+    """Copy covers the phone saved to Drive into Suwayomi, only for library titles that have none.
+
+    Never raises for Drive or disk problems; they are returned as warnings so a finished sync stays a
+    success. Work is capped per run because the launcher stops a sync that takes too long; whatever is
+    left over is picked up by the next sync.
+    """
+    result: dict[str, Any] = {
+        "missing": 0,
+        "downloaded": 0,
+        "notOnDrive": 0,
+        "skipped": 0,
+        "deferred": 0,
+        "warnings": [],
+    }
+    try:
+        have = _existing_thumbnail_ids(thumbnails_dir)
+    except OSError as exc:
+        result["warnings"].append(f"Cover sync skipped: cannot read {thumbnails_dir}: {exc}")
+        return result
+
+    wanted = [m for m in library.mangas if m.in_library and m.url and str(m.id) not in have]
+    result["missing"] = len(wanted)
+    if not wanted:
+        return result
+
+    started = clock()
+    try:
+        blobs = drive.list_app_data_files_by_prefix(COVER_BLOB_PREFIX)
+    except DriveError as exc:
+        result["warnings"].append(f"Cover sync skipped: {exc}")
+        return result
+
+    failures = 0
+    for manga in wanted:
+        blob = blobs.get(cover_blob_filename(manga.source_id, manga.url))
+        if blob is None:
+            result["notOnDrive"] += 1
+            continue
+        if (
+            failures >= COVER_SYNC_MAX_FAILURES
+            or result["downloaded"] >= max_downloads
+            or clock() - started >= time_budget_seconds
+        ):
+            result["deferred"] += 1
+            continue
+        try:
+            listed_size = int(blob.get("size") or 0)
+        except (TypeError, ValueError):
+            listed_size = 0
+        if listed_size > MAX_COVER_BLOB_BYTES:
+            result["skipped"] += 1
+            continue
+        try:
+            data = drive.download_app_data_file_bytes(str(blob["id"]))
+        except DriveError as exc:
+            failures += 1
+            if failures == 1:
+                result["warnings"].append(f"Cover download failed for manga {manga.id}: {exc}")
+            continue
+        extension = sniff_image_extension(data[:32]) if data else None
+        if len(data) > MAX_COVER_BLOB_BYTES or extension not in COVER_DESKTOP_EXTENSIONS:
+            result["skipped"] += 1
+            continue
+        try:
+            if _write_cover_file(thumbnails_dir, manga.id, str(extension), data):
+                result["downloaded"] += 1
+            else:
+                result["skipped"] += 1
+        except OSError as exc:
+            result["warnings"].append(f"Cover sync stopped: cannot write to {thumbnails_dir}: {exc}")
+            break
+    return result
+
+
 def run_sync_once(
     drive: GoogleDriveClient,
     suwayomi: SuwayomiClient,
@@ -551,6 +748,7 @@ def run_sync_once(
     config: dict[str, Any] | None = None,
     confirm_removal_token: str | None = None,
     machine_id: str | None = None,
+    thumbnails_dir: Path | None = None,
 ) -> dict[str, Any]:
     resolved_now = int(time.time() * 1000) if now_ms is None else now_ms
     resolved_state_dir = state_dir or drive.state_dir
@@ -1002,10 +1200,23 @@ def run_sync_once(
             "chaptersBackedUp": backup_result["uploaded"],
             "chaptersBackupLinked": backup_result["linkedExisting"],
             "chaptersBackupDeleted": backup_result["deleted"],
+            "coversDownloaded": 0,
             "oldWriterWarning": result.old_writer_warning,
             "warnings": warnings,
         }
         atomic_write_json(summary_path, last_sync_summary)
+
+        # Optional extra, run only after the sync result is safely on disk: if this step is slow or is
+        # cut short, the sync itself has already succeeded. Callers that do not pass a folder skip it.
+        if thumbnails_dir is not None and bool(resolved_cfg.get("syncCovers", True)):
+            try:
+                cover_result = sync_missing_covers_from_drive(drive, post_library, thumbnails_dir)
+            except Exception as exc:  # noqa: BLE001 - covers must never fail a finished sync
+                cover_result = {"downloaded": 0, "warnings": [f"Cover sync skipped: {exc}"]}
+            if cover_result["downloaded"] or cover_result["warnings"]:
+                last_sync_summary["coversDownloaded"] = cover_result["downloaded"]
+                warnings.extend(cover_result["warnings"])
+                atomic_write_json(summary_path, last_sync_summary)
 
         return {
             "syncedAtMs": resolved_now,
@@ -1066,6 +1277,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         suwayomi,
         config=cfg,
         confirm_removal_token=getattr(args, "confirm_removal_token", None),
+        thumbnails_dir=resolve_thumbnails_dir(cfg),
     )
     applied = result["applied"]
     summary = result["summary"]
@@ -1094,6 +1306,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         f"mangaCategoriesUpdated={applied['mangaCategoriesUpdated']}, "
         f"chaptersUpdated={applied['chaptersUpdated']}"
     )
+    if summary.get("coversDownloaded"):
+        print(f"Covers copied from the phone: {summary['coversDownloaded']}")
     for warning in summary["warnings"]:
         print(f"Warning: {warning}", file=sys.stderr)
     return 0
@@ -1119,7 +1333,12 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     try:
         while True:
             try:
-                result = run_sync_once(drive, suwayomi, config=cfg)
+                result = run_sync_once(
+                    drive,
+                    suwayomi,
+                    config=cfg,
+                    thumbnails_dir=resolve_thumbnails_dir(cfg),
+                )
                 summary = result["summary"]
                 print(
                     f"[{_format_ts(result['syncedAtMs'])}] Sync OK: "

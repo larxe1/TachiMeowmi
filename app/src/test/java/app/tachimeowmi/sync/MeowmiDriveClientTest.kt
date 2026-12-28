@@ -800,6 +800,53 @@ class MeowmiDriveClientTest {
         seenHeaders shouldBe listOf(null, null)
     }
 
+    @Test
+    fun `listAppDataFileNames follows every page and keeps only true prefix matches`() = runTest {
+        val calls = AtomicInteger(0)
+        val client = fakeOkHttpClient { request ->
+            request.header("Authorization") shouldBe "Bearer token"
+            request.url.encodedPath shouldBe "/drive/v3/files"
+            request.url.queryParameter("spaces") shouldBe "appDataFolder"
+            request.url.queryParameter("q") shouldBe "name contains 'meowmi_cover_v1_' and trashed=false"
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    request.url.queryParameter("pageToken").shouldBeNull()
+                    jsonResponse(
+                        request,
+                        200,
+                        """{"nextPageToken":"p2","files":[{"name":"meowmi_cover_v1_aa.bin"},""" +
+                            """{"name":"old_meowmi_cover_v1_zz.bin"}]}""",
+                    )
+                }
+                else -> {
+                    request.url.queryParameter("pageToken") shouldBe "p2"
+                    jsonResponse(
+                        request,
+                        200,
+                        """{"files":[{"name":"meowmi_cover_v1_bb.bin"},{"name":"meowmi_cover_v1_aa.bin"},{}]}""",
+                    )
+                }
+            }
+        }
+
+        val names = MeowmiDriveClient(client).listAppDataFileNames("token", "meowmi_cover_v1_").getOrThrow()
+
+        names shouldBe setOf("meowmi_cover_v1_aa.bin", "meowmi_cover_v1_bb.bin")
+        calls.get() shouldBe 2
+    }
+
+    @Test
+    fun `listAppDataFileNames reports an expired sign-in instead of an empty list`() = runTest {
+        val client = fakeOkHttpClient { request ->
+            jsonResponse(request, 401, """{"error":{"code":401,"message":"Invalid Credentials"}}""")
+        }
+
+        val result = MeowmiDriveClient(client).listAppDataFileNames("expired", "meowmi_cover_v1_")
+
+        result.isFailure shouldBe true
+        result.exceptionOrNull().shouldBeInstanceOf<DriveUnauthorizedException>()
+    }
+
     private fun fakeOkHttpClient(handler: (Request) -> Response): OkHttpClient {
         return OkHttpClient.Builder()
             .addInterceptor { chain -> handler(chain.request()) }

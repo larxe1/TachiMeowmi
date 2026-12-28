@@ -9,12 +9,12 @@ import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.MeowmiVaultVisibility
 import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.ui.home.ContinueReadingItem
 import app.tachimeowmi.ui.home.ShelfFilterItem
 import app.tachimeowmi.ui.home.VaultCategoryItem
-import app.tachimeowmi.ui.home.VaultMangaItem
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -79,7 +79,6 @@ import tachiyomi.domain.library.model.sort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.manga.model.Manga
-import tachiyomi.domain.manga.model.MangaCover
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.model.applyFilter
 import tachiyomi.domain.source.service.SourceManager
@@ -185,21 +184,15 @@ class LibraryViewModel(
     ) { searchQuery, categories, favorites, aux ->
         val (tracksMap, trackingFilters) = aux.tracksAndFilters
         val itemPreferences = aux.itemPreferences
-        val allHiddenCategoryIds = aux.shelfMeta.values
-            .filter { it.isHiddenVault }
-            .mapTo(mutableSetOf()) { it.categoryId }
+        val allHiddenCategoryIds = MeowmiVaultVisibility.vaultCategoryIds(aux.shelfMeta.values)
+        // Locked: Vault categories and their titles stay off Home. Unlocked: everything is shown together.
+        val categoryIdsToHide = MeowmiVaultVisibility.categoryIdsToHide(allHiddenCategoryIds, aux.isVaultUnlocked)
 
-        val visibleFavorites = if (allHiddenCategoryIds.isEmpty()) {
-            favorites
-        } else {
-            favorites.filterNot { item ->
-                item.libraryManga.categories.any { it in allHiddenCategoryIds }
-            }
+        val visibleFavorites = MeowmiVaultVisibility.visibleItems(favorites, categoryIdsToHide) { item ->
+            item.libraryManga.categories
         }
-        val visibleCategories = if (allHiddenCategoryIds.isEmpty()) {
-            categories
-        } else {
-            categories.filterNot { it.id in allHiddenCategoryIds }
+        val visibleCategories = MeowmiVaultVisibility.visibleItems(categories, categoryIdsToHide) { category ->
+            listOf(category.id)
         }
 
         val showSystemCategory = visibleFavorites.any { it.libraryManga.categories.contains(0) }
@@ -257,27 +250,6 @@ class LibraryViewModel(
             }
         }
 
-        val vaultItems = if (aux.isVaultUnlocked && allHiddenCategoryIds.isNotEmpty()) {
-            favorites
-                .filter { item -> item.libraryManga.categories.any { it in allHiddenCategoryIds } }
-                .map { item ->
-                    val manga = item.libraryManga.manga
-                    VaultMangaItem(
-                        mangaId = manga.id,
-                        title = manga.title,
-                        coverData = MangaCover(
-                            mangaId = manga.id,
-                            sourceId = manga.source,
-                            isMangaFavorite = manga.favorite,
-                            url = manga.thumbnailUrl,
-                            lastModified = manga.coverLastModified,
-                        ),
-                    )
-                }
-        } else {
-            emptyList()
-        }
-
         val vaultCategories = if (aux.isVaultUnlocked) {
             categories
                 .filterNot { it.isSystemCategory }
@@ -306,7 +278,7 @@ class LibraryViewModel(
             visibleCategoryCounts = visibleCategoryCounts,
             continueReading = continueReading,
             isVaultUnlocked = aux.isVaultUnlocked,
-            vaultItems = vaultItems,
+            vaultCategoryIds = allHiddenCategoryIds,
             vaultCategories = vaultCategories,
             hasSampleManga = hasSampleManga,
         )
@@ -772,6 +744,16 @@ class LibraryViewModel(
 
     private var lastSelection: LastSelection? = null
 
+    init {
+        // The Vault also locks by itself when the app leaves the screen. Titles picked while it was open
+        // are hidden again at that point, so they must not stay selected.
+        viewModelScope.launch {
+            meowmiVaultController.isUnlocked.collect { unlocked ->
+                if (!unlocked) clearSelection()
+            }
+        }
+    }
+
     /**
      * Reads from [selection] rather than [state], which is derived asynchronously and can still
      * hold the previous selection immediately after a toggle.
@@ -963,7 +945,7 @@ class LibraryViewModel(
         val visibleCategoryCounts: Map<Long, Int> = emptyMap(),
         val continueReading: List<ContinueReadingItem> = emptyList(),
         val isVaultUnlocked: Boolean = false,
-        val vaultItems: List<VaultMangaItem> = emptyList(),
+        val vaultCategoryIds: Set<Long> = emptySet(),
         val vaultCategories: List<VaultCategoryItem> = emptyList(),
         val hasSampleManga: Boolean = false,
     ) {
@@ -1004,7 +986,8 @@ class LibraryViewModel(
 
         val isVaultUnlocked: Boolean = libraryData.isVaultUnlocked
 
-        val vaultItems: List<VaultMangaItem> = libraryData.vaultItems
+        /** Categories marked as hidden. They are only on Home while the Vault is unlocked. */
+        val vaultCategoryIds: Set<Long> = libraryData.vaultCategoryIds
 
         val vaultCategories: List<VaultCategoryItem> = libraryData.vaultCategories
 
@@ -1026,6 +1009,7 @@ class LibraryViewModel(
                             shelfKind = kind,
                             count = libraryData.visibleCategoryCounts[cat.id] ?: 0,
                             pageIndex = pageIndexById[cat.id] ?: -1,
+                            isVault = cat.id in vaultCategoryIds,
                         )
                     }
                 }
@@ -1050,6 +1034,7 @@ class LibraryViewModel(
                         shelfKind = ShelfKind.COLLECTION,
                         count = libraryData.visibleCategoryCounts[cat.id] ?: 0,
                         pageIndex = pageIndexById[cat.id] ?: -1,
+                        isVault = cat.id in vaultCategoryIds,
                     )
                 }
             }

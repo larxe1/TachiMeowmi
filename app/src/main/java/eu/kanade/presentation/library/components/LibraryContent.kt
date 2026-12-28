@@ -47,6 +47,7 @@ fun LibraryContent(
     getColumnsForOrientation: (Boolean) -> PreferenceMutableState<Int>,
     getItemsForCategory: (Category) -> List<LibraryItem>,
     headerContent: (@Composable () -> Unit)? = null,
+    vaultCategoryIds: Set<Long> = emptySet(),
 ) {
     Column(
         modifier = Modifier.padding(
@@ -88,6 +89,7 @@ fun LibraryContent(
                         pagerState.animateScrollToPage(it)
                     }
                 },
+                vaultCategoryIds = vaultCategoryIds,
             )
         }
 

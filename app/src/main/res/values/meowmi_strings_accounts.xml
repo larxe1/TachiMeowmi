@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="meowmi_nhentai_favorites_title">NHentai Favorites</string>
+    <string name="meowmi_nhentai_favorites_vault_row_subtitle">Titles saved on your nhentai account</string>
+    <string name="meowmi_nhentai_favorites_hint">View only. Hold a cover to pick titles for a Vault shelf. Nothing changes on your nhentai account.</string>
+    <string name="meowmi_nhentai_favorites_action_open_site">Open nhentai</string>
+    <string name="meowmi_nhentai_favorites_action_reload">Reload</string>
+    <string name="meowmi_nhentai_favorites_action_check_again">Check again</string>
+    <string name="meowmi_nhentai_favorites_action_sign_in">Sign in</string>
+    <string name="meowmi_nhentai_favorites_action_try_again">Try again</string>
+    <string name="meowmi_nhentai_favorites_action_load_more">Load more</string>
+
+    <string name="meowmi_nhentai_favorites_missing_extension_title">NHentai extension needed</string>
+    <string name="meowmi_nhentai_favorites_missing_extension_body">Install the NHentai extension from the Cursed Yūzōnō store in Browse, under Extensions. Similar sites such as NHentai.to are separate and cannot show this list.</string>
+    <string name="meowmi_nhentai_favorites_missing_filter_title">Update the NHentai extension</string>
+    <string name="meowmi_nhentai_favorites_missing_filter_body">This version of the extension cannot list favorites. Update it in Browse, under Extensions, then check again.</string>
+    <string name="meowmi_nhentai_favorites_sign_in_title">Sign in to nhentai</string>
+    <string name="meowmi_nhentai_favorites_sign_in_body">You sign in on nhentai\'s own page. TachiMeowmi never sees or stores your password.</string>
+    <string name="meowmi_nhentai_favorites_empty_title">No favorites yet</string>
+    <string name="meowmi_nhentai_favorites_empty_body">Titles you favorite on nhentai will appear here.</string>
+    <string name="meowmi_nhentai_favorites_error_title">Could not load your favorites</string>
+    <string name="meowmi_nhentai_favorites_error_body_fallback">Check your connection, or open nhentai to pass its security check, then try again.</string>
+    <string name="meowmi_nhentai_favorites_more_failed">Could not load more favorites.</string>
+
+    <string name="meowmi_nhentai_favorites_add_selected">Add %1$d to a Vault shelf</string>
+    <string name="meowmi_nhentai_favorites_adding">Adding…</string>
+    <string name="meowmi_nhentai_favorites_choose_shelf_title">Add to which Vault shelf?</string>
+    <string name="meowmi_nhentai_favorites_choose_shelf_confirm">Add</string>
+    <string name="meowmi_nhentai_favorites_choose_shelf_cancel">Cancel</string>
+    <string name="meowmi_nhentai_favorites_no_shelf_title">No Vault shelf yet</string>
+    <string name="meowmi_nhentai_favorites_no_shelf_body">Open the Vault, choose Hidden Categories, and tick the shelf that should hold these titles. Then come back and add them.</string>
+    <string name="meowmi_nhentai_favorites_no_shelf_confirm">OK</string>
+    <string name="meowmi_nhentai_favorites_result_added">Added %1$d to %2$s.</string>
+    <string name="meowmi_nhentai_favorites_result_already_saved">%1$d already in your library.</string>
+    <string name="meowmi_nhentai_favorites_result_failed">%1$d could not be added.</string>
+</resources>

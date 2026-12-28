@@ -24,6 +24,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.util.fastAll
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.covers.MeowmiCoverWorker
+import app.tachimeowmi.ui.accounts.MeowmiNhentaiFavoritesScreen
 import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
 import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
 import app.tachimeowmi.ui.home.MeowmiVaultNavigator
@@ -164,6 +166,12 @@ data object LibraryTab : Tab {
                     },
                     isVaultUnlocked = state.isVaultUnlocked,
                     onClickVault = { showVaultSheet = true },
+                    onClickFixCovers = {
+                        MeowmiCoverWorker.enqueue(context, manual = true)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(context.getString(R.string.meowmi_covers_fix_started))
+                        }
+                    },
                 )
             },
             bottomBar = {
@@ -284,6 +292,7 @@ data object LibraryTab : Tab {
                         } else {
                             null
                         },
+                        vaultCategoryIds = state.vaultCategoryIds,
                     )
                 }
             }
@@ -328,13 +337,19 @@ data object LibraryTab : Tab {
         if (showVaultSheet) {
             MeowmiVaultSheet(
                 isUnlocked = state.isVaultUnlocked,
-                vaultItems = state.vaultItems,
                 vaultCategories = state.vaultCategories,
                 onUnlock = viewModel::unlockVault,
+                onUnlocked = {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            context.getString(R.string.meowmi_home_vault_unlocked_message),
+                        )
+                    }
+                },
                 onLock = viewModel::lockVault,
                 onSetViewingVaultSurface = viewModel::setViewingVaultSurface,
                 onToggleCategoryHidden = viewModel::toggleCategoryHiddenVault,
-                onClickManga = { navigator.push(MangaScreen(it)) },
+                onOpenNhentaiFavorites = { navigator.push(MeowmiNhentaiFavoritesScreen) },
                 onDismiss = { showVaultSheet = false },
             )
         }

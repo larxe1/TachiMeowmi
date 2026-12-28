@@ -1158,6 +1158,69 @@ class GoogleDriveClient:
 
         return all_files
 
+    def list_app_data_files_by_prefix(
+        self,
+        name_prefix: str,
+        *,
+        max_pages: int = 20,
+    ) -> dict[str, dict[str, Any]]:
+        """Return ``name -> file`` for appDataFolder files whose name starts with ``name_prefix``.
+
+        Drive's ``name contains`` is a loose match, so every hit is re-checked here. When Drive holds
+        several files with the same name the most recently modified one is kept.
+        """
+        if not name_prefix:
+            raise ValueError("name_prefix must not be empty")
+        q = f"name contains '{_escape_drive_query_value(name_prefix)}' and trashed = false"
+        found: dict[str, dict[str, Any]] = {}
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+
+        for _ in range(max(1, max_pages)):
+            params: dict[str, str] = {
+                "spaces": "appDataFolder",
+                "q": q,
+                "fields": "nextPageToken,files(id,name,size)",
+                "orderBy": "modifiedTime desc",
+                "pageSize": "1000",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{DRIVE_API_BASE}/files?{urllib.parse.urlencode(params)}"
+            resp = self._request_with_auth_retry("GET", url, timeout=30)
+            if resp.status != 200:
+                raise DriveError(_drive_http_error_message("Failed to list Drive appDataFolder files", resp))
+            data = self._parse_json(resp, "list_app_data_files_by_prefix")
+            files = data.get("files")
+            if isinstance(files, list):
+                for item in files:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "")
+                    if not item.get("id") or not name.startswith(name_prefix) or name in found:
+                        continue
+                    found[name] = dict(item)
+
+            next_token = data.get("nextPageToken")
+            if not next_token or not isinstance(next_token, str):
+                break
+            if next_token in seen_tokens:
+                raise DriveError("Google Drive appDataFolder pagination returned a repeated nextPageToken.")
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        return found
+
+    def download_app_data_file_bytes(self, file_id: str, *, timeout: int = 20) -> bytes:
+        """Download one small appDataFolder file. Used for optional extras such as cover images."""
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?alt=media"
+        resp = self._request_with_auth_retry("GET", url, timeout=timeout)
+        if resp.status == 404:
+            raise DriveNotFoundError(_drive_http_error_message(f"Drive file {file_id} not found", resp))
+        if resp.status != 200:
+            raise DriveError(_drive_http_error_message(f"Failed to download Drive file {file_id}", resp))
+        return resp.body
+
     def trash_drive_file(
         self,
         file_id: str,

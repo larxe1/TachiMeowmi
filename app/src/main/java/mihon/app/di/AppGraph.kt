@@ -1,6 +1,7 @@
 package mihon.app.di
 
 import android.content.Context
+import app.tachimeowmi.covers.MeowmiCoverMaintenance
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
@@ -145,6 +146,7 @@ interface AppGraph : ViewModelGraph {
     val meowmiTrackerOAuthConfig: MeowmiTrackerOAuthConfig
     val meowmiCloudSyncManager: MeowmiCloudSyncManager
     val meowmiChapterBackupManager: MeowmiChapterBackupManager
+    val meowmiCoverMaintenance: MeowmiCoverMaintenance
 
     @DependencyGraph.Factory
     fun interface Factory {

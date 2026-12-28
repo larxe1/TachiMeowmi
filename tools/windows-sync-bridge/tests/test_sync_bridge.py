@@ -3302,5 +3302,341 @@ class TestPhase1DPerDeviceAndConvergence(unittest.TestCase):
             self.assertEqual(files_store["pc-dev-1"]["bytes"], pc_bytes_before)
 
 
+_JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"jpeg-cover-bytes"
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"png-cover-bytes"
+_WEBP_BYTES = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"webp-cover-bytes"
+
+
+class _FakeCoverDrive:
+    """Stands in for GoogleDriveClient: ``blobs`` maps Drive file name -> bytes (or a DriveError)."""
+
+    def __init__(self, blobs: dict[str, object], *, list_error: DriveError | None = None, sizes: dict[str, int] | None = None) -> None:
+        self.blobs = blobs
+        self.list_error = list_error
+        self.sizes = sizes or {}
+        self.list_calls: list[str] = []
+        self.downloads: list[str] = []
+
+    def list_app_data_files_by_prefix(self, name_prefix: str) -> dict[str, dict[str, object]]:
+        self.list_calls.append(name_prefix)
+        if self.list_error is not None:
+            raise self.list_error
+        listed: dict[str, dict[str, object]] = {}
+        for name, payload in self.blobs.items():
+            size = self.sizes.get(name, len(payload) if isinstance(payload, bytes) else 10)
+            listed[name] = {"id": f"id::{name}", "name": name, "size": str(size)}
+        return listed
+
+    def download_app_data_file_bytes(self, file_id: str) -> bytes:
+        name = file_id.split("::", 1)[1]
+        self.downloads.append(name)
+        payload = self.blobs[name]
+        if isinstance(payload, DriveError):
+            raise payload
+        assert isinstance(payload, bytes)
+        return payload
+
+
+def _cover_library(*mangas: SuwayomiManga) -> SuwayomiLibraryData:
+    return SuwayomiLibraryData(mangas=list(mangas))
+
+
+class TestCoverSyncFromDrive(unittest.TestCase):
+    def test_cover_blob_filename_matches_android_vectors(self) -> None:
+        # Same vectors as MeowmiCoverSyncTest.kt; both sides must produce identical names.
+        self.assertEqual(
+            bridge.cover_blob_filename(6750082404202711318, "/g/123456/"),
+            "meowmi_cover_v1_3e03ff5626a6b66bbb61da4d3b75ad3814d6897071208b6238bce791f3fd87bb.bin",
+        )
+        self.assertEqual(
+            bridge.cover_blob_filename(1, "/manga/\u65e5\u672c\u8a9e"),
+            "meowmi_cover_v1_076c91d22d43fe510e0d9678ec5b89d55074dcd3dac0789589a1c80204bb735f.bin",
+        )
+
+    def test_sniff_image_extension_recognises_images_and_rejects_error_pages(self) -> None:
+        self.assertEqual(bridge.sniff_image_extension(_JPEG_BYTES), "jpg")
+        self.assertEqual(bridge.sniff_image_extension(_PNG_BYTES), "png")
+        self.assertEqual(bridge.sniff_image_extension(b"GIF89a\x01\x00"), "gif")
+        self.assertEqual(bridge.sniff_image_extension(_WEBP_BYTES), "webp")
+        self.assertEqual(bridge.sniff_image_extension(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1"), "avif")
+        self.assertEqual(bridge.sniff_image_extension(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif"), "avif")
+        self.assertEqual(bridge.sniff_image_extension(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), "heif")
+        self.assertEqual(bridge.sniff_image_extension(b"\xff\x0a\x00\x00"), "jxl")
+        self.assertIsNone(bridge.sniff_image_extension(b"<!DOCTYPE html><html>Just a moment...</html>"))
+        self.assertIsNone(bridge.sniff_image_extension(b"RIFF\x10\x00\x00\x00WAVEfmt "))
+        self.assertIsNone(bridge.sniff_image_extension(b""))
+
+    def test_resolve_thumbnails_dir_uses_override_and_needs_an_existing_data_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            self.assertEqual(
+                bridge.resolve_thumbnails_dir({"suwayomiDataDir": str(data_dir)}),
+                data_dir / "downloads" / "thumbnails",
+            )
+            self.assertIsNone(bridge.resolve_thumbnails_dir({"suwayomiDataDir": str(Path(tmp) / "missing")}))
+
+    def test_fills_only_missing_library_covers_and_leaves_everything_else_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp) / "downloads" / "thumbnails"
+            thumbs.mkdir(parents=True)
+            (thumbs / "1.jpg").write_bytes(b"existing-cover")
+            (thumbs / "12.png").write_bytes(b"other-title")
+
+            library = _cover_library(
+                SuwayomiManga(id=1, source_id=10, url="/m/1"),
+                SuwayomiManga(id=2, source_id=10, url="/m/2"),
+                SuwayomiManga(id=3, source_id=10, url="/m/3"),
+                SuwayomiManga(id=4, source_id=10, url="/m/4"),
+                SuwayomiManga(id=5, source_id=10, url="/m/5", in_library=False),
+            )
+            drive = _FakeCoverDrive(
+                {
+                    bridge.cover_blob_filename(10, "/m/1"): _PNG_BYTES,
+                    bridge.cover_blob_filename(10, "/m/2"): _PNG_BYTES,
+                    bridge.cover_blob_filename(10, "/m/4"): b"<html>blocked</html>",
+                    bridge.cover_blob_filename(10, "/m/5"): _JPEG_BYTES,
+                }
+            )
+
+            result = bridge.sync_missing_covers_from_drive(drive, library, thumbs)  # type: ignore[arg-type]
+
+            self.assertEqual(result["missing"], 3)
+            self.assertEqual(result["downloaded"], 1)
+            self.assertEqual(result["notOnDrive"], 1)
+            self.assertEqual(result["skipped"], 1)
+            self.assertEqual(result["warnings"], [])
+            self.assertEqual((thumbs / "2.png").read_bytes(), _PNG_BYTES)
+            self.assertEqual((thumbs / "1.jpg").read_bytes(), b"existing-cover")
+            self.assertEqual(sorted(p.name for p in thumbs.iterdir()), ["1.jpg", "12.png", "2.png"])
+            # Title 1 already has a cover and title 5 is not in the library: neither is downloaded.
+            self.assertEqual(
+                sorted(drive.downloads),
+                sorted([bridge.cover_blob_filename(10, "/m/2"), bridge.cover_blob_filename(10, "/m/4")]),
+            )
+
+            # A second run has nothing new to copy for title 2.
+            drive.downloads.clear()
+            again = bridge.sync_missing_covers_from_drive(drive, library, thumbs)  # type: ignore[arg-type]
+            self.assertEqual(again["downloaded"], 0)
+            self.assertNotIn(bridge.cover_blob_filename(10, "/m/2"), drive.downloads)
+
+    def test_does_not_contact_drive_when_no_cover_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp)
+            (thumbs / "1.webp").write_bytes(_WEBP_BYTES)
+            drive = _FakeCoverDrive({}, list_error=DriveError("must not be called"))
+
+            result = bridge.sync_missing_covers_from_drive(
+                drive,  # type: ignore[arg-type]
+                _cover_library(SuwayomiManga(id=1, source_id=10, url="/m/1")),
+                thumbs,
+            )
+
+            self.assertEqual(result["missing"], 0)
+            self.assertEqual(drive.list_calls, [])
+            self.assertEqual(result["warnings"], [])
+
+    def test_write_cover_file_never_replaces_an_existing_cover_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp)
+            # Suwayomi counts any "<id>.<anything>" file as the cover, including its own ".tmp" files.
+            (thumbs / "7.tmp").write_bytes(b"suwayomi-is-downloading")
+
+            self.assertFalse(bridge._write_cover_file(thumbs, 7, "png", _PNG_BYTES))
+            self.assertEqual(sorted(p.name for p in thumbs.iterdir()), ["7.tmp"])
+
+            self.assertTrue(bridge._write_cover_file(thumbs, 70, "png", _PNG_BYTES))
+            self.assertEqual(sorted(p.name for p in thumbs.iterdir()), ["7.tmp", "70.png"])
+
+    def test_limits_downloads_and_skips_oversized_covers_without_downloading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp)
+            big_name = bridge.cover_blob_filename(10, "/m/3")
+            library = _cover_library(
+                SuwayomiManga(id=1, source_id=10, url="/m/1"),
+                SuwayomiManga(id=2, source_id=10, url="/m/2"),
+                SuwayomiManga(id=3, source_id=10, url="/m/3"),
+            )
+            drive = _FakeCoverDrive(
+                {
+                    bridge.cover_blob_filename(10, "/m/1"): _JPEG_BYTES,
+                    bridge.cover_blob_filename(10, "/m/2"): _JPEG_BYTES,
+                    big_name: _JPEG_BYTES,
+                },
+                sizes={big_name: bridge.MAX_COVER_BLOB_BYTES + 1},
+            )
+
+            result = bridge.sync_missing_covers_from_drive(drive, library, thumbs, max_downloads=1)  # type: ignore[arg-type]
+
+            self.assertEqual(result["downloaded"], 1)
+            self.assertEqual(result["deferred"], 2)
+            self.assertEqual(sorted(p.name for p in thumbs.iterdir()), ["1.jpg"])
+            self.assertNotIn(big_name, drive.downloads)
+
+            # With room to spare, the oversized cover is skipped rather than deferred.
+            result_all = bridge.sync_missing_covers_from_drive(drive, library, thumbs)  # type: ignore[arg-type]
+            self.assertEqual(result_all["downloaded"], 1)
+            self.assertEqual(result_all["skipped"], 1)
+            self.assertNotIn(big_name, drive.downloads)
+
+    def test_time_budget_defers_remaining_covers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp)
+            library = _cover_library(
+                SuwayomiManga(id=1, source_id=10, url="/m/1"),
+                SuwayomiManga(id=2, source_id=10, url="/m/2"),
+            )
+            drive = _FakeCoverDrive(
+                {
+                    bridge.cover_blob_filename(10, "/m/1"): _JPEG_BYTES,
+                    bridge.cover_blob_filename(10, "/m/2"): _JPEG_BYTES,
+                }
+            )
+            ticks = iter([0.0, 1.0, 50.0, 60.0])
+
+            result = bridge.sync_missing_covers_from_drive(
+                drive,  # type: ignore[arg-type]
+                library,
+                thumbs,
+                time_budget_seconds=20.0,
+                clock=lambda: next(ticks),
+            )
+
+            self.assertEqual(result["downloaded"], 1)
+            self.assertEqual(result["deferred"], 1)
+
+    def test_drive_problems_become_warnings_and_never_raise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp)
+            library = _cover_library(
+                SuwayomiManga(id=1, source_id=10, url="/m/1"),
+                SuwayomiManga(id=2, source_id=10, url="/m/2"),
+            )
+
+            listing_down = _FakeCoverDrive({}, list_error=DriveError("Drive is down"))
+            listed = bridge.sync_missing_covers_from_drive(listing_down, library, thumbs)  # type: ignore[arg-type]
+            self.assertEqual(listed["downloaded"], 0)
+            self.assertEqual(listed["warnings"], ["Cover sync skipped: Drive is down"])
+
+            one_bad = _FakeCoverDrive(
+                {
+                    bridge.cover_blob_filename(10, "/m/1"): DriveError("boom"),
+                    bridge.cover_blob_filename(10, "/m/2"): _JPEG_BYTES,
+                }
+            )
+            mixed = bridge.sync_missing_covers_from_drive(one_bad, library, thumbs)  # type: ignore[arg-type]
+            self.assertEqual(mixed["downloaded"], 1)
+            self.assertEqual(len(mixed["warnings"]), 1)
+            self.assertIn("boom", mixed["warnings"][0])
+            self.assertEqual(sorted(p.name for p in thumbs.iterdir()), ["2.jpg"])
+
+    def test_list_app_data_files_by_prefix_pages_filters_and_keeps_newest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = {
+                "": {
+                    "nextPageToken": "p2",
+                    "files": [
+                        {"id": "new", "name": "meowmi_cover_v1_aa.bin", "size": "10"},
+                        {"id": "sync", "name": "tachimeowmi_device_x.json.gz", "size": "5"},
+                        {"id": "", "name": "meowmi_cover_v1_noid.bin", "size": "5"},
+                    ],
+                },
+                "p2": {
+                    "files": [
+                        {"id": "old", "name": "meowmi_cover_v1_aa.bin", "size": "99"},
+                        {"id": "b", "name": "meowmi_cover_v1_bb.bin", "size": "20"},
+                    ],
+                },
+            }
+            urls: list[str] = []
+
+            def transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: int) -> HttpResponse:
+                urls.append(url)
+                self.assertEqual(method, "GET")
+                self.assertIn("spaces=appDataFolder", url)
+                token = "p2" if "pageToken=p2" in url else ""
+                return HttpResponse(200, {}, json.dumps(pages[token]).encode("utf-8"))
+
+            client = GoogleDriveClient(client_id="cid", state_dir=Path(tmp), transport=transport, clock=lambda: 1000.0)
+            client.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "scope": DRIVE_APPDATA_SCOPE})
+
+            found = client.list_app_data_files_by_prefix("meowmi_cover_v1_")
+
+            self.assertEqual(sorted(found), ["meowmi_cover_v1_aa.bin", "meowmi_cover_v1_bb.bin"])
+            self.assertEqual(found["meowmi_cover_v1_aa.bin"]["id"], "new")
+            self.assertEqual(len(urls), 2)
+            self.assertIn("name+contains+%27meowmi_cover_v1_%27", urls[0])
+
+    def test_run_sync_once_copies_covers_only_when_given_a_thumbnails_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            thumbs = Path(tmp) / "data" / "downloads" / "thumbnails"
+            drive_transport, _, drive_log = _make_fake_appdata_transport(
+                {
+                    "sync-1": (
+                        SYNC_FILENAME,
+                        encode_gzip_json(SyncEnvelopeV1(lastWriterPlatform="android")),
+                        '"e1"',
+                        "2026-01-01T00:00:00Z",
+                    ),
+                    "cover-1": (
+                        bridge.cover_blob_filename(10, "/m/1"),
+                        _PNG_BYTES,
+                        '"c1"',
+                        "2026-01-01T00:00:00Z",
+                    ),
+                }
+            )
+            drive = GoogleDriveClient(client_id="cid", state_dir=state_dir, transport=drive_transport, clock=lambda: 1000.0)
+            drive.save_tokens({"access_token": "tok", "refresh_token": "ref", "expires_at": 9000, "scope": DRIVE_APPDATA_SCOPE})
+
+            def gql_caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+                if "TachiMeowmiLibrary" in query:
+                    return {
+                        "categories": _complete_collection([]),
+                        "mangas": _complete_collection(
+                            [
+                                {
+                                    "id": 1,
+                                    "sourceId": "10",
+                                    "url": "/m/1",
+                                    "title": "Demo",
+                                    "inLibrary": True,
+                                    "chapters": _complete_collection([]),
+                                }
+                            ]
+                        ),
+                    }
+                if "TachiMeowmiExtensionRepos" in query:
+                    return {"extensionStores": {"nodes": []}, "settings": {"extensionRepos": [], "extensionStores": []}}
+                if "TachiMeowmiExtensions" in query:
+                    return {"extensions": {"nodes": []}}
+                return {}
+
+            suwayomi = SuwayomiClient(graphql_caller=gql_caller)
+
+            # No folder passed (how every other caller and test runs it): the cover step is skipped.
+            res_plain = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=1000)
+            self.assertEqual(res_plain["summary"]["coversDownloaded"], 0)
+            self.assertFalse(thumbs.exists())
+            self.assertFalse(any("alt=media" in u and "cover-1" in u for _, u in drive_log))
+
+            # Switched off in config: still skipped.
+            res_off = bridge.run_sync_once(
+                drive, suwayomi, state_dir=state_dir, now_ms=2000, config={"syncCovers": False}, thumbnails_dir=thumbs
+            )
+            self.assertEqual(res_off["summary"]["coversDownloaded"], 0)
+            self.assertFalse(thumbs.exists())
+
+            res_on = bridge.run_sync_once(drive, suwayomi, state_dir=state_dir, now_ms=3000, thumbnails_dir=thumbs)
+            self.assertEqual(res_on["summary"]["coversDownloaded"], 1)
+            self.assertEqual(res_on["summary"]["warnings"], [])
+            self.assertEqual((thumbs / "1.png").read_bytes(), _PNG_BYTES)
+            saved = json.loads((state_dir / "last_sync_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["coversDownloaded"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
