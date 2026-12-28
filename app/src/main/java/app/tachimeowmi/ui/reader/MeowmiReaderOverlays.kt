@@ -38,17 +38,17 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -65,12 +65,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import eu.kanade.presentation.components.MeowmiRowDivider
+import eu.kanade.presentation.components.meowmiFilterChipColors
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
@@ -84,6 +87,7 @@ import mihon.icons.materialsymbols.rounded.Settings
 import mihon.icons.materialsymbols.roundedfilled.Bookmark
 import mihon.icons.materialsymbols.roundedfilled.Pause
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import tachiyomi.presentation.core.components.material.Slider
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -106,7 +110,7 @@ fun MeowmiAutoScrollBar(
             .fillMaxWidth(),
         shape = RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shadowElevation = 8.dp,
     ) {
         Row(
@@ -150,32 +154,21 @@ fun MeowmiAutoScrollBar(
                 }
             }
 
+            // Half-step speeds from 0.5x to 4.0x map onto whole slider positions 1..8
             Slider(
-                value = clampedSpeed,
-                onValueChange = { raw ->
-                    val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(0.5f, 4.0f)
-                    onSpeedChange(snapped)
-                },
-                valueRange = 0.5f..4.0f,
-                steps = 6,
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    activeTickColor = Color.Transparent,
-                    inactiveTickColor = Color.Transparent,
-                ),
+                value = (clampedSpeed * 2f).roundToInt(),
+                onValueChange = { onSpeedChange((it / 2f).coerceIn(0.5f, 4.0f)) },
+                valueRange = 1..8,
                 modifier = Modifier.weight(1f),
             )
 
             Text(
                 text = String.format(Locale.US, "%.1fx", clampedSpeed),
                 style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
                     fontFeatureSettings = "tnum",
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                 ),
-                color = MaterialTheme.colorScheme.primary,
+                color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.End,
                 maxLines = 1,
                 modifier = Modifier.widthIn(min = 34.dp),
@@ -427,12 +420,6 @@ fun MeowmiQuickControlsSheet(
     val clampedBrightness = brightnessValue.coerceIn(-75, 100)
     val clampedTint = nightPaperTint.coerceIn(0, 55)
 
-    val sliderColors = SliderDefaults.colors(
-        thumbColor = MaterialTheme.colorScheme.primary,
-        activeTrackColor = MaterialTheme.colorScheme.primary,
-        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-    )
-
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -458,11 +445,13 @@ fun MeowmiQuickControlsSheet(
                         fontWeight = FontWeight.SemiBold,
                     ),
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(32.dp),
+                    modifier = Modifier.size(40.dp),
                 ) {
                     Icon(
                         imageVector = MaterialSymbols.Rounded.Close,
@@ -473,73 +462,8 @@ fun MeowmiQuickControlsSheet(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.meowmi_reader_brightness),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = if (clampedBrightness == 0) {
-                            stringResource(R.string.meowmi_reader_brightness_auto)
-                        } else {
-                            stringResource(R.string.meowmi_reader_brightness_percent, clampedBrightness)
-                        },
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Slider(
-                    value = clampedBrightness.toFloat(),
-                    onValueChange = { onBrightnessChange(it.roundToInt().coerceIn(-75, 100)) },
-                    valueRange = -75f..100f,
-                    colors = sliderColors,
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.meowmi_reader_night_paper_tint),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = stringResource(R.string.meowmi_reader_percent, clampedTint),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum",
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                Slider(
-                    value = clampedTint.toFloat(),
-                    onValueChange = { onNightPaperTintChange(it.roundToInt().coerceIn(0, 55)) },
-                    valueRange = 0f..55f,
-                    colors = sliderColors,
-                )
-            }
-
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.meowmi_reader_reading_mode),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                QuickControlsLabel(text = stringResource(R.string.meowmi_reader_reading_mode))
                 val modes = listOf(
                     ReadingMode.LEFT_TO_RIGHT to R.string.meowmi_reader_mode_ltr,
                     ReadingMode.RIGHT_TO_LEFT to R.string.meowmi_reader_mode_rtl,
@@ -547,7 +471,7 @@ fun MeowmiQuickControlsSheet(
                 )
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                 ) {
                     Row(
@@ -560,8 +484,10 @@ fun MeowmiQuickControlsSheet(
                             val selected = mode == readingMode ||
                                 (mode == ReadingMode.WEBTOON && readingMode == ReadingMode.CONTINUOUS_VERTICAL)
                             Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 40.dp),
+                                shape = RoundedCornerShape(9.dp),
                                 color = if (selected) {
                                     MaterialTheme.colorScheme.primaryContainer
                                 } else {
@@ -569,45 +495,29 @@ fun MeowmiQuickControlsSheet(
                                 },
                                 onClick = { onSelectReadingMode(mode) },
                             ) {
-                                Text(
-                                    text = stringResource(labelRes),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = stringResource(labelRes),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            QuickToggleRow(
-                label = stringResource(R.string.meowmi_reader_double_page_spread),
-                checked = dualPageSplit,
-                onCheckedChange = onDualPageSplitChange,
-            )
-
-            if (showCutoutToggle) {
-                QuickToggleRow(
-                    label = stringResource(R.string.meowmi_reader_draw_under_cutout),
-                    checked = drawUnderCutout,
-                    onCheckedChange = onDrawUnderCutoutChange,
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.meowmi_reader_tap_zones),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+            Column {
+                QuickControlsLabel(text = stringResource(R.string.meowmi_reader_tap_zones))
                 val presets = listOf(
                     0 to R.string.meowmi_reader_tap_default,
                     1 to R.string.meowmi_reader_tap_l_shaped,
@@ -619,77 +529,96 @@ fun MeowmiQuickControlsSheet(
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     presets.forEach { (zoneIndex, labelRes) ->
-                        val selected = navigationMode == zoneIndex
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
-                            },
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                } else {
-                                    MaterialTheme.colorScheme.outlineVariant
-                                },
-                            ),
+                        FilterChip(
+                            selected = navigationMode == zoneIndex,
                             onClick = { onNavigationModeChange(zoneIndex) },
-                        ) {
-                            Text(
-                                text = stringResource(labelRes),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            )
-                        }
+                            label = {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    maxLines = 1,
+                                )
+                            },
+                            colors = meowmiFilterChipColors(),
+                        )
                     }
                 }
             }
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                onClick = onOpenAdvancedSettings,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = MaterialSymbols.Rounded.Settings,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    QuickSliderRow(
+                        label = stringResource(R.string.meowmi_reader_brightness),
+                        valueText = if (clampedBrightness == 0) {
+                            stringResource(R.string.meowmi_reader_brightness_auto)
+                        } else {
+                            stringResource(R.string.meowmi_reader_brightness_percent, clampedBrightness)
+                        },
+                        value = clampedBrightness,
+                        valueRange = -75..100,
+                        onValueChange = { onBrightnessChange(it.coerceIn(-75, 100)) },
                     )
-                    Text(
-                        text = stringResource(R.string.meowmi_reader_advanced_settings),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                    MeowmiRowDivider()
+                    QuickSliderRow(
+                        label = stringResource(R.string.meowmi_reader_night_paper_tint),
+                        valueText = stringResource(R.string.meowmi_reader_percent, clampedTint),
+                        value = clampedTint,
+                        valueRange = 0..55,
+                        onValueChange = { onNightPaperTintChange(it.coerceIn(0, 55)) },
                     )
-                    Icon(
-                        imageVector = MaterialSymbols.Rounded.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
+                    MeowmiRowDivider()
+                    QuickToggleRow(
+                        label = stringResource(R.string.meowmi_reader_double_page_spread),
+                        checked = dualPageSplit,
+                        onCheckedChange = onDualPageSplitChange,
                     )
+                    if (showCutoutToggle) {
+                        MeowmiRowDivider()
+                        QuickToggleRow(
+                            label = stringResource(R.string.meowmi_reader_draw_under_cutout),
+                            checked = drawUnderCutout,
+                            onCheckedChange = onDrawUnderCutoutChange,
+                        )
+                    }
+                    MeowmiRowDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenAdvancedSettings)
+                            .heightIn(min = 52.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.meowmi_reader_advanced_settings),
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -697,24 +626,37 @@ fun MeowmiQuickControlsSheet(
 }
 
 @Composable
-private fun QuickToggleRow(
+private fun QuickControlsLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.4.sp,
+        ),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(start = 4.dp),
+    )
+}
+
+@Composable
+private fun QuickSliderRow(
     label: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    valueText: String,
+    value: Int,
+    valueRange: IntProgression,
+    onValueChange: (Int) -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        onClick = { onCheckedChange(!checked) },
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 2.dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = label,
@@ -724,15 +666,60 @@ private fun QuickToggleRow(
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
+                modifier = Modifier.weight(1f),
             )
-            Switch(
-                checked = checked,
-                onCheckedChange = onCheckedChange,
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
             )
         }
+        // Continuous: no stops, so the track stays one clean line
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            steps = 0,
+        )
+    }
+}
+
+@Composable
+private fun QuickToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+        )
     }
 }
 

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.14",
-  "build": 19,
+  "version": "1.0.15",
+  "build": 20,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.14: new manga page, Browse and Extensions on Android and PC. The manga page opens with the cover, title and one plain line of facts, a single Start or Resume button with the library heart beside it, and Tracking and WebView as quiet links; the synopsis sits on the page instead of in a box and the floating button only appears once you scroll. Browse lists sources as grouped cards under a language label, and Extensions drops the extra store row and sort note: Check sources and Update all now sit in the group labels. Extension info has a clear header with Uninstall and App info buttons and grouped settings. Filter chips use the red accent everywhere. On PC, Browse and the manga page follow the same label-above-card layout, languages show as names instead of codes, and the chapter list is one clean card."
+  "releaseNotes": "TachiMeowmi v1.0.15: new Home, Updates, History and Reader touches on Android and PC, completing the redesign. Updates and History now group each day into one clean card under a quiet date label. Unread and downloaded badges on covers are dark ink pills with a small red dot instead of bright blocks. In the reader, the page slider, brightness and auto-scroll controls share one slim red slider, and Quick Controls is rebuilt: reading mode and tap zones on top, then one card with brightness, night paper tint, switches and a link to advanced settings. The Downloaded only banner is now a calm neutral strip. On PC, the reader drawers, sliders, cover badges and the Updates and History lists follow the same look."
 }

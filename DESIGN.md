@@ -202,6 +202,7 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - **Continue Reading** hero strip shows active reading progress (`Ch. X · Y%`), thin primary progress bar, and direct `Resume` action.
 - Status Shelf pills (`Reading`, `Plan to Read`, `Completed`, `On Hold`) and Custom Collections filter the cover grid in place.
 - Cover tiles carry at most two minimal corner glyphs: unread count pill (top-left) and compact downloaded check icon (top-right). Zero `"Offline"` or `"Synced"` text banners.
+- **Cover badges are ink, not accent**: both glyphs sit on a dark ink pill (`#111318` at about 90%) with cream content in every theme, because they sit on artwork of any colour. The unread pill is a small red dot plus the count; the downloaded mark is a plain check. No solid red or green badges (Android `LibraryBadges.kt`, PC `.badge-unread` / `.badge-downloaded`).
 - Empty state uses the reading-cat seal, concise title, and one primary action.
 
 ### 2. Hidden NSFW Vault
@@ -226,6 +227,9 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - Scope chips (`Reading`, `All Active`, `Everything`), primary **Check Updates** button, transparent progress bar (`Checking X/Y · Z new`), and compact last-checked timestamp.
 - Explicit **Needs Cloudflare (N)** warning chip provides one-tap retry.
 - History groups read activity by day with progress fraction and direct resume trigger.
+- **One card per day**: Updates and History both use the label-above-card pattern from rule 7. The day is the quiet label; that day's rows share one card with inset dividers. Never one bordered card per row (Android `MeowmiGroupLabel` + `MeowmiGroupSegment`; PC a day label above one `.settings-group` of `.update-row` rows).
+- **Row anatomy**: cover, title, one facts line (unread dot, chapter, progress), then the row action (download glyph, **Read** or **Resume**). Read rows dim to about 60%; they are never greyed out below readable contrast.
+- **Empty states**: the cat mark and a title only (`No recent updates`, `No reading history yet`).
 
 ### 5. Browse & Dead Extension Health
 - Lists extensions with semantic status badges: **Healthy**, **Needs Cloudflare**, **Update Available**, **Likely Dead**, **Removed from Store**.
@@ -241,6 +245,9 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 ### 6. Upgraded Reader HUD
 - Full-bleed page canvas; tapping center toggles minimal top and bottom chrome.
 - **Quick Controls sheet** (`24dp` top radius): brightness, live warm night-paper tint overlay, reading mode (`LTR`, `RTL`, `Webtoon`), and double-page spread toggle.
+- **Quick Controls layout**: choices first as labelled segmented controls or chips (reading mode, tap zones; on PC page source, reading mode and fit mode), then one card holding the sliders, the switches and the link to full reader settings, split by inset dividers. A switch or slider never gets a card of its own.
+- **Sliders**: one thin `4dp` rounded track, filled in the accent up to a plain round thumb. No tick marks, no gaps, no bar-shaped handle. Android uses `meowmiSliderColors()`, `MeowmiSliderThumb` and `MeowmiSliderTrack` from `tachiyomi.presentation.core.components.material` (the shared `Slider` wrapper applies them by default); PC styles every `input[type="range"]` and paints the fill through `store.paintRange`.
+- **Reader bars**: the source indicator is a quiet outlined chip with a status dot, never a filled badge. Previous and next chapter are ghost buttons beside the page slider.
 - **Slide-over Chapter Drawer**: rapid navigation showing mixed sources and local download glyphs.
 - **Hands-Free Webtoon Auto-Scroll**: floating bar with play/pause and speed slider.
 - **Panel Bookmarks**: one-tap panel snapshot action plus gallery sheet of saved crops.

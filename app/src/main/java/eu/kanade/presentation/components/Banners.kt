@@ -35,7 +35,7 @@ import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
 val DownloadedOnlyBannerBackgroundColor
-    @Composable get() = MaterialTheme.colorScheme.tertiary
+    @Composable get() = MaterialTheme.colorScheme.surfaceContainerHighest
 val IncognitoModeBannerBackgroundColor
     @Composable get() = MaterialTheme.colorScheme.primary
 val IndexingBannerBackgroundColor
@@ -133,7 +133,7 @@ private fun DownloadedOnlyModeBanner(modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .padding(4.dp)
             .then(modifier),
-        color = MaterialTheme.colorScheme.onTertiary,
+        color = MaterialTheme.colorScheme.onSurface,
         textAlign = TextAlign.Center,
         style = MaterialTheme.typography.labelMedium,
     )

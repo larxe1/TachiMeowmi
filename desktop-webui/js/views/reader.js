@@ -34,6 +34,21 @@ const PAUSE_ICON = `
   <rect x="9" y="3" width="3" height="10" rx="0.8"/>
 </svg>`;
 
+const PREV_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M12 5l-5 5 5 5"/>
+</svg>`;
+
+const NEXT_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 5l5 5-5 5"/>
+</svg>`;
+
+const DOWNLOADED_ICON = `
+<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M4.5 10.5l3.5 3.5 7.5-8"/>
+</svg>`;
+
 const BOOKMARK_ICON = `
 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
   <path d="M5.5 3.5h9a1 1 0 0 1 1 1v12l-5.5-3.2L4.5 16.5v-12a1 1 0 0 1 1-1z"/>
@@ -476,6 +491,7 @@ export async function renderReaderView(container, params = {}) {
         if (scrubber) {
             scrubber.max = String(Math.max(1, pages.length));
             scrubber.value = String(Math.max(1, displayNum));
+            store.paintRange(scrubber);
         }
         if (autoBtn) {
             autoBtn.innerHTML = autoScrolling ? `${PAUSE_ICON}<span>Pause</span>` : `${PLAY_ICON}<span>Auto-Scroll</span>`;
@@ -709,62 +725,66 @@ export async function renderReaderView(container, params = {}) {
             ];
             slot.innerHTML = `
               <aside class="reader-drawer" aria-label="Quick reader controls">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-                  <h2 style="margin:0;font-size:17px;font-weight:600;">Quick Controls</h2>
-                  <button type="button" class="btn-ghost" id="drawer-close-btn" aria-label="Close" style="width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${CLOSE_ICON}</button>
+                <div class="reader-drawer-head">
+                  <h2>Quick Controls</h2>
+                  <button type="button" class="btn-ghost reader-icon-btn" id="drawer-close-btn" aria-label="Close">${CLOSE_ICON}</button>
                 </div>
 
-                <div style="margin-bottom:16px;">
-                  <div style="font-size:12px;font-weight:600;color:var(--ink-muted);margin-bottom:8px;">Page Source</div>
+                <section class="reader-control">
+                  <h3 class="more-group-label">Page Source</h3>
                   ${isDriveOnlyMode
-                      ? `<div style="font-size:12px;color:var(--ink-muted);">Opened directly from Google Drive backups.</div>`
-                      : `<div class="chip-row" role="radiogroup" aria-label="Page source" style="margin-bottom:0;">
-                           ${sourceOptions.map((opt) => `<button type="button" class="chip${activeSourcePref === opt.id ? ' active' : ''}" data-page-source="${opt.id}" role="radio" aria-checked="${activeSourcePref === opt.id ? 'true' : 'false'}"${sourceLoading ? ' disabled' : ''}>${opt.label}</button>`).join('')}
+                      ? `<p class="reader-control-note">Opened from Google Drive backups.</p>`
+                      : `<div class="reader-segmented" role="radiogroup" aria-label="Page source">
+                           ${sourceOptions.map((opt) => `<button type="button" class="reader-segment${activeSourcePref === opt.id ? ' active' : ''}" data-page-source="${opt.id}" role="radio" aria-checked="${activeSourcePref === opt.id ? 'true' : 'false'}"${sourceLoading ? ' disabled' : ''}>${opt.label}</button>`).join('')}
                          </div>
-                         ${sourceLoading ? `<div style="font-size:11px;color:var(--ink-muted);margin-top:6px;">Switching source...</div>` : ''}`}
-                </div>
+                         ${sourceLoading ? `<p class="reader-control-note">Switching source...</p>` : ''}`}
+                </section>
 
-                <div style="margin-bottom:16px;">
-                  <div style="font-size:12px;font-weight:600;color:var(--ink-muted);margin-bottom:8px;">Reading Mode</div>
-                  <div class="chip-row">
-                    ${modes.map((m) => `<button type="button" class="chip${prefs.mode === m.id ? ' active' : ''}" data-mode="${m.id}">${m.label}</button>`).join('')}
+                <section class="reader-control">
+                  <h3 class="more-group-label">Reading Mode</h3>
+                  <div class="reader-segmented" role="radiogroup" aria-label="Reading mode">
+                    ${modes.map((m) => `<button type="button" class="reader-segment${prefs.mode === m.id ? ' active' : ''}" data-mode="${m.id}" role="radio" aria-checked="${prefs.mode === m.id ? 'true' : 'false'}">${m.label}</button>`).join('')}
                   </div>
-                </div>
+                </section>
 
-                <div style="margin-bottom:16px;">
-                  <div style="font-size:12px;font-weight:600;color:var(--ink-muted);margin-bottom:8px;">Fit Mode</div>
-                  <div class="chip-row">
-                    ${fits.map((f) => `<button type="button" class="chip${prefs.fit === f.id ? ' active' : ''}" data-fit="${f.id}">${f.label}</button>`).join('')}
+                <section class="reader-control">
+                  <h3 class="more-group-label">Fit Mode</h3>
+                  <div class="reader-segmented" role="radiogroup" aria-label="Fit mode">
+                    ${fits.map((f) => `<button type="button" class="reader-segment${prefs.fit === f.id ? ' active' : ''}" data-fit="${f.id}" role="radio" aria-checked="${prefs.fit === f.id ? 'true' : 'false'}">${f.label}</button>`).join('')}
                   </div>
+                </section>
+
+                <div class="settings-group">
+                  <label class="reader-slider-row">
+                    <span class="reader-slider-label">
+                      <span>Brightness</span><span class="tnum" id="lbl-brightness">${prefs.brightness}%</span>
+                    </span>
+                    <input id="ctrl-brightness" type="range" min="60" max="120" step="1" value="${prefs.brightness}"/>
+                  </label>
+                  <label class="reader-slider-row">
+                    <span class="reader-slider-label">
+                      <span>Night Paper Tint</span><span class="tnum" id="lbl-tint">${prefs.warmTint}%</span>
+                    </span>
+                    <input id="ctrl-tint" type="range" min="0" max="55" step="1" value="${prefs.warmTint}"/>
+                  </label>
+                  <label class="reader-slider-row">
+                    <span class="reader-slider-label">
+                      <span>Auto-Scroll Speed</span><span class="tnum" id="lbl-autoscroll">${prefs.autoScrollSpeed === 0 ? 'Off' : `Speed ${prefs.autoScrollSpeed}`}</span>
+                    </span>
+                    <input id="ctrl-autoscroll" type="range" min="0" max="10" step="1" value="${prefs.autoScrollSpeed}"/>
+                  </label>
                 </div>
-
-                <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:16px;">
-                  <span style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink-muted);">
-                    <span>Brightness</span><span class="tnum" id="lbl-brightness">${prefs.brightness}%</span>
-                  </span>
-                  <input id="ctrl-brightness" type="range" min="60" max="120" step="1" value="${prefs.brightness}"/>
-                </label>
-
-                <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:16px;">
-                  <span style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink-muted);">
-                    <span>Warm Night-Paper Tint</span><span class="tnum" id="lbl-tint">${prefs.warmTint}%</span>
-                  </span>
-                  <input id="ctrl-tint" type="range" min="0" max="55" step="1" value="${prefs.warmTint}"/>
-                </label>
-
-                <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
-                  <span style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink-muted);">
-                    <span>Webtoon Auto-Scroll</span><span class="tnum" id="lbl-autoscroll">${prefs.autoScrollSpeed === 0 ? 'Off' : `Speed ${prefs.autoScrollSpeed}`}</span>
-                  </span>
-                  <input id="ctrl-autoscroll" type="range" min="0" max="10" step="1" value="${prefs.autoScrollSpeed}"/>
-                </label>
 
                 ${prefs.mode === 'webtoon' ? `
-                  <button type="button" class="btn-primary" id="reader-autoscroll-toggle" style="width:100%;display:inline-flex;align-items:center;justify-content:center;gap:6px;">
+                  <button type="button" class="btn-primary reader-autoscroll-btn" id="reader-autoscroll-toggle">
                     ${autoScrolling ? `${PAUSE_ICON}<span>Pause</span>` : `${PLAY_ICON}<span>Auto-Scroll</span>`}
                   </button>` : ''}
               </aside>`;
 
+            slot.querySelectorAll('input[type="range"]').forEach((input) => {
+                store.paintRange(input);
+                input.addEventListener('input', () => store.paintRange(input));
+            });
             slot.querySelector('#drawer-close-btn')?.addEventListener('click', () => { openDrawer = null; renderDrawer(); });
             slot.querySelectorAll('[data-page-source]').forEach((btn) => {
                 btn.addEventListener('click', () => {
@@ -828,25 +848,26 @@ export async function renderReaderView(container, params = {}) {
             const listDesc = [...chaptersAsc].reverse();
             slot.innerHTML = `
               <aside class="reader-drawer" aria-label="Chapters drawer">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-                  <h2 class="tnum" style="margin:0;font-size:17px;font-weight:600;">Chapters (${listDesc.length})</h2>
-                  <button type="button" class="btn-ghost" id="drawer-close-btn" aria-label="Close" style="width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${CLOSE_ICON}</button>
+                <div class="reader-drawer-head">
+                  <h2>Chapters<span class="browse-count tnum">${listDesc.length}</span></h2>
+                  <button type="button" class="btn-ghost reader-icon-btn" id="drawer-close-btn" aria-label="Close">${CLOSE_ICON}</button>
                 </div>
-                <div style="overflow-y:auto;max-height:calc(100vh - 100px);display:flex;flex-direction:column;gap:2px;">
+                <div class="reader-chapter-list">
                   ${listDesc.map((ch) => {
                       const active = isDriveOnlyMode
                           ? String(ch.id) === String(driveFileId)
                           : Number(ch.id) === chapterId;
                       const label = ch.name || (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
                       return `
-                        <button type="button" data-jump-chapter="${store.escapeHtml(ch.id)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:none;text-align:left;cursor:pointer;background:${active ? 'var(--primary-container)' : 'transparent'};color:${active ? 'var(--on-primary-container)' : 'inherit'};opacity:${ch.isRead && !active ? '0.6' : '1'};">
-                          <span style="font-size:13px;font-weight:${active ? '600' : '500'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(label)}</span>
-                          ${ch.isDownloaded ? `<span style="font-size:11px;color:var(--tertiary);flex:0 0 auto;">DL</span>` : ''}
-                          ${isDriveOnlyMode ? `<span style="font-size:11px;color:var(--primary);flex:0 0 auto;">Drive</span>` : ''}
+                        <button type="button" class="reader-chapter-row${active ? ' active' : ''}${ch.isRead && !active ? ' is-read' : ''}" data-jump-chapter="${store.escapeHtml(ch.id)}"${active ? ' aria-current="true"' : ''}>
+                          <span class="reader-chapter-name">${store.escapeHtml(label)}</span>
+                          ${ch.isDownloaded ? `<span class="reader-chapter-glyph" title="Downloaded" aria-label="Downloaded">${DOWNLOADED_ICON}</span>` : ''}
+                          ${isDriveOnlyMode ? `<span class="reader-chapter-tag">Drive</span>` : ''}
                         </button>`;
                   }).join('')}
                 </div>
               </aside>`;
+            slot.querySelector('.reader-chapter-row.active')?.scrollIntoView?.({ block: 'center' });
             slot.querySelector('#drawer-close-btn')?.addEventListener('click', () => { openDrawer = null; renderDrawer(); });
             slot.querySelectorAll('[data-jump-chapter]').forEach((btn) => {
                 btn.addEventListener('click', () => {
@@ -991,30 +1012,30 @@ export async function renderReaderView(container, params = {}) {
         <div class="reader-warm-tint" id="reader-warm-tint"></div>
 
         <header class="reader-hud-top" id="reader-hud-top">
-          <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-            <button type="button" class="btn-ghost" id="reader-back-btn" aria-label="${isDriveOnlyMode ? 'Back to Drive Library' : 'Back to series'}" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;">${BACK_ICON}</button>
-            <div style="min-width:0;">
-              <div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${mangaTitle}</div>
-              <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${chapterTitle}</div>
+          <div class="reader-hud-title">
+            <button type="button" class="btn-ghost reader-icon-btn" id="reader-back-btn" aria-label="${isDriveOnlyMode ? 'Back to Drive Library' : 'Back to series'}">${BACK_ICON}</button>
+            <div class="reader-hud-names">
+              <div class="reader-hud-manga">${mangaTitle}</div>
+              <div class="reader-hud-chapter">${chapterTitle}</div>
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex:0 0 auto;">
+          <div class="reader-hud-actions">
             <span class="reader-incognito-pill" id="reader-incognito-pill"${incognitoActive ? '' : ' hidden'} title="Incognito mode: reading progress is not saved">Incognito</span>
             <button type="button" class="chip reader-source-pill ${pillMeta.cls}" data-source-pill="${pageSource}" title="Change page source" aria-label="Page source: ${pillMeta.label}. Click to change.">${pillMeta.label}</button>
-            <button type="button" class="btn-ghost" id="reader-bookmark-panel-btn" aria-label="Bookmark Panel" title="Bookmark Panel" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${BOOKMARK_ICON}</button>
-            <button type="button" class="btn-ghost" id="reader-chapters-btn" aria-label="Chapters" title="Chapters" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${LIST_ICON}</button>
-            <button type="button" class="btn-ghost" id="reader-controls-btn" aria-label="Quick controls" title="Quick controls" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;">${SLIDERS_ICON}</button>
+            <button type="button" class="btn-ghost reader-icon-btn" id="reader-bookmark-panel-btn" aria-label="Bookmark Panel" title="Bookmark Panel">${BOOKMARK_ICON}</button>
+            <button type="button" class="btn-ghost reader-icon-btn" id="reader-chapters-btn" aria-label="Chapters" title="Chapters">${LIST_ICON}</button>
+            <button type="button" class="btn-ghost reader-icon-btn" id="reader-controls-btn" aria-label="Quick controls" title="Quick controls">${SLIDERS_ICON}</button>
           </div>
         </header>
 
         <footer class="reader-hud-bottom" id="reader-hud-bottom">
-          <button type="button" class="btn-secondary" id="reader-prev-ch"${prev ? '' : ' disabled'} style="padding:6px 12px;flex:0 0 auto;">Prev Ch</button>
-          <input id="reader-scrubber" type="range" min="1" max="${Math.max(1, pages.length)}" value="${Math.max(1, currentPage + 1)}" style="flex:1;min-width:120px;" aria-label="Page scrubber"/>
-          <span class="tnum" id="reader-page-counter" style="font-size:12px;font-weight:600;min-width:54px;text-align:center;flex:0 0 auto;"></span>
-          <button type="button" class="btn-secondary" id="reader-next-ch"${next ? '' : ' disabled'} style="padding:6px 12px;flex:0 0 auto;">Next Ch</button>
+          <button type="button" class="btn-ghost reader-step-btn" id="reader-prev-ch"${prev ? '' : ' disabled'} aria-label="Previous chapter" title="Previous chapter">${PREV_ICON}<span>Prev</span></button>
+          <input id="reader-scrubber" type="range" min="1" max="${Math.max(1, pages.length)}" value="${Math.max(1, currentPage + 1)}" aria-label="Page scrubber"/>
+          <span class="tnum" id="reader-page-counter"></span>
+          <button type="button" class="btn-ghost reader-step-btn" id="reader-next-ch"${next ? '' : ' disabled'} aria-label="Next chapter" title="Next chapter"><span>Next</span>${NEXT_ICON}</button>
         </footer>
 
-        <div id="reader-page-pill" class="tnum" style="position:fixed;right:18px;bottom:18px;padding:6px 12px;border-radius:999px;background:var(--hud-bg);color:var(--ink);border:1px solid var(--outline-variant);font-size:12px;font-weight:600;pointer-events:none;z-index:68;transition:opacity 180ms;"></div>
+        <div id="reader-page-pill" class="tnum"></div>
         <div id="reader-drawer-slot"></div>
       </div>
     `;

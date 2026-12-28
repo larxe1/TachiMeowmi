@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
@@ -52,6 +51,9 @@ import eu.kanade.presentation.reader.components.ChapterNavigator
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import tachiyomi.presentation.core.components.material.MeowmiSliderThumb
+import tachiyomi.presentation.core.components.material.MeowmiSliderTrack
+import tachiyomi.presentation.core.components.material.meowmiSliderColors
 import tachiyomi.presentation.core.components.material.padding
 import kotlin.math.roundToInt
 
@@ -309,6 +311,7 @@ private fun EditorialScrubberRow(
         it.value = safeCurrent.toFloat()
     }
 
+    val sliderColors = meowmiSliderColors()
     val interactionSource = remember { MutableInteractionSource() }
     val sliderDragged by interactionSource.collectIsDraggedAsState()
     LaunchedEffect(safeCurrent) {
@@ -342,13 +345,9 @@ private fun EditorialScrubberRow(
                 onValueChange = { onPageIndexChange((it.roundToInt() - 1).coerceIn(0, totalPages - 1)) },
                 onValueChangeFinished = onPageIndexChangeFinished,
                 interactionSource = interactionSource,
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    activeTickColor = Color.Transparent,
-                    inactiveTickColor = Color.Transparent,
-                ),
+                colors = sliderColors,
+                thumb = { MeowmiSliderThumb(interactionSource = interactionSource, colors = sliderColors) },
+                track = { MeowmiSliderTrack(sliderState = it, colors = sliderColors) },
             )
 
             Text(

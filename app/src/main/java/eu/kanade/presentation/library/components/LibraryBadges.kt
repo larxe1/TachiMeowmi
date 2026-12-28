@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +31,12 @@ private val DarkBadgeScrim = Color(0xD1111318)
 private val LightBadgeScrim = Color(0xD9FFFFFF)
 private val PillBadgeShape = RoundedCornerShape(6.dp)
 
+// Unread and downloaded marks sit on artwork of any colour, so they keep one dark ink in every theme
+private val InkBadge = Color(0xE6111318)
+private val InkBadgeContent = Color(0xFFF4F2EE)
+private val InkBadgeDot = Color(0xFFF45D58)
+private val InkBadgeShape = RoundedCornerShape(999.dp)
+
 @Composable
 private fun floatingScrimColor(): Color {
     return if (MaterialTheme.colorScheme.background.luminance() > 0.5f) {
@@ -44,20 +51,15 @@ internal fun DownloadsBadge(count: Int) {
     if (count > 0) {
         Box(
             modifier = Modifier
-                .size(22.dp)
+                .size(20.dp)
                 .clip(CircleShape)
-                .background(floatingScrimColor())
-                .border(
-                    width = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    shape = CircleShape,
-                ),
+                .background(InkBadge),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = MaterialSymbols.Rounded.Check,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.tertiary,
+                tint = InkBadgeContent,
                 modifier = Modifier.size(13.dp),
             )
         }
@@ -67,20 +69,26 @@ internal fun DownloadsBadge(count: Int) {
 @Composable
 internal fun UnreadBadge(count: Long) {
     if (count > 0) {
-        Box(
+        Row(
             modifier = Modifier
-                .clip(PillBadgeShape)
-                .background(MaterialTheme.colorScheme.primary)
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-            contentAlignment = Alignment.Center,
+                .clip(InkBadgeShape)
+                .background(InkBadge)
+                .padding(start = 6.dp, top = 2.dp, end = 7.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .background(InkBadgeDot, CircleShape),
+            )
             Text(
                 text = "$count",
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.Bold,
                     fontFeatureSettings = "tnum",
                 ),
-                color = MaterialTheme.colorScheme.onPrimary,
+                color = InkBadgeContent,
                 maxLines = 1,
             )
         }

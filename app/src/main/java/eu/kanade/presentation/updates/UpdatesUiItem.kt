@@ -1,6 +1,6 @@
 package eu.kanade.presentation.updates
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,11 +15,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,13 +27,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import eu.kanade.presentation.components.MeowmiGroupLabel
+import eu.kanade.presentation.components.MeowmiGroupSegment
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadIndicator
@@ -48,8 +49,6 @@ import mihon.icons.materialsymbols.roundedfilled.Bookmark
 import mihon.icons.materialsymbols.roundedfilled.Circle
 import tachiyomi.domain.updates.model.UpdatesWithRelations
 import tachiyomi.i18n.MR
-import tachiyomi.presentation.core.components.ListGroupHeader
-import tachiyomi.presentation.core.components.material.DISABLED_ALPHA
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -77,7 +76,6 @@ internal fun UpdatesLastUpdatedHeader(
             text = stringResource(MR.strings.updates_last_update_info, relativeTimeSpanString(lastUpdated)),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontStyle = FontStyle.Italic,
         )
     }
 }
@@ -90,24 +88,24 @@ internal fun LazyListScope.updatesUiItems(
     onClickUpdate: (UpdatesItem) -> Unit,
     onDownloadChapter: (List<UpdatesItem>, ChapterDownloadAction) -> Unit,
 ) {
-    items(
+    itemsIndexed(
         items = uiModels,
-        contentType = {
-            when (it) {
+        contentType = { _, model ->
+            when (model) {
                 is UpdatesUiModel.Header -> "header"
                 is UpdatesUiModel.Item -> "item"
             }
         },
-        key = {
-            when (it) {
-                is UpdatesUiModel.Header -> "updatesHeader-${it.hashCode()}"
-                is UpdatesUiModel.Item -> "updates-${it.item.update.mangaId}-${it.item.update.chapterId}"
+        key = { _, model ->
+            when (model) {
+                is UpdatesUiModel.Header -> "updatesHeader-${model.hashCode()}"
+                is UpdatesUiModel.Item -> "updates-${model.item.update.mangaId}-${model.item.update.chapterId}"
             }
         },
-    ) { item ->
+    ) { index, item ->
         when (item) {
             is UpdatesUiModel.Header -> {
-                ListGroupHeader(
+                MeowmiGroupLabel(
                     modifier = Modifier.animateItem(),
                     text = relativeDateText(item.date),
                 )
@@ -116,6 +114,9 @@ internal fun LazyListScope.updatesUiItems(
                 val updatesItem = item.item
                 UpdatesUiItem(
                     modifier = Modifier.animateItem(),
+                    // A day's rows join into one card: the neighbours decide which corners are rounded
+                    isFirst = uiModels.getOrNull(index - 1) !is UpdatesUiModel.Item,
+                    isLast = uiModels.getOrNull(index + 1) !is UpdatesUiModel.Item,
                     update = updatesItem.update,
                     selected = updatesItem.selected,
                     readProgress = updatesItem.update.lastPageRead
@@ -149,6 +150,8 @@ internal fun LazyListScope.updatesUiItems(
 
 @Composable
 private fun UpdatesUiItem(
+    isFirst: Boolean,
+    isLast: Boolean,
     update: UpdatesWithRelations,
     selected: Boolean,
     readProgress: String?,
@@ -162,31 +165,25 @@ private fun UpdatesUiItem(
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
-    val textAlpha = if (update.read) DISABLED_ALPHA else 1f
+    val textAlpha = if (update.read) READ_TEXT_ALPHA else 1f
 
     val coverShape = RoundedCornerShape(8.dp)
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-            },
-        ),
+    MeowmiGroupSegment(
+        isFirst = isFirst,
+        isLast = isLast,
+        modifier = modifier.padding(horizontal = 16.dp),
+        dividerStartIndent = 64.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(
+                    if (selected) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    } else {
+                        Color.Transparent
+                    },
+                )
                 .combinedClickable(
                     onClick = onClick,
                     onLongClick = {
@@ -264,7 +261,7 @@ private fun UpdatesUiItem(
                             text = readProgress,
                             maxLines = 1,
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = DISABLED_ALPHA),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -281,3 +278,6 @@ private fun UpdatesUiItem(
         }
     }
 }
+
+// Read rows stay legible: dimmed, not greyed out
+private const val READ_TEXT_ALPHA = 0.6f

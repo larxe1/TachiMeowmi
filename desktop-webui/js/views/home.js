@@ -462,7 +462,7 @@ export async function renderHomeView(container) {
                 <input id="home-search" class="search-input" type="search" placeholder="Filter library" value="${store.escapeHtml(searchQuery)}" aria-label="Filter library" aria-keyshortcuts="Control+k Meta+k /"/>
                 <kbd aria-hidden="true">Ctrl K</kbd>
               </label>
-              <select id="home-sort" class="search-input" aria-label="Sort library">
+              <select id="home-sort" class="settings-select" aria-label="Sort library">
                 <option value="lastRead"${sortBy === 'lastRead' ? ' selected' : ''}>Last Read</option>
                 <option value="title"${sortBy === 'title' ? ' selected' : ''}>Title A-Z</option>
                 <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>

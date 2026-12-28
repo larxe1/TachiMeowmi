@@ -1678,19 +1678,25 @@ export async function renderMoreView(container, params = {}) {
         container.querySelector('#set-reader-fit')?.addEventListener('change', (e) => {
             store.setReaderPrefs({ fit: e.target.value });
         });
+        store.paintRange(container.querySelector('#set-reader-brightness'));
         container.querySelector('#set-reader-brightness')?.addEventListener('input', (e) => {
+            store.paintRange(e.target);
             const v = Number(e.target.value);
             store.setReaderPrefs({ brightness: v });
             const lbl = container.querySelector('#lbl-set-brightness');
             if (lbl) lbl.textContent = `${v}%`;
         });
+        store.paintRange(container.querySelector('#set-reader-tint'));
         container.querySelector('#set-reader-tint')?.addEventListener('input', (e) => {
+            store.paintRange(e.target);
             const v = Number(e.target.value);
             store.setReaderPrefs({ warmTint: v });
             const lbl = container.querySelector('#lbl-set-tint');
             if (lbl) lbl.textContent = `${v}%`;
         });
+        store.paintRange(container.querySelector('#set-reader-autoscroll'));
         container.querySelector('#set-reader-autoscroll')?.addEventListener('input', (e) => {
+            store.paintRange(e.target);
             const v = Number(e.target.value);
             store.setReaderPrefs({ autoScrollSpeed: v });
             const lbl = container.querySelector('#lbl-set-autoscroll');

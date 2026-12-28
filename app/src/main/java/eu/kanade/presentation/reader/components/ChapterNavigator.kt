@@ -19,7 +19,6 @@ import androidx.compose.material3.IconButtonColors
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalSlider
@@ -52,6 +51,9 @@ import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.SkipNext
 import mihon.icons.materialsymbols.rounded.SkipPrevious
 import tachiyomi.i18n.MR
+import tachiyomi.presentation.core.components.material.MeowmiSliderThumb
+import tachiyomi.presentation.core.components.material.MeowmiSliderTrack
+import tachiyomi.presentation.core.components.material.meowmiSliderColors
 import tachiyomi.presentation.core.i18n.stringResource
 import kotlin.math.roundToInt
 
@@ -183,13 +185,7 @@ fun HorizontalChapterNavigator(
         fontFeatureSettings = "tnum",
         fontWeight = FontWeight.SemiBold,
     )
-    val sliderColors = SliderDefaults.colors(
-        thumbColor = MaterialTheme.colorScheme.primary,
-        activeTrackColor = MaterialTheme.colorScheme.primary,
-        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-        activeTickColor = Color.Transparent,
-        inactiveTickColor = Color.Transparent,
-    )
+    val sliderColors = meowmiSliderColors()
 
     // We explicitly handle direction based on the reader viewer rather than the system direction
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -238,6 +234,10 @@ fun HorizontalChapterNavigator(
                             onValueChangeFinished = onPageChangeFinished,
                             interactionSource = interactionSource,
                             colors = sliderColors,
+                            thumb = {
+                                MeowmiSliderThumb(interactionSource = interactionSource, colors = sliderColors)
+                            },
+                            track = { MeowmiSliderTrack(sliderState = it, colors = sliderColors) },
                         )
 
                         Text(text = totalPages.toString(), style = pageStyle)
@@ -285,13 +285,7 @@ fun VerticalChapterNavigator(
         fontFeatureSettings = "tnum",
         fontWeight = FontWeight.SemiBold,
     )
-    val sliderColors = SliderDefaults.colors(
-        thumbColor = MaterialTheme.colorScheme.primary,
-        activeTrackColor = MaterialTheme.colorScheme.primary,
-        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-        activeTickColor = Color.Transparent,
-        inactiveTickColor = Color.Transparent,
-    )
+    val sliderColors = meowmiSliderColors()
 
     Column(
         modifier = modifier
@@ -332,6 +326,10 @@ fun VerticalChapterNavigator(
                     onValueChangeFinished = onPageChangeFinished,
                     interactionSource = interactionSource,
                     colors = sliderColors,
+                    thumb = {
+                        MeowmiSliderThumb(interactionSource = interactionSource, colors = sliderColors)
+                    },
+                    track = { MeowmiSliderTrack(sliderState = it, colors = sliderColors, vertical = true) },
                 )
 
                 Text(text = totalPages.toString(), style = pageStyle)

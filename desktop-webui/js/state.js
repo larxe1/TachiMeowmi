@@ -288,6 +288,16 @@ export const store = {
         window.location.hash = target.startsWith('#') ? target : `#${target}`;
     },
 
+    // Fills the track of a themed range input up to its current value.
+    paintRange(input) {
+        if (!input || !input.style || typeof input.style.setProperty !== 'function') return;
+        const min = Number(input.min) || 0;
+        const max = Number(input.max) || 100;
+        const value = Number(input.value) || 0;
+        const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
+        input.style.setProperty('--range-fill', `${pct}%`);
+    },
+
     escapeHtml(str) {
         return String(str ?? '')
             .replace(/&/g, '&amp;')

@@ -479,13 +479,13 @@ private fun ContinueReadingCard(
                             modifier = Modifier
                                 .size(20.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.tertiaryContainer),
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = MaterialSymbols.Rounded.Check,
                                 contentDescription = stringResource(R.string.meowmi_home_downloaded_desc),
-                                tint = MaterialTheme.colorScheme.tertiary,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(12.dp),
                             )
                         }

@@ -133,7 +133,7 @@ export async function renderUpdatesView(container) {
         const btn = container.querySelector('#updates-trigger-btn');
         if (btn) {
             btn.disabled = updateStatus.isRunning;
-            btn.innerHTML = `${REFRESH_ICON}<span>${updateStatus.isRunning ? 'Updating...' : 'Update Library'}</span>`;
+            btn.innerHTML = `${REFRESH_ICON}<span>${updateStatus.isRunning ? 'Checking...' : 'Check Updates'}</span>`;
         }
         if (!slot) return;
         if (!updateStatus.isRunning) {
@@ -144,10 +144,10 @@ export async function renderUpdatesView(container) {
         const done = Math.min(total || updateStatus.finishedJobs, Math.max(0, updateStatus.finishedJobs));
         const pct = total > 0 ? Math.round((done / total) * 100) : 12;
         slot.innerHTML = `
-          <div class="section-card" style="padding:14px 16px;margin-bottom:16px;display:flex;flex-direction:column;gap:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">
-              <span style="font-weight:600;">Checking library for new chapters</span>
-              <span class="tnum" style="color:var(--ink-muted);">${total > 0 ? `${done} / ${total}` : 'Starting...'}</span>
+          <div class="updates-progress" role="status">
+            <div class="updates-progress-line">
+              <span>Checking library</span>
+              <span class="tnum">${total > 0 ? `${done} / ${total}` : 'Starting...'}</span>
             </div>
             <div class="progress-bar">
               <div class="progress-bar-fill" style="width:${pct}%;"></div>
@@ -195,92 +195,87 @@ export async function renderUpdatesView(container) {
         updateStatus = normalizeStatus(statusRes);
     }
 
+    function renderEmpty(title) {
+        return `
+          <div class="updates-empty">
+            <img src="/icons/icon-192.png" width="56" height="56" alt="" aria-hidden="true">
+            <h2>${title}</h2>
+          </div>`;
+    }
+
+    function renderCover(mangaId, coverUrl) {
+        return `
+          <a class="update-row-cover" href="#manga/${encodeURIComponent(mangaId)}" tabindex="-1" aria-hidden="true">
+            ${coverUrl ? `<img src="${store.escapeHtml(coverUrl)}" alt="" loading="lazy"/>` : ''}
+          </a>`;
+    }
+
+    function renderDayGroups(groups, renderRow) {
+        return `
+          <div class="browse-groups">
+            ${groups.map(([day, items]) => `
+              <section class="browse-group">
+                <div class="browse-group-head">
+                  <h2 class="more-group-label">${store.escapeHtml(day)}<span class="browse-count tnum">${items.length}</span></h2>
+                </div>
+                <div class="settings-group">
+                  ${items.map(renderRow).join('')}
+                </div>
+              </section>`).join('')}
+          </div>`;
+    }
+
     function renderUpdatesList() {
-        if (updates.length === 0) {
-            return `
-              <div class="empty-state">
-                <h2 style="margin:0 0 6px;font-size:18px;font-weight:600;">No recent updates</h2>
-                <p style="margin:0 0 16px;color:var(--ink-muted);font-size:14px;">Run a library update to check for new chapters.</p>
-              </div>`;
-        }
+        if (updates.length === 0) return renderEmpty('No recent updates');
         const groups = groupByDay(updates, (ch) => toEpochMs(ch.fetchedAt || ch.uploadDate));
-        return groups.map(([day, items]) => `
-          <section class="section-card" style="padding:8px 0;margin-bottom:16px;">
-            <div style="padding:8px 16px 10px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-muted);">${store.escapeHtml(day)}</div>
-            <div class="divider"></div>
-            ${items.map((ch, idx) => {
-                const manga = ch.manga || {};
-                const cover = resolveAssetUrl(manga.thumbnailUrl);
-                const mangaTitle = store.escapeHtml(manga.title || 'Unknown series');
-                const chLabel = ch.name
-                    ? store.escapeHtml(ch.name)
-                    : (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
-                const ts = store.formatRelativeTime(toEpochMs(ch.fetchedAt || ch.uploadDate));
-                const isDownloaded = Boolean(ch.isDownloaded);
-                const isRead = Boolean(ch.isRead);
-                return `
-                  <div class="list-row" style="display:flex;align-items:center;gap:12px;padding:10px 16px;${isRead ? 'opacity:0.62;' : ''}">
-                    <a href="#manga/${encodeURIComponent(manga.id)}" style="flex:0 0 auto;display:block;">
-                      ${cover
-                          ? `<img src="${store.escapeHtml(cover)}" alt="${mangaTitle}" loading="lazy" style="width:42px;aspect-ratio:2/3;object-fit:cover;border-radius:6px;display:block;"/>`
-                          : `<div style="width:42px;aspect-ratio:2/3;border-radius:6px;background:var(--surface-highest);"></div>`}
-                    </a>
-                    <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;">
-                      <a href="#manga/${encodeURIComponent(manga.id)}" style="color:inherit;text-decoration:none;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${mangaTitle}</a>
-                      <div class="tnum" style="font-size:13px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                        ${chLabel}${ts ? ` · ${store.escapeHtml(ts)}` : ''}
-                      </div>
-                    </div>
-                    <div style="flex:0 0 auto;display:flex;align-items:center;gap:8px;">
-                      <button type="button" class="btn-ghost" data-dl-chapter="${ch.id}" data-downloaded="${isDownloaded ? '1' : '0'}" title="${isDownloaded ? 'Downloaded' : 'Download chapter'}" aria-label="${isDownloaded ? 'Downloaded' : 'Download chapter'}" style="width:36px;height:36px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${isDownloaded ? 'var(--tertiary)' : 'inherit'};">
-                        ${isDownloaded ? CHECK_ICON : DOWNLOAD_ICON}
-                      </button>
-                      <button type="button" class="btn-secondary" data-read-manga="${manga.id}" data-read-chapter="${ch.id}" style="padding:7px 14px;">Read</button>
-                    </div>
-                  </div>
-                  ${idx < items.length - 1 ? '<div class="divider"></div>' : ''}`;
-            }).join('')}
-          </section>`).join('');
+        return renderDayGroups(groups, (ch) => {
+            const manga = ch.manga || {};
+            const mangaTitle = store.escapeHtml(manga.title || 'Unknown series');
+            const chLabel = ch.name
+                ? store.escapeHtml(ch.name)
+                : (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
+            const ts = store.formatRelativeTime(toEpochMs(ch.fetchedAt || ch.uploadDate));
+            const isDownloaded = Boolean(ch.isDownloaded);
+            const isRead = Boolean(ch.isRead);
+            const dlLabel = isDownloaded ? 'Downloaded' : 'Download chapter';
+            return `
+              <div class="browse-row update-row${isRead ? ' is-read' : ''}">
+                ${renderCover(manga.id, resolveAssetUrl(manga.thumbnailUrl))}
+                <div class="browse-row-text">
+                  <a class="browse-row-title" href="#manga/${encodeURIComponent(manga.id)}">${mangaTitle}</a>
+                  <div class="browse-row-meta">${isRead ? '' : '<span class="update-dot" aria-hidden="true"></span>'}${chLabel}${ts ? ` · ${store.escapeHtml(ts)}` : ''}</div>
+                </div>
+                <div class="browse-row-actions">
+                  <button type="button" class="btn-ghost update-row-icon${isDownloaded ? ' is-done' : ''}" data-dl-chapter="${ch.id}" data-downloaded="${isDownloaded ? '1' : '0'}" title="${dlLabel}" aria-label="${dlLabel}">
+                    ${isDownloaded ? CHECK_ICON : DOWNLOAD_ICON}
+                  </button>
+                  <button type="button" class="btn-secondary update-row-action" data-read-manga="${manga.id}" data-read-chapter="${ch.id}">Read</button>
+                </div>
+              </div>`;
+        });
     }
 
     function renderHistoryList() {
-        if (historyItems.length === 0) {
-            return `
-              <div class="empty-state">
-                <h2 style="margin:0 0 6px;font-size:18px;font-weight:600;">No reading history yet</h2>
-                <p style="margin:0;color:var(--ink-muted);font-size:14px;">Chapters you open will appear here.</p>
-              </div>`;
-        }
+        if (historyItems.length === 0) return renderEmpty('No reading history yet');
         const groups = groupByDay(historyItems, (m) => toEpochMs(m.lastReadChapter.lastReadAt));
-        return groups.map(([day, items]) => `
-          <section class="section-card" style="padding:8px 0;margin-bottom:16px;">
-            <div style="padding:8px 16px 10px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-muted);">${store.escapeHtml(day)}</div>
-            <div class="divider"></div>
-            ${items.map((m, idx) => {
-                const ch = m.lastReadChapter;
-                const cover = resolveAssetUrl(m.thumbnailUrl);
-                const title = store.escapeHtml(m.title || 'Untitled');
-                const chNum = ch.chapterNumber > 0 ? `Ch. ${store.formatChapterNum(ch.chapterNumber)}` : (ch.name || 'Chapter');
-                const pageStr = ch.pageCount > 0 ? ` · Page ${Math.min(ch.pageCount, (Number(ch.lastPageRead) || 0) + 1)} / ${ch.pageCount}` : '';
-                const ts = store.formatRelativeTime(toEpochMs(ch.lastReadAt));
-                return `
-                  <div class="list-row" style="display:flex;align-items:center;gap:12px;padding:10px 16px;">
-                    <a href="#manga/${encodeURIComponent(m.id)}" style="flex:0 0 auto;display:block;">
-                      ${cover
-                          ? `<img src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy" style="width:42px;aspect-ratio:2/3;object-fit:cover;border-radius:6px;display:block;"/>`
-                          : `<div style="width:42px;aspect-ratio:2/3;border-radius:6px;background:var(--surface-highest);"></div>`}
-                    </a>
-                    <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;">
-                      <a href="#manga/${encodeURIComponent(m.id)}" style="color:inherit;text-decoration:none;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${title}</a>
-                      <div class="tnum" style="font-size:13px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                        ${store.escapeHtml(chNum)}${store.escapeHtml(pageStr)}${ts ? ` · ${store.escapeHtml(ts)}` : ''}
-                      </div>
-                    </div>
-                    <button type="button" class="btn-primary" data-read-manga="${m.id}" data-read-chapter="${ch.id}" style="padding:7px 14px;flex:0 0 auto;">Resume</button>
-                  </div>
-                  ${idx < items.length - 1 ? '<div class="divider"></div>' : ''}`;
-            }).join('')}
-          </section>`).join('');
+        return renderDayGroups(groups, (m) => {
+            const ch = m.lastReadChapter;
+            const title = store.escapeHtml(m.title || 'Untitled');
+            const chNum = ch.chapterNumber > 0 ? `Ch. ${store.formatChapterNum(ch.chapterNumber)}` : (ch.name || 'Chapter');
+            const pageStr = ch.pageCount > 0 ? ` · Page ${Math.min(ch.pageCount, (Number(ch.lastPageRead) || 0) + 1)} / ${ch.pageCount}` : '';
+            const ts = store.formatRelativeTime(toEpochMs(ch.lastReadAt));
+            return `
+              <div class="browse-row update-row">
+                ${renderCover(m.id, resolveAssetUrl(m.thumbnailUrl))}
+                <div class="browse-row-text">
+                  <a class="browse-row-title" href="#manga/${encodeURIComponent(m.id)}">${title}</a>
+                  <div class="browse-row-meta">${store.escapeHtml(chNum)}${store.escapeHtml(pageStr)}${ts ? ` · ${store.escapeHtml(ts)}` : ''}</div>
+                </div>
+                <div class="browse-row-actions">
+                  <button type="button" class="btn-secondary update-row-action" data-read-manga="${m.id}" data-read-chapter="${ch.id}">Resume</button>
+                </div>
+              </div>`;
+        });
     }
 
     function renderBody() {
@@ -315,29 +310,32 @@ export async function renderUpdatesView(container) {
     }
 
     container.innerHTML = `
-      <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-        <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
-          <h1 style="margin:0;">Updates</h1>
+      <div class="page-header updates-header">
+        <div class="updates-header-title">
+          <h1>Updates</h1>
           <div class="pill-tabs" role="tablist" aria-label="Updates view">
-            <button type="button" class="pill-tab active" data-tab="updates">Updates</button>
-            <button type="button" class="pill-tab" data-tab="history">History</button>
+            <button type="button" class="pill-tab active" data-tab="updates" role="tab" aria-selected="true">Updates</button>
+            <button type="button" class="pill-tab" data-tab="history" role="tab" aria-selected="false">History</button>
           </div>
         </div>
-        <button type="button" class="btn-primary" id="updates-trigger-btn" style="display:inline-flex;align-items:center;gap:8px;">
+        <button type="button" class="btn-primary" id="updates-trigger-btn">
           ${REFRESH_ICON}
-          <span>Update Library</span>
+          <span>Check Updates</span>
         </button>
       </div>
       <div id="updates-progress-slot"></div>
       <div id="updates-body">
-        <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading updates...</div>
+        <div class="browse-loading">Loading updates...</div>
       </div>
     `;
 
     container.querySelectorAll('.pill-tab').forEach((tabBtn) => {
         tabBtn.addEventListener('click', () => {
             activeTab = tabBtn.dataset.tab || 'updates';
-            container.querySelectorAll('.pill-tab').forEach((b) => b.classList.toggle('active', b === tabBtn));
+            container.querySelectorAll('.pill-tab').forEach((b) => {
+                b.classList.toggle('active', b === tabBtn);
+                b.setAttribute('aria-selected', String(b === tabBtn));
+            });
             renderBody();
         });
     });
@@ -357,7 +355,7 @@ export async function renderUpdatesView(container) {
     async function init() {
         const body = container.querySelector('#updates-body');
         if (body) {
-            body.innerHTML = `<div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading updates...</div>`;
+            body.innerHTML = '<div class="browse-loading">Loading updates...</div>';
         }
         try {
             await loadData();
