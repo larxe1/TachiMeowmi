@@ -58,6 +58,7 @@ import eu.kanade.presentation.manga.components.MangaActionRow
 import eu.kanade.presentation.manga.components.MangaBottomActionMenu
 import eu.kanade.presentation.manga.components.MangaChapterListItem
 import eu.kanade.presentation.manga.components.MangaInfoBox
+import eu.kanade.presentation.manga.components.MangaPrimaryActions
 import eu.kanade.presentation.manga.components.MangaToolbar
 import eu.kanade.presentation.manga.components.MissingChapterCountListItem
 import eu.kanade.presentation.util.formatChapterNumber
@@ -300,6 +301,12 @@ private fun MangaScreenSmallImpl(
         onAllChapterSelected(false)
     }
 
+    val readLabel = if (state.hasUnreadChapters) {
+        stringResource(if (state.hasReadChapters) MR.strings.action_resume else MR.strings.action_start)
+    } else {
+        null
+    }
+
     Scaffold(
         topBar = {
             val isFirstItemVisible by remember {
@@ -349,7 +356,11 @@ private fun MangaScreenSmallImpl(
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         floatingActionButton = {
-            val isFABVisible = state.hasUnreadChapters && !isAnySelected
+            // The header already carries the read button, so the FAB only takes over once it scrolls away
+            val isHeaderGone by remember {
+                derivedStateOf { chapterListState.firstVisibleItemIndex > 0 }
+            }
+            val isFABVisible = state.hasUnreadChapters && !isAnySelected && isHeaderGone
             SmallExtendedFloatingActionButton(
                 text = {
                     Text(
@@ -406,6 +417,15 @@ private fun MangaScreenSmallImpl(
                             isStubSource = remember { state.source is StubSource },
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
+                            actions = {
+                                MangaPrimaryActions(
+                                    favorite = state.manga.favorite,
+                                    readLabel = readLabel,
+                                    onReadClicked = onContinueReading,
+                                    onAddToLibraryClicked = onAddToLibraryClicked,
+                                    onEditCategory = onEditCategoryClicked,
+                                )
+                            },
                         )
                     }
 
@@ -414,16 +434,13 @@ private fun MangaScreenSmallImpl(
                         contentType = MangaScreenItem.ACTION_ROW,
                     ) {
                         MangaActionRow(
-                            favorite = state.manga.favorite,
                             trackingCount = state.trackingCount,
                             nextUpdate = nextUpdate,
                             isUserIntervalMode = state.manga.fetchInterval < 0,
-                            onAddToLibraryClicked = onAddToLibraryClicked,
                             onWebViewClicked = onWebViewClicked,
                             onWebViewLongClicked = onWebViewLongClicked,
                             onTrackingClicked = onTrackingClicked,
                             onEditIntervalClicked = onEditIntervalClicked,
-                            onEditCategory = onEditCategoryClicked,
                         )
                     }
 
@@ -444,7 +461,7 @@ private fun MangaScreenSmallImpl(
                         contentType = MangaScreenItem.DESCRIPTION_WITH_TAG,
                     ) {
                         ExpandableMangaDescription(
-                            defaultExpandState = state.isFromSource,
+                            defaultExpandState = false,
                             description = state.manga.description,
                             tagsProvider = { state.manga.genre },
                             notes = state.manga.notes,
@@ -567,6 +584,12 @@ fun MangaScreenLargeImpl(
         onAllChapterSelected(false)
     }
 
+    val readLabel = if (state.hasUnreadChapters) {
+        stringResource(if (state.hasReadChapters) MR.strings.action_resume else MR.strings.action_start)
+    } else {
+        null
+    }
+
     Scaffold(
         topBar = {
             MangaToolbar(
@@ -591,8 +614,7 @@ fun MangaScreenLargeImpl(
             )
         },
         bottomBar = {
-            // Aligned by its own modifier: a wrapper would always be laid out, and the scaffold then drops the
-            // navigation bar inset under the FAB
+            // Aligned by its own modifier so the scaffold keeps the navigation bar inset
             SharedMangaBottomActionMenu(
                 selected = state.selectedChapters,
                 onMultiBookmarkClicked = onMultiBookmarkClicked,
@@ -607,28 +629,6 @@ fun MangaScreenLargeImpl(
             )
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        floatingActionButton = {
-            val isFABVisible = state.hasUnreadChapters && !isAnySelected
-            SmallExtendedFloatingActionButton(
-                text = {
-                    Text(
-                        text = stringResource(
-                            if (state.hasReadChapters) MR.strings.action_resume else MR.strings.action_start,
-                        ),
-                    )
-                },
-                icon = { Icon(imageVector = MaterialSymbols.RoundedFilled.PlayArrow, contentDescription = null) },
-                onClick = onContinueReading,
-                expanded = chapterListState.shouldExpandFAB(),
-                shape = RoundedCornerShape(14.dp),
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.animateFloatingActionButton(
-                    visible = isFABVisible,
-                    alignment = Alignment.BottomEnd,
-                ),
-            )
-        },
     ) { contentPadding ->
         PullRefresh(
             refreshing = state.isRefreshingData,
@@ -659,18 +659,24 @@ fun MangaScreenLargeImpl(
                             isStubSource = remember { state.source is StubSource },
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
+                            actions = {
+                                MangaPrimaryActions(
+                                    favorite = state.manga.favorite,
+                                    readLabel = readLabel,
+                                    onReadClicked = onContinueReading,
+                                    onAddToLibraryClicked = onAddToLibraryClicked,
+                                    onEditCategory = onEditCategoryClicked,
+                                )
+                            },
                         )
                         MangaActionRow(
-                            favorite = state.manga.favorite,
                             trackingCount = state.trackingCount,
                             nextUpdate = nextUpdate,
                             isUserIntervalMode = state.manga.fetchInterval < 0,
-                            onAddToLibraryClicked = onAddToLibraryClicked,
                             onWebViewClicked = onWebViewClicked,
                             onWebViewLongClicked = onWebViewLongClicked,
                             onTrackingClicked = onTrackingClicked,
                             onEditIntervalClicked = onEditIntervalClicked,
-                            onEditCategory = onEditCategoryClicked,
                         )
                         if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
                             MeowmiRankedSourcesStrip(

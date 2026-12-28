@@ -27,6 +27,41 @@ const BACK_ICON = `
   <path d="M12.5 4.5L7 10l5.5 5.5"/>
 </svg>`;
 
+const CHEVRON_ICON = `
+<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M7.5 4.5L13 10l-5.5 5.5"/>
+</svg>`;
+
+let languageNames = null;
+try {
+    languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
+} catch {
+    languageNames = null;
+}
+
+// Extensions report languages as raw codes ("en", "pt-BR", "all"); people read names.
+function languageLabel(code) {
+    const raw = String(code || '').trim();
+    const lower = raw.toLowerCase();
+    if (!raw || lower === 'other') return 'Other';
+    if (lower === 'all') return 'Multi';
+    if (lower === 'localsourcelang') return 'Local source';
+    try {
+        const name = languageNames?.of(raw.replace('_', '-'));
+        if (name && name.toLowerCase() !== lower) return name;
+    } catch {
+        // Not a language tag the browser knows; fall through to the code.
+    }
+    return raw.toUpperCase();
+}
+
+function renderRowIcon(iconUrl) {
+    const icon = resolveAssetUrl(iconUrl);
+    return icon
+        ? `<img class="browse-row-icon" src="${store.escapeHtml(icon)}" alt="" loading="lazy"/>`
+        : `<div class="browse-row-icon"></div>`;
+}
+
 function renderSourceMangaCard(manga) {
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
@@ -210,58 +245,52 @@ export async function renderBrowseView(container, params = {}) {
 
         const byLang = new Map();
         for (const s of filtered) {
-            const lang = (s.lang || 'other').toUpperCase();
+            const lang = languageLabel(s.lang);
             if (!byLang.has(lang)) byLang.set(lang, []);
             byLang.get(lang).push(s);
         }
         const sortedLangs = Array.from(byLang.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+        // A filter only earns its place once the list is long enough to scan.
+        const showSourceFilter = sources.length >= 8 || Boolean(q);
 
         body.innerHTML = `
-          <section class="section-card" style="padding:16px 18px;margin-bottom:16px;">
-            <form id="global-search-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <label style="position:relative;flex:1;min-width:220px;display:flex;align-items:center;">
-                <span style="position:absolute;left:12px;display:inline-flex;color:var(--ink-muted);pointer-events:none;">${SEARCH_ICON}</span>
-                <input id="global-search-input" class="search-input" type="search" placeholder="Global search across installed sources" value="${store.escapeHtml(globalSearchQuery)}" style="width:100%;padding-left:36px;"/>
-              </label>
-              <button type="submit" class="btn-primary"${globalSearching ? ' disabled' : ''}>${globalSearching ? 'Searching...' : 'Search All'}</button>
-              ${globalResults.length > 0 ? `<button type="button" class="btn-ghost" id="global-search-clear">Clear</button>` : ''}
-            </form>
-            <div id="global-search-results" style="margin-top:${globalResults.length > 0 || globalSearching ? '14px' : '0'};">
-              ${renderGlobalResultsHtml()}
-            </div>
-          </section>
+          <form id="global-search-form" class="browse-search-bar">
+            <label class="browse-search">
+              <span class="browse-search-icon">${SEARCH_ICON}</span>
+              <input id="global-search-input" class="search-input" type="search" placeholder="Search every installed source" aria-label="Search every installed source" value="${store.escapeHtml(globalSearchQuery)}"/>
+            </label>
+            <button type="submit" class="btn-primary"${globalSearching ? ' disabled' : ''}>${globalSearching ? 'Searching...' : 'Search All'}</button>
+            ${globalResults.length > 0 ? `<button type="button" class="btn-ghost" id="global-search-clear">Clear</button>` : ''}
+          </form>
+          <div id="global-search-results" class="browse-global-results">${renderGlobalResultsHtml()}</div>
 
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
-            <h2 style="margin:0;font-size:16px;font-weight:600;">Installed Sources <span class="tnum" style="color:var(--ink-muted);font-weight:500;">(${filtered.length})</span></h2>
-            <input id="source-filter-input" class="search-input" type="search" placeholder="Filter sources" value="${store.escapeHtml(sourceFilter)}" style="min-width:200px;"/>
-          </div>
+          ${showSourceFilter ? `
+            <div class="browse-filter-row">
+              <input id="source-filter-input" class="search-input" type="search" placeholder="Filter sources" aria-label="Filter sources" value="${store.escapeHtml(sourceFilter)}"/>
+            </div>` : ''}
 
           ${filtered.length === 0
-              ? `<div class="empty-state">
-                  <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No sources installed</h3>
-                  <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Install extensions from the Extensions tab to start browsing.</p>
-                  <button type="button" class="btn-primary" id="goto-extensions-btn">Open Extensions</button>
-                </div>`
-              : sortedLangs.map(([lang, list]) => `
-                  <section class="section-card" style="padding:8px 0;margin-bottom:14px;">
-                    <div style="padding:8px 16px;font-size:12px;font-weight:600;letter-spacing:0.04em;color:var(--ink-muted);">${store.escapeHtml(lang)}</div>
-                    <div class="divider"></div>
-                    ${list.map((s, idx) => {
-                        const icon = resolveAssetUrl(s.iconUrl);
-                        return `
-                          <div class="list-row" style="display:flex;align-items:center;gap:12px;padding:10px 16px;cursor:pointer;" data-open-source="${store.escapeHtml(String(s.id))}">
-                            ${icon
-                                ? `<img src="${store.escapeHtml(icon)}" alt="" loading="lazy" style="width:36px;height:36px;border-radius:8px;object-fit:cover;flex:0 0 auto;background:var(--surface-highest);"/>`
-                                : `<div style="width:36px;height:36px;border-radius:8px;background:var(--surface-highest);flex:0 0 auto;"></div>`}
-                            <div style="flex:1;min-width:0;">
-                              <div style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(s.displayName || s.name || 'Source')}</div>
-                              <div style="font-size:12px;color:var(--ink-muted);">${store.escapeHtml((s.lang || '').toUpperCase())}${s.supportsLatest ? ' · Latest supported' : ''}</div>
-                            </div>
-                            <button type="button" class="btn-secondary" style="padding:6px 12px;">Browse</button>
-                          </div>
-                          ${idx < list.length - 1 ? '<div class="divider"></div>' : ''}`;
-                    }).join('')}
-                  </section>`).join('')}
+              ? (sources.length === 0
+                  ? `<div class="empty-state">
+                      <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No sources installed</h3>
+                      <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Sources come from extensions.</p>
+                      <button type="button" class="btn-primary" id="goto-extensions-btn">Open Extensions</button>
+                    </div>`
+                  : `<div class="empty-state"><p style="margin:0;color:var(--ink-muted);font-size:14px;">No sources match.</p></div>`)
+              : `<div class="browse-groups">${sortedLangs.map(([lang, list]) => `
+                  <section class="browse-group">
+                    <h2 class="more-group-label">${store.escapeHtml(lang)}</h2>
+                    <div class="settings-group">
+                      ${list.map((s) => `
+                        <button type="button" class="browse-row" data-open-source="${store.escapeHtml(String(s.id))}">
+                          ${renderRowIcon(s.iconUrl)}
+                          <span class="browse-row-text">
+                            <span class="browse-row-title">${store.escapeHtml(s.name || s.displayName || 'Source')}</span>
+                          </span>
+                          <span class="browse-row-chevron">${CHEVRON_ICON}</span>
+                        </button>`).join('')}
+                    </div>
+                  </section>`).join('')}</div>`}
         `;
 
         body.querySelector('#goto-extensions-btn')?.addEventListener('click', () => {
@@ -349,23 +378,20 @@ export async function renderBrowseView(container, params = {}) {
     function renderGlobalResultsHtml() {
         if (!globalResults.length) return '';
         return globalResults.map((entry) => {
-            const name = store.escapeHtml(entry.source.displayName || entry.source.name || 'Source');
+            const name = store.escapeHtml(entry.source.name || entry.source.displayName || 'Source');
             if (entry.status === 'loading') {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · Searching...</div>`;
+                return `<div class="browse-result-line">${name} · Searching...</div>`;
             }
             if (entry.status === 'error') {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--error);">${name} · ${store.escapeHtml(entry.error)}</div>`;
+                return `<div class="browse-result-line is-error">${name} · ${store.escapeHtml(entry.error)}</div>`;
             }
-            if (!entry.mangas.length) {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No matches</div>`;
-            }
-            const visibleMangas = filterVisibleSourceMangas(entry.mangas);
+            const visibleMangas = entry.mangas.length ? filterVisibleSourceMangas(entry.mangas) : [];
             if (!visibleMangas.length) {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No matches</div>`;
+                return `<div class="browse-result-line">${name} · No matches</div>`;
             }
             return `
-              <div style="padding:12px 0;border-top:1px solid var(--outline-variant);">
-                <div style="font-size:13px;font-weight:600;margin-bottom:10px;">${name} <span class="tnum" style="color:var(--ink-muted);font-weight:400;">(${visibleMangas.length})</span></div>
+              <div class="browse-result-block">
+                <div class="browse-result-title">${name} <span class="tnum">${visibleMangas.length}</span></div>
                 <div class="manga-grid">${visibleMangas.map(renderSourceMangaCard).join('')}</div>
               </div>`;
         }).join('');
@@ -404,7 +430,7 @@ export async function renderBrowseView(container, params = {}) {
 
     function renderSourceBrowser(body) {
         const src = selectedSource;
-        const srcName = store.escapeHtml(src.displayName || src.name || 'Source');
+        const srcName = store.escapeHtml(src.name || src.displayName || 'Source');
         const visibleSourceItems = filterVisibleSourceMangas(sourceItems);
         body.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
@@ -479,37 +505,46 @@ export async function renderBrowseView(container, params = {}) {
         stores = Array.isArray(storeRes) ? storeRes : (storeRes?.nodes || []);
     }
 
-    function renderExtRow(ext, idx, total) {
-        const icon = resolveAssetUrl(ext.iconUrl);
+    function renderExtRow(ext) {
         const pkg = store.escapeHtml(ext.pkgName || '');
         const name = store.escapeHtml(ext.name || ext.pkgName || 'Extension');
-        const lang = store.escapeHtml((ext.lang || '').toUpperCase());
-        const ver = store.escapeHtml(ext.versionName || '');
+        const ver = String(ext.versionName || '').trim();
+        const meta = [languageLabel(ext.lang), ver].filter(Boolean).join(' · ');
         const isInstalled = Boolean(ext.isInstalled);
         const hasUpdate = Boolean(ext.hasUpdate);
         const isObsolete = Boolean(ext.isObsolete);
 
         return `
-          <div class="list-row" style="display:flex;align-items:center;gap:12px;padding:10px 16px;">
-            ${icon
-                ? `<img src="${store.escapeHtml(icon)}" alt="" loading="lazy" style="width:36px;height:36px;border-radius:8px;object-fit:cover;flex:0 0 auto;background:var(--surface-highest);"/>`
-                : `<div style="width:36px;height:36px;border-radius:8px;background:var(--surface-highest);flex:0 0 auto;"></div>`}
-            <div style="flex:1;min-width:0;">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                <span style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${name}</span>
-                ${isObsolete ? `<span style="font-size:11px;font-weight:600;color:var(--error);flex:0 0 auto;">Obsolete</span>` : ''}
-                ${ext.contentWarning === 'NSFW' ? `<span style="font-size:11px;font-weight:600;color:var(--primary);flex:0 0 auto;">18+</span>` : ''}
+          <div class="browse-row">
+            ${renderRowIcon(ext.iconUrl)}
+            <div class="browse-row-text">
+              <div class="browse-row-title-line">
+                <span class="browse-row-title">${name}</span>
+                ${isObsolete ? `<span class="browse-row-flag is-error">Obsolete</span>` : ''}
+                ${ext.contentWarning === 'NSFW' ? `<span class="browse-row-flag">18+</span>` : ''}
               </div>
-              <div class="tnum" style="font-size:12px;color:var(--ink-muted);">${lang}${ver ? ` · v${ver}` : ''}</div>
+              <div class="browse-row-meta">${store.escapeHtml(meta)}</div>
             </div>
-            <div style="flex:0 0 auto;display:flex;gap:8px;">
-              ${hasUpdate ? `<button type="button" class="btn-primary" data-ext-action="update" data-pkg="${pkg}" style="padding:6px 12px;">Update</button>` : ''}
+            <div class="browse-row-actions">
+              ${hasUpdate ? `<button type="button" class="btn-primary" data-ext-action="update" data-pkg="${pkg}">Update</button>` : ''}
               ${isInstalled
-                  ? `<button type="button" class="btn-secondary" data-ext-action="uninstall" data-pkg="${pkg}" style="padding:6px 12px;">Uninstall</button>`
-                  : `<button type="button" class="btn-primary" data-ext-action="install" data-pkg="${pkg}" style="padding:6px 12px;">Install</button>`}
+                  ? `<button type="button" class="btn-ghost" data-ext-action="uninstall" data-pkg="${pkg}">Uninstall</button>`
+                  : `<button type="button" class="btn-secondary" data-ext-action="install" data-pkg="${pkg}">Install</button>`}
             </div>
-          </div>
-          ${idx < total - 1 ? '<div class="divider"></div>' : ''}`;
+          </div>`;
+    }
+
+    function renderExtGroup(label, list, emptyText = '', total = list.length) {
+        if (list.length === 0 && !emptyText) return '';
+        return `
+          <section class="browse-group">
+            <h2 class="more-group-label">${store.escapeHtml(label)} <span class="tnum browse-count">${total}</span></h2>
+            <div class="settings-group">
+              ${list.length === 0
+                  ? `<div class="browse-row browse-row-empty">${store.escapeHtml(emptyText)}</div>`
+                  : list.map((e) => renderExtRow(e)).join('')}
+            </div>
+          </section>`;
     }
 
     async function renderExtensionsTab(forceReload = false) {
@@ -517,7 +552,7 @@ export async function renderBrowseView(container, params = {}) {
         if (!body || destroyed) return;
 
         if (forceReload || (extensions.length === 0 && stores.length === 0)) {
-            body.innerHTML = `<div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading extensions...</div>`;
+            body.innerHTML = `<div class="browse-loading">Loading extensions...</div>`;
             try {
                 await loadExtensionsData(false);
                 if (destroyed) return;
@@ -528,7 +563,9 @@ export async function renderBrowseView(container, params = {}) {
         }
 
         const hasKeiyoushi = stores.some((s) => (s.indexUrl || '').includes('keiyoushi/extensions'));
-        const langs = Array.from(new Set(extensions.map((e) => (e.lang || 'other').toUpperCase()))).sort();
+        const langs = Array.from(new Set(extensions.map((e) => (e.lang || 'other').toUpperCase())))
+            .map((code) => ({ code, label: languageLabel(code) }))
+            .sort((a, b) => a.label.localeCompare(b.label));
         const q = extFilter.trim().toLowerCase();
 
         const filtered = extensions.filter((e) => {
@@ -544,65 +581,45 @@ export async function renderBrowseView(container, params = {}) {
         const availableList = filtered.filter((e) => !e.isInstalled);
 
         body.innerHTML = `
-          <section class="section-card" style="padding:16px 18px;margin-bottom:16px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-              <div>
-                <div style="font-size:15px;font-weight:600;">Extension Stores</div>
-                <div style="font-size:12px;color:var(--ink-muted);margin-top:2px;">Add a store URL to browse and install sources.</div>
+          <div class="browse-groups">
+            <section class="browse-group">
+              <div class="browse-group-head">
+                <h2 class="more-group-label">Extension stores</h2>
+                <button type="button" class="btn-ghost browse-head-action" id="refresh-extensions-btn">${REFRESH_ICON}<span>Refresh</span></button>
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                ${!hasKeiyoushi ? `<button type="button" class="btn-primary" id="add-keiyoushi-btn">Add Keiyoushi Store</button>` : ''}
-                <button type="button" class="btn-secondary" id="refresh-extensions-btn" style="display:inline-flex;align-items:center;gap:6px;">${REFRESH_ICON}<span>Refresh</span></button>
+              <div class="settings-group">
+                ${stores.map((st) => `
+                  <div class="browse-row">
+                    <div class="browse-row-text">
+                      <div class="browse-row-title">${store.escapeHtml(st.name || st.badgeLabel || 'Extension store')}</div>
+                      <div class="browse-row-meta">${store.escapeHtml(st.indexUrl || '')}</div>
+                    </div>
+                    <div class="browse-row-actions">
+                      <button type="button" class="btn-ghost" data-remove-store="${store.escapeHtml(st.indexUrl || '')}">Remove</button>
+                    </div>
+                  </div>`).join('')}
+                <form id="add-store-form" class="browse-row browse-add-store">
+                  <input id="custom-store-url" class="search-input" type="url" placeholder="https://example.com/repo/index.pb" aria-label="Store address" required/>
+                  <button type="submit" class="btn-secondary">Add Store</button>
+                  ${!hasKeiyoushi ? `<button type="button" class="btn-primary" id="add-keiyoushi-btn">Add Keiyoushi</button>` : ''}
+                </form>
               </div>
+            </section>
+
+            <div class="browse-filter-row">
+              <input id="ext-filter-input" class="search-input" type="search" placeholder="Search extensions" aria-label="Search extensions" value="${store.escapeHtml(extFilter)}"/>
+              <select id="ext-lang-select" class="settings-select" aria-label="Filter by language">
+                <option value="all"${extLang === 'all' ? ' selected' : ''}>All languages</option>
+                ${langs.map((l) => `<option value="${store.escapeHtml(l.code)}"${extLang === l.code ? ' selected' : ''}>${store.escapeHtml(l.label)}</option>`).join('')}
+              </select>
             </div>
-            ${stores.length === 0
-                ? `<div style="font-size:13px;color:var(--ink-muted);margin-bottom:12px;">No extension stores configured yet.</div>`
-                : `<div style="margin-bottom:12px;">
-                    ${stores.map((st, idx) => `
-                      <div style="display:flex;align-items:center;gap:10px;padding:8px 0;${idx < stores.length - 1 ? 'border-bottom:1px solid var(--outline-variant);' : ''}">
-                        <div style="flex:1;min-width:0;">
-                          <div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(st.name || st.badgeLabel || 'Extension Store')}</div>
-                          <div style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(st.indexUrl || '')}</div>
-                        </div>
-                        <button type="button" class="btn-ghost" data-remove-store="${store.escapeHtml(st.indexUrl || '')}">Remove</button>
-                      </div>`).join('')}
-                  </div>`}
-            <form id="add-store-form" style="display:flex;gap:8px;flex-wrap:wrap;">
-              <input id="custom-store-url" class="search-input" type="url" placeholder="https://example.com/repo/index.pb" style="flex:1;min-width:240px;" required/>
-              <button type="submit" class="btn-secondary">Add Store</button>
-            </form>
-          </section>
+            ${hiddenByContentCount > 0 ? `<p class="browse-note tnum">${hiddenByContentCount} hidden by the content filter. <a href="#more/settings">Change in Settings</a></p>` : ''}
 
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
-            <input id="ext-filter-input" class="search-input" type="search" placeholder="Search extensions" value="${store.escapeHtml(extFilter)}" style="flex:1;min-width:200px;"/>
-            <select id="ext-lang-select" class="search-input" style="min-width:130px;cursor:pointer;" aria-label="Filter by language">
-              <option value="all"${extLang === 'all' ? ' selected' : ''}>All Languages</option>
-              ${langs.map((l) => `<option value="${store.escapeHtml(l)}"${extLang === l ? ' selected' : ''}>${store.escapeHtml(l)}</option>`).join('')}
-            </select>
+            ${renderExtGroup('Updates', updatesList)}
+            ${renderExtGroup('Installed', installedList)}
+            ${renderExtGroup('Available', availableList.slice(0, 120), stores.length === 0 ? 'Add a store to see extensions.' : 'No extensions match.', availableList.length)}
+            ${availableList.length > 120 ? `<p class="browse-note tnum">Showing 120 of ${availableList.length}. Search to narrow the list.</p>` : ''}
           </div>
-          ${hiddenByContentCount > 0 ? `<div style="font-size:12px;color:var(--ink-muted);margin:-6px 0 12px;">Hiding ${hiddenByContentCount} extension${hiddenByContentCount === 1 ? '' : 's'} by content filter (${store.escapeHtml(contentFilterMode)}). <a href="#more/settings" style="color:var(--primary);text-decoration:underline;">Change in Settings</a></div>` : ''}
-
-          ${updatesList.length > 0 ? `
-            <section class="section-card" style="padding:8px 0;margin-bottom:14px;">
-              <div style="padding:8px 16px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--primary);">Updates (${updatesList.length})</div>
-              <div class="divider"></div>
-              ${updatesList.map((e, i) => renderExtRow(e, i, updatesList.length)).join('')}
-            </section>` : ''}
-
-          ${installedList.length > 0 ? `
-            <section class="section-card" style="padding:8px 0;margin-bottom:14px;">
-              <div style="padding:8px 16px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-muted);">Installed (${installedList.length})</div>
-              <div class="divider"></div>
-              ${installedList.map((e, i) => renderExtRow(e, i, installedList.length)).join('')}
-            </section>` : ''}
-
-          <section class="section-card" style="padding:8px 0;">
-            <div style="padding:8px 16px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-muted);">Available (${availableList.length})</div>
-            <div class="divider"></div>
-            ${availableList.length === 0
-                ? `<div style="padding:18px 16px;font-size:13px;color:var(--ink-muted);">No extensions match your filter.</div>`
-                : availableList.slice(0, 120).map((e, i) => renderExtRow(e, i, Math.min(availableList.length, 120))).join('')}
-          </section>
         `;
 
         body.querySelector('#add-keiyoushi-btn')?.addEventListener('click', async (e) => {
@@ -713,7 +730,7 @@ export async function renderBrowseView(container, params = {}) {
         if (!body || destroyed) return;
 
         if (library.length === 0 || sources.length === 0) {
-            body.innerHTML = `<div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading library sources...</div>`;
+            body.innerHTML = `<div class="browse-loading">Loading library sources...</div>`;
             try {
                 const [libRes, srcRes] = await Promise.all([
                     api.getLibrary(),

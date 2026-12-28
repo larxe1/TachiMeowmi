@@ -1,7 +1,7 @@
 {
-  "version": "1.0.13",
-  "build": 18,
+  "version": "1.0.14",
+  "build": 19,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.13: new first-run setup, More and Settings on Android and PC. Setup is now one screen (storage folder, theme, permissions, Start reading) instead of four Mihon steps. More opens with one app card (cat seal, version, update button), Downloaded only and Incognito are side-by-side toggle tiles, and the rest is grouped as Library, Sync and backup, and App. Settings gets a search field at the top and a three-way System, Light, Dark selector. On PC, More is two tidy columns with the same tiles and groups, switches replace checkboxes, dropdowns are restyled, and the duplicate Appearance card is gone. Fixes: Back no longer skips a level after changing the theme, setup can no longer be dismissed with Back before it is finished, and permission rows refresh when you return to the app."
+  "releaseNotes": "TachiMeowmi v1.0.14: new manga page, Browse and Extensions on Android and PC. The manga page opens with the cover, title and one plain line of facts, a single Start or Resume button with the library heart beside it, and Tracking and WebView as quiet links; the synopsis sits on the page instead of in a box and the floating button only appears once you scroll. Browse lists sources as grouped cards under a language label, and Extensions drops the extra store row and sort note: Check sources and Update all now sit in the group labels. Extension info has a clear header with Uninstall and App info buttons and grouped settings. Filter chips use the red accent everywhere. On PC, Browse and the manga page follow the same label-above-card layout, languages show as names instead of codes, and the chapter list is one clean card."
 }

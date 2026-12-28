@@ -214,6 +214,11 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - One manga header unifying multiple ranked extension sources stored in `meowmi_work` / `meowmi_work_source`.
 - Interactive **Sources** panel shows `#1`, `#2`, `#3` rank, source health badge, transfer speed, and up/down priority controls.
 - Download mode switch toggles between **Priority + Auto-Failover** (default) and **Spread / Anti-Throttle**.
+- **Header on the canvas**: cover (`112dp` wide on phones), title, author line and one plain facts line (status, source). No chips, no card behind the header. On PC the facts line reads `Source · Status · N chapters`.
+- **One primary action**: a single filled **Start** or **Resume** button with the library heart beside it. Tracking, WebView and the fetch interval are quiet text actions on the next line. PC keeps **Start Reading** and the library button as the only filled or outlined buttons; Categories, Refresh and Download Unread are ghost buttons.
+- **Synopsis is page text**: never inside a card. Collapsed by default with a fade and a caret strip below the text (the caret never sits over a line of text). On PC the Read more and Fetch Synopsis actions sit under the text as ghost buttons.
+- **Floating read button**: on phones it appears only after the header has scrolled away; tablets and PC never show it because the header button stays visible.
+- **Tracking and chapters (PC)**: each is a quiet label above its card. The chapter filter chips, sort and Mark All Read sit on the label row; the chapter list is the only card.
 - Unified chapter list keeps existing local downloads intact across mixed sources (e.g. `Ch. 112 · MangaDex`, `Ch. 111 · Mangahere`, `Ch. 110.5 · Extra`) with compact DL glyphs and a clickable per-chapter source pill.
 
 ### 4. Updates + History
@@ -225,6 +230,12 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 ### 5. Browse & Dead Extension Health
 - Lists extensions with semantic status badges: **Healthy**, **Needs Cloudflare**, **Update Available**, **Likely Dead**, **Removed from Store**.
 - On-demand **Check Installed Sources** probe runs rate-limited health checks and updates statuses in place.
+- **Grouped lists**: Sources and Extensions use the label-above-card pattern from rule 7. Sources are grouped by language name (never a raw code); the per-row language line is hidden inside a language group. Rows carry a `40dp` icon and an inset divider.
+- **Actions live in the group label**: **Check sources** sits on the Installed label and **Update all** on the Updates label. There is no separate action row, no store pill row and no sort explainer above the list.
+- **One facts line per extension**: `Store • Language • Version`, then status pills. PC uses `Language · Version`.
+- **Extension info**: left-aligned header (`72dp` icon, name, version and language, package name with a middle ellipsis), then **Uninstall** (error colour) and **App info** as equal outlined buttons, a **General** group and a **Sources** group. Each source is one row with a switch.
+- **Filter chips**: every filter or sort chip uses `meowmiFilterChipColors()`: quiet at rest, `primaryContainer` when selected. No green or tertiary chip states.
+- **PC Browse**: global search sits on the canvas, not in a card. The source filter appears only with eight or more sources. Extension stores are one group whose last row is the add-store form. Lists are capped at `920px` wide.
 - **Batch Migrate Dead Source** modal previews side-by-side covers and chapter-count matches (`112 / 112 ch`) before lossless promotion to the new primary source.
 
 ### 6. Upgraded Reader HUD
@@ -242,6 +253,7 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - **Settings**: search is a full-width field at the top of the list, not an app bar icon. Categories are grouped cards with tinted icon chips. On PC the settings panel is a plain column of group cards with a `920px` maximum width.
 - **Controls**: on/off settings use a switch on both platforms, never a bare checkbox (a checkbox is kept only for consent and multi-select). The theme mode is a three-part segmented selector (System, Light, Dark). PC dropdowns use the themed select with the drawn chevron.
 - **Shared building blocks**: Android `MeowmiSectionGroup`, `MeowmiRowDivider`, `MeowmiModeTile`, `MeowmiThemeModeSelector` in `eu.kanade.presentation.components`; PC `.more-layout`, `.mode-tile`, `.switch`, `.settings-group`, `.settings-select` in `desktop-webui/styles.css`.
+- **List building blocks (lazy lists)**: Android `MeowmiGroupLabel` (label with an optional trailing action) and `MeowmiGroupSegment` (one row of a group card inside a `LazyColumn`; pass `isFirst` and `isLast`) in `MeowmiGroup.kt`, and `meowmiFilterChipColors()` in `MeowmiChips.kt`; PC `.browse-groups`, `.browse-group`, `.browse-group-head`, `.browse-row`, `.browse-filter-row`, `.detail-section`.
 
 ## Compatibility and Contract Invariants
 

@@ -405,17 +405,16 @@ export async function renderMangaView(container, params = {}) {
             : '';
 
         slot.innerHTML = `
+          ${description
+              ? `<div class="detail-synopsis-text">${store.escapeHtml(visibleDesc)}</div>`
+              : `<div class="detail-synopsis-text is-empty">${isFetchingSynopsis ? 'Looking up synopsis on MangaUpdates and MyAnimeList...' : 'No synopsis yet.'}</div>`}
           <div class="synopsis-header-row">
-            <span style="font-size:12px;font-weight:600;color:var(--ink-muted);text-transform:uppercase;letter-spacing:0.04em;">Synopsis</span>
-            ${sourceChip}
-            <button type="button" class="btn-ghost synopsis-fetch-btn" id="synopsis-fetch-btn"${isFetchingSynopsis ? ' disabled' : ''}>
+            ${description && isLongDesc ? `<button type="button" class="btn-ghost browse-head-action" id="desc-toggle-btn">${descExpanded ? 'Show less' : 'Read more'}</button>` : ''}
+            <button type="button" class="btn-ghost browse-head-action synopsis-fetch-btn" id="synopsis-fetch-btn"${isFetchingSynopsis ? ' disabled' : ''}>
               ${isFetchingSynopsis ? 'Fetching...' : 'Fetch Synopsis (MAL / MU)'}
             </button>
+            ${sourceChip}
           </div>
-          ${description
-              ? `<div style="font-size:14px;line-height:1.55;color:var(--ink-muted);white-space:pre-line;max-width:72ch;">${store.escapeHtml(visibleDesc)}</div>
-                 ${isLongDesc ? `<button type="button" class="btn-ghost" id="desc-toggle-btn" style="align-self:flex-start;padding:4px 8px;">${descExpanded ? 'Show less' : 'Read more'}</button>` : ''}`
-              : `<div style="font-size:13px;color:var(--ink-muted);font-style:italic;">${isFetchingSynopsis ? 'Looking up synopsis on MangaUpdates and MyAnimeList...' : 'No synopsis available yet.'}</div>`}
         `;
 
         slot.querySelector('#synopsis-fetch-btn')?.addEventListener('click', () => {
@@ -606,15 +605,20 @@ export async function renderMangaView(container, params = {}) {
         const records = getTrackRecords(manga);
 
         slot.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-            <h2 style="margin:0;font-size:16px;font-weight:600;">Tracking <span class="tnum" style="color:var(--ink-muted);font-weight:500;">(${records.length})</span></h2>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a href="#more/settings" class="btn-ghost" style="text-decoration:none;">Manage Accounts</a>
-              <button type="button" class="btn-secondary" id="track-add-btn">Add Tracking</button>
+          <div class="browse-group-head">
+            <h2 class="more-group-label">Tracking</h2>
+            <div class="detail-head-actions">
+              <a href="#more/settings" class="btn-ghost browse-head-action">Manage Accounts</a>
+              ${records.length > 0 ? `<button type="button" class="btn-ghost browse-head-action" id="track-add-btn">Add Tracking</button>` : ''}
             </div>
           </div>
           ${records.length === 0
-              ? `<div style="font-size:13px;color:var(--ink-muted);">Not tracked on AniList, MyAnimeList, or MangaUpdates yet.</div>`
+              ? `<div class="settings-group">
+                  <div class="browse-row">
+                    <div class="browse-row-text"><div class="browse-row-meta">Not tracked yet</div></div>
+                    <div class="browse-row-actions"><button type="button" class="btn-secondary" id="track-add-btn">Add Tracking</button></div>
+                  </div>
+                </div>`
               : `<div class="tracker-grid">
                   ${records.map((rec) => {
                       const tName = getTrackerLabel(rec.trackerId, trackers);
@@ -685,7 +689,7 @@ export async function renderMangaView(container, params = {}) {
         });
     }
 
-    container.innerHTML = `<div class="section-card" style="padding:36px;text-align:center;color:var(--ink-muted);">Loading series...</div>`;
+    container.innerHTML = `<div class="browse-loading">Loading series...</div>`;
 
     try {
         const [mRes, cRes, tRes, vRes] = await Promise.all([
@@ -1020,68 +1024,70 @@ export async function renderMangaView(container, params = {}) {
         const cover = resolveAssetUrl(manga.thumbnailUrl);
         const title = store.escapeHtml(manga.title || 'Untitled');
         const authors = [manga.author, manga.artist && manga.artist !== manga.author ? manga.artist : null].filter(Boolean).join(' · ');
-        const sourceName = manga.source?.displayName || '';
-        const status = manga.status ? manga.status.replace(/_/g, ' ') : '';
+        const sourceName = manga.source?.name || String(manga.source?.displayName || '').replace(/\s*\([A-Za-z-]{2,12}\)$/, '');
+        const statusRaw = manga.status ? String(manga.status).replace(/_/g, ' ').toLowerCase() : '';
+        const status = statusRaw && statusRaw !== 'unknown' ? statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1) : '';
         const genres = Array.isArray(manga.genre) ? manga.genre : [];
         const allChapters = getChapters(manga);
         const unreadCount = allChapters.filter((c) => !c.isRead).length;
         const startChapter = getPrimaryStartChapter();
         const hasReadAny = allChapters.some((c) => c.isRead || Number(c.lastPageRead) > 0);
 
+        const facts = [sourceName, status, `${allChapters.length} chapter${allChapters.length === 1 ? '' : 's'}`].filter(Boolean);
+
         container.innerHTML = `
           <div class="detail-hero">
             ${cover
                 ? `<img class="detail-cover" src="${store.escapeHtml(cover)}" alt="${title}"/>`
                 : `<div class="detail-cover"></div>`}
-            <div class="detail-meta" style="min-width:0;display:flex;flex-direction:column;gap:10px;">
-              <h1 style="margin:0;font-size:26px;font-weight:600;line-height:1.2;">${title}</h1>
-              ${authors ? `<div style="font-size:14px;color:var(--ink-muted);">${store.escapeHtml(authors)}</div>` : ''}
-              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-                ${sourceName ? `<span class="chip" style="pointer-events:none;">${store.escapeHtml(sourceName)}</span>` : ''}
-                ${status ? `<span class="chip" style="pointer-events:none;">${store.escapeHtml(status)}</span>` : ''}
+            <div class="detail-meta">
+              <div class="detail-heading">
+                <h1 class="detail-title">${title}</h1>
+                ${authors ? `<p class="detail-author">${store.escapeHtml(authors)}</p>` : ''}
+                <p class="detail-facts tnum">${store.escapeHtml(facts.join(' · '))}</p>
               </div>
-              ${genres.length > 0 ? `
-                <div class="chip-row" style="margin-top:2px;">
-                  ${genres.slice(0, 12).map((g) => `<span class="chip" style="pointer-events:none;font-size:12px;">${store.escapeHtml(g)}</span>`).join('')}
-                </div>` : ''}
 
-              <div id="manga-synopsis-slot" style="display:flex;flex-direction:column;gap:6px;"></div>
-
-              <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:8px;">
+              <div class="detail-actions">
                 ${startChapter ? `
-                  <button type="button" class="btn-primary" id="manga-start-btn" style="display:inline-flex;align-items:center;gap:6px;">
+                  <button type="button" class="btn-primary detail-read-btn" id="manga-start-btn">
                     ${PLAY_ICON}<span>${hasReadAny ? 'Resume Reading' : 'Start Reading'}</span>
                   </button>` : ''}
-                <button type="button" class="${manga.inLibrary ? 'btn-secondary' : 'btn-primary'}" id="manga-library-btn">
+                <button type="button" class="${manga.inLibrary || startChapter ? 'btn-secondary' : 'btn-primary'} detail-library-btn" id="manga-library-btn">
                   ${manga.inLibrary ? 'In Library' : 'Add to Library'}
                 </button>
-                <button type="button" class="btn-secondary" id="manga-categories-btn">Categories</button>
-                <button type="button" class="btn-secondary" id="manga-refresh-btn">Refresh</button>
-                <button type="button" class="btn-secondary" id="manga-dl-unread-btn"${unreadCount === 0 ? ' disabled' : ''}>Download Unread (${unreadCount})</button>
+                <div class="detail-actions-quiet">
+                  <button type="button" class="btn-ghost" id="manga-categories-btn">Categories</button>
+                  <button type="button" class="btn-ghost" id="manga-refresh-btn">Refresh</button>
+                  <button type="button" class="btn-ghost tnum" id="manga-dl-unread-btn"${unreadCount === 0 ? ' disabled' : ''}>Download Unread (${unreadCount})</button>
+                </div>
               </div>
+
+              <div id="manga-synopsis-slot" class="detail-synopsis"></div>
+
+              ${genres.length > 0 ? `
+                <div class="chip-row detail-genres">
+                  ${genres.slice(0, 12).map((g) => `<span class="chip detail-genre">${store.escapeHtml(g)}</span>`).join('')}
+                </div>` : ''}
             </div>
           </div>
 
-          <section class="section-card" id="manga-tracking-section" style="margin-top:20px;"></section>
+          <section class="detail-section" id="manga-tracking-section"></section>
 
-          <section class="section-card" style="margin-top:16px;padding:12px 0 6px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:0 16px 12px;">
-              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                <h2 class="tnum" style="margin:0;font-size:16px;font-weight:600;">Chapters (${allChapters.length})</h2>
-                <div class="chip-row" id="manga-ch-filters">
-                  <button type="button" class="chip${chapterFilter === 'all' ? ' active' : ''}" data-cf="all">All</button>
-                  <button type="button" class="chip${chapterFilter === 'unread' ? ' active' : ''}" data-cf="unread">Unread</button>
-                  <button type="button" class="chip${chapterFilter === 'downloaded' ? ' active' : ''}" data-cf="downloaded">Downloaded</button>
-                  <button type="button" class="chip${chapterFilter === 'bookmarked' ? ' active' : ''}" data-cf="bookmarked">Bookmarked</button>
-                  <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveBackupMap.size > 0 ? `In Drive (${driveBackupMap.size})` : 'In Drive'}</button>
-                </div>
+          <section class="detail-section">
+            <div class="detail-chapters-head">
+              <h2 class="more-group-label">Chapters <span class="tnum browse-count">${allChapters.length}</span></h2>
+              <div class="chip-row" id="manga-ch-filters">
+                <button type="button" class="chip${chapterFilter === 'all' ? ' active' : ''}" data-cf="all">All</button>
+                <button type="button" class="chip${chapterFilter === 'unread' ? ' active' : ''}" data-cf="unread">Unread</button>
+                <button type="button" class="chip${chapterFilter === 'downloaded' ? ' active' : ''}" data-cf="downloaded">Downloaded</button>
+                <button type="button" class="chip${chapterFilter === 'bookmarked' ? ' active' : ''}" data-cf="bookmarked">Bookmarked</button>
+                <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveBackupMap.size > 0 ? `In Drive (${driveBackupMap.size})` : 'In Drive'}</button>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="btn-ghost" id="manga-sort-btn">${sortNewestFirst ? 'Newest First' : 'Oldest First'}</button>
-                <button type="button" class="btn-secondary" id="manga-mark-all-btn"${unreadCount === 0 ? ' disabled' : ''}>Mark All Read</button>
+              <div class="detail-head-actions">
+                <button type="button" class="btn-ghost browse-head-action" id="manga-sort-btn">${sortNewestFirst ? 'Newest First' : 'Oldest First'}</button>
+                <button type="button" class="btn-ghost browse-head-action" id="manga-mark-all-btn"${unreadCount === 0 ? ' disabled' : ''}>Mark All Read</button>
               </div>
             </div>
-            <div class="divider"></div>
             <div class="chapter-list" id="manga-chapter-list"></div>
           </section>
         `;

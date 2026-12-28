@@ -157,7 +157,7 @@ private fun EditorialPillTabBar(
                             onClick = { onSelectTab(index) },
                             role = Role.Tab,
                         )
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

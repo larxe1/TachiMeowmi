@@ -12,21 +12,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,7 +34,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +59,10 @@ import eu.kanade.presentation.browse.components.ExtensionPill
 import eu.kanade.presentation.browse.components.label
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
+import eu.kanade.presentation.components.MeowmiGroupLabel
+import eu.kanade.presentation.components.MeowmiGroupSegment
+import eu.kanade.presentation.components.MeowmiRowDivider
+import eu.kanade.presentation.components.MeowmiSectionGroup
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.presentation.more.settings.widget.TextPreferenceWidget
 import eu.kanade.presentation.more.settings.widget.TrailingWidgetBuffer
@@ -74,6 +74,7 @@ import eu.kanade.tachiyomi.util.system.copyToClipboard
 import mihon.domain.extension.model.ContentWarning
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Eyeglasses2
+import mihon.icons.materialsymbols.rounded.Public
 import mihon.icons.materialsymbols.rounded.Settings
 import mihon.icons.materialsymbols.rounded.SwapCalls
 import tachiyomi.i18n.MR
@@ -82,6 +83,7 @@ import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
+import tachiyomi.presentation.core.util.plus
 
 @Composable
 fun ExtensionDetailsScreen(
@@ -220,7 +222,7 @@ private fun ExtensionDetails(
     val contentWarning = extension.contentWarning.label
 
     ScrollbarLazyColumn(
-        contentPadding = contentPadding,
+        contentPadding = contentPadding + PaddingValues(bottom = 24.dp),
     ) {
         if (extension.isObsolete) {
             item {
@@ -231,10 +233,7 @@ private fun ExtensionDetails(
         item {
             DetailsHeader(
                 extension = extension,
-                extIncognitoMode = incognitoMode,
-                canSwitchStore = canSwitchStore,
                 onClickUninstall = onClickUninstall,
-                onClickSwitchStore = onClickSwitchStore,
                 onClickAppInfo = {
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", extension.pkgName, null)
@@ -242,24 +241,49 @@ private fun ExtensionDetails(
                     }
                     Unit
                 }.takeIf { extension.isShared },
-                onClickStore = onClickStore,
                 onClickContentWarning = {
                     showContentWarning = true
                 },
+            )
+        }
+
+        item {
+            DetailsOptions(
+                storeName = extension.store?.name,
+                extIncognitoMode = incognitoMode,
+                canSwitchStore = canSwitchStore,
+                onClickStore = onClickStore,
+                onClickSwitchStore = onClickSwitchStore,
                 onExtIncognitoChange = onClickIncognito,
             )
         }
 
-        items(
+        if (sources.isNotEmpty()) {
+            item {
+                MeowmiGroupLabel(
+                    text = stringResource(MR.strings.label_sources),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+
+        itemsIndexed(
             items = sources,
-            key = { it.source.id },
-        ) { source ->
-            SourceSwitchPreference(
-                modifier = Modifier.animateItem(),
-                source = source,
-                onClickSourcePreferences = onClickSourcePreferences,
-                onClickSource = onClickSource,
-            )
+            key = { _, source -> source.source.id },
+        ) { index, source ->
+            MeowmiGroupSegment(
+                isFirst = index == 0,
+                isLast = index == sources.lastIndex,
+                modifier = Modifier
+                    .animateItem()
+                    .padding(horizontal = 16.dp),
+            ) {
+                SourceSwitchPreference(
+                    source = source,
+                    onClickSourcePreferences = onClickSourcePreferences,
+                    onClickSource = onClickSource,
+                )
+            }
         }
     }
     if (showContentWarning && contentWarning != null) {
@@ -276,27 +300,25 @@ private fun ExtensionDetails(
 @Composable
 private fun DetailsHeader(
     extension: Extension.Installed,
-    extIncognitoMode: Boolean,
-    canSwitchStore: Boolean,
-    onClickStore: (() -> Unit)?,
     onClickContentWarning: () -> Unit,
     onClickUninstall: () -> Unit,
-    onClickSwitchStore: () -> Unit,
     onClickAppInfo: (() -> Unit)?,
-    onExtIncognitoChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val contentWarning = extension.contentWarning.label
+    val isPrivate = (extension as? Extension.Loaded)?.isShared == false
 
-    Column {
-        Column(
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = MaterialTheme.padding.medium)
+            .padding(top = MaterialTheme.padding.small),
+        verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.medium),
+    ) {
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = MaterialTheme.padding.medium)
-                .padding(
-                    top = MaterialTheme.padding.medium,
-                    bottom = MaterialTheme.padding.small,
-                )
+                .clip(RoundedCornerShape(14.dp))
                 .clickable {
                     val extDebugInfo = buildString {
                         append(
@@ -323,201 +345,152 @@ private fun DetailsHeader(
                         }
                     }
                     context.copyToClipboard("Extension Debug information", extDebugInfo)
-                },
-            horizontalAlignment = Alignment.CenterHorizontally,
+                }
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.medium),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             ExtensionIcon(
-                modifier = Modifier
-                    .size(112.dp),
+                modifier = Modifier.size(72.dp),
                 extension = extension,
                 density = DisplayMetrics.DENSITY_XXXHIGH,
             )
 
-            Text(
-                text = extension.name,
-                style = MaterialTheme.typography.headlineSmall,
-                textAlign = TextAlign.Center,
-            )
-
-            Text(
-                text = extension.pkgName,
-                textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            extension.store?.let { store ->
-                Text(
-                    text = store.name,
-                    modifier = Modifier
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable(enabled = onClickStore != null) { onClickStore?.invoke() }
-                        .padding(
-                            horizontal = MaterialTheme.padding.extraSmall,
-                            vertical = MaterialTheme.padding.extraSmall / 2,
-                        ),
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-
-            if ((extension as? Extension.Loaded)?.isShared == false) {
-                ExtensionPill(
-                    text = stringResource(MR.strings.ext_installer_private),
-                    modifier = Modifier.padding(top = MaterialTheme.padding.small),
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(
-                    horizontal = MaterialTheme.padding.medium,
-                    vertical = MaterialTheme.padding.small,
-                ),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            InfoText(
+            Column(
                 modifier = Modifier.weight(1f),
-                primaryText = extension.versionName,
-                secondaryText = stringResource(MR.strings.ext_info_version),
-            )
-
-            InfoDivider()
-
-            InfoText(
-                modifier = Modifier.weight(1f),
-                primaryText = LocaleHelper.getSourceDisplayName(extension.lang, context),
-                secondaryText = stringResource(MR.strings.ext_info_language),
-            )
-
-            if (contentWarning != null) {
-                InfoDivider()
-
-                InfoText(
-                    modifier = Modifier.weight(1f),
-                    primaryText = stringResource(contentWarning.title),
-                    primaryTextColor = contentWarning.color,
-                    secondaryText = stringResource(MR.strings.ext_info_warning),
-                    onClick = onClickContentWarning,
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .padding(horizontal = MaterialTheme.padding.medium)
-                .padding(top = MaterialTheme.padding.small),
-            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.medium),
-        ) {
-            OutlinedButton(
-                modifier = Modifier.weight(1f),
-                onClick = onClickUninstall,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(stringResource(MR.strings.ext_uninstall))
-            }
-
-            if (onClickAppInfo != null) {
-                Button(
-                    modifier = Modifier.weight(1f),
-                    onClick = onClickAppInfo,
-                ) {
-                    Text(stringResource(MR.strings.ext_app_info))
+                Text(
+                    text = extension.name,
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOf(
+                        extension.versionName,
+                        LocaleHelper.getSourceDisplayName(extension.lang, context),
+                    ).filter { it.isNotBlank() }.joinToString(" \u2022 "),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = extension.pkgName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
+                )
+                if (isPrivate || contentWarning != null) {
+                    FlowRow(
+                        modifier = Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+                        verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+                    ) {
+                        if (isPrivate) {
+                            ExtensionPill(text = stringResource(MR.strings.ext_installer_private))
+                        }
+                        if (contentWarning != null) {
+                            ExtensionPill(
+                                text = stringResource(contentWarning.title),
+                                color = contentWarning.color,
+                                modifier = Modifier
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable(onClick = onClickContentWarning),
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        if (canSwitchStore) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+        ) {
             OutlinedButton(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = MaterialTheme.padding.medium)
-                    .padding(top = MaterialTheme.padding.small),
-                onClick = onClickSwitchStore,
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+                onClick = onClickUninstall,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) {
-                Icon(
-                    imageVector = MaterialSymbols.Rounded.SwapCalls,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(MaterialTheme.padding.small))
                 Text(
-                    text = stringResource(MR.strings.ext_switch_store),
-                    maxLines = 2,
+                    text = stringResource(MR.strings.ext_uninstall),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
 
+            if (onClickAppInfo != null) {
+                OutlinedButton(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    onClick = onClickAppInfo,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+                ) {
+                    Text(
+                        text = stringResource(MR.strings.ext_app_info),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailsOptions(
+    storeName: String?,
+    extIncognitoMode: Boolean,
+    canSwitchStore: Boolean,
+    onClickStore: (() -> Unit)?,
+    onClickSwitchStore: () -> Unit,
+    onExtIncognitoChange: (Boolean) -> Unit,
+) {
+    MeowmiSectionGroup(
+        title = stringResource(MR.strings.pref_category_general),
+        modifier = Modifier
+            .padding(horizontal = MaterialTheme.padding.medium)
+            .padding(top = MaterialTheme.padding.small),
+    ) {
         TextPreferenceWidget(
-            modifier = Modifier.padding(horizontal = MaterialTheme.padding.small),
             title = stringResource(MR.strings.pref_incognito_mode),
             subtitle = stringResource(MR.strings.pref_incognito_mode_extension_summary),
             icon = MaterialSymbols.Rounded.Eyeglasses2,
             widget = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Switch(
-                        checked = extIncognitoMode,
-                        onCheckedChange = onExtIncognitoChange,
-                        modifier = Modifier.padding(start = TrailingWidgetBuffer),
-                    )
-                }
+                Switch(
+                    checked = extIncognitoMode,
+                    onCheckedChange = null,
+                    modifier = Modifier.padding(start = TrailingWidgetBuffer),
+                )
             },
+            onPreferenceClick = { onExtIncognitoChange(!extIncognitoMode) },
         )
-
-        HorizontalDivider()
+        if (canSwitchStore) {
+            MeowmiRowDivider()
+            TextPreferenceWidget(
+                title = stringResource(MR.strings.ext_switch_store),
+                subtitle = storeName,
+                icon = MaterialSymbols.Rounded.SwapCalls,
+                onPreferenceClick = onClickSwitchStore,
+            )
+        }
+        if (storeName != null && onClickStore != null) {
+            MeowmiRowDivider()
+            TextPreferenceWidget(
+                title = stringResource(MR.strings.website),
+                subtitle = storeName,
+                icon = MaterialSymbols.Rounded.Public,
+                onPreferenceClick = onClickStore,
+            )
+        }
     }
-}
-
-@Composable
-private fun InfoText(
-    primaryText: String,
-    secondaryText: String,
-    modifier: Modifier = Modifier,
-    primaryTextColor: Color = Color.Unspecified,
-    onClick: (() -> Unit)? = null,
-) {
-    val clickableModifier = if (onClick != null) {
-        Modifier.clickable(interactionSource = null, indication = null, onClick = onClick)
-    } else {
-        Modifier
-    }
-
-    Column(
-        modifier = modifier.then(clickableModifier),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            text = primaryText,
-            textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.titleSmall,
-            color = primaryTextColor,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-
-        Text(
-            text = secondaryText + if (onClick != null) " ⓘ" else "",
-            textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-        )
-    }
-}
-
-@Composable
-private fun InfoDivider() {
-    VerticalDivider(
-        modifier = Modifier
-            .padding(horizontal = MaterialTheme.padding.small)
-            .height(24.dp),
-    )
 }
 
 @Composable
@@ -545,7 +518,7 @@ private fun SourceSwitchPreference(
                         Icon(
                             imageVector = MaterialSymbols.Rounded.Settings,
                             contentDescription = stringResource(MR.strings.label_settings),
-                            tint = MaterialTheme.colorScheme.onSurface,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }

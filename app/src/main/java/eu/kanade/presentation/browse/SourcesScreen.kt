@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -37,6 +37,9 @@ import app.tachimeowmi.ui.migration.MeowmiBatchMigrateScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.browse.components.BaseSourceItem
+import eu.kanade.presentation.browse.components.SourceIcon
+import eu.kanade.presentation.components.MeowmiGroupLabel
+import eu.kanade.presentation.components.MeowmiGroupSegment
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.browse.source.SourcesViewModel
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel.Listing
@@ -55,7 +58,6 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
-import tachiyomi.presentation.core.theme.header
 import tachiyomi.presentation.core.util.plus
 import tachiyomi.presentation.core.util.secondaryItemAlpha
 import tachiyomi.source.local.isLocal
@@ -76,6 +78,14 @@ fun SourcesScreen(
             .map { it.source.id }
             .filter { state.sourceHealthMap[it]?.status == SourceHealthStatus.DEAD }
             .distinct()
+    }
+    // The language header each row sits under, so rows can drop a language line that only repeats it
+    val groupLanguages = remember(state.items) {
+        var current: String? = null
+        state.items.map { model ->
+            if (model is SourceUiModel.Header) current = model.language
+            current
+        }
     }
 
     when {
@@ -105,21 +115,21 @@ fun SourcesScreen(
                     }
                 }
 
-                items(
+                itemsIndexed(
                     items = state.items,
-                    contentType = {
-                        when (it) {
+                    contentType = { _, model ->
+                        when (model) {
                             is SourceUiModel.Header -> "header"
                             is SourceUiModel.Item -> "item"
                         }
                     },
-                    key = {
-                        when (it) {
-                            is SourceUiModel.Header -> it.hashCode()
-                            is SourceUiModel.Item -> "source-${it.source.key()}"
+                    key = { _, model ->
+                        when (model) {
+                            is SourceUiModel.Header -> model.hashCode()
+                            is SourceUiModel.Item -> "source-${model.source.key()}"
                         }
                     },
-                ) { model ->
+                ) { index, model ->
                     when (model) {
                         is SourceUiModel.Header -> {
                             SourceHeader(
@@ -131,6 +141,9 @@ fun SourcesScreen(
                             modifier = Modifier.animateItem(),
                             source = model.source,
                             health = state.sourceHealthMap[model.source.id],
+                            isFirst = state.items.getOrNull(index - 1) !is SourceUiModel.Item,
+                            isLast = state.items.getOrNull(index + 1) !is SourceUiModel.Item,
+                            showLanguage = groupLanguages.getOrNull(index) != model.source.lang,
                             onClickItem = onClickItem,
                             onLongClickItem = onLongClickItem,
                             onClickPin = onClickPin,
@@ -193,11 +206,9 @@ private fun SourceHeader(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    Text(
+    MeowmiGroupLabel(
         text = LocaleHelper.getSourceDisplayName(language, context),
-        modifier = modifier
-            .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
-        style = MaterialTheme.typography.header,
+        modifier = modifier,
     )
 }
 
@@ -205,23 +216,26 @@ private fun SourceHeader(
 private fun SourceItem(
     source: Source,
     health: SourceHealthRecord?,
+    isFirst: Boolean,
+    isLast: Boolean,
+    showLanguage: Boolean,
     onClickItem: (Source, Listing) -> Unit,
     onLongClickItem: (Source) -> Unit,
     onClickPin: (Source) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+    MeowmiGroupSegment(
+        isFirst = isFirst,
+        isLast = isLast,
+        modifier = modifier.padding(horizontal = 16.dp),
+        dividerStartIndent = 72.dp,
     ) {
         BaseSourceItem(
             source = source,
+            showLanguageInContent = showLanguage,
             onClickItem = { onClickItem(source, Listing.Popular) },
             onLongClickItem = { onLongClickItem(source) },
+            icon = { SourceIcon(source = it, modifier = Modifier.size(40.dp)) },
             content = { itemSource, sourceLangString ->
                 Column(
                     modifier = Modifier
@@ -231,28 +245,30 @@ private fun SourceItem(
                 ) {
                     Text(
                         text = itemSource.name,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (sourceLangString != null) {
-                            Text(
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .secondaryItemAlpha(),
-                                text = sourceLangString,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        if (health != null) {
-                            SourceHealthDotPill(status = health.status)
+                    if (sourceLangString != null || health != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (sourceLangString != null) {
+                                Text(
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .secondaryItemAlpha(),
+                                    text = sourceLangString,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (health != null) {
+                                SourceHealthDotPill(status = health.status)
+                            }
                         }
                     }
                 }

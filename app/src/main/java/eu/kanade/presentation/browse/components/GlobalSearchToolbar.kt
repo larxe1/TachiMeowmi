@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import eu.kanade.presentation.components.SearchToolbar
+import eu.kanade.presentation.components.meowmiFilterChipColors
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SourceFilter
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.DoneAll
@@ -78,6 +79,7 @@ fun GlobalSearchToolbar(
             // TODO: make this UX better; it only applies when triggering a new search
             if (!hideSourceFilter) {
                 FilterChip(
+                    colors = meowmiFilterChipColors(),
                     selected = sourceFilter == SourceFilter.PinnedOnly,
                     onClick = { onChangeSearchFilter(SourceFilter.PinnedOnly) },
                     leadingIcon = {
@@ -93,6 +95,7 @@ fun GlobalSearchToolbar(
                     },
                 )
                 FilterChip(
+                    colors = meowmiFilterChipColors(),
                     selected = sourceFilter == SourceFilter.All,
                     onClick = { onChangeSearchFilter(SourceFilter.All) },
                     leadingIcon = {
@@ -112,6 +115,7 @@ fun GlobalSearchToolbar(
             }
 
             FilterChip(
+                colors = meowmiFilterChipColors(),
                 selected = onlyShowHasResults,
                 onClick = { onToggleResults() },
                 leadingIcon = {

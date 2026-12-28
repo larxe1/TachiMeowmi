@@ -36,6 +36,7 @@ import eu.kanade.presentation.browse.MissingSourceScreen
 import eu.kanade.presentation.browse.components.BrowseSourceToolbar
 import eu.kanade.presentation.browse.components.RemoveMangaDialog
 import eu.kanade.presentation.category.components.ChangeCategoryDialog
+import eu.kanade.presentation.components.meowmiFilterChipColors
 import eu.kanade.presentation.manga.DuplicateMangaDialog
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
@@ -152,6 +153,7 @@ data class BrowseSourceScreen(
                         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                     ) {
                         FilterChip(
+                            colors = meowmiFilterChipColors(),
                             selected = state.listing == Listing.Popular,
                             onClick = {
                                 viewModel.resetFilters()
@@ -171,6 +173,7 @@ data class BrowseSourceScreen(
                         )
                         if (source.supportsLatest) {
                             FilterChip(
+                                colors = meowmiFilterChipColors(),
                                 selected = state.listing == Listing.Latest,
                                 onClick = {
                                     viewModel.resetFilters()
@@ -191,6 +194,7 @@ data class BrowseSourceScreen(
                         }
                         if (state.filters.isNotEmpty()) {
                             FilterChip(
+                                colors = meowmiFilterChipColors(),
                                 selected = state.listing is Listing.Search,
                                 onClick = viewModel::openFilterSheet,
                                 leadingIcon = {

@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,7 +63,10 @@ import eu.kanade.presentation.browse.components.BaseBrowseItem
 import eu.kanade.presentation.browse.components.ExtensionIcon
 import eu.kanade.presentation.browse.components.ExtensionPill
 import eu.kanade.presentation.browse.components.label
+import eu.kanade.presentation.components.MeowmiGroupLabel
+import eu.kanade.presentation.components.MeowmiGroupSegment
 import eu.kanade.presentation.components.WarningBanner
+import eu.kanade.presentation.components.meowmiFilterChipColors
 import eu.kanade.presentation.more.settings.screen.SettingsBrowseScreen
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
 import eu.kanade.presentation.util.LocalBackPress
@@ -102,7 +105,6 @@ import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.theme.MeowmiHealthColors
-import tachiyomi.presentation.core.theme.header
 import tachiyomi.presentation.core.util.plus
 import androidx.compose.ui.res.stringResource as androidStringResource
 
@@ -134,22 +136,16 @@ fun ExtensionScreen(
         onSelectInstalledSort == null ||
         onInstallExtensionOffer == null
     val fallbackViewModel = if (needsFallbackViewModel) metroViewModel<ExtensionsViewModel>() else null
-    val handleCheckSources: () -> Unit = onCheckSources ?: {
-        fallbackViewModel?.checkInstalledSources()
-        Unit
-    }
+    val handleCheckSources: () -> Unit = onCheckSources ?: { fallbackViewModel?.checkInstalledSources() }
     val handleMigrateSource = onMigrateSource ?: { sourceId -> navigator.push(MeowmiBatchMigrateScreen(sourceId)) }
     val handleSelectContentFilter: (ExtensionContentFilter) -> Unit = onSelectContentFilter ?: { filter ->
         fallbackViewModel?.setContentFilter(filter)
-        Unit
     }
     val handleSelectInstalledSort: (InstalledExtensionSort) -> Unit = onSelectInstalledSort ?: { sort ->
         fallbackViewModel?.setInstalledSort(sort)
-        Unit
     }
     val handleInstallExtensionOffer: (Extension.Available) -> Unit = onInstallExtensionOffer ?: { offer ->
         fallbackViewModel?.installExtensionOffer(offer)
-        Unit
     }
     val handleOpenExtensionStores: () -> Unit = onOpenExtensionStores ?: {
         navigator.push(ExtensionStoresScreen())
@@ -216,7 +212,6 @@ fun ExtensionScreen(
                     onSelectContentFilter = handleSelectContentFilter,
                     onSelectInstalledSort = handleSelectInstalledSort,
                     onInstallExtensionOffer = handleInstallExtensionOffer,
-                    onOpenExtensionStores = handleOpenExtensionStores,
                     onOpenBrowseSettings = openBrowseSettings,
                 )
             }
@@ -253,7 +248,6 @@ private fun ExtensionContent(
     onSelectContentFilter: (ExtensionContentFilter) -> Unit,
     onSelectInstalledSort: (InstalledExtensionSort) -> Unit,
     onInstallExtensionOffer: (Extension.Available) -> Unit,
-    onOpenExtensionStores: () -> Unit,
     onOpenBrowseSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -280,18 +274,6 @@ private fun ExtensionContent(
             }
         }
 
-        item(key = "meowmi-check-sources-row", contentType = "probe-action") {
-            CheckSourcesRow(
-                isProbing = state.isProbingHealth,
-                progress = state.probeProgress,
-                onClickOpenStores = onOpenExtensionStores,
-                onClickCheck = onCheckSources,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = MaterialTheme.padding.medium, vertical = MaterialTheme.padding.extraSmall),
-            )
-        }
-
         item(key = "meowmi-filter-sort-bar", contentType = "filter-sort") {
             ExtensionFilterSortBar(
                 state = state,
@@ -311,21 +293,36 @@ private fun ExtensionContent(
             ) {
                 when (header) {
                     is ExtensionUiModel.Header.Resource -> {
-                        val action: @Composable RowScope.() -> Unit =
-                            if (header.textRes == MR.strings.ext_updates_pending) {
+                        val action: @Composable RowScope.() -> Unit = when (header.textRes) {
+                            MR.strings.ext_updates_pending -> {
                                 {
-                                    Button(onClick = { onClickUpdateAll() }) {
+                                    Button(
+                                        onClick = { onClickUpdateAll() },
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
                                         Text(
                                             text = stringResource(MR.strings.ext_update_all),
                                             style = LocalTextStyle.current.copy(
                                                 color = MaterialTheme.colorScheme.onPrimary,
                                             ),
+                                            maxLines = 1,
                                         )
                                     }
                                 }
-                            } else {
+                            }
+                            MR.strings.ext_installed -> {
+                                {
+                                    CheckSourcesAction(
+                                        isProbing = state.isProbingHealth,
+                                        progress = state.probeProgress,
+                                        onClickCheck = onCheckSources,
+                                    )
+                                }
+                            }
+                            else -> {
                                 {}
                             }
+                        }
                         ExtensionHeader(
                             textRes = header.textRes,
                             modifier = Modifier.animateItem(),
@@ -341,17 +338,17 @@ private fun ExtensionContent(
                 }
             }
 
-            items(
+            itemsIndexed(
                 items = items,
-                contentType = { "item" },
-                key = { item ->
+                contentType = { _, _ -> "item" },
+                key = { _, item ->
                     when (item.extension) {
                         is Extension.NotLoaded -> "extension-not-loaded-${item.hashCode()}"
                         is Extension.Loaded -> "extension-loaded-${item.hashCode()}"
                         is Extension.Available -> "extension-available-${item.hashCode()}"
                     }
                 },
-            ) { item ->
+            ) { index, item ->
                 val extHealth = remember(item.extension, state.healthMap) {
                     resolveWorstHealth(item.extension, state.healthMap)
                 }
@@ -374,6 +371,8 @@ private fun ExtensionContent(
                 ExtensionItem(
                     modifier = Modifier.animateItem(),
                     item = item,
+                    isFirst = index == 0,
+                    isLast = index == items.lastIndex,
                     health = extHealth,
                     maxSpeedKbps = maxSpeedKbps,
                     libraryCount = libraryCount,
@@ -461,58 +460,39 @@ private fun ExtensionContent(
 }
 
 @Composable
-private fun CheckSourcesRow(
+private fun CheckSourcesAction(
     isProbing: Boolean,
     progress: Pair<Int, Int>?,
-    onClickOpenStores: () -> Unit,
     onClickCheck: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    TextButton(
+        onClick = onClickCheck,
+        enabled = !isProbing,
         modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
     ) {
-        OutlinedButton(
-            onClick = onClickOpenStores,
-            modifier = Modifier.weight(1f, fill = false),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        ) {
+        if (isProbing) {
+            CircularProgressIndicator(
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .size(14.dp),
+                strokeWidth = 2.dp,
+            )
+            val (done, total) = progress ?: (0 to 0)
             Text(
-                text = stringResource(MR.strings.extensionStores),
+                text = androidStringResource(R.string.meowmi_browse_checking_sources, done, total),
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = androidStringResource(R.string.meowmi_browse_check_sources),
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-        FilledTonalButton(
-            onClick = onClickCheck,
-            enabled = !isProbing,
-            modifier = Modifier.weight(1f, fill = false),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-        ) {
-            if (isProbing) {
-                CircularProgressIndicator(
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .size(14.dp),
-                    strokeWidth = 2.dp,
-                )
-                val (done, total) = progress ?: (0 to 0)
-                Text(
-                    text = androidStringResource(R.string.meowmi_browse_checking_sources, done, total),
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else {
-                Text(
-                    text = androidStringResource(R.string.meowmi_browse_check_sources),
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }
@@ -555,6 +535,7 @@ private fun ExtensionFilterSortBar(
                             maxLines = 1,
                         )
                     },
+                    colors = meowmiFilterChipColors(),
                 )
             }
 
@@ -591,15 +572,6 @@ private fun ExtensionFilterSortBar(
                     }
                 }
             }
-        }
-
-        if (showInstalledSort) {
-            Text(
-                text = androidStringResource(R.string.meowmi_browse_installed_sort_note),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium),
-            )
         }
 
         if (disabledWarning != null) {
@@ -700,6 +672,8 @@ private fun ExtensionItem(
     onClickItemSecondaryAction: (Extension) -> Unit,
     onClickMigrate: (Long) -> Unit,
     onClickStorePicker: (AvailableRowMeta) -> Unit,
+    isFirst: Boolean,
+    isLast: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val (extension, installStep, offerMeta) = item
@@ -708,13 +682,11 @@ private fun ExtensionItem(
         is Extension.Installed -> extension.store
     }
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+    MeowmiGroupSegment(
+        isFirst = isFirst,
+        isLast = isLast,
+        modifier = modifier.padding(horizontal = 16.dp),
+        dividerStartIndent = 72.dp,
     ) {
         BaseBrowseItem(
             onClickItem = { onClickItem(extension) },
@@ -773,19 +745,10 @@ private fun ExtensionItemContent(
             color = MaterialTheme.colorScheme.onSurface,
         )
 
-        if (store != null) {
-            Text(
-                text = store.name,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
         ExtensionItemMetadata(
             extension = extension,
             installStep = installStep,
+            storeName = store?.name,
             health = health,
             maxSpeedKbps = maxSpeedKbps,
             libraryCount = libraryCount,
@@ -802,13 +765,13 @@ private fun ExtensionItemIcon(
     modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = modifier.size(48.dp),
+        modifier = modifier.size(40.dp),
         contentAlignment = Alignment.Center,
     ) {
         val idle = installStep.isCompleted()
         if (!idle) {
             CircularProgressIndicator(
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(40.dp),
                 strokeWidth = 2.dp,
             )
         }
@@ -834,6 +797,7 @@ private fun ExtensionItemIcon(
 private fun ExtensionItemMetadata(
     extension: Extension,
     installStep: InstallStep,
+    storeName: String?,
     health: SourceHealthRecord?,
     maxSpeedKbps: Int,
     libraryCount: Int,
@@ -848,6 +812,7 @@ private fun ExtensionItemMetadata(
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         val facts = listOfNotNull(
+            storeName?.takeIf { it.isNotBlank() },
             (extension as? Extension.Loaded)
                 ?.lang
                 ?.takeIf { it.isNotEmpty() }
@@ -1083,19 +1048,11 @@ private fun ExtensionHeader(
     modifier: Modifier = Modifier,
     action: @Composable RowScope.() -> Unit = {},
 ) {
-    Row(
-        modifier = modifier.padding(start = 20.dp, end = 16.dp, top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = text,
-            modifier = Modifier
-                .padding(vertical = 8.dp)
-                .weight(1f),
-            style = MaterialTheme.typography.header,
-        )
-        action()
-    }
+    MeowmiGroupLabel(
+        text = text,
+        modifier = modifier,
+        action = action,
+    )
 }
 
 /**

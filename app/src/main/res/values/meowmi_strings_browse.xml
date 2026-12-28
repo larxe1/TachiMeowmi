@@ -20,7 +20,6 @@
     <string name="meowmi_browse_sort_fastest">Fastest</string>
     <string name="meowmi_browse_sort_healthiest">Healthiest</string>
     <string name="meowmi_browse_sort_library">In library</string>
-    <string name="meowmi_browse_installed_sort_note">Speed, health, and library sorting apply to installed extensions.</string>
     <string name="meowmi_browse_warning_disabled_mixed">Mixed extensions are disabled. Allow them in Browse settings to view them.</string>
     <string name="meowmi_browse_warning_disabled_nsfw">NSFW extensions are disabled. Allow them in Browse settings to view them.</string>
     <string name="meowmi_browse_open_settings">Browse settings</string>
