@@ -382,6 +382,13 @@ namespace TachiMeowmiLauncher
             if (BridgeHelper.FixedTimeEquals(null, "abc"))
                 errors.Add("FixedTimeEquals null failed");
 
+            DateTime webUiStamp = new DateTime(2026, 12, 28, 11, 15, 19, DateTimeKind.Utc);
+            if (!BridgeHelper.IsEngineOlderThanWebUi(webUiStamp.AddHours(-2), webUiStamp))
+                errors.Add("An engine started before the web UI was installed should be restarted");
+            if (BridgeHelper.IsEngineOlderThanWebUi(webUiStamp.AddSeconds(1), webUiStamp) ||
+                BridgeHelper.IsEngineOlderThanWebUi(webUiStamp, webUiStamp))
+                errors.Add("An engine started after the web UI was installed should be kept");
+
             if (!SyncHttpServer.IsAllowedOrigin("http://127.0.0.1:4567"))
                 errors.Add("IsAllowedOrigin should allow 127.0.0.1:4567");
             if (!SyncHttpServer.IsAllowedOrigin("http://localhost:4567"))
@@ -1202,6 +1209,43 @@ namespace TachiMeowmiLauncher
                 }
             }
             return written;
+        }
+
+        // A manga engine keeps serving the web UI files it loaded when it started. One left
+        // running by an earlier session would hide a newly installed web UI.
+        public static bool IsEngineOlderThanWebUi(DateTime engineStartUtc, DateTime webUiStampUtc)
+        {
+            return engineStartUtc < webUiStampUtc;
+        }
+
+        public static int StopStaleEngines(string suwayomiDir)
+        {
+            int stopped = 0;
+            try
+            {
+                string stampPath = Path.Combine(GetWebUiDir(suwayomiDir), WebUiStampFileName);
+                if (!File.Exists(stampPath)) return 0;
+                DateTime stampUtc = File.GetLastWriteTimeUtc(stampPath);
+                string javaExe = Path.GetFullPath(Path.Combine(suwayomiDir, "jre", "bin", "java.exe"));
+                foreach (Process p in Process.GetProcessesByName("java"))
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetFullPath(p.MainModule.FileName), javaExe,
+                                StringComparison.OrdinalIgnoreCase) &&
+                            IsEngineOlderThanWebUi(p.StartTime.ToUniversalTime(), stampUtc))
+                        {
+                            p.Kill();
+                            p.WaitForExit(5000);
+                            stopped++;
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+            return stopped;
         }
 
         public static bool ExtractWebUiResource(string suwayomiDir)
@@ -9347,6 +9391,10 @@ namespace TachiMeowmiLauncher
                 BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
 
                 // 5. Start Suwayomi-Server silently with CUSTOM WebUI and wait up to 45s.
+                if (BridgeHelper.StopStaleEngines(suwayomiDir) > 0)
+                {
+                    BridgeHelper.Log("Restarting the manga engine: it started before the installed web UI.");
+                }
                 if (!BridgeHelper.TestSuwayomiGraphQL(baseUrl))
                 {
                     UpdateSplash("Starting manga engine...", true, 0);

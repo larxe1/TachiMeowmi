@@ -1,7 +1,7 @@
 {
-  "version": "1.0.17",
-  "build": 22,
+  "version": "1.0.18",
+  "build": 23,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.17: portable cover addresses across sync, chapter order fix, Vault screenshot setting, PC browser tracker sign-in, and PC NHentai Favorites. Only http/https cover addresses now cross devices over sync so Suwayomi local paths no longer blank phone covers; existing foreign cover paths count as missing and self-heal on repair. Chapter order is converted to the phone numbering on export, synced positions no longer overwrite existing chapters on the phone, and titles with duplicate positions auto-refresh once per session. Android Vault screenshots now follow Settings > Security > Secure screen while keeping app-switcher previews hidden on Android 13+; the Vault badge and docs are updated to match. Windows adds browser OAuth sign-in for trackers (with a sync warning when entries are skipped for signed-out trackers) and NHentai Favorites inside the unlocked Vault using an API key or the engine browser."
+  "releaseNotes": "TachiMeowmi v1.0.18: Windows now restarts any leftover manga engine started before the installed web UI, so an updated PC app no longer serves old screens from a previous session. Normal restarts reuse the running engine unchanged. No Android app behavior changes in this release."
 }
