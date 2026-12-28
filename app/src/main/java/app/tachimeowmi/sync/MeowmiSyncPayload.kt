@@ -78,6 +78,11 @@ data class SyncMangaV1(
     val excludedScanlators: List<String> = emptyList(),
     val updateStrategy: Int = 0,
     val initialized: Boolean = false,
+    // Which translation group's uploads the title shows when several groups upload the same chapter: null
+    // while no device has chosen, otherwise empty (the app picks), `__all__` (every upload) or a group's
+    // name. It has a time of its own, so that choosing a group never competes with the fields above.
+    val chapterGroupChoice: String? = null,
+    val chapterGroupChoiceUpdatedAt: Long = 0L,
 )
 
 @Serializable

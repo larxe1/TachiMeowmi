@@ -320,6 +320,8 @@ _MANGA_KEYS = frozenset(
         "excludedScanlators",
         "updateStrategy",
         "initialized",
+        "chapterGroupChoice",
+        "chapterGroupChoiceUpdatedAt",
     }
 )
 _SOURCE_KEYS = frozenset({"sourceId", "name"})
@@ -735,6 +737,11 @@ class SyncMangaV1:
     excludedScanlators: list[str] = field(default_factory=list)
     updateStrategy: int = 0
     initialized: bool = False
+    # Which translation group's uploads the title shows when several groups upload the same chapter:
+    # None while no device has chosen, otherwise "" (the app picks), "__all__" (every upload) or a
+    # group's name. It carries a time of its own, so choosing a group never competes with updatedAt.
+    chapterGroupChoice: str | None = None
+    chapterGroupChoiceUpdatedAt: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -783,6 +790,8 @@ class SyncMangaV1:
             excludedScanlators=_as_str_list(data.get("excludedScanlators")),
             updateStrategy=_as_int(data.get("updateStrategy"), 0),
             initialized=_as_bool(data.get("initialized"), False),
+            chapterGroupChoice=_as_opt_str(data.get("chapterGroupChoice")),
+            chapterGroupChoiceUpdatedAt=_as_int(data.get("chapterGroupChoiceUpdatedAt"), 0),
             extra=_extract_extra(data, _MANGA_KEYS),
         )
 
@@ -811,6 +820,8 @@ class SyncMangaV1:
                 "excludedScanlators": list(self.excludedScanlators),
                 "updateStrategy": self.updateStrategy,
                 "initialized": self.initialized,
+                "chapterGroupChoice": self.chapterGroupChoice,
+                "chapterGroupChoiceUpdatedAt": self.chapterGroupChoiceUpdatedAt,
             },
             self.extra,
         )
@@ -1426,6 +1437,15 @@ def merge_manga(
         notes = notes if (notes is not None and notes.strip() != "") else remote.notes
         excluded_scanlators = excluded_scanlators if excluded_scanlators else list(remote.excludedScanlators)
 
+    # The translation group chosen last wins, whichever side has the newer title details. Chosen at the
+    # same moment, both sides settle on the same one.
+    if local.chapterGroupChoiceUpdatedAt > remote.chapterGroupChoiceUpdatedAt:
+        chapter_group_choice = local.chapterGroupChoice
+    elif remote.chapterGroupChoiceUpdatedAt > local.chapterGroupChoiceUpdatedAt:
+        chapter_group_choice = remote.chapterGroupChoice
+    else:
+        chapter_group_choice = _sym_opt_str(local.chapterGroupChoice, remote.chapterGroupChoice)
+
     chapter_map: dict[str, SyncChapterV1] = {}
     for ch in local.chapters:
         existing = chapter_map.get(ch.url)
@@ -1473,6 +1493,8 @@ def merge_manga(
         excludedScanlators=excluded_scanlators,
         updateStrategy=update_strategy,
         initialized=initialized,
+        chapterGroupChoice=chapter_group_choice,
+        chapterGroupChoiceUpdatedAt=max(local.chapterGroupChoiceUpdatedAt, remote.chapterGroupChoiceUpdatedAt),
         extra=merged_extra,
     )
 

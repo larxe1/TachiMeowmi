@@ -57,4 +57,17 @@
     <string name="meowmi_manga_download_chapter">Download</string>
     <string name="meowmi_manga_downloaded_tag">Downloaded</string>
     <string name="meowmi_manga_chapter_variants_summary">%1$d sources</string>
+
+    <!-- Translation groups: one row per chapter when several groups upload the same chapter -->
+    <string name="meowmi_manga_group_summary">%1$d uploads from %2$d groups</string>
+    <string name="meowmi_manga_group_title">Translation group</string>
+    <string name="meowmi_manga_group_best">Best available</string>
+    <string name="meowmi_manga_group_best_summary">One row per chapter, from the group with the most chapters. Other groups fill the gaps.</string>
+    <string name="meowmi_manga_group_named_summary">%1$d chapters. Other groups fill the gaps.</string>
+    <string name="meowmi_manga_group_every_upload">Every upload</string>
+    <string name="meowmi_manga_group_every_upload_summary">List each group\'s upload as its own row.</string>
+    <string name="meowmi_manga_group_unknown">Unknown group</string>
+    <string name="meowmi_manga_group_more_uploads">+%1$d</string>
+    <string name="meowmi_manga_group_uploads_title">Uploads of this chapter</string>
+    <string name="meowmi_manga_group_read_tag">Read</string>
 </resources>

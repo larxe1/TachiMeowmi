@@ -1,8 +1,8 @@
 CREATE VIEW libraryView AS
 SELECT
     M.*,
-    coalesce(C.total, 0) AS totalCount,
-    coalesce(C.readCount, 0) AS readCount,
+    coalesce(C.total, 0) - coalesce(F.extraTotal, 0) AS totalCount,
+    coalesce(C.readCount, 0) - coalesce(F.extraRead, 0) AS readCount,
     C.latestUpload AS latestUpload,
     C.fetchedAt AS chapterFetchedAt,
     -- Joining history to every chapter is the slowest part of the query, and only entries with excluded
@@ -22,7 +22,7 @@ SELECT
     )
     ELSE (SELECT max(history.read_at) FROM history WHERE history.manga_id = M.id)
     END AS lastRead,
-    coalesce(C.bookmarkCount, 0) AS bookmarkCount,
+    coalesce(C.bookmarkCount, 0) - coalesce(F.extraBookmark, 0) AS bookmarkCount,
     coalesce(MC.categories, '0') AS categories
 FROM manga M
 LEFT JOIN (
@@ -42,6 +42,48 @@ LEFT JOIN (
     GROUP BY chapter.manga_id
 ) AS C
 ON M.id = C.manga_id
+LEFT JOIN (
+    -- TachiMeowmi: uploads of one chapter by different translation groups count as one chapter, read or
+    -- bookmarked once any of them is, so this is how much the counts above overstate an entry. It follows
+    -- the rule in MeowmiChapterGroups: a recognized number, more than one upload, every upload from a
+    -- different group, and the entry not set to list every upload.
+    SELECT
+        N.manga_id,
+        sum(N.uploads - 1) AS extraTotal,
+        sum(N.readUploads - N.anyRead) AS extraRead,
+        sum(N.bookmarkedUploads - N.anyBookmark) AS extraBookmark
+    FROM (
+        SELECT
+            chapter.manga_id,
+            count(*) AS uploads,
+            sum(chapter.user_read) AS readUploads,
+            max(chapter.user_read) AS anyRead,
+            sum(chapter.user_bookmark) AS bookmarkedUploads,
+            max(chapter.user_bookmark) AS anyBookmark
+        FROM (
+            -- Read from the index alone and in its order, so entries without a repeated number cost next to
+            -- nothing. Entries outside the library pass through here and drop out at the join to M.
+            SELECT manga_id, remote_chapter_number
+            FROM chapter
+            WHERE remote_chapter_number >= 0
+            GROUP BY manga_id, remote_chapter_number
+            HAVING count(*) > 1
+        ) AS R
+        JOIN chapter
+        ON chapter.manga_id = R.manga_id
+        AND chapter.remote_chapter_number = R.remote_chapter_number
+        LEFT JOIN excluded_scanlator
+        ON chapter.manga_id = excluded_scanlator.manga_id
+        AND chapter.remote_scanlator = excluded_scanlator.scanlator
+        WHERE excluded_scanlator.scanlator IS NULL
+        AND R.manga_id NOT IN (SELECT manga_id FROM chapter_group_choice WHERE choice = '__all__')
+        GROUP BY R.manga_id, R.remote_chapter_number
+        HAVING count(*) > 1
+        AND count(*) = count(DISTINCT coalesce(trim(chapter.remote_scanlator), ''))
+    ) AS N
+    GROUP BY N.manga_id
+) AS F
+ON M.id = F.manga_id
 LEFT JOIN (
     SELECT manga_id, group_concat(category_id) AS categories
     FROM manga_category

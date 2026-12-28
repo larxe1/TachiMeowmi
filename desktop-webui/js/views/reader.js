@@ -1,5 +1,12 @@
 import { api, bookmarksBridge, driveBridge, resolveAssetUrl } from '../graphql.js';
 import { store } from '../state.js';
+import {
+    BEST_AVAILABLE,
+    SHOW_EVERY_UPLOAD,
+    arrangeChapters,
+    choiceFromMeta,
+    otherUploadsOfSameChapter,
+} from '../chapter-groups.js';
 
 const BACK_ICON = `
 <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -181,6 +188,10 @@ export async function renderReaderView(container, params = {}) {
     let destroyed = false;
     let manga = null;
     let chaptersAsc = [];
+    // Every upload of the title, including the other translation groups' uploads folded out of chaptersAsc.
+    let allUploads = [];
+    // The translation group chosen for the title, read from the title once it has loaded.
+    let titleGroupChoice = BEST_AVAILABLE;
     let currentChapter = null;
     let activeDriveFolderId = initialDriveFolderId;
     let pageSource = isDriveOnlyMode ? 'drive' : 'online';
@@ -441,7 +452,20 @@ export async function renderReaderView(container, params = {}) {
         clearPersistTimer();
         if (!patch || isIncognitoEnabled()) return true;
         if (isDriveOnlyMode) return saveDriveProgress(driveFileId, patch.lastPageRead);
+        if (patch.isRead) markOtherUploadsRead();
         return enqueueProgress(chapterId, patch);
+    }
+
+    // Finishing a chapter finishes the other translation groups' uploads of it as well, so they do not
+    // stay behind as unread. A failed write is picked up the next time the series page opens.
+    function markOtherUploadsRead() {
+        if (titleGroupChoice === SHOW_EVERY_UPLOAD) return;
+        const others = otherUploadsOfSameChapter(allUploads, chapterId).filter((c) => !c.isRead);
+        if (others.length === 0) return;
+        for (const c of others) c.isRead = true;
+        api.updateChapters(others.map((c) => Number(c.id)), { isRead: true }).catch(() => {
+            for (const c of others) c.isRead = false;
+        });
     }
 
     function onVisibilityChange() {
@@ -972,8 +996,17 @@ export async function renderReaderView(container, params = {}) {
             manga = await api.getManga(mangaId);
             if (destroyed) return () => {};
             const rawChapters = manga?.chapters?.nodes || manga?.chapters || [];
-            chaptersAsc = [...rawChapters].sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
-            currentChapter = chaptersAsc.find((c) => Number(c.id) === chapterId) || null;
+            allUploads = [...rawChapters].sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
+            // Several translation groups' uploads of one chapter count as one chapter, so the next chapter is
+            // never another group's upload of the one just read. With no group chosen for the title, the
+            // group of the chapter being read is followed where it has the chapter.
+            const opened = allUploads.find((c) => Number(c.id) === chapterId) || null;
+            titleGroupChoice = choiceFromMeta(manga?.meta);
+            const groupChoice = titleGroupChoice === BEST_AVAILABLE
+                ? String(opened?.scanlator || '').trim()
+                : titleGroupChoice;
+            chaptersAsc = arrangeChapters(allUploads, groupChoice, chapterId).shown;
+            currentChapter = opened;
 
             const initialRes = await loadChapterPagesForPref(activeSourcePref);
             if (destroyed) return () => {};

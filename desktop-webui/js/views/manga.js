@@ -9,6 +9,15 @@ import {
     vaultBridge,
 } from '../graphql.js';
 import { store } from '../state.js';
+import {
+    BEST_AVAILABLE,
+    SHOW_EVERY_UPLOAD,
+    arrangeChapters,
+    choiceFromMeta,
+    choiceLabel,
+    otherUploadsOfSameChapter,
+    unreadUploadsOfReadChapters,
+} from '../chapter-groups.js';
 
 const PLAY_ICON = `
 <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
@@ -254,6 +263,9 @@ export async function renderMangaView(container, params = {}) {
     let descExpanded = false;
     let chapterFilter = 'all';
     let sortNewestFirst = true;
+    // Which translation group's uploads this title shows when several groups upload the same chapter.
+    // Saved with the title on the engine, so it is read once the title has loaded.
+    let groupChoice = BEST_AVAILABLE;
     let syncStatus = null;
     let driveBackupMap = new Map();
     let hydratedUnlockedExtras = false;
@@ -700,6 +712,7 @@ export async function renderMangaView(container, params = {}) {
         ]);
         if (destroyed) return () => {};
         manga = mRes;
+        groupChoice = choiceFromMeta(manga?.meta);
         categories = Array.isArray(cRes) ? cRes : (cRes?.nodes || []);
         trackers = Array.isArray(tRes) ? tRes : [];
         if (vRes?.vault) vaultState = vRes.vault;
@@ -707,7 +720,10 @@ export async function renderMangaView(container, params = {}) {
         if (manga && !isMangaHiddenByVault(manga, vaultState) && (manga.initialized === false || getChapters(manga).length === 0)) {
             try {
                 const refreshed = await api.refreshManga(mangaId);
-                if (!destroyed && refreshed) manga = refreshed;
+                if (!destroyed && refreshed) {
+                    manga = refreshed;
+                    groupChoice = choiceFromMeta(manga.meta);
+                }
             } catch {
                 // Keep initial data if auto-refresh fails.
             }
@@ -724,8 +740,30 @@ export async function renderMangaView(container, params = {}) {
         return () => { destroyed = true; };
     }
 
+    // One row per chapter: several groups' uploads of the same chapter are folded into one.
+    function getArrangement() {
+        return arrangeChapters(getChapters(manga), groupChoice);
+    }
+
+    // A chapter read in one group's upload is finished, so the other groups' uploads of it are marked
+    // read too. Otherwise the uploads folded away keep counting as unread.
+    async function markOtherUploadsOfReadChapters() {
+        if (!manga || groupChoice === SHOW_EVERY_UPLOAD) return;
+        const unread = unreadUploadsOfReadChapters(getChapters(manga));
+        if (unread.length === 0) return;
+        try {
+            await api.updateChapters(unread.map((c) => Number(c.id)), { isRead: true });
+            for (const c of unread) c.isRead = true;
+        } catch {
+            // The list still shows each chapter once; the hidden uploads are marked on a later visit.
+        }
+    }
+
+    await markOtherUploadsOfReadChapters();
+    if (destroyed) return () => {};
+
     function getFilteredChapters() {
-        const list = getChapters(manga).filter((ch) => {
+        const list = getArrangement().shown.filter((ch) => {
             if (chapterFilter === 'unread') return !ch.isRead;
             if (chapterFilter === 'downloaded') return Boolean(ch.isDownloaded);
             if (chapterFilter === 'bookmarked') return Boolean(ch.isBookmarked);
@@ -740,7 +778,7 @@ export async function renderMangaView(container, params = {}) {
     }
 
     function getPrimaryStartChapter() {
-        const all = getChapters(manga).sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
+        const all = getArrangement().shown.sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
         const firstUnread = all.find((c) => !c.isRead);
         return firstUnread || all[0] || null;
     }
@@ -749,6 +787,7 @@ export async function renderMangaView(container, params = {}) {
         const listEl = container.querySelector('#manga-chapter-list');
         if (!listEl) return;
         const list = getFilteredChapters();
+        const uploadsByShownId = getArrangement().uploadsByShownId;
         if (list.length === 0) {
             listEl.innerHTML = `<div style="padding:28px;text-align:center;color:var(--ink-muted);font-size:14px;">No chapters match this filter.</div>`;
             return;
@@ -766,6 +805,7 @@ export async function renderMangaView(container, params = {}) {
                 ? `Page ${Number(ch.lastPageRead) + 1}${ch.pageCount > 0 ? ` / ${ch.pageCount}` : ''}`
                 : '';
             const driveEntry = driveBackupMap.get(Number(ch.id)) || null;
+            const otherUploads = (uploadsByShownId.get(Number(ch.id))?.length || 1) - 1;
             const canBackupToDrive = Boolean(
                 ch.isDownloaded
                 && !driveEntry
@@ -782,6 +822,7 @@ export async function renderMangaView(container, params = {}) {
                     ${ch.isBookmarked ? `<span style="color:var(--primary);display:inline-flex;flex:0 0 auto;" aria-label="Bookmarked">${BOOKMARK_FILLED_ICON}</span>` : ''}
                     ${ch.isDownloaded ? `<span style="color:var(--tertiary);display:inline-flex;flex:0 0 auto;" title="Downloaded" aria-label="Downloaded">${CHECK_ICON}</span>` : ''}
                     ${driveEntry ? `<span class="badge-drive-inline" data-drive-badge="${ch.id}">In Drive</span>` : ''}
+                    ${otherUploads > 0 ? `<button type="button" class="chapter-uploads-btn tnum" data-stop-row="1" data-chapter-uploads="${ch.id}" title="Other groups' uploads of this chapter" aria-label="${otherUploads} more upload${otherUploads === 1 ? '' : 's'} of this chapter">+${otherUploads}</button>` : ''}
                   </div>
                   <div class="tnum" style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                     ${store.escapeHtml(metaParts.join(' · '))}${pageProgress ? `${metaParts.length ? ' · ' : ''}${store.escapeHtml(pageProgress)}` : ''}
@@ -809,6 +850,10 @@ export async function renderMangaView(container, params = {}) {
                 if (e.target.closest('[data-stop-row]')) return;
                 store.navigate(`#reader/${mangaId}/${row.dataset.chapterRow}`);
             });
+        });
+
+        listEl.querySelectorAll('[data-chapter-uploads]').forEach((btn) => {
+            btn.addEventListener('click', () => openChapterUploadsModal(Number(btn.dataset.chapterUploads)));
         });
 
         listEl.querySelectorAll('[data-read-drive]').forEach((btn) => {
@@ -841,8 +886,18 @@ export async function renderMangaView(container, params = {}) {
                 const ch = getChapters(manga).find((c) => Number(c.id) === chId);
                 if (!ch) return;
                 try {
-                    await api.updateChapter(chId, { isRead: !ch.isRead });
-                    ch.isRead = !ch.isRead;
+                    // A row standing for several groups' uploads of one chapter marks all of them.
+                    const next = !ch.isRead;
+                    const others = groupChoice === SHOW_EVERY_UPLOAD
+                        ? []
+                        : otherUploadsOfSameChapter(getChapters(manga), chId).filter((c) => Boolean(c.isRead) !== next);
+                    if (others.length > 0) {
+                        await api.updateChapters([chId, ...others.map((c) => Number(c.id))], { isRead: next });
+                    } else {
+                        await api.updateChapter(chId, { isRead: next });
+                    }
+                    ch.isRead = next;
+                    for (const c of others) c.isRead = next;
                     renderChapterList();
                 } catch (err) {
                     store.showToast(err?.message || 'Could not update chapter.', 'error');
@@ -889,6 +944,88 @@ export async function renderMangaView(container, params = {}) {
                     store.showToast(err?.message || 'Download action failed.', 'error');
                     btn.disabled = false;
                 }
+            });
+        });
+    }
+
+    function openChapterGroupModal() {
+        const { groups } = getArrangement();
+        const option = (value, label, summary) => `
+          <label class="chapter-group-option">
+            <input type="radio" name="chapterGroup" value="${store.escapeHtml(value)}"${groupChoice === value ? ' checked' : ''}/>
+            <span class="chapter-group-option-text">
+              <span class="chapter-group-option-name">${store.escapeHtml(label)}</span>
+              <span class="chapter-group-option-summary tnum">${store.escapeHtml(summary)}</span>
+            </span>
+          </label>`;
+        store.openModal(`
+          <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Translation Group</h2>
+          <form id="chapter-group-form">
+            <div class="chapter-group-options">
+              ${option(BEST_AVAILABLE, 'Best available', 'One row per chapter, from the group with the most chapters. Other groups fill the gaps.')}
+              ${groups.map((g) => option(g.name, g.name, `${g.chapters} chapter${g.chapters === 1 ? '' : 's'}. Other groups fill the gaps.`)).join('')}
+              ${option(SHOW_EVERY_UPLOAD, 'Every upload', "List each group's upload as its own row.")}
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+              <button type="button" class="btn-secondary" id="chapter-group-cancel">Cancel</button>
+              <button type="submit" class="btn-primary">Save</button>
+            </div>
+          </form>
+        `, (modal) => {
+            modal.querySelector('#chapter-group-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#chapter-group-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const picked = modal.querySelector('input[name="chapterGroup"]:checked');
+                const previousChoice = groupChoice;
+                groupChoice = picked ? picked.value : BEST_AVAILABLE;
+                store.closeModal();
+                if (groupChoice !== previousChoice) {
+                    try {
+                        await api.setChapterGroupChoice(mangaId, groupChoice);
+                    } catch (err) {
+                        // The choice still applies while this page stays open.
+                        store.showToast(err?.message || 'Could not save the translation group choice.', 'error');
+                    }
+                }
+                await markOtherUploadsOfReadChapters();
+                if (!destroyed) render();
+            });
+        });
+    }
+
+    function openChapterUploadsModal(shownId) {
+        const uploads = getArrangement().uploadsByShownId.get(shownId) || [];
+        if (uploads.length === 0) return;
+        const first = uploads[0];
+        const heading = first.name
+            || (first.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(first.chapterNumber)}` : 'Chapter');
+        store.openModal(`
+          <h2 style="margin:0 0 4px;font-size:18px;font-weight:600;">Uploads of This Chapter</h2>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(heading)}</p>
+          <div class="chapter-group-options">
+            ${uploads.map((ch) => {
+                const details = [
+                    toEpochMs(ch.uploadDate) ? store.formatRelativeTime(toEpochMs(ch.uploadDate)) : '',
+                    ch.isRead ? 'Read' : '',
+                    ch.isDownloaded ? 'Downloaded' : '',
+                ].filter(Boolean).join(' · ');
+                return `
+                  <button type="button" class="chapter-upload-option" data-open-upload="${ch.id}">
+                    <span class="chapter-group-option-name">${store.escapeHtml(String(ch.scanlator || '').trim() || 'Unknown group')}</span>
+                    ${details ? `<span class="chapter-group-option-summary tnum">${store.escapeHtml(details)}</span>` : ''}
+                  </button>`;
+            }).join('')}
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+            <button type="button" class="btn-secondary" id="chapter-uploads-close">Close</button>
+          </div>
+        `, (modal) => {
+            modal.querySelector('#chapter-uploads-close')?.addEventListener('click', () => store.closeModal());
+            modal.querySelectorAll('[data-open-upload]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    store.closeModal();
+                    store.navigate(`#reader/${mangaId}/${btn.dataset.openUpload}`);
+                });
             });
         });
     }
@@ -1028,7 +1165,9 @@ export async function renderMangaView(container, params = {}) {
         const statusRaw = manga.status ? String(manga.status).replace(/_/g, ' ').toLowerCase() : '';
         const status = statusRaw && statusRaw !== 'unknown' ? statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1) : '';
         const genres = Array.isArray(manga.genre) ? manga.genre : [];
-        const allChapters = getChapters(manga);
+        // Counts are per chapter, not per upload: a chapter ten groups uploaded is one chapter.
+        const arrangement = getArrangement();
+        const allChapters = arrangement.shown;
         const unreadCount = allChapters.filter((c) => !c.isRead).length;
         const startChapter = getPrimaryStartChapter();
         const hasReadAny = allChapters.some((c) => c.isRead || Number(c.lastPageRead) > 0);
@@ -1076,6 +1215,11 @@ export async function renderMangaView(container, params = {}) {
           <section class="detail-section">
             <div class="detail-chapters-head">
               <h2 class="more-group-label">Chapters <span class="tnum browse-count">${allChapters.length}</span></h2>
+              ${arrangement.hasGroupDuplicates ? `
+                <div class="chapter-group-bar">
+                  <span class="chapter-group-summary tnum">${arrangement.uploadCount} uploads from ${arrangement.groups.length} group${arrangement.groups.length === 1 ? '' : 's'}</span>
+                  <button type="button" class="btn-ghost browse-head-action" id="manga-group-btn" title="Choose which translation group's uploads to show">Group: ${store.escapeHtml(choiceLabel(groupChoice))}</button>
+                </div>` : ''}
               <div class="chip-row" id="manga-ch-filters">
                 <button type="button" class="chip${chapterFilter === 'all' ? ' active' : ''}" data-cf="all">All</button>
                 <button type="button" class="chip${chapterFilter === 'unread' ? ' active' : ''}" data-cf="unread">Unread</button>
@@ -1119,7 +1263,11 @@ export async function renderMangaView(container, params = {}) {
             btn.textContent = 'Refreshing...';
             try {
                 const updated = await api.refreshManga(mangaId);
-                if (updated) manga = updated;
+                if (updated) {
+                    manga = updated;
+                    groupChoice = choiceFromMeta(manga.meta);
+                }
+                await markOtherUploadsOfReadChapters();
                 store.showToast('Series refreshed.', 'success');
                 render();
                 if (!String(manga?.description || '').trim()) {
@@ -1132,8 +1280,10 @@ export async function renderMangaView(container, params = {}) {
             }
         });
 
+        container.querySelector('#manga-group-btn')?.addEventListener('click', () => openChapterGroupModal());
+
         container.querySelector('#manga-dl-unread-btn')?.addEventListener('click', async () => {
-            const ids = getChapters(manga).filter((c) => !c.isRead && !c.isDownloaded).map((c) => Number(c.id));
+            const ids = getArrangement().shown.filter((c) => !c.isRead && !c.isDownloaded).map((c) => Number(c.id));
             if (ids.length === 0) {
                 store.showToast('All unread chapters are already downloaded.', 'info');
                 return;
@@ -1168,7 +1318,7 @@ export async function renderMangaView(container, params = {}) {
                 void markAllChaptersRead();
                 return;
             }
-            const unread = getChapters(manga).filter((c) => !c.isRead).length;
+            const unread = getArrangement().shown.filter((c) => !c.isRead).length;
             store.openModal(`
               <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Mark All Read</h2>
               <p class="tnum" style="margin:0 0 18px;font-size:14px;color:var(--ink-muted);">Mark ${unread} unread chapter${unread === 1 ? '' : 's'} as read?</p>

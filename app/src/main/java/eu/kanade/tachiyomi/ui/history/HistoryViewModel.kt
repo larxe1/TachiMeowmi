@@ -4,6 +4,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
 import dev.zacsweers.metro.AppScope
@@ -74,6 +75,7 @@ class HistoryViewModel(
     private val sourceManager: SourceManager,
     private val meowmiVaultController: MeowmiVaultController,
     private val meowmiShelfRepository: MeowmiShelfRepository,
+    private val chapterFolder: MeowmiChapterFolder,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -152,7 +154,7 @@ class HistoryViewModel(
             meowmiShelfRepository.hiddenCategoryIds()
         }
         if (hiddenIds.isEmpty()) {
-            return getNextChapters.await(onlyUnread = false).firstOrNull()
+            return chapterFolder.shownNext(getNextChapters.await(onlyUnread = false)).firstOrNull()
         }
         val recentHistory = getHistory.subscribe("").first()
         val visibilityCache = HashMap<Long, Boolean>()
@@ -162,6 +164,7 @@ class HistoryViewModel(
             }
         } ?: return null
         return getNextChapters.await(nextVisibleEntry.mangaId, nextVisibleEntry.chapterId, onlyUnread = false)
+            .let { chapterFolder.shownNext(it, nextVisibleEntry.chapterId) }
             .firstOrNull()
     }
 
@@ -174,7 +177,9 @@ class HistoryViewModel(
                     return@launch
                 }
             }
-            sendNextChapterEvent(getNextChapters.await(mangaId, chapterId, onlyUnread = false))
+            // Another translation group's upload of the chapter just read is not the next chapter
+            val nextChapters = getNextChapters.await(mangaId, chapterId, onlyUnread = false)
+            sendNextChapterEvent(chapterFolder.shownNext(nextChapters, chapterId))
         }
     }
 

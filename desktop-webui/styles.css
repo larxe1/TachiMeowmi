@@ -2108,6 +2108,95 @@ img {
     white-space: nowrap;
 }
 
+/* Translation groups: one row per chapter when several groups upload the same chapter */
+.chapter-uploads-btn {
+    flex: 0 0 auto;
+    min-width: 30px;
+    min-height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--outline);
+    background: var(--surface-high);
+    color: var(--primary);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.chapter-uploads-btn:hover {
+    background: var(--surface-highest);
+}
+
+.chapter-group-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    min-width: 0;
+}
+
+.chapter-group-summary {
+    font-size: 12px;
+    color: var(--ink-muted);
+}
+
+.chapter-group-options {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: min(52vh, 420px);
+    overflow-y: auto;
+}
+
+.chapter-group-option,
+.chapter-upload-option {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    gap: 12px;
+    min-height: 44px;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+}
+
+.chapter-upload-option {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+}
+
+.chapter-group-option:hover,
+.chapter-upload-option:hover {
+    background: var(--surface-highest);
+}
+
+.chapter-group-option-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.chapter-group-option-name {
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.chapter-group-option-summary {
+    font-size: 12px;
+    color: var(--ink-muted);
+}
+
 .chapter-drive-btn {
     min-height: 30px;
     padding: 0 10px;

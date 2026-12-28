@@ -26,4 +26,21 @@ object MeowmiChapterOrder {
     fun isScrambled(sourceOrders: Collection<Long>): Boolean {
         return sourceOrders.size > 1 && sourceOrders.toSet().size != sourceOrders.size
     }
+
+    /**
+     * True when a title's positions are not what a list read from the source always is: every number
+     * from 0 up to one less than the chapter count, each used once.
+     *
+     * Besides two chapters sharing a position ([isScrambled]), this catches a title that carries the
+     * desktop's numbering throughout (1 = first chapter, so no chapter sits at 0 and the list runs
+     * backwards) and chapters added by sync beyond the end of the phone's own list. Reading the chapter
+     * list from the source again rewrites every position.
+     */
+    fun needsRepair(sourceOrders: Collection<Long>): Boolean {
+        if (sourceOrders.isEmpty()) return false
+        val distinct = sourceOrders.toSet()
+        return distinct.size != sourceOrders.size ||
+            distinct.min() != 0L ||
+            distinct.max() != sourceOrders.size - 1L
+    }
 }

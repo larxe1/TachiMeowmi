@@ -1,7 +1,7 @@
 {
-  "version": "1.0.18",
-  "build": 23,
+  "version": "1.0.19",
+  "build": 24,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.18: Windows now restarts any leftover manga engine started before the installed web UI, so an updated PC app no longer serves old screens from a previous session. Normal restarts reuse the running engine unchanged. No Android app behavior changes in this release."
+  "releaseNotes": "TachiMeowmi v1.0.19: Titles where several translation groups upload the same chapter now fold into one row per chapter on Android and Windows. Library unread counts, Updates, History resume, continue-reading, and reader next/download-ahead count each chapter once. Choosing a preferred translation group (or Every upload) syncs between Android and Windows via a new database table (schema 20 to 21, no downgrade to older APKs). New chapters from multiple groups notify and auto-download once, and marking a chapter read clears other groups' uploads. Also repairs chapter ordering for titles whose positions do not match a fresh source list."
 }

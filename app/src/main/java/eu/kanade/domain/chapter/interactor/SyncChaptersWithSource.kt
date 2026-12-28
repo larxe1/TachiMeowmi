@@ -1,5 +1,8 @@
 package eu.kanade.domain.chapter.interactor
 
+import app.tachimeowmi.chapters.MeowmiChapterFolder
+import app.tachimeowmi.chapters.MeowmiChapterGroups
+import app.tachimeowmi.chapters.toGroupUpload
 import dev.zacsweers.metro.Inject
 import eu.kanade.domain.chapter.model.copyFromSChapter
 import eu.kanade.domain.chapter.model.toSChapter
@@ -39,6 +42,7 @@ class SyncChaptersWithSource(
     private val updateManga: UpdateManga,
     private val getExcludedScanlators: GetExcludedScanlators,
     private val libraryPreferences: LibraryPreferences,
+    private val chapterFolder: MeowmiChapterFolder,
 ) {
 
     /**
@@ -192,13 +196,21 @@ class SyncChaptersWithSource(
         val markDuplicateAsRead = libraryPreferences.markDuplicateReadChapterAsRead.get()
             .contains(LibraryPreferences.MARK_DUPLICATE_CHAPTER_READ_NEW)
 
+        // TachiMeowmi: on a title that shows one row per chapter, another translation group's upload of a
+        // chapter that is already read arrives read, so it is not announced or downloaded as a new chapter.
+        val foldsGroupUploads = !markDuplicateAsRead &&
+            chapterFolder.choice(manga.id) != MeowmiChapterGroups.SHOW_EVERY_UPLOAD
+        val existingUploads = if (foldsGroupUploads) dbChapters.map { it.toGroupUpload() } else emptyList()
+
         // Date fetch is set in such a way that the upper ones will have bigger value than the lower ones
         // Sources MUST return the chapters from most to less recent, which is common.
         var itemCount = newChapters.size
         val toAdd = newChapters.map { toAddItem ->
             var chapter = toAddItem.copy(dateFetch = nowInstant + (itemCount--).milliseconds)
 
-            if (chapter.chapterNumber in readChapterNumbers && markDuplicateAsRead) {
+            val isUploadOfReadChapter = markDuplicateAsRead ||
+                MeowmiChapterGroups.isNewUploadOfReadChapter(existingUploads, chapter.chapterNumber, chapter.scanlator)
+            if (chapter.chapterNumber in readChapterNumbers && isUploadOfReadChapter) {
                 changedOrDuplicateReadUrls.add(chapter.url)
                 chapter = chapter.copy(read = true)
             }
@@ -239,6 +251,10 @@ class SyncChaptersWithSource(
         // Note that last_update actually represents last time the chapter list changed at all
         updateManga.awaitUpdateFetchIntervalAndLastUpdate(manga, timeZone, now, fetchWindow, foundRelease)
 
-        return added.filterNot { it.url in changedOrDuplicateReadUrls || it.scanlator in excludedScanlators }
+        val newToReader = added.filterNot { it.url in changedOrDuplicateReadUrls || it.scanlator in excludedScanlators }
+
+        // TachiMeowmi: these are announced and downloaded as new chapters, and several translation groups'
+        // uploads of one chapter are one new chapter rather than one each
+        return chapterFolder.newChapters(manga, newToReader)
     }
 }

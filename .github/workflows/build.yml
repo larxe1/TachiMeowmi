@@ -61,7 +61,7 @@ jobs:
           node-version: '20'
 
       - name: Test Desktop WebUI
-        run: node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs desktop-webui/tests/test_tracker_oauth.mjs desktop-webui/tests/test_nhentai_favorites.mjs
+        run: node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs desktop-webui/tests/test_tracker_oauth.mjs desktop-webui/tests/test_nhentai_favorites.mjs desktop-webui/tests/test_chapter_groups.mjs
 
       - name: Set up JDK
         uses: actions/setup-java@v4

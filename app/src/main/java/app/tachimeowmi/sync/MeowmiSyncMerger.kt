@@ -405,7 +405,21 @@ object MeowmiSyncMerger {
             excludedScanlators = excludedScanlators,
             updateStrategy = updateStrategy,
             initialized = initialized,
+            chapterGroupChoice = mergedChapterGroupChoice(local, remote),
+            chapterGroupChoiceUpdatedAt = maxOf(local.chapterGroupChoiceUpdatedAt, remote.chapterGroupChoiceUpdatedAt),
         )
+    }
+
+    /**
+     * The translation group chosen last wins, whichever device has the newer title details. Chosen at the
+     * same moment, every device settles on the same one.
+     */
+    private fun mergedChapterGroupChoice(local: SyncMangaV1, remote: SyncMangaV1): String? {
+        return when {
+            local.chapterGroupChoiceUpdatedAt > remote.chapterGroupChoiceUpdatedAt -> local.chapterGroupChoice
+            remote.chapterGroupChoiceUpdatedAt > local.chapterGroupChoiceUpdatedAt -> remote.chapterGroupChoice
+            else -> preferNonBlankNullableMin(local.chapterGroupChoice, remote.chapterGroupChoice)
+        }
     }
 
     private fun mergeChapters(

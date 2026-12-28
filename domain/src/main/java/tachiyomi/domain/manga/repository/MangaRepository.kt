@@ -2,6 +2,7 @@ package tachiyomi.domain.manga.repository
 
 import kotlinx.coroutines.flow.Flow
 import tachiyomi.domain.library.model.LibraryManga
+import tachiyomi.domain.manga.model.ChapterGroupChoice
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaRemoteUpdate
 import tachiyomi.domain.manga.model.MangaUpdate
@@ -48,6 +49,19 @@ interface MangaRepository {
     fun getExcludedScanlatorsAsFlow(mangaId: Long): Flow<Set<String>>
 
     suspend fun setExcludedScanlators(mangaId: Long, excludedScanlators: Set<String>)
+
+    // TachiMeowmi: the translation group an entry shows when several groups upload the same chapter
+
+    suspend fun getChapterGroupChoice(mangaId: Long): String
+
+    fun getChapterGroupChoiceAsFlow(mangaId: Long): Flow<String>
+
+    suspend fun getChapterGroupChoicesByMangaIds(mangaIds: List<Long>): Map<Long, ChapterGroupChoice>
+
+    suspend fun setChapterGroupChoice(mangaId: Long, choice: String, updatedAt: Long)
+
+    /** Of [mangaIds], the entries where a recognized chapter number is listed more than once. */
+    suspend fun getMangaIdsWithRepeatedChapterNumbers(mangaIds: List<Long>): Set<Long>
 
     suspend fun update(update: MangaUpdate): Boolean
 

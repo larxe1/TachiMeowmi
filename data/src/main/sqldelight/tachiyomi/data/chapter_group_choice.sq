@@ -1,0 +1,28 @@
+-- TachiMeowmi: which translation group's uploads an entry shows when several groups upload the same chapter.
+-- An entry without a row lets the app pick. `choice` is '__all__' to list every upload, the name of the
+-- preferred group, or '' once a choice was cleared; the cleared row stays so that the change can sync.
+-- `updated_at` is when the choice was made, in milliseconds, and settles which device's choice wins.
+CREATE TABLE chapter_group_choice(
+    manga_id INTEGER NOT NULL PRIMARY KEY,
+    choice TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY(manga_id) REFERENCES manga (id)
+    ON DELETE CASCADE
+);
+
+getChoiceByMangaId:
+SELECT choice
+FROM chapter_group_choice
+WHERE manga_id = :mangaId;
+
+getChoicesByMangaIds:
+SELECT manga_id, choice, updated_at
+FROM chapter_group_choice
+WHERE manga_id IN :mangaIds;
+
+upsert:
+INSERT INTO chapter_group_choice(manga_id, choice, updated_at)
+VALUES (:mangaId, :choice, :updatedAt)
+ON CONFLICT(manga_id) DO UPDATE
+SET choice = excluded.choice,
+    updated_at = excluded.updated_at;

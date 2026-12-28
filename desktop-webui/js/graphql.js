@@ -1,5 +1,14 @@
 // TachiMeowmi Desktop v2 — Suwayomi v2.4.2373 GraphQL & Local Sync Bridge Client
 
+import {
+    CHOICE_AT_META_KEY,
+    CHOICE_META_KEY,
+    SHOW_EVERY_UPLOAD,
+    choiceFromMeta,
+    foldedCounts,
+    hiddenUploadIds,
+} from './chapter-groups.js';
+
 const GRAPHQL_ENDPOINT = '/api/graphql';
 const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
 const SYNC_CONFIG_ENDPOINT = '/sync-config.json';
@@ -317,6 +326,11 @@ query LibraryMangas {
             unreadCount
             downloadCount
             bookmarkCount
+            hasDuplicateChapters
+            meta {
+                key
+                value
+            }
             lastReadChapter {
                 id
                 name
@@ -377,6 +391,10 @@ query MangaDetail($id: Int!) {
         url
         unreadCount
         downloadCount
+        meta {
+            key
+            value
+        }
         categories {
             nodes {
                 id
@@ -443,6 +461,11 @@ query RecentChapters($first: Int!) {
                 inLibrary
                 sourceId
                 url
+                hasDuplicateChapters
+                meta {
+                    key
+                    value
+                }
                 categories {
                     nodes {
                         id
@@ -536,10 +559,100 @@ query LibraryUpdateStatus {
     }
 }`;
 
+// Several translation groups can upload the same chapter, and the engine counts and lists every upload.
+// The helpers below make the library and the Updates list count and show each chapter once, by the
+// rules in chapter-groups.js. Only titles the engine flags as having repeated chapter numbers are
+// looked at, so a library without such titles costs nothing extra.
+
+const UPLOADS_FOR_FOLDING_QUERY = `
+query UploadsForGroupFolding($ids: [Int!]!) {
+    chapters(filter: { mangaId: { in: $ids } }) {
+        nodes {
+            id
+            mangaId
+            chapterNumber
+            scanlator
+            isRead
+            isBookmarked
+            isDownloaded
+            lastPageRead
+        }
+    }
+}`;
+
+/** The most rows the Updates list asks the engine for while replacing uploads that were folded away. */
+const RECENT_UPDATES_FETCH_MAX = 1000;
+
+function foldsUploads(manga) {
+    return Boolean(manga?.hasDuplicateChapters) && choiceFromMeta(manga?.meta) !== SHOW_EVERY_UPLOAD;
+}
+
+/** Adds every upload of the given titles to `uploadsByMangaId`, skipping titles it already holds. */
+async function loadUploadsForFolding(mangaIds, uploadsByMangaId) {
+    const missing = [...new Set(mangaIds.map((id) => Number(id)))]
+        .filter((id) => Number.isFinite(id) && !uploadsByMangaId.has(id));
+    if (missing.length === 0) return;
+    const data = await gql(UPLOADS_FOR_FOLDING_QUERY, { ids: missing });
+    for (const id of missing) uploadsByMangaId.set(id, []);
+    for (const ch of data?.chapters?.nodes ?? []) {
+        uploadsByMangaId.get(Number(ch?.mangaId))?.push(ch);
+    }
+}
+
+/**
+ * Replaces the engine's per-upload unread and bookmark counts with per-chapter ones on titles whose
+ * uploads are folded. The engine's own count stays available as `uploadUnreadCount`.
+ */
+async function applyGroupFoldingToLibrary(mangas) {
+    const folding = mangas.filter(foldsUploads);
+    if (folding.length === 0) return;
+    const uploadsByMangaId = new Map();
+    try {
+        await loadUploadsForFolding(folding.map((m) => m.id), uploadsByMangaId);
+    } catch {
+        // The library still opens, with the engine's per-upload counts.
+        return;
+    }
+    for (const manga of folding) {
+        const counts = foldedCounts(uploadsByMangaId.get(Number(manga.id)) || [], choiceFromMeta(manga.meta));
+        if (!counts) continue;
+        manga.uploadUnreadCount = manga.unreadCount;
+        manga.unreadCount = counts.unread;
+        manga.bookmarkCount = counts.bookmarked;
+    }
+}
+
+/**
+ * Drops the uploads folded away on each title's page, so a chapter several groups uploaded appears
+ * once, as the same upload its title page shows. Returns the rows to list and how many were dropped.
+ */
+async function withoutFoldedUploads(chapters, uploadsByMangaId) {
+    const folding = new Map();
+    for (const ch of chapters) {
+        if (foldsUploads(ch?.manga)) folding.set(Number(ch.manga.id), ch.manga);
+    }
+    if (folding.size === 0) return { shown: chapters, dropped: 0 };
+    try {
+        await loadUploadsForFolding([...folding.keys()], uploadsByMangaId);
+    } catch {
+        // The list still opens, with every upload on its own row.
+        return { shown: chapters, dropped: 0 };
+    }
+    const hidden = new Set();
+    for (const [mangaId, manga] of folding) {
+        const ids = hiddenUploadIds(uploadsByMangaId.get(mangaId) || [], choiceFromMeta(manga.meta));
+        for (const id of ids) hidden.add(id);
+    }
+    const shown = chapters.filter((ch) => !hidden.has(Number(ch.id)));
+    return { shown, dropped: chapters.length - shown.length };
+}
+
 export const api = {
     async getLibrary() {
         const data = await gql(LIBRARY_QUERY);
-        return data?.mangas?.nodes ?? [];
+        const mangas = data?.mangas?.nodes ?? [];
+        await applyGroupFoldingToLibrary(mangas);
+        return mangas;
     },
 
     async getCategories() {
@@ -568,9 +681,44 @@ export const api = {
 
     async getRecentUpdates(first = 80) {
         const limit = Math.max(1, Math.min(200, Math.trunc(Number(first) || 80)));
-        const data = await gql(RECENT_UPDATES_QUERY, { first: limit });
-        const nodes = data?.chapters?.nodes ?? [];
-        return nodes.filter((ch) => ch?.manga?.inLibrary === true);
+        const uploadsByMangaId = new Map();
+        let fetchCount = limit;
+        for (;;) {
+            const data = await gql(RECENT_UPDATES_QUERY, { first: fetchCount });
+            const nodes = data?.chapters?.nodes ?? [];
+            const inLibrary = nodes.filter((ch) => ch?.manga?.inLibrary === true);
+            const { shown, dropped } = await withoutFoldedUploads(inLibrary, uploadsByMangaId);
+            // Folding can leave the list short (one title's uploads may fill the whole page), so ask
+            // for more rows until it is full again or the engine has no more.
+            const full = dropped === 0 || shown.length >= limit;
+            if (full || nodes.length < fetchCount || fetchCount >= RECENT_UPDATES_FETCH_MAX) {
+                return shown.slice(0, limit);
+            }
+            fetchCount = Math.min(RECENT_UPDATES_FETCH_MAX, fetchCount * 4);
+        }
+    },
+
+    /**
+     * Saves which translation group a title shows, with the time it was chosen, in the entry's notes.
+     * Sync reads both and carries the latest choice to the other devices.
+     */
+    async setChapterGroupChoice(mangaId, choice) {
+        const id = normalizeIntId(mangaId);
+        await gql(
+            `mutation SetChapterGroupChoice($choice: SetMangaMetaInput!, $chosenAt: SetMangaMetaInput!) {
+                choice: setMangaMeta(input: $choice) {
+                    meta { key value }
+                }
+                chosenAt: setMangaMeta(input: $chosenAt) {
+                    meta { key value }
+                }
+            }`,
+            {
+                choice: { meta: { mangaId: id, key: CHOICE_META_KEY, value: String(choice ?? '') } },
+                chosenAt: { meta: { mangaId: id, key: CHOICE_AT_META_KEY, value: String(Date.now()) } },
+            },
+        );
+        return true;
     },
 
     async getSources() {

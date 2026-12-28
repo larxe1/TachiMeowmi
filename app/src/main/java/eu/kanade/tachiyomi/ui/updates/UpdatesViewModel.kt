@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.util.fastFilter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiUpdateStateStore
 import app.tachimeowmi.data.MeowmiVaultController
@@ -96,6 +97,7 @@ class UpdatesViewModel(
     private val meowmiUpdateStateStore: MeowmiUpdateStateStore,
     private val meowmiVaultController: MeowmiVaultController,
     private val meowmiShelfRepository: MeowmiShelfRepository,
+    private val chapterFolder: MeowmiChapterFolder,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -239,6 +241,7 @@ class UpdatesViewModel(
         },
     ) { updates, _, _, itemPreferences ->
         updates
+            .withoutFoldedUploads()
             .toUpdateItems()
             .applyFilters(itemPreferences)
     }
@@ -300,6 +303,17 @@ class UpdatesViewModel(
         return fastFilter {
             filterFnDownloaded(it)
         }
+    }
+
+    /**
+     * Several translation groups' uploads of one chapter are one update: the upload the manga screen shows
+     * for that chapter stays, and the others are left out.
+     */
+    private suspend fun List<UpdatesWithRelations>.withoutFoldedUploads(): List<UpdatesWithRelations> {
+        val titles = distinctBy { it.mangaId }
+            .map { MeowmiChapterFolder.Title(mangaId = it.mangaId, title = it.mangaTitle, sourceId = it.sourceId) }
+        val hiddenIds = chapterFolder.hiddenUploadIds(titles)
+        return if (hiddenIds.isEmpty()) this else filterNot { it.chapterId in hiddenIds }
     }
 
     private fun List<UpdatesWithRelations>.toUpdateItems(): List<UpdatesItem> {
@@ -447,11 +461,13 @@ class UpdatesViewModel(
      */
     fun markUpdatesRead(updates: List<UpdatesItem>, read: Boolean) {
         appScope.launch {
+            val chapters = updates.mapNotNull { getChapter.await(it.update.chapterId) }
+            // A chapter is read or unread in every translation group's upload of it
+            val otherUploads = chapters.groupBy { it.mangaId }
+                .flatMap { (mangaId, chaptersOfTitle) -> chapterFolder.otherUploads(mangaId, chaptersOfTitle) }
             setReadStatus.await(
                 read = read,
-                chapters = updates
-                    .mapNotNull { getChapter.await(it.update.chapterId) }
-                    .toTypedArray(),
+                chapters = (chapters + otherUploads).toTypedArray(),
             )
         }
         toggleAllSelection(false)

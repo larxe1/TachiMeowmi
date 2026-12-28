@@ -20,6 +20,7 @@ import tachiyomi.data.subscribeToList
 import tachiyomi.data.subscribeToOne
 import tachiyomi.data.subscribeToOneOrNull
 import tachiyomi.domain.library.model.LibraryManga
+import tachiyomi.domain.manga.model.ChapterGroupChoice
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaRemoteUpdate
 import tachiyomi.domain.manga.model.MangaUpdate
@@ -173,6 +174,37 @@ class MangaRepositoryImpl(
                 database.excluded_scanlatorQueries.remove(mangaId, toRemove)
             }
         }
+    }
+
+    override suspend fun getChapterGroupChoice(mangaId: Long): String {
+        return database.chapter_group_choiceQueries
+            .getChoiceByMangaId(mangaId)
+            .awaitAsOneOrNull()
+            .orEmpty()
+    }
+
+    override fun getChapterGroupChoiceAsFlow(mangaId: Long): Flow<String> {
+        return database.chapter_group_choiceQueries
+            .getChoiceByMangaId(mangaId)
+            .subscribeToOneOrNull()
+            .map { it.orEmpty() }
+    }
+
+    override suspend fun getChapterGroupChoicesByMangaIds(mangaIds: List<Long>): Map<Long, ChapterGroupChoice> {
+        // SQLite caps how many values one statement can bind
+        return mangaIds.chunked(500)
+            .flatMap { database.chapter_group_choiceQueries.getChoicesByMangaIds(it).awaitAsList() }
+            .associate { it.manga_id to ChapterGroupChoice(choice = it.choice, updatedAt = it.updated_at) }
+    }
+
+    override suspend fun setChapterGroupChoice(mangaId: Long, choice: String, updatedAt: Long) {
+        database.chapter_group_choiceQueries.upsert(mangaId = mangaId, choice = choice, updatedAt = updatedAt)
+    }
+
+    override suspend fun getMangaIdsWithRepeatedChapterNumbers(mangaIds: List<Long>): Set<Long> {
+        return mangaIds.chunked(500)
+            .flatMap { database.chapterQueries.getMangaIdsWithRepeatedChapterNumbers(it).awaitAsList() }
+            .toSet()
     }
 
     override suspend fun update(update: MangaUpdate): Boolean {

@@ -50,6 +50,9 @@ import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastMap
 import app.tachimeowmi.data.UnifiedChapter
 import app.tachimeowmi.ui.manga.MeowmiRankedSourcesStrip
+import app.tachimeowmi.ui.manga.chapterGroupChoiceLabel
+import app.tachimeowmi.ui.manga.chapterGroupMoreUploadsLabel
+import app.tachimeowmi.ui.manga.chapterGroupSummary
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterHeader
@@ -137,6 +140,10 @@ fun MangaScreen(
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
 
+    // Translation groups
+    onChapterGroupClicked: (() -> Unit)? = null,
+    onChapterUploadsClicked: ((ChapterList.Item) -> Unit)? = null,
+
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
 ) {
@@ -185,6 +192,8 @@ fun MangaScreen(
             onInvertSelection = onInvertSelection,
             onManageSourcesClicked = onManageSourcesClicked,
             onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+            onChapterGroupClicked = onChapterGroupClicked,
+            onChapterUploadsClicked = onChapterUploadsClicked,
             onFetchSynopsisClicked = onFetchSynopsisClicked,
         )
     } else {
@@ -225,6 +234,8 @@ fun MangaScreen(
             onInvertSelection = onInvertSelection,
             onManageSourcesClicked = onManageSourcesClicked,
             onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+            onChapterGroupClicked = onChapterGroupClicked,
+            onChapterUploadsClicked = onChapterUploadsClicked,
             onFetchSynopsisClicked = onFetchSynopsisClicked,
         )
     }
@@ -283,6 +294,10 @@ private fun MangaScreenSmallImpl(
     // Multi-source
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+
+    // Translation groups
+    onChapterGroupClicked: (() -> Unit)? = null,
+    onChapterUploadsClicked: ((ChapterList.Item) -> Unit)? = null,
 
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
@@ -482,6 +497,13 @@ private fun MangaScreenSmallImpl(
                             chapterCount = chapters.size,
                             missingChapterCount = state.missingChapterCount,
                             onClick = onFilterClicked,
+                            groupSummary = if (state.hasGroupDuplicates) {
+                                chapterGroupSummary(state.uploadCount, state.chapterGroups.size)
+                            } else {
+                                null
+                            },
+                            groupLabel = chapterGroupChoiceLabel(state.chapterGroupChoice),
+                            onGroupClick = onChapterGroupClicked.takeIf { state.hasGroupDuplicates },
                         )
                     }
 
@@ -500,6 +522,8 @@ private fun MangaScreenSmallImpl(
                         sourceNamesById = state.sourceNamesById,
                         unifiedChaptersByChapterId = state.unifiedChaptersByChapterId,
                         onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+                        chapterUploadsByChapterId = state.chapterUploadsByChapterId,
+                        onChapterUploadsClicked = onChapterUploadsClicked,
                     )
                 }
             }
@@ -560,6 +584,10 @@ fun MangaScreenLargeImpl(
     // Multi-source
     onManageSourcesClicked: (() -> Unit)? = null,
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+
+    // Translation groups
+    onChapterGroupClicked: (() -> Unit)? = null,
+    onChapterUploadsClicked: ((ChapterList.Item) -> Unit)? = null,
 
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
@@ -719,6 +747,13 @@ fun MangaScreenLargeImpl(
                                     chapterCount = chapters.size,
                                     missingChapterCount = state.missingChapterCount,
                                     onClick = onFilterButtonClicked,
+                                    groupSummary = if (state.hasGroupDuplicates) {
+                                        chapterGroupSummary(state.uploadCount, state.chapterGroups.size)
+                                    } else {
+                                        null
+                                    },
+                                    groupLabel = chapterGroupChoiceLabel(state.chapterGroupChoice),
+                                    onGroupClick = onChapterGroupClicked.takeIf { state.hasGroupDuplicates },
                                 )
                             }
 
@@ -737,6 +772,8 @@ fun MangaScreenLargeImpl(
                                 sourceNamesById = state.sourceNamesById,
                                 unifiedChaptersByChapterId = state.unifiedChaptersByChapterId,
                                 onChapterSourceBadgeClicked = onChapterSourceBadgeClicked,
+                                chapterUploadsByChapterId = state.chapterUploadsByChapterId,
+                                onChapterUploadsClicked = onChapterUploadsClicked,
                             )
                         }
                     }
@@ -803,6 +840,8 @@ private fun LazyListScope.sharedChapterItems(
     sourceNamesById: Map<Long, String> = emptyMap(),
     unifiedChaptersByChapterId: Map<Long, UnifiedChapter> = emptyMap(),
     onChapterSourceBadgeClicked: ((UnifiedChapter) -> Unit)? = null,
+    chapterUploadsByChapterId: Map<Long, List<ChapterList.Item>> = emptyMap(),
+    onChapterUploadsClicked: ((ChapterList.Item) -> Unit)? = null,
 ) {
     items(
         items = chapters,
@@ -822,6 +861,8 @@ private fun LazyListScope.sharedChapterItems(
             }
             is ChapterList.Item -> {
                 val unified = if (isMultiSourceMode) unifiedChaptersByChapterId[item.id] else null
+                // Other translation groups' uploads of this chapter, folded into this row
+                val otherUploads = chapterUploadsByChapterId[item.id]?.size?.minus(1) ?: 0
                 val sourceBadge = if (unified != null) {
                     val baseName = sourceNamesById[unified.activeSourceId]
                     when {
@@ -829,6 +870,8 @@ private fun LazyListScope.sharedChapterItems(
                         unified.variants.size > 1 -> "$baseName · +${unified.variants.size - 1}"
                         else -> baseName
                     }
+                } else if (otherUploads > 0) {
+                    chapterGroupMoreUploadsLabel(otherUploads)
                 } else {
                     null
                 }
@@ -838,6 +881,8 @@ private fun LazyListScope.sharedChapterItems(
                     onChapterSourceBadgeClicked != null
                 ) {
                     { onChapterSourceBadgeClicked(unified) }
+                } else if (otherUploads > 0 && onChapterUploadsClicked != null) {
+                    { onChapterUploadsClicked(item) }
                 } else {
                     null
                 }

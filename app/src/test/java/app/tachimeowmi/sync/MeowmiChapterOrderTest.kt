@@ -31,4 +31,22 @@ class MeowmiChapterOrderTest {
         MeowmiChapterOrder.isScrambled(listOf(0L)) shouldBe false
         MeowmiChapterOrder.isScrambled(emptyList()) shouldBe false
     }
+
+    // Regression: a title added on the PC first reached the phone numbered 1..n and listed oldest-first, and
+    // chapters the PC found first were appended after the phone's oldest chapter. Neither has a shared position.
+    @Test
+    fun `positions that a source list never produces need a repair`() {
+        MeowmiChapterOrder.needsRepair((1L..52L).toList()) shouldBe true
+        MeowmiChapterOrder.needsRepair((0L..49L).toList() + listOf(51L, 52L)) shouldBe true
+        MeowmiChapterOrder.needsRepair(listOf(1L, 1L, 2L, 2L)) shouldBe true
+        MeowmiChapterOrder.needsRepair(listOf(1L)) shouldBe true
+    }
+
+    @Test
+    fun `positions straight from a source list need no repair`() {
+        MeowmiChapterOrder.needsRepair((0L..51L).toList()) shouldBe false
+        MeowmiChapterOrder.needsRepair((0L..51L).toList().shuffled()) shouldBe false
+        MeowmiChapterOrder.needsRepair(listOf(0L)) shouldBe false
+        MeowmiChapterOrder.needsRepair(emptyList()) shouldBe false
+    }
 }

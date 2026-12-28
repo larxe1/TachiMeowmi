@@ -1008,4 +1008,60 @@ class MeowmiSyncMergerTest {
             reviveRestoredEntries = false,
         ) shouldBe 500L
     }
+
+    @Test
+    fun `the translation group chosen last wins whichever device has the newer title details`() {
+        fun title(detailsAt: Long, choice: String?, chosenAt: Long) = SyncEnvelopeV1(
+            manga = listOf(
+                SyncMangaV1(
+                    source = 1L,
+                    url = "/m/groups",
+                    title = "Groups",
+                    updatedAt = detailsAt,
+                    chapterGroupChoice = choice,
+                    chapterGroupChoiceUpdatedAt = chosenAt,
+                ),
+            ),
+        )
+        fun merged(local: SyncEnvelopeV1, remote: SyncEnvelopeV1) = MeowmiSyncMerger.merge(local, remote).manga.single()
+
+        // The phone chose a group later, the desktop edited the title's details later still.
+        val phone = title(detailsAt = 1_000L, choice = "Thunderscans", chosenAt = 5_000L)
+        val desktop = title(detailsAt = 9_000L, choice = "__all__", chosenAt = 4_000L)
+        for (result in listOf(merged(phone, desktop), merged(desktop, phone))) {
+            result.updatedAt shouldBe 9_000L
+            result.chapterGroupChoice shouldBe "Thunderscans"
+            result.chapterGroupChoiceUpdatedAt shouldBe 5_000L
+        }
+
+        // A device that never chose does not clear another device's choice.
+        val neverChose = title(detailsAt = 9_500L, choice = null, chosenAt = 0L)
+        merged(neverChose, phone).chapterGroupChoice shouldBe "Thunderscans"
+        merged(phone, neverChose).chapterGroupChoiceUpdatedAt shouldBe 5_000L
+
+        // Going back to letting the app pick is a choice too, and wins when it is the later one.
+        val cleared = title(detailsAt = 1_000L, choice = "", chosenAt = 6_000L)
+        merged(phone, cleared).chapterGroupChoice shouldBe ""
+        merged(cleared, phone).chapterGroupChoiceUpdatedAt shouldBe 6_000L
+
+        // Chosen at the same moment: both devices settle on the same group.
+        val sameMoment = title(detailsAt = 1_000L, choice = "Kappa", chosenAt = 5_000L)
+        merged(phone, sameMoment).chapterGroupChoice shouldBe "Kappa"
+        merged(sameMoment, phone).chapterGroupChoice shouldBe "Kappa"
+    }
+
+    @Test
+    fun `a sync file written before group choices existed still reads and carries no choice`() {
+        val older = """{"schemaVersion":1,"manga":[{"source":1,"url":"/m/old","title":"Old","updatedAt":5}]}"""
+        val manga = MeowmiSyncCodec.decodeEnvelopeGzip(older.toByteArray()).manga.single()
+        manga.chapterGroupChoice shouldBe null
+        manga.chapterGroupChoiceUpdatedAt shouldBe 0L
+
+        val chosen = SyncEnvelopeV1(
+            manga = listOf(manga.copy(chapterGroupChoice = "tob", chapterGroupChoiceUpdatedAt = 7L)),
+        )
+        val roundTrip = MeowmiSyncCodec.decodeEnvelopeGzip(MeowmiSyncCodec.encodeEnvelopeGzip(chosen)).manga.single()
+        roundTrip.chapterGroupChoice shouldBe "tob"
+        roundTrip.chapterGroupChoiceUpdatedAt shouldBe 7L
+    }
 }

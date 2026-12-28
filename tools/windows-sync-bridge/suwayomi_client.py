@@ -491,6 +491,12 @@ class SuwayomiManga:
     source_name: str = ""
     update_strategy: int = 0
     initialized: bool = False
+    # Translation group the title shows where several groups upload the same chapter, as the desktop
+    # app keeps it in the entry's notes on the manga engine. None while nothing was chosen here.
+    chapter_group_choice: str | None = None
+    chapter_group_choice_at_ms: int = 0
+    # False when the engine did not report the entry's notes, so the choice is unknown, not absent.
+    chapter_group_choice_known: bool = False
 
 
 class MangaPresenceStatus(str, Enum):
@@ -633,6 +639,57 @@ def _comparable_meta_sig(sig: Any) -> Any:
             sig = dict(sig)
             sig["thumbnailUrl"] = cleaned
     return sig
+
+
+# Where the desktop app keeps a title's translation group choice on the manga engine (see
+# desktop-webui/js/chapter-groups.js, which writes the same two notes).
+CHAPTER_GROUP_CHOICE_META_KEY = "meowmi.chapterGroupChoice"
+CHAPTER_GROUP_CHOICE_AT_META_KEY = "meowmi.chapterGroupChoiceAt"
+
+
+def parse_chapter_group_choice(node: dict[str, Any]) -> tuple[str | None, int, bool]:
+    """Read (choice, chosen-at ms, known) from a manga node's ``meta`` list."""
+    raw_meta = node.get("meta")
+    if not isinstance(raw_meta, list):
+        return None, 0, False
+    values: dict[str, str] = {}
+    for item in raw_meta:
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and item.get("value") is not None:
+            values[item["key"]] = str(item["value"])
+    if CHAPTER_GROUP_CHOICE_META_KEY not in values:
+        return None, 0, True
+    chosen_at = _parse_strict_int64(values.get(CHAPTER_GROUP_CHOICE_AT_META_KEY))
+    return values[CHAPTER_GROUP_CHOICE_META_KEY], max(0, chosen_at or 0), True
+
+
+def plan_chapter_group_choice_updates(
+    library: SuwayomiLibraryData,
+    merged: SyncEnvelopeV1,
+) -> list[tuple[int, str, int]]:
+    """List (manga id, choice, chosen-at ms) for titles whose merged group choice differs from the engine's.
+
+    The merge already weighed this PC's own choice, so a merged choice is only written when it is newer,
+    or equally old but different (a tie the merge settled). A title whose notes the engine did not
+    report is skipped, because its own choice is unknown and must not be overwritten blindly.
+    """
+    local_by_key = {(m.source_id, m.url): m for m in library.mangas}
+    updates: list[tuple[int, str, int]] = []
+    for sm in merged.manga:
+        if sm.chapterGroupChoice is None:
+            continue
+        lm = local_by_key.get((sm.source, sm.url))
+        if lm is None or not lm.chapter_group_choice_known:
+            continue
+        chosen_at = sm.chapterGroupChoiceUpdatedAt
+        is_newer = lm.chapter_group_choice is None or chosen_at > lm.chapter_group_choice_at_ms
+        settled_tie = (
+            lm.chapter_group_choice is not None
+            and chosen_at == lm.chapter_group_choice_at_ms
+            and sm.chapterGroupChoice != lm.chapter_group_choice
+        )
+        if is_newer or settled_tie:
+            updates.append((lm.id, sm.chapterGroupChoice, chosen_at))
+    return updates
 
 
 def _manga_meta_sig(manga: SyncMangaV1) -> dict[str, Any]:
@@ -958,6 +1015,7 @@ def parse_library_response(
             raw_genre = node.get("genre")
             genres = [str(g) for g in raw_genre if g is not None] if isinstance(raw_genre, list) else []
             source_name = str(source_obj.get("name") or "")
+            group_choice, group_choice_at_ms, group_choice_known = parse_chapter_group_choice(node)
 
             mangas.append(
                 SuwayomiManga(
@@ -979,6 +1037,9 @@ def parse_library_response(
                     source_name=source_name,
                     update_strategy=_update_strategy_to_int(node.get("updateStrategy")),
                     initialized=bool(node.get("initialized", False)),
+                    chapter_group_choice=group_choice,
+                    chapter_group_choice_at_ms=group_choice_at_ms,
+                    chapter_group_choice_known=group_choice_known,
                 )
             )
 
@@ -1234,6 +1295,8 @@ def build_local_envelope(
             tracks=tracks,
             updateStrategy=m.update_strategy,
             initialized=m.initialized,
+            chapterGroupChoice=m.chapter_group_choice,
+            chapterGroupChoiceUpdatedAt=m.chapter_group_choice_at_ms,
         )
         cur_meta_sig = _manga_meta_sig(candidate)
         if prev_entry is not None and _comparable_meta_sig(prev_entry.get("metaSig")) == cur_meta_sig:
@@ -2179,6 +2242,10 @@ class SuwayomiClient:
               inLibraryAt
               initialized
               updateStrategy
+              meta {
+                key
+                value
+              }
               source {
                 id
                 name
@@ -2613,6 +2680,39 @@ class SuwayomiClient:
             if entry.manga is not None
             and entry.status in {MangaPresenceStatus.EXPLICIT_FALSE, MangaPresenceStatus.IN_LIBRARY_TRUE}
         }
+
+    def set_chapter_group_choice(self, manga_id: int, choice: str, chosen_at_ms: int) -> None:
+        """Store a title's translation group choice and when it was made in the entry's notes."""
+        self._ensure_ui_login()
+        mutation = """
+        mutation SetChapterGroupChoice($choice: SetMangaMetaInput!, $chosenAt: SetMangaMetaInput!) {
+          choice: setMangaMeta(input: $choice) {
+            meta {
+              key
+            }
+          }
+          chosenAt: setMangaMeta(input: $chosenAt) {
+            meta {
+              key
+            }
+          }
+        }
+        """
+        self._post_graphql(
+            mutation,
+            {
+                "choice": {
+                    "meta": {"mangaId": manga_id, "key": CHAPTER_GROUP_CHOICE_META_KEY, "value": choice},
+                },
+                "chosenAt": {
+                    "meta": {
+                        "mangaId": manga_id,
+                        "key": CHAPTER_GROUP_CHOICE_AT_META_KEY,
+                        "value": str(int(chosen_at_ms)),
+                    },
+                },
+            },
+        )
 
     def set_manga_in_library(self, manga_id: int, in_library: bool) -> None:
         self._ensure_ui_login()

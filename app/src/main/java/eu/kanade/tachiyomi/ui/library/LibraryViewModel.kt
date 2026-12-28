@@ -6,6 +6,7 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
@@ -113,6 +114,7 @@ class LibraryViewModel(
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
     private val sampleDataManager: MeowmiSampleDataManager,
+    private val chapterFolder: MeowmiChapterFolder,
 ) : ViewModel() {
 
     init {
@@ -607,7 +609,8 @@ class LibraryViewModel(
     }
 
     suspend fun getNextUnreadChapter(manga: Manga): Chapter? {
-        val chapters = getChaptersByMangaId.await(manga.id, applyScanlatorFilter = true)
+        // Several translation groups' uploads of one chapter are one chapter to continue with
+        val chapters = chapterFolder.shown(manga, getChaptersByMangaId.await(manga.id, applyScanlatorFilter = true))
         return withContext(Dispatchers.Default) { chapters.getNextUnread(manga, downloadManager) }
     }
 
@@ -631,6 +634,8 @@ class LibraryViewModel(
         appScope.launch {
             mangas.forEach { manga ->
                 val chapters = getNextChapters.await(manga.id)
+                    // One download per chapter where several translation groups upload it
+                    .let { chapterFolder.shown(manga, it) }
                     .filterNotQueuedOrDownloaded(manga)
                     .let { if (amount != null) it.take(amount) else it }
 

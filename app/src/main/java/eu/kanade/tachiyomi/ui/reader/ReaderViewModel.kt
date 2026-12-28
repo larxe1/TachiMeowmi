@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
+import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiShelfRepository
@@ -141,6 +142,7 @@ class ReaderViewModel(
     private val meowmiPanelBookmarkRepository: MeowmiPanelBookmarkRepository,
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
+    private val chapterFolder: MeowmiChapterFolder,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -233,7 +235,7 @@ class ReaderViewModel(
 
     private suspend fun loadChapterList(): List<ReaderChapter> {
         val manga = manga!!
-        val chapters = getChaptersByMangaId.await(manga.id, applyScanlatorFilter = true)
+        val allChapters = getChaptersByMangaId.await(manga.id, applyScanlatorFilter = true)
             .let { filtered ->
                 if (filtered.any { it.id == chapterId }) {
                     filtered
@@ -242,8 +244,12 @@ class ReaderViewModel(
                 }
             }
 
-        val selectedChapter = chapters.find { it.id == chapterId }
+        val selectedChapter = allChapters.find { it.id == chapterId }
             ?: error("Requested chapter of id $chapterId not found in chapter list")
+
+        // Several translation groups' uploads of one chapter count as one chapter, so the next chapter is
+        // never another group's upload of the one just read
+        val chapters = foldGroupUploads(allChapters, selectedChapter)
 
         val chaptersForReader = when {
             (readerPreferences.skipRead.get() || readerPreferences.skipFiltered.get()) -> {
@@ -306,6 +312,20 @@ class ReaderViewModel(
                 }
             }
             .map(::ReaderChapter)
+    }
+
+    /**
+     * Leaves one upload per chapter on a title where several translation groups upload the same chapter.
+     * With no group chosen for the title, the group of [current] is followed where it has the chapter.
+     */
+    private suspend fun foldGroupUploads(chapters: List<Chapter>, current: Chapter): List<Chapter> {
+        val manga = manga ?: return chapters
+        return chapterFolder.shown(manga, chapters, current)
+    }
+
+    /** The other translation groups' uploads of [chapter], on a title that shows one row per chapter. */
+    private suspend fun otherGroupUploadsOf(chapter: Chapter): List<Chapter> {
+        return chapterFolder.otherUploads(chapter.mangaId, listOf(chapter))
     }
 
     private var incognitoMode: Boolean = false
@@ -641,7 +661,7 @@ class ReaderViewModel(
                 } else {
                     this
                 }
-            }.take(downloadAheadAmount)
+            }.let { foldGroupUploads(it, nextChapter) }.take(downloadAheadAmount)
 
             downloadManager.downloadChapters(
                 manga,
@@ -775,7 +795,14 @@ class ReaderViewModel(
 
         val markDuplicateAsRead = libraryPreferences.markDuplicateReadChapterAsRead.get()
             .contains(LibraryPreferences.MARK_DUPLICATE_CHAPTER_READ_EXISTING)
-        if (!markDuplicateAsRead) return
+        if (!markDuplicateAsRead) {
+            // Finishing a chapter finishes the other translation groups' uploads of it as well
+            val otherUploads = otherGroupUploadsOf(readerChapter.chapter)
+                .filterNot { it.read }
+                .map { chapter -> ChapterUpdate(chapter.id) { read = true } }
+            if (otherUploads.isNotEmpty()) updateChapter.awaitAll(otherUploads)
+            return
+        }
 
         val duplicateUnreadChapters = getUnfilteredChapterList()
             .mapNotNull { chapter ->

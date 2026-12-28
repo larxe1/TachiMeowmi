@@ -12,6 +12,9 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.MeowmiChapterFolder
+import app.tachimeowmi.chapters.MeowmiChapterGroups
+import app.tachimeowmi.chapters.toGroupUpload
 import app.tachimeowmi.data.ChapterVariant
 import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
@@ -185,6 +188,7 @@ class MangaViewModel(
     private val getManga: GetManga,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val networkToLocalManga: NetworkToLocalManga,
+    private val chapterFolder: MeowmiChapterFolder,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -297,10 +301,13 @@ class MangaViewModel(
         }
         .flowOn(Dispatchers.IO)
 
+    private val chapterGroupChoice = chapterFolder.choiceAsFlow(mangaId).distinctUntilChanged()
+
     private val scanlators = combine(
         getAvailableScanlators.subscribe(mangaId).distinctUntilChanged(),
         getExcludedScanlators.subscribe(mangaId).distinctUntilChanged(),
-        ::Pair,
+        chapterGroupChoice,
+        ::Triple,
     )
 
     private val trackers = flow { emit(sourceManager.getOrStub(getMangaAndChapters.awaitManga(mangaId).source)) }
@@ -327,11 +334,15 @@ class MangaViewModel(
         combine(dialog, isRefreshingData, isFetchingSynopsis, ::Triple),
     ) {
             (mangaAndChapters, multiSource),
-            (availableScanlators, excludedScanlators),
+            (availableScanlators, excludedScanlators, groupChoice),
             (trackingCount, hasLoggedInTrackers),
             (selectedIds, downloads),
             (dialog, isRefreshingData, isFetchingSynopsis),
         ->
+        var chapterUploads = emptyMap<Long, List<ChapterList.Item>>()
+        var chapterGroups = emptyList<MeowmiChapterGroups.GroupInfo>()
+        var uploadCount = 0
+        var hasGroupDuplicates = false
         val effectiveChapters = if (multiSource.linkedSources.size > 1) {
             val activeExcluded = excludedScanlators.intersect(availableScanlators)
             multiSource.unifiedChapters
@@ -352,7 +363,7 @@ class MangaViewModel(
                     )
                 }
         } else {
-            mangaAndChapters.chapters.map { item ->
+            val uploads = mangaAndChapters.chapters.map { item ->
                 val downloadState = downloads[item.id]
                 val selected = item.id in selectedIds
                 if (downloadState == null && !selected) return@map item
@@ -360,6 +371,18 @@ class MangaViewModel(
                     downloadState = downloadState ?: item.downloadState,
                     selected = selected,
                 )
+            }
+            // Several translation groups uploading the same chapter are folded into one row per chapter
+            val arrangement = MeowmiChapterGroups.arrange(uploads.map { it.toGroupUpload() }, groupChoice)
+            chapterGroups = arrangement.groups
+            uploadCount = arrangement.uploadCount
+            hasGroupDuplicates = arrangement.hasGroupDuplicates
+            if (arrangement.folded) {
+                val uploadsById = uploads.associateBy { it.id }
+                chapterUploads = arrangement.uploadsByShownId.mapValues { (_, ids) -> ids.mapNotNull(uploadsById::get) }
+                arrangement.shownIds.mapNotNull(uploadsById::get)
+            } else {
+                uploads
             }
         }
         State.Success(
@@ -369,6 +392,11 @@ class MangaViewModel(
             chapters = effectiveChapters,
             availableScanlators = availableScanlators,
             excludedScanlators = excludedScanlators,
+            chapterGroupChoice = groupChoice,
+            chapterGroups = chapterGroups,
+            uploadCount = uploadCount,
+            hasGroupDuplicates = hasGroupDuplicates,
+            chapterUploadsByChapterId = chapterUploads,
             trackingCount = trackingCount,
             hasLoggedInTrackers = hasLoggedInTrackers,
             isRefreshingData = isRefreshingData,
@@ -417,11 +445,14 @@ class MangaViewModel(
             val manga = loadedState.manga
             val needRefreshInfo = !manga.initialized
             // A title whose chapter positions were mixed by an earlier sync repairs itself here: reading
-            // the list from the source again rewrites every position. Tried once per app session.
-            val chapterPositions = loadedState.chapters.map { it.chapter.sourceOrder }
-            val needOrderRepair = MeowmiChapterOrder.isScrambled(chapterPositions) &&
+            // the list from the source again rewrites every position. Tried once per app session. Every
+            // chapter of this title counts, including hidden groups, and none from a linked source.
+            val chapterPositions = getChaptersByMangaId.await(manga.id).map { it.sourceOrder }
+            val needOrderRepair = MeowmiChapterOrder.needsRepair(chapterPositions) &&
                 chapterOrderRepairTried.add(manga.id)
             val needRefreshChapter = loadedState.chapters.isEmpty() || needOrderRepair
+
+            markOtherUploadsOfReadChapters(loadedState)
 
             // Fetch info-chapters when needed
             if (needRefreshInfo || needRefreshChapter) {
@@ -798,6 +829,25 @@ class MangaViewModel(
     }
 
     /**
+     * A chapter read in one group's upload is finished, so the other groups' uploads of it are marked
+     * read too. Otherwise the uploads folded away keep counting as unread and come up as the next chapter.
+     */
+    private fun markOtherUploadsOfReadChapters(state: State.Success) {
+        val uploads = state.chapterUploadsByChapterId.values.flatten()
+        if (uploads.isEmpty()) return
+        val unreadIds = MeowmiChapterGroups.unreadUploadsOfReadChapters(uploads.map { it.toGroupUpload() }).toSet()
+        if (unreadIds.isEmpty()) return
+        val chapters = uploads.filter { it.id in unreadIds }.map { it.chapter }
+        appScope.launch {
+            setReadStatus.await(read = true, chapters = chapters.toTypedArray())
+        }
+    }
+
+    fun setChapterGroupChoice(choice: String) {
+        appScope.launch { chapterFolder.setChoice(mangaId, choice) }
+    }
+
+    /**
      * Returns the next unread chapter or null if everything is read.
      */
     fun getNextUnreadChapter(): Chapter? {
@@ -917,12 +967,14 @@ class MangaViewModel(
 
     /**
      * Mark the selected chapter list as read/unread.
-     * @param chapters the list of selected chapters.
+     * @param rows the list of selected chapters.
      * @param read whether to mark chapters as read or unread.
      */
-    fun markChaptersRead(chapters: List<Chapter>, read: Boolean) {
+    fun markChaptersRead(rows: List<Chapter>, read: Boolean) {
         toggleAllSelection(false)
-        if (chapters.isEmpty()) return
+        if (rows.isEmpty()) return
+        // A row standing for several groups' uploads of one chapter marks all of them
+        val chapters = successState?.withOtherUploads(rows) ?: rows
         viewModelScope.launch {
             // The read state is written even if the screen closes, the tracking prompt isn't
             appScope.launch {
@@ -1673,6 +1725,11 @@ class MangaViewModel(
             val chapters: List<ChapterList.Item>,
             val availableScanlators: Set<String>,
             val excludedScanlators: Set<String>,
+            val chapterGroupChoice: String = MeowmiChapterGroups.BEST_AVAILABLE,
+            val chapterGroups: List<MeowmiChapterGroups.GroupInfo> = emptyList(),
+            val uploadCount: Int = 0,
+            val hasGroupDuplicates: Boolean = false,
+            val chapterUploadsByChapterId: Map<Long, List<ChapterList.Item>> = emptyMap(),
             val trackingCount: Int = 0,
             val hasLoggedInTrackers: Boolean = false,
             val isRefreshingData: Boolean = false,
@@ -1691,6 +1748,16 @@ class MangaViewModel(
 
             val unifiedChaptersByChapterId: Map<Long, UnifiedChapter> by lazy {
                 unifiedChapters.associateBy { it.displayChapter.id }
+            }
+
+            /** [chapters] plus, for each row that stands for several groups' uploads, the other uploads. */
+            fun withOtherUploads(chapters: List<Chapter>): List<Chapter> {
+                if (chapterUploadsByChapterId.isEmpty()) return chapters
+                return chapters
+                    .flatMap { chapter ->
+                        chapterUploadsByChapterId[chapter.id]?.map { it.chapter } ?: listOf(chapter)
+                    }
+                    .distinctBy { it.id }
             }
 
             val processedChapters by lazy {
@@ -1764,7 +1831,23 @@ class MangaViewModel(
                 val unreadFilter = manga.unreadFilter
                 val downloadedFilter = manga.downloadedFilter
                 val bookmarkedFilter = manga.bookmarkedFilter
-                val chapterSort = getChapterSort(manga)
+                // Positions from different linked sources cannot be compared, so a combined list in
+                // source order is sorted by chapter number instead. Unnumbered chapters keep their place.
+                val chapterSort: (Chapter, Chapter) -> Int =
+                    if (isMultiSourceMode && manga.sorting == Manga.CHAPTER_SORTING_SOURCE) {
+                        val descending = manga.sortDescending()
+                        val sort: (Chapter, Chapter) -> Int = { c1, c2 ->
+                            when {
+                                !c1.isRecognizedNumber || !c2.isRecognizedNumber ->
+                                    c2.isRecognizedNumber.compareTo(c1.isRecognizedNumber)
+                                descending -> c2.chapterNumber.compareTo(c1.chapterNumber)
+                                else -> c1.chapterNumber.compareTo(c2.chapterNumber)
+                            }
+                        }
+                        sort
+                    } else {
+                        getChapterSort(manga)
+                    }
                 return asSequence()
                     .filter { (chapter) -> applyFilter(unreadFilter) { !chapter.read } }
                     .filter { (chapter) -> applyFilter(bookmarkedFilter) { chapter.bookmark } }
@@ -1791,5 +1874,7 @@ sealed class ChapterList {
     ) : ChapterList() {
         val id = chapter.id
         val isDownloaded = downloadState == Download.State.DOWNLOADED
+
+        fun toGroupUpload() = chapter.toGroupUpload(downloaded = isDownloaded)
     }
 }

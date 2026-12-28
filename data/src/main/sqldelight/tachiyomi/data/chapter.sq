@@ -24,6 +24,8 @@ CREATE TABLE chapter(
 
 CREATE INDEX chapter_state_date_fetch_index ON chapter(state_date_fetch);
 CREATE INDEX chapter_unread_state_date_fetch_index ON chapter(state_date_fetch) WHERE user_read = 0;
+-- TachiMeowmi: finds the uploads that share a chapter number without reading every chapter of an entry
+CREATE INDEX chapter_manga_id_chapter_number_index ON chapter(manga_id, remote_chapter_number);
 
 getChapterById:
 SELECT
@@ -57,6 +59,16 @@ SELECT
 FROM chapter
 WHERE manga_id IN :mangaIds
 ORDER BY manga_id, remote_url;
+
+getMangaIdsWithRepeatedChapterNumbers:
+-- TachiMeowmi: entries where a recognized chapter number is listed more than once, which is where
+-- several translation groups' uploads of one chapter may fold into one row
+SELECT DISTINCT manga_id
+FROM chapter
+WHERE manga_id IN :mangaIds
+AND remote_chapter_number >= 0
+GROUP BY manga_id, remote_chapter_number
+HAVING count(*) > 1;
 
 getChapterSummaryByMangaId:
 SELECT count(*) AS total, max(remote_chapter_number) AS latestChapterNumber

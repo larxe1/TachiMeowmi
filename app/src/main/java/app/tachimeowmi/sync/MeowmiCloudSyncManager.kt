@@ -1186,6 +1186,11 @@ class MeowmiCloudSyncManager(
             } else {
                 emptyMap()
             }
+            val chapterGroupChoicesByManga = if (mangaIds.isNotEmpty()) {
+                mangaRepository.getChapterGroupChoicesByMangaIds(mangaIds)
+            } else {
+                emptyMap()
+            }
             val categoriesByManga = if (mangaIds.isNotEmpty()) {
                 categoryRepository.getCategoriesByMangaIds(mangaIds)
             } else {
@@ -1348,6 +1353,8 @@ class MeowmiCloudSyncManager(
                         excludedScanlators = excludedScanlators,
                         updateStrategy = updateStrategyOrdinal,
                         initialized = manga.initialized,
+                        chapterGroupChoice = chapterGroupChoicesByManga[manga.id]?.choice,
+                        chapterGroupChoiceUpdatedAt = chapterGroupChoicesByManga[manga.id]?.updatedAt ?: 0L,
                     ),
                 )
             }
@@ -2078,6 +2085,26 @@ class MeowmiCloudSyncManager(
             val currentExcludedScanlators = mangaRepository.getExcludedScanlators(localManga.id)
             if (targetExcludedScanlators != currentExcludedScanlators) {
                 mangaRepository.setExcludedScanlators(localManga.id, targetExcludedScanlators)
+            }
+
+            // Translation group shown where several groups upload the same chapter. A choice made on this
+            // device while the sync was running is newer than the merged one and is left alone.
+            val targetGroupChoice = syncManga.chapterGroupChoice
+            if (targetGroupChoice != null) {
+                val targetChosenAt = syncManga.chapterGroupChoiceUpdatedAt
+                val currentGroupChoice = mangaRepository
+                    .getChapterGroupChoicesByMangaIds(listOf(localManga.id))[localManga.id]
+                val mergedIsNewer = currentGroupChoice == null || targetChosenAt > currentGroupChoice.updatedAt
+                val mergedSettledTie = currentGroupChoice != null &&
+                    targetChosenAt == currentGroupChoice.updatedAt &&
+                    targetGroupChoice != currentGroupChoice.choice
+                if (mergedIsNewer || mergedSettledTie) {
+                    mangaRepository.setChapterGroupChoice(
+                        mangaId = localManga.id,
+                        choice = targetGroupChoice,
+                        updatedAt = targetChosenAt,
+                    )
+                }
             }
 
             // Categories assignment

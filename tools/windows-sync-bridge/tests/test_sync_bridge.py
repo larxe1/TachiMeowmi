@@ -3781,5 +3781,175 @@ class TrackerSkipWarningTests(unittest.TestCase):
         )
 
 
+class TestTranslationGroupChoiceSync(unittest.TestCase):
+    """The translation group a title shows (one row per chapter) travels between the phone and the PC."""
+
+    @staticmethod
+    def _title(details_at: int, choice: str | None, chosen_at: int) -> SyncEnvelopeV1:
+        return SyncEnvelopeV1(
+            manga=[
+                SyncMangaV1(
+                    source=1,
+                    url="/m/groups",
+                    title="Groups",
+                    updatedAt=details_at,
+                    chapterGroupChoice=choice,
+                    chapterGroupChoiceUpdatedAt=chosen_at,
+                )
+            ]
+        )
+
+    def test_the_group_chosen_last_wins_whichever_side_has_newer_title_details(self) -> None:
+        phone = self._title(details_at=1000, choice="Thunderscans", chosen_at=5000)
+        desktop = self._title(details_at=9000, choice="__all__", chosen_at=4000)
+        for merged in (merge_envelopes(phone, desktop, now_ms=9500), merge_envelopes(desktop, phone, now_ms=9500)):
+            self.assertEqual(merged.manga[0].updatedAt, 9000)
+            self.assertEqual(merged.manga[0].chapterGroupChoice, "Thunderscans")
+            self.assertEqual(merged.manga[0].chapterGroupChoiceUpdatedAt, 5000)
+
+        # A side that never chose does not clear the other side's choice.
+        never_chose = self._title(details_at=9500, choice=None, chosen_at=0)
+        self.assertEqual(merge_envelopes(never_chose, phone, now_ms=9900).manga[0].chapterGroupChoice, "Thunderscans")
+        self.assertEqual(merge_envelopes(phone, never_chose, now_ms=9900).manga[0].chapterGroupChoiceUpdatedAt, 5000)
+
+        # Going back to letting the app pick is a choice too, and wins when it is the later one.
+        cleared = self._title(details_at=1000, choice="", chosen_at=6000)
+        self.assertEqual(merge_envelopes(phone, cleared, now_ms=9900).manga[0].chapterGroupChoice, "")
+        self.assertEqual(merge_envelopes(cleared, phone, now_ms=9900).manga[0].chapterGroupChoiceUpdatedAt, 6000)
+
+        # Chosen at the same moment: both sides settle on the same group.
+        same_moment = self._title(details_at=1000, choice="Kappa", chosen_at=5000)
+        self.assertEqual(merge_envelopes(phone, same_moment, now_ms=9900).manga[0].chapterGroupChoice, "Kappa")
+        self.assertEqual(merge_envelopes(same_moment, phone, now_ms=9900).manga[0].chapterGroupChoice, "Kappa")
+
+    def test_the_windows_merge_keeps_the_phones_choice_and_sends_its_own(self) -> None:
+        phone = self._title(details_at=1000, choice="tob", chosen_at=5000)
+        pc_never_chose = self._title(details_at=2000, choice=None, chosen_at=0)
+        merged = merge_windows_with_remote(pc_never_chose, phone, now_ms=9000, device_id="pc-1")
+        self.assertEqual(merged.manga[0].chapterGroupChoice, "tob")
+        self.assertEqual(merged.manga[0].chapterGroupChoiceUpdatedAt, 5000)
+
+        pc_chose_later = self._title(details_at=2000, choice="Violet Scans", chosen_at=7000)
+        merged = merge_windows_with_remote(pc_chose_later, phone, now_ms=9000, device_id="pc-1")
+        self.assertEqual(merged.manga[0].chapterGroupChoice, "Violet Scans")
+        self.assertEqual(merged.manga[0].chapterGroupChoiceUpdatedAt, 7000)
+
+    def test_a_sync_file_from_before_group_choices_still_reads_and_the_choice_round_trips(self) -> None:
+        older = SyncMangaV1.from_dict({"source": 1, "url": "/m/old", "title": "Old", "updatedAt": 5})
+        self.assertIsNone(older.chapterGroupChoice)
+        self.assertEqual(older.chapterGroupChoiceUpdatedAt, 0)
+
+        chosen = SyncMangaV1(source=1, url="/m/new", chapterGroupChoice="tob", chapterGroupChoiceUpdatedAt=7)
+        as_dict = chosen.to_dict()
+        self.assertEqual(as_dict["chapterGroupChoice"], "tob")
+        self.assertEqual(as_dict["chapterGroupChoiceUpdatedAt"], 7)
+        back = SyncMangaV1.from_dict(json.loads(json.dumps(as_dict)))
+        self.assertEqual((back.chapterGroupChoice, back.chapterGroupChoiceUpdatedAt), ("tob", 7))
+        # The two fields are known ones now, not carried along as unknown extras.
+        self.assertEqual(back.extra, {})
+
+    @staticmethod
+    def _node(meta: list[dict[str, object]] | None) -> dict[str, object]:
+        node: dict[str, object] = {
+            "id": 44,
+            "sourceId": "10",
+            "url": "/m/44",
+            "title": "Demo",
+            "inLibrary": True,
+            "inLibraryAt": "1700000000",
+            "categories": {"nodes": []},
+            "chapters": _complete_collection([]),
+            "trackRecords": {"nodes": []},
+        }
+        if meta is not None:
+            node["meta"] = meta
+        return node
+
+    def test_the_pc_reads_the_choice_from_the_engine_and_uploads_it(self) -> None:
+        import suwayomi_client as sc
+
+        library = parse_library_response(
+            [],
+            [
+                self._node(
+                    [
+                        {"key": "unrelated", "value": "x"},
+                        {"key": sc.CHAPTER_GROUP_CHOICE_META_KEY, "value": "Thunderscans"},
+                        {"key": sc.CHAPTER_GROUP_CHOICE_AT_META_KEY, "value": "1766900000000"},
+                    ]
+                )
+            ],
+        )
+        manga = library.mangas[0]
+        self.assertEqual(manga.chapter_group_choice, "Thunderscans")
+        self.assertEqual(manga.chapter_group_choice_at_ms, 1766900000000)
+        self.assertTrue(manga.chapter_group_choice_known)
+
+        env = build_local_envelope(library, snapshot=None, now_ms=5000, device_id="pc")
+        self.assertEqual(env.manga[0].chapterGroupChoice, "Thunderscans")
+        self.assertEqual(env.manga[0].chapterGroupChoiceUpdatedAt, 1766900000000)
+
+        # Nothing chosen on this PC: known, but no choice to upload.
+        nothing = parse_library_response([], [self._node([])]).mangas[0]
+        self.assertEqual(
+            (nothing.chapter_group_choice, nothing.chapter_group_choice_at_ms, nothing.chapter_group_choice_known),
+            (None, 0, True),
+        )
+        # The engine did not report the entry's notes at all: unknown.
+        self.assertFalse(parse_library_response([], [self._node(None)]).mangas[0].chapter_group_choice_known)
+
+    def test_only_a_newer_or_tie_settled_choice_is_written_to_the_engine(self) -> None:
+        import suwayomi_client as sc
+
+        def local(choice: str | None, at_ms: int, known: bool = True) -> SuwayomiLibraryData:
+            return SuwayomiLibraryData(
+                mangas=[
+                    SuwayomiManga(
+                        id=44,
+                        source_id=1,
+                        url="/m/groups",
+                        chapter_group_choice=choice,
+                        chapter_group_choice_at_ms=at_ms,
+                        chapter_group_choice_known=known,
+                    )
+                ]
+            )
+
+        merged = self._title(details_at=1000, choice="tob", chosen_at=5000)
+        plan = sc.plan_chapter_group_choice_updates
+        self.assertEqual(plan(local(None, 0), merged), [(44, "tob", 5000)])
+        self.assertEqual(plan(local("Kappa", 4000), merged), [(44, "tob", 5000)])
+        # A tie the merge settled on another group.
+        self.assertEqual(plan(local("zzz", 5000), merged), [(44, "tob", 5000)])
+        # Already the same, or this PC's own choice was made after the merge was read.
+        self.assertEqual(plan(local("tob", 5000), merged), [])
+        self.assertEqual(plan(local("Kappa", 6000), merged), [])
+        # The engine did not report notes, so this PC's choice is unknown and is left alone.
+        self.assertEqual(plan(local(None, 0, known=False), merged), [])
+        # No device has chosen, or the title is not on this PC.
+        self.assertEqual(plan(local("Kappa", 4000), self._title(1000, None, 0)), [])
+        self.assertEqual(plan(SuwayomiLibraryData(mangas=[]), merged), [])
+
+    def test_writing_a_choice_stores_the_group_and_when_it_was_chosen(self) -> None:
+        import suwayomi_client as sc
+
+        calls: list[tuple[str, dict[str, object] | None]] = []
+
+        def caller(query: str, variables: dict[str, object] | None) -> dict[str, object]:
+            calls.append((query, variables))
+            return {}
+
+        SuwayomiClient(graphql_caller=caller).set_chapter_group_choice(44, "tob", 5000)
+        writes = [(q, v) for q, v in calls if "setMangaMeta" in q]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(
+            writes[0][1],
+            {
+                "choice": {"meta": {"mangaId": 44, "key": sc.CHAPTER_GROUP_CHOICE_META_KEY, "value": "tob"}},
+                "chosenAt": {"meta": {"mangaId": 44, "key": sc.CHAPTER_GROUP_CHOICE_AT_META_KEY, "value": "5000"}},
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

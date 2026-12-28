@@ -18,7 +18,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.data.UnifiedChapter
+import app.tachimeowmi.ui.manga.MeowmiChapterGroupDialog
 import app.tachimeowmi.ui.manga.MeowmiChapterSourceSwitcherSheet
+import app.tachimeowmi.ui.manga.MeowmiChapterUploadsDialog
 import app.tachimeowmi.ui.manga.MeowmiManageSourcesSheet
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
@@ -106,6 +108,8 @@ class MangaScreen(
         val isHttpSource = remember { successState.source is HttpSource }
         var showManageSourcesSheet by remember { mutableStateOf(false) }
         var switcherChapter by remember { mutableStateOf<UnifiedChapter?>(null) }
+        var showChapterGroupDialog by remember { mutableStateOf(false) }
+        var chapterUploadsFor by remember { mutableStateOf<Long?>(null) }
 
         LaunchedEffect(successState.manga, viewModel.source) {
             if (isHttpSource) {
@@ -206,6 +210,8 @@ class MangaScreen(
             onInvertSelection = viewModel::invertSelection,
             onManageSourcesClicked = { showManageSourcesSheet = true },
             onChapterSourceBadgeClicked = { switcherChapter = it },
+            onChapterGroupClicked = { showChapterGroupDialog = true },
+            onChapterUploadsClicked = { chapterUploadsFor = it.id },
             onFetchSynopsisClicked = viewModel::fetchSynopsisFromTrackers,
         )
 
@@ -334,6 +340,35 @@ class MangaScreen(
                 onDismissRequest = { showScanlatorsDialog = false },
                 onConfirm = viewModel::setExcludedScanlators,
             )
+        }
+
+        if (showChapterGroupDialog) {
+            MeowmiChapterGroupDialog(
+                groups = successState.chapterGroups,
+                choice = successState.chapterGroupChoice,
+                onDismissRequest = { showChapterGroupDialog = false },
+                onChoose = { choice ->
+                    viewModel.setChapterGroupChoice(choice)
+                    showChapterGroupDialog = false
+                },
+            )
+        }
+
+        chapterUploadsFor?.let { chapterId ->
+            // Looked up on every state so read and download marks stay current while the dialog is open
+            val uploads = successState.chapterUploadsByChapterId[chapterId]
+            if (uploads == null) {
+                chapterUploadsFor = null
+            } else {
+                MeowmiChapterUploadsDialog(
+                    uploads = uploads,
+                    onDismissRequest = { chapterUploadsFor = null },
+                    onOpen = { upload ->
+                        chapterUploadsFor = null
+                        openChapter(context, upload.chapter)
+                    },
+                )
+            }
         }
 
         if (showManageSourcesSheet) {

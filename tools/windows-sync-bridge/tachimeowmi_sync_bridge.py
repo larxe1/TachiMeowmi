@@ -53,6 +53,7 @@ from suwayomi_client import (
     classify_vault_entities,
     encode_mihon_backup_gz,
     normalize_graphql_url,
+    plan_chapter_group_choice_updates,
     plan_suwayomi_updates,
 )
 from sync_merger import SyncEnvelopeV1, merge_windows_with_remote, normalize_pkg_name
@@ -1135,6 +1136,13 @@ def run_sync_once(
         # Phases C & E: Apply authoritative GraphQL updates (categories, membership, chapters, deletions).
         applied = suwayomi.apply_plan(current_library, patch_plan)
 
+        # Best-effort: the translation group each title shows where several groups upload the same chapter.
+        for manga_id, group_choice, chosen_at in plan_chapter_group_choice_updates(current_library, merged):
+            try:
+                suwayomi.set_chapter_group_choice(manga_id, group_choice, chosen_at)
+            except SuwayomiError as exc:
+                warnings.append(f"Translation group choice not applied for manga {manga_id}: {exc}")
+                break
         # Best-effort tracker sync for trackers logged in on Suwayomi.
         if patch_plan.track_updates:
             try:
