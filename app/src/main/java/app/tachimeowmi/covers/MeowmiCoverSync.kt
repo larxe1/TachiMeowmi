@@ -29,7 +29,10 @@ object MeowmiCoverSync {
         /** The cover lives on the device (local source). Nothing to download. */
         NOT_REMOTE,
 
-        /** No address, no cached file, or the cached file is not an image. */
+        /**
+         * No address, an address that only works on another device, no cached file, or a cached file
+         * that is not an image.
+         */
         MISSING,
     }
 
@@ -69,11 +72,22 @@ object MeowmiCoverSync {
         }
     }
 
-    fun classify(hasCustomCover: Boolean, thumbnailUrl: String?, cachedHeader: ByteArray?): CoverState {
+    /**
+     * [coverIsOnThisDevice] is true when a non-web address really is a file on this phone (a local
+     * source title, or a file that exists). A non-web address that is not on this phone came from
+     * another device through sync, most often the desktop engine's own "/api/v1/manga/12/thumbnail"
+     * path. It can never load here, so it counts as missing and gets repaired.
+     */
+    fun classify(
+        hasCustomCover: Boolean,
+        thumbnailUrl: String?,
+        cachedHeader: ByteArray?,
+        coverIsOnThisDevice: Boolean = false,
+    ): CoverState {
         if (hasCustomCover) return CoverState.CUSTOM
         val url = thumbnailUrl?.trim().orEmpty()
         if (url.isEmpty()) return CoverState.MISSING
-        if (!isRemoteUrl(url)) return CoverState.NOT_REMOTE
+        if (!isRemoteUrl(url)) return if (coverIsOnThisDevice) CoverState.NOT_REMOTE else CoverState.MISSING
         return if (cachedHeader != null && sniffImageExtension(cachedHeader) != null) {
             CoverState.USABLE
         } else {
@@ -83,6 +97,15 @@ object MeowmiCoverSync {
 
     fun isRemoteUrl(url: String): Boolean {
         return url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+    }
+
+    /**
+     * Returns [url] only when it is a web address, the one kind of cover address that works on every
+     * device. The desktop engine's local path and files on one phone mean nothing anywhere else, so
+     * they are never sent through sync and are ignored when they arrive.
+     */
+    fun portableCoverUrl(url: String?): String? {
+        return url?.takeIf { isRemoteUrl(it.trim()) }
     }
 
     /**

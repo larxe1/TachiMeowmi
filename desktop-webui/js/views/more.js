@@ -9,7 +9,16 @@ import {
     updaterBridge,
     vaultBridge,
 } from '../graphql.js';
+import { NHENTAI_ROUTE } from '../nhentai-favorites.js';
 import { store } from '../state.js';
+import {
+    TRACKER_OAUTH_MAX_AGE_MS,
+    cancelTrackerOAuth,
+    readTrackerOAuthStatus,
+    startTrackerOAuth,
+} from '../tracker-oauth.js';
+
+const TRACKER_OAUTH_POLL_MS = 2000;
 
 const APP_SEAL_HTML = '<img class="more-app-seal" src="/icons/icon-192.png?v=2" width="44" height="44" alt="" aria-hidden="true"/>';
 
@@ -876,10 +885,19 @@ export async function renderMoreView(container, params = {}) {
 
     function renderVaultPage() {
         if (destroyed) return;
+        const vaultOpen = vaultAvailable && Boolean(vaultState?.enabled) && Boolean(vaultState?.isUnlocked);
         container.innerHTML = `
           ${renderSubNav()}
           <div class="vault-workspace">
             ${renderVaultSection('desktop-vault-card')}
+            ${vaultOpen ? `
+              <a class="section-card" id="vault-nhentai-link" href="${NHENTAI_ROUTE}" style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:16px;padding:16px 20px;text-decoration:none;color:inherit;">
+                <span style="min-width:0;">
+                  <span style="display:block;font-weight:600;">NHentai Favorites</span>
+                  <span style="display:block;font-size:13px;color:var(--ink-muted);margin-top:2px;">See your nhentai favorites and add them to a Vault shelf.</span>
+                </span>
+                <span aria-hidden="true" style="font-size:20px;color:var(--ink-muted);">&rsaquo;</span>
+              </a>` : ''}
           </div>`;
         bindVaultEvents(container.querySelector('#desktop-vault-card'));
         container.querySelector('#vault-retry')?.addEventListener('click', loadVaultPage);
@@ -1632,16 +1650,115 @@ export async function renderMoreView(container, params = {}) {
                         <span style="font-weight:600;">${store.escapeHtml(t.name || `Tracker #${t.id}`)}</span>
                         <span class="chip" style="min-height:22px;padding:0 8px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${badgeText}</span>
                       </div>
-                      ${authUrl && !isLoggedIn ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">OAuth tracker: <a href="${store.escapeHtml(authUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:underline;">Open authorization page</a></div>` : ''}
+                      ${authUrl && !isLoggedIn ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Signs in through your web browser.</div>` : ''}
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
                       ${isLoggedIn
                           ? `<button type="button" class="btn-ghost" data-tracker-logout="${Number(t.id)}" style="color:var(--error);">Sign Out</button>`
-                          : `<button type="button" class="btn-secondary" data-tracker-login="${Number(t.id)}" data-tracker-name="${store.escapeHtml(t.name || `Tracker #${t.id}`)}">Sign In</button>`}
+                          : `<button type="button" class="btn-secondary" data-tracker-login="${Number(t.id)}"${authUrl ? ' data-tracker-oauth="1"' : ''} data-tracker-name="${store.escapeHtml(t.name || `Tracker #${t.id}`)}">Sign In</button>`}
                     </div>
                   </div>`;
             }).join('')}
           </div>`;
+    }
+
+    // Browser sign-in (MyAnimeList, AniList and similar). See tracker-oauth.js for the full flow.
+    async function openTrackerOAuthModal(trackerId, btn) {
+        if (btn) btn.disabled = true;
+        let started;
+        try {
+            started = await startTrackerOAuth(trackerId, { api, origin: window.location.origin });
+        } catch (err) {
+            store.showToast(err?.message || 'Could not start the sign-in.', 'error');
+            return;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+        if (destroyed) return;
+
+        const name = store.escapeHtml(started.trackerName);
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Sign In to ${name}</h2>
+          <ol style="margin:0 0 14px;padding-left:20px;font-size:13px;line-height:1.6;color:var(--ink-muted);">
+            <li>Choose the button below. The ${name} page opens in your web browser.</li>
+            <li>Sign in there and allow access. The page names Suwayomi, the engine inside TachiMeowmi.</li>
+            <li>Come back here. This window updates by itself.</li>
+          </ol>
+          <div id="tracker-oauth-status" role="status" style="font-size:13px;color:var(--ink-muted);min-height:20px;margin-bottom:14px;">Waiting for you to finish in the browser...</div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary" id="tracker-oauth-cancel">Cancel</button>
+            <button type="button" class="btn-primary" id="tracker-oauth-retry" hidden>Try Again</button>
+            <a class="btn-primary" id="tracker-oauth-open" href="${store.escapeHtml(started.url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open ${name} Sign-In Page</a>
+          </div>
+        `, (modal) => {
+            const statusEl = modal.querySelector('#tracker-oauth-status');
+            const openEl = modal.querySelector('#tracker-oauth-open');
+            const retryEl = modal.querySelector('#tracker-oauth-retry');
+            const startedAt = Date.now();
+            let stopped = false;
+            let timer = null;
+
+            const stop = () => {
+                stopped = true;
+                if (timer) clearTimeout(timer);
+                timer = null;
+            };
+            const showProblem = (message) => {
+                stop();
+                if (statusEl) {
+                    statusEl.textContent = message;
+                    statusEl.style.color = 'var(--error)';
+                }
+                if (openEl) openEl.hidden = true;
+                if (retryEl) retryEl.hidden = false;
+            };
+            // Watches the saved note only. Asking for the tracker list here would make the engine
+            // issue a new MyAnimeList code and break the sign-in in progress.
+            const tick = async () => {
+                timer = null;
+                if (stopped) return;
+                if (destroyed || !modal.isConnected) {
+                    stop();
+                    return;
+                }
+                const res = await readTrackerOAuthStatus(started.nonce, { api });
+                if (stopped || destroyed || !modal.isConnected) {
+                    stop();
+                    return;
+                }
+                if (res.status === 'done') {
+                    stop();
+                    await cancelTrackerOAuth({ api });
+                    trackers = await api.getTrackers().catch(() => trackers);
+                    if (destroyed) return;
+                    store.closeModal();
+                    store.showToast(`Signed in to ${started.trackerName}.`, 'success');
+                    renderSettingsView();
+                    return;
+                }
+                if (res.status === 'failed') {
+                    showProblem(res.error || 'The sign-in did not finish. Please try again.');
+                    return;
+                }
+                if (Date.now() - startedAt > TRACKER_OAUTH_MAX_AGE_MS) {
+                    showProblem('This sign-in took too long and has expired. Please try again.');
+                    return;
+                }
+                timer = setTimeout(tick, TRACKER_OAUTH_POLL_MS);
+            };
+            timer = setTimeout(tick, TRACKER_OAUTH_POLL_MS);
+
+            modal.querySelector('#tracker-oauth-cancel')?.addEventListener('click', () => {
+                stop();
+                void cancelTrackerOAuth({ api });
+                store.closeModal();
+            });
+            retryEl?.addEventListener('click', () => {
+                stop();
+                store.closeModal();
+                void openTrackerOAuthModal(trackerId, null);
+            });
+        });
     }
 
     function bindSettingsPanelEvents() {
@@ -1774,6 +1891,10 @@ export async function renderMoreView(container, params = {}) {
             btn.addEventListener('click', () => {
                 const trackerId = Number(btn.dataset.trackerLogin);
                 const trackerName = btn.dataset.trackerName || `Tracker #${trackerId}`;
+                if (btn.dataset.trackerOauth === '1') {
+                    void openTrackerOAuthModal(trackerId, btn);
+                    return;
+                }
                 store.openModal(`
                   <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Sign In to ${store.escapeHtml(trackerName)}</h2>
                   <p style="margin:0 0 14px;font-size:13px;color:var(--ink-muted);">Enter your account credentials to authenticate with Suwayomi.</p>

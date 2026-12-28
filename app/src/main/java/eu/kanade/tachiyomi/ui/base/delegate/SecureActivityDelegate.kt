@@ -105,14 +105,20 @@ class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObser
         combine(
             secureScreenFlow,
             incognitoModeFlow,
-            meowmiVaultController.requireSecureScreen,
-        ) { secureScreen, incognitoMode, vaultRequireSecure ->
-            val globalSecure = secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
+        ) { secureScreen, incognitoMode ->
+            secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
                 (secureScreen == SecurityPreferences.SecureScreenMode.INCOGNITO && incognitoMode)
-            globalSecure || vaultRequireSecure
         }
             .onEach(activity.window::setSecureScreen)
             .launchIn(activity.lifecycleScope)
+
+        // The Vault no longer blocks screenshots. While it is open it only keeps its content out of the
+        // app switcher preview, which Android supports from version 13.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            meowmiVaultController.requireSecureScreen
+                .onEach { hidePreview -> activity.setRecentsScreenshotEnabled(!hidePreview) }
+                .launchIn(activity.lifecycleScope)
+        }
     }
 
     private fun setAppLock() {

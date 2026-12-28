@@ -51,7 +51,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1013,9 +1012,7 @@ private fun VaultFlagSecureBadge() {
             )
             Text(
                 text = stringResource(R.string.meowmi_home_vault_flag_secure),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                ),
+                style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
             )
         }

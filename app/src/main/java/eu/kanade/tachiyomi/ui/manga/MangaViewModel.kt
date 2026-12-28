@@ -23,6 +23,7 @@ import app.tachimeowmi.data.SynopsisFetchResult
 import app.tachimeowmi.data.UnifiedChapter
 import app.tachimeowmi.data.UnifiedWork
 import app.tachimeowmi.data.WorkSourceLink
+import app.tachimeowmi.sync.MeowmiChapterOrder
 import app.tachimeowmi.ui.manga.LinkCandidateUi
 import app.tachimeowmi.ui.manga.LinkSearchState
 import app.tachimeowmi.ui.manga.LinkedSourceUi
@@ -138,8 +139,12 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.i18n.MR
 import tachiyomi.source.local.isLocal
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.time.Duration.Companion.seconds
+
+/** Titles whose scrambled chapter positions were already sent for repair in this app session. */
+private val chapterOrderRepairTried: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
 @AssistedInject
 class MangaViewModel(
@@ -411,7 +416,12 @@ class MangaViewModel(
             val loadedState = state.filterIsInstance<State.Success>().first()
             val manga = loadedState.manga
             val needRefreshInfo = !manga.initialized
-            val needRefreshChapter = loadedState.chapters.isEmpty()
+            // A title whose chapter positions were mixed by an earlier sync repairs itself here: reading
+            // the list from the source again rewrites every position. Tried once per app session.
+            val chapterPositions = loadedState.chapters.map { it.chapter.sourceOrder }
+            val needOrderRepair = MeowmiChapterOrder.isScrambled(chapterPositions) &&
+                chapterOrderRepairTried.add(manga.id)
+            val needRefreshChapter = loadedState.chapters.isEmpty() || needOrderRepair
 
             // Fetch info-chapters when needed
             if (needRefreshInfo || needRefreshChapter) {

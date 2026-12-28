@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import app.tachimeowmi.covers.MeowmiCoverSync
 import app.tachimeowmi.covers.MeowmiCoverWorker
 import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiMetaDatabase
@@ -1332,7 +1333,8 @@ class MeowmiCloudSyncManager(
                         description = manga.description,
                         genre = genres,
                         status = manga.status,
-                        thumbnailUrl = manga.thumbnailUrl,
+                        // A cover address only another device understands is never uploaded.
+                        thumbnailUrl = MeowmiCoverSync.portableCoverUrl(manga.thumbnailUrl),
                         favorite = manga.favorite,
                         dateAdded = dateAddedMs,
                         viewerFlags = manga.viewerFlags,
@@ -1981,7 +1983,7 @@ class MeowmiCloudSyncManager(
                         description = syncManga.description,
                         genre = syncManga.genre.takeIf { it.isNotEmpty() },
                         status = syncManga.status,
-                        thumbnailUrl = syncManga.thumbnailUrl,
+                        thumbnailUrl = MeowmiCoverSync.portableCoverUrl(syncManga.thumbnailUrl),
                         updateStrategy = targetUpdateStrategy,
                         initialized = targetInitialized,
                         notes = targetNotes,
@@ -2032,6 +2034,9 @@ class MeowmiCloudSyncManager(
                     )
                 }
 
+                // The desktop engine reports covers as a path on its own local server. Saving that here
+                // blanked the cover until the title was refreshed by hand, so only web addresses are kept.
+                val incomingCoverUrl = MeowmiCoverSync.portableCoverUrl(syncManga.thumbnailUrl)
                 val desiredGenres = syncManga.genre.takeIf { it.isNotEmpty() } ?: existing.genre
                 val desiredTitle = syncManga.title.ifBlank { existing.title }
                 val desiredInitialized = existing.initialized || targetInitialized
@@ -2041,7 +2046,7 @@ class MeowmiCloudSyncManager(
                     syncManga.description != existing.description ||
                     desiredGenres != existing.genre ||
                     syncManga.status != existing.status ||
-                    (syncManga.thumbnailUrl != null && syncManga.thumbnailUrl != existing.thumbnailUrl) ||
+                    (incomingCoverUrl != null && incomingCoverUrl != existing.thumbnailUrl) ||
                     targetUpdateStrategy != existing.updateStrategy ||
                     desiredInitialized != existing.initialized
                 if (remoteChanged && desiredTitle.isNotBlank()) {
@@ -2054,7 +2059,7 @@ class MeowmiCloudSyncManager(
                             description = syncManga.description ?: existing.description,
                             genre = desiredGenres,
                             status = syncManga.status,
-                            thumbnailUrl = syncManga.thumbnailUrl ?: existing.thumbnailUrl,
+                            thumbnailUrl = incomingCoverUrl ?: existing.thumbnailUrl,
                             updateStrategy = targetUpdateStrategy,
                             memo = existing.memo,
                             initialized = desiredInitialized,
@@ -2117,11 +2122,12 @@ class MeowmiCloudSyncManager(
                     } else {
                         existingCh.chapterNumber
                     }
-                    val desiredSourceOrder = if (syncCh.sourceOrder != 0L) {
-                        syncCh.sourceOrder
-                    } else {
-                        existingCh.sourceOrder
-                    }
+                    // The synced position may be in the desktop's numbering; overwriting with it scrambled
+                    // the chapter list and produced false "Missing chapters" gaps.
+                    val desiredSourceOrder = MeowmiChapterOrder.orderForExistingChapter(
+                        ownOrder = existingCh.sourceOrder,
+                        syncedOrder = syncCh.sourceOrder,
+                    )
                     val desiredDateUpload = syncCh.dateUpload.takeIf { it > 0L }
                         ?.let { Instant.fromEpochMilliseconds(it) }
                         ?: existingCh.dateUpload

@@ -9,7 +9,7 @@
     <string name="meowmi_home_vault">Hidden Vault</string>
     <string name="meowmi_home_vault_unlock">Unlock Vault</string>
     <string name="meowmi_home_vault_lock">Lock Vault</string>
-    <string name="meowmi_home_vault_flag_secure">FLAG_SECURE</string>
+    <string name="meowmi_home_vault_flag_secure">Private</string>
     <string name="meowmi_home_vault_manage_categories">Hidden Categories</string>
     <string name="meowmi_home_vault_auth_title">Unlock Hidden Vault</string>
     <string name="meowmi_home_vault_auth_subtitle">Authenticate to access hidden titles</string>

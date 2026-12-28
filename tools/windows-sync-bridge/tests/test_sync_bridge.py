@@ -3638,5 +3638,148 @@ class TestCoverSyncFromDrive(unittest.TestCase):
             self.assertEqual(saved["coversDownloaded"], 1)
 
 
+class TestChapterOrderSentToThePhone(unittest.TestCase):
+    """The PC counts chapters from the first one (1, 2, 3...); the phone counts from the latest (0, 1, 2...)."""
+
+    def test_phone_source_order_counts_from_the_latest_chapter(self) -> None:
+        import suwayomi_client as sc
+
+        self.assertEqual(sc.phone_source_order(52, 52), 0)
+        self.assertEqual(sc.phone_source_order(51, 52), 1)
+        self.assertEqual(sc.phone_source_order(1, 52), 51)
+        self.assertEqual(sc.phone_source_order(0, 52), 0)
+        self.assertEqual(sc.phone_source_order(0, 0), 0)
+        self.assertEqual(sc.phone_source_order(60, 52), 0)
+
+    def test_pc_uploads_chapter_order_the_way_the_phone_numbers_it(self) -> None:
+        # Regression: the PC's numbers reached the phone unchanged, so one title held both numberings and
+        # the phone showed Chapter 1, Chapter 51, "Missing 48 chapters", Chapter 2, Chapter 50...
+        library = SuwayomiLibraryData(
+            mangas=[
+                SuwayomiManga(
+                    id=44,
+                    source_id=10,
+                    url="/m/44",
+                    title="Demo",
+                    chapters=[
+                        SuwayomiChapter(id=1, url="/c1", name="Chapter 1", chapter_number=1.0, source_order=1),
+                        SuwayomiChapter(id=2, url="/c2", name="Chapter 2", chapter_number=2.0, source_order=2),
+                        SuwayomiChapter(id=3, url="/c3", name="Chapter 3", chapter_number=3.0, source_order=3),
+                    ],
+                )
+            ]
+        )
+
+        env = build_local_envelope(library, snapshot=None, now_ms=5000, device_id="pc")
+        order_by_url = {c.url: c.sourceOrder for c in env.manga[0].chapters}
+        self.assertEqual(order_by_url, {"/c3": 0, "/c2": 1, "/c1": 2})
+
+
+class TestPortableCoverAddresses(unittest.TestCase):
+    """The PC's cover address is a path on its own local server and must never reach another device."""
+
+    PC_ONLY_PATH = "/api/v1/manga/44/thumbnail"
+    WEB_ADDRESS = "https://cdn.example/covers/44.jpg"
+
+    def test_portable_cover_url_keeps_only_web_addresses(self) -> None:
+        import suwayomi_client as sc
+
+        self.assertEqual(sc.portable_cover_url(self.WEB_ADDRESS), self.WEB_ADDRESS)
+        self.assertEqual(sc.portable_cover_url("HTTP://cdn.example/a.png"), "HTTP://cdn.example/a.png")
+        self.assertIsNone(sc.portable_cover_url(self.PC_ONLY_PATH))
+        self.assertIsNone(sc.portable_cover_url("file:///storage/emulated/0/cover.jpg"))
+        self.assertIsNone(sc.portable_cover_url("/storage/emulated/0/cover.jpg"))
+        self.assertIsNone(sc.portable_cover_url("content://media/external/1"))
+        self.assertIsNone(sc.portable_cover_url("   "))
+        self.assertIsNone(sc.portable_cover_url(""))
+        self.assertIsNone(sc.portable_cover_url(None))
+
+    def test_pc_uploads_no_cover_address_instead_of_its_own_local_path(self) -> None:
+        library = SuwayomiLibraryData(
+            mangas=[
+                SuwayomiManga(id=44, source_id=10, url="/m/44", title="Local path", thumbnail_url=self.PC_ONLY_PATH),
+                SuwayomiManga(id=45, source_id=10, url="/m/45", title="Web address", thumbnail_url=self.WEB_ADDRESS),
+            ]
+        )
+
+        env = build_local_envelope(library, snapshot=None, now_ms=5000, device_id="pc")
+        by_url = {m.url: m for m in env.manga}
+        self.assertIsNone(by_url["/m/44"].thumbnailUrl)
+        self.assertEqual(by_url["/m/45"].thumbnailUrl, self.WEB_ADDRESS)
+
+        snapshot = build_snapshot_from_library(library, synced_at_ms=6000, merged_envelope=env)
+        self.assertIsNone(snapshot["manga"]["10|/m/44"]["metaSig"]["thumbnailUrl"])
+        self.assertEqual(snapshot["manga"]["10|/m/45"]["metaSig"]["thumbnailUrl"], self.WEB_ADDRESS)
+
+    def test_snapshot_saved_by_an_older_version_does_not_mark_every_title_as_changed(self) -> None:
+        library = SuwayomiLibraryData(
+            mangas=[SuwayomiManga(id=44, source_id=10, url="/m/44", title="Demo", thumbnail_url=self.PC_ONLY_PATH)]
+        )
+        first = build_local_envelope(library, snapshot=None, now_ms=1000, device_id="pc")
+        old_snapshot = build_snapshot_from_library(library, synced_at_ms=1111, merged_envelope=first)
+        entry = old_snapshot["manga"]["10|/m/44"]
+        # What v1.0.16 and earlier stored: the PC-only path inside the saved signature.
+        entry["metaSig"]["thumbnailUrl"] = self.PC_ONLY_PATH
+        entry["updatedAt"] = 1111
+
+        unchanged = build_local_envelope(library, snapshot=old_snapshot, now_ms=9000, device_id="pc")
+        self.assertEqual(unchanged.manga[0].updatedAt, 1111)
+
+        # Control: a real edit on the PC is still noticed.
+        library.mangas[0].title = "Demo (renamed)"
+        changed = build_local_envelope(library, snapshot=old_snapshot, now_ms=9000, device_id="pc")
+        self.assertEqual(changed.manga[0].updatedAt, 9000)
+
+    def test_import_into_the_pc_never_stores_another_devices_local_cover_path(self) -> None:
+        import suwayomi_client as sc
+
+        polluted = SyncMangaV1(source=10, url="/m/44", title="Demo", thumbnailUrl=self.PC_ONLY_PATH)
+        clean = SyncMangaV1(source=10, url="/m/44", title="Demo", thumbnailUrl=self.WEB_ADDRESS)
+
+        self.assertNotIn(self.PC_ONLY_PATH.encode("utf-8"), sc._encode_backup_manga(polluted, {}))
+        self.assertIn(self.WEB_ADDRESS.encode("utf-8"), sc._encode_backup_manga(clean, {}))
+
+class TrackerSkipWarningTests(unittest.TestCase):
+    """TRACK-001: say so when phone tracker entries are skipped because the PC is not signed in."""
+
+    def _describe(self, updates, trackers):
+        import tachimeowmi_sync_bridge as bridge
+        from suwayomi_client import SuwayomiTracker
+
+        return bridge.describe_skipped_tracker_updates(
+            updates,
+            [SuwayomiTracker(id=i, name=n, is_logged_in=ok) for i, n, ok in trackers],
+        )
+
+    def test_names_each_signed_out_tracker_once_and_counts_titles(self) -> None:
+        updates = [
+            (10, SyncTrackV1(trackerId=1, remoteId=5)),
+            (11, SyncTrackV1(trackerId=1, remoteId=6)),
+            (11, SyncTrackV1(trackerId=2, remoteId=7)),
+            (12, SyncTrackV1(trackerId=7, remoteId=8)),
+        ]
+        trackers = [(1, "MyAnimeList", False), (2, "AniList", False), (7, "MangaUpdates", True)]
+
+        warning = self._describe(updates, trackers)
+
+        self.assertIsNotNone(warning)
+        self.assertIn("3 tracker entries", warning)
+        self.assertIn("AniList, MyAnimeList", warning)
+        self.assertNotIn("MangaUpdates", warning)
+        self.assertIn("Tracking Accounts", warning)
+
+    def test_single_entry_reads_naturally_and_unknown_tracker_gets_a_number(self) -> None:
+        warning = self._describe([(10, SyncTrackV1(trackerId=9, remoteId=5))], [(1, "MyAnimeList", True)])
+
+        self.assertIn("1 tracker entry ", warning)
+        self.assertIn("tracker #9", warning)
+
+    def test_silent_when_every_tracker_is_signed_in_or_nothing_to_apply(self) -> None:
+        self.assertIsNone(self._describe([], [(1, "MyAnimeList", False)]))
+        self.assertIsNone(
+            self._describe([(10, SyncTrackV1(trackerId=1, remoteId=5))], [(1, "MyAnimeList", True)])
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

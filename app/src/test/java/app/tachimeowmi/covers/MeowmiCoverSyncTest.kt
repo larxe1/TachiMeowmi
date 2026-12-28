@@ -84,9 +84,39 @@ class MeowmiCoverSyncTest {
 
     @Test
     fun `covers stored on the device itself are not repair targets`() {
-        MeowmiCoverSync.classify(false, "file:///storage/emulated/0/cover.jpg", null) shouldBe CoverState.NOT_REMOTE
-        MeowmiCoverSync.classify(false, "/storage/emulated/0/cover.jpg", null) shouldBe CoverState.NOT_REMOTE
-        MeowmiCoverSync.classify(false, "content://media/external/1", null) shouldBe CoverState.NOT_REMOTE
+        val onDevice = listOf(
+            "file:///storage/emulated/0/cover.jpg",
+            "/storage/emulated/0/cover.jpg",
+            "content://media/external/1",
+        )
+        onDevice.forEach { address ->
+            MeowmiCoverSync.classify(false, address, null, coverIsOnThisDevice = true) shouldBe CoverState.NOT_REMOTE
+        }
+    }
+
+    // Regression: the desktop engine's own cover path reached the phone through sync and blanked every
+    // cover, and repair skipped those titles because the address did not look like a web address.
+    @Test
+    fun `a cover address that only works on another device counts as missing`() {
+        MeowmiCoverSync.classify(false, "/api/v1/manga/44/thumbnail", null) shouldBe CoverState.MISSING
+        MeowmiCoverSync.classify(false, "/api/v1/manga/44/thumbnail", jpeg) shouldBe CoverState.MISSING
+        MeowmiCoverSync.classify(false, "/storage/emulated/0/gone.jpg", null, coverIsOnThisDevice = false) shouldBe
+            CoverState.MISSING
+        MeowmiCoverSync.classify(true, "/api/v1/manga/44/thumbnail", null) shouldBe CoverState.CUSTOM
+    }
+
+    @Test
+    fun `only web addresses are sent to or accepted from other devices`() {
+        val webAddress = "https://cdn.example/covers/44.jpg"
+        MeowmiCoverSync.portableCoverUrl(webAddress) shouldBe webAddress
+        MeowmiCoverSync.portableCoverUrl("HTTP://cdn.example/a.png") shouldBe "HTTP://cdn.example/a.png"
+        MeowmiCoverSync.portableCoverUrl("/api/v1/manga/44/thumbnail") shouldBe null
+        MeowmiCoverSync.portableCoverUrl("file:///storage/emulated/0/cover.jpg") shouldBe null
+        MeowmiCoverSync.portableCoverUrl("/storage/emulated/0/cover.jpg") shouldBe null
+        MeowmiCoverSync.portableCoverUrl("content://media/external/1") shouldBe null
+        MeowmiCoverSync.portableCoverUrl("   ") shouldBe null
+        MeowmiCoverSync.portableCoverUrl("") shouldBe null
+        MeowmiCoverSync.portableCoverUrl(null) shouldBe null
     }
 
     @Test

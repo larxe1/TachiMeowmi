@@ -1,7 +1,8 @@
 // TachiMeowmi Desktop v2 — Hash Router & App Shell Lifecycle
 
 import { store } from './state.js';
-import { vaultBridge } from './graphql.js';
+import { api, vaultBridge } from './graphql.js';
+import { completeTrackerOAuthCallback, parseTrackerOAuthCallback } from './tracker-oauth.js';
 import { renderHomeView } from './views/home.js';
 import { renderUpdatesView } from './views/updates.js';
 import { renderBrowseView } from './views/browse.js';
@@ -9,6 +10,7 @@ import { renderDriveView } from './views/drive.js';
 import { renderMangaView } from './views/manga.js';
 import { renderReaderView } from './views/reader.js';
 import { renderMoreView } from './views/more.js';
+import { renderNhentaiFavoritesView } from './views/nhentai.js';
 
 let currentCleanup = null;
 let renderToken = 0;
@@ -92,6 +94,10 @@ function parseRoute(rawHash) {
         };
     }
     if (segments[0] === 'more') {
+        if (segments[1] === 'vault' && segments[2] === 'nhentai') {
+            // Lives inside the Vault, so the Vault entry stays highlighted.
+            return { name: 'nhentai', nav: 'more', params: { section: 'vault' } };
+        }
         return { name: 'more', nav: 'more', params: { section: segments[1] || '' } };
     }
 
@@ -182,6 +188,9 @@ async function handleRoute() {
                 break;
             case 'more':
                 cleanup = await renderMoreView(target, route.params);
+                break;
+            case 'nhentai':
+                cleanup = await renderNhentaiFavoritesView(target, route.params);
                 break;
             case 'home':
             default:
@@ -343,7 +352,43 @@ function handleVaultChanged(event) {
     }
 }
 
+function renderTrackerOAuthPage(title, body, tone = 'info') {
+    const color = tone === 'error' ? 'var(--error)' : tone === 'success' ? 'var(--tertiary)' : 'var(--ink-muted)';
+    document.body.innerHTML = `
+      <main style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;">
+        <section role="status" style="width:min(460px,100%);background:var(--surface-high);border:1px solid var(--outline-variant);border-radius:var(--radius-lg);padding:28px;text-align:center;">
+          <img src="/icons/icon-192.png?v=2" width="56" height="56" alt="" aria-hidden="true" style="border-radius:14px;"/>
+          <h1 style="margin:14px 0 8px;font-size:20px;font-weight:600;">${store.escapeHtml(title)}</h1>
+          <p style="margin:0;font-size:14px;line-height:1.5;color:${color};">${store.escapeHtml(body)}</p>
+        </section>
+      </main>`;
+}
+
+// The tracker sends the web browser back to this address after a browser sign-in. This tab only
+// finishes the sign-in; the app window the user started from shows the result.
+async function runTrackerOAuthCallback(callback) {
+    try {
+        // Take the one-time code out of the address bar and the tab's history first.
+        window.history.replaceState(null, '', `${window.location.origin}/`);
+    } catch {
+        // Older browsers: the code is single-use, so carry on.
+    }
+    store.setTheme(store.getTheme());
+    renderTrackerOAuthPage('Finishing sign-in...', 'One moment.');
+    const result = await completeTrackerOAuthCallback(callback, { api });
+    if (result.ok) {
+        renderTrackerOAuthPage(result.message, 'You can close this tab and go back to TachiMeowmi.', 'success');
+    } else {
+        renderTrackerOAuthPage('Sign-in did not finish', result.message, 'error');
+    }
+}
+
 function bootstrap() {
+    const oauthCallback = parseTrackerOAuthCallback(window.location.href);
+    if (oauthCallback) {
+        void runTrackerOAuthCallback(oauthCallback);
+        return;
+    }
     store.setTheme(store.getTheme());
     renderModeBanner();
     window.addEventListener('tachimeowmi:settings-changed', renderModeBanner);

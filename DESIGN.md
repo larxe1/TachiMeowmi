@@ -145,7 +145,7 @@ Use crisp system/platform grotesk sans for UI chrome, tabular numerals for all c
 Rules:
 - Enable `fontFeatureSettings = "tnum"` (CSS `font-variant-numeric: tabular-nums`) on chapter lists, unread badges, transfer speeds, probe latencies, progress counters, and reader page scrubbers.
 - Maintain contrast of at least `4.5:1` for body/placeholder text and `3:1` for large text and non-text UI indicators across Charcoal Dark, OLED Black, and Warm Paper Light.
-- Reserve monospace strictly for measured technical telemetry (transfer speeds, latencies, byte ratios, `FLAG_SECURE` flag tag).
+- Reserve monospace strictly for measured technical telemetry (transfer speeds, latencies, byte ratios).
 
 ## Shapes
 
@@ -207,7 +207,7 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 
 ### 2. Hidden NSFW Vault
 - Entered from the discrete Vault icon or More -> Shelves & Vault.
-- Locked state displays `FLAG_SECURE` shield badge, brand mark, PIN keypad, and biometric unlock trigger.
+- Locked state displays a Private shield badge, brand mark, PIN keypad, and biometric unlock trigger.
 - Auto-relocks immediately when the app enters the background.
 - Unlocked titles are strictly isolated from Home, Continue Reading, Search, Updates, and History.
 

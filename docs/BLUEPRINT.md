@@ -40,7 +40,7 @@ TachiMeowmi is an Android-first personal manga reader built on Mihon `v0.21.3` a
 8. **Hidden / Vault Category for NSFW (Stage 2 preview + Stage 3):**
    - Biometric/PIN-locked vault collections backed by the `meowmi_hidden_category` side table.
    - Auto-relocks immediately when the app moves to the background.
-   - Leak-proofed across Continue Reading, Search and Library Filters, Updates, History, `FLAG_SECURE` recent-apps switcher screenshots, and generic lock-screen notifications.
+   - Leak-proofed across Continue Reading, Search and Library Filters, Updates, History, Android 13+ recent-apps switcher previews, and generic lock-screen notifications. Screenshots follow Settings > Security > Secure screen.
 9. **Reliable Whole-Library Auto-Updates (Stage 3):**
    - Auto-update is ON by default (12-hour Wi-Fi schedule plus optional refresh-on-open when the `Reading` shelf is >4 hours stale) paired with a 1-tap Android battery-exemption prompt.
    - Removes Mihon's silent skips (`has unread`, `not started`, `outside release period`) on the active `Reading` shelf while keeping `Completed` and `On Hold` skipped unless the user runs **Force Check All**.

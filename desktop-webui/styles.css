@@ -3852,3 +3852,71 @@ a.browse-row-title:hover {
     font-size: 11px;
     color: var(--primary);
 }
+
+/* NHentai Favorites (inside the Vault) */
+.nh-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+}
+
+.nh-card {
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+}
+
+.nh-card:disabled {
+    cursor: default;
+}
+
+.nh-card:focus-visible .manga-cover-wrap {
+    outline: 3px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.nh-check {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    background: rgba(0, 0, 0, 0.45);
+    color: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.nh-card[aria-pressed="true"] .manga-cover-wrap {
+    outline: 3px solid var(--primary);
+    outline-offset: -3px;
+}
+
+.nh-card[aria-pressed="true"] .nh-check {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--on-primary);
+}
+
+.modal-card:has(.nh-webview) {
+    width: min(1080px, 100%);
+}
+
+.nh-webview-frame {
+    display: block;
+    width: 100%;
+    height: min(62vh, 620px);
+    border: 1px solid var(--outline-variant);
+    border-radius: 8px;
+    background: #fff;
+}

@@ -49,7 +49,7 @@ beside the test binary. It does not start the launcher services or touch the ins
 It requires a Windows desktop session and the WebView2 Runtime. The test exits nonzero on failure.
 
 ```powershell
-node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs
+node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs desktop-webui/tests/test_tracker_oauth.mjs desktop-webui/tests/test_nhentai_favorites.mjs
 $test = Join-Path 'D:\DevTools\temp' ("reader-" + [guid]::NewGuid().ToString('N') + ".test.exe")
 .\tools\windows-launcher\build-exe.ps1 -DesktopTest -OutputPath $test
 & $test

@@ -738,6 +738,25 @@ def sync_missing_covers_from_drive(
             break
     return result
 
+def describe_skipped_tracker_updates(track_updates: list, trackers: list) -> str | None:
+    """Warning for tracker entries that cannot be applied because this PC is not signed in.
+
+    Tracker entries from the phone need the same tracker account signed in on the PC. Without it they
+    used to be dropped without a word, which made tracking look broken on the PC.
+    """
+    names_by_id = {t.id: t.name for t in trackers}
+    logged_in_ids = {t.id for t in trackers if t.is_logged_in}
+    skipped_ids = [st.trackerId for _, st in track_updates if st.trackerId not in logged_in_ids]
+    if not skipped_ids:
+        return None
+    names = sorted({names_by_id.get(tid) or f"tracker #{tid}" for tid in skipped_ids})
+    count = len(skipped_ids)
+    noun = "tracker entry was" if count == 1 else "tracker entries were"
+    return (
+        f"{count} {noun} not applied on this PC because it is not signed in to {', '.join(names)}. "
+        "Sign in under Settings > Tracking Accounts, then sync again."
+    )
+
 
 def run_sync_once(
     drive: GoogleDriveClient,
@@ -1121,6 +1140,9 @@ def run_sync_once(
             try:
                 trackers = suwayomi.fetch_trackers()
                 logged_in_ids = {t.id for t in trackers if t.is_logged_in}
+                skipped_warning = describe_skipped_tracker_updates(patch_plan.track_updates, trackers)
+                if skipped_warning:
+                    warnings.append(skipped_warning)
             except SuwayomiError as exc:
                 logged_in_ids = set()
                 warnings.append(f"Could not query Suwayomi trackers: {exc}")

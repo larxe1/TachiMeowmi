@@ -578,12 +578,112 @@ export const api = {
         return data?.sources?.nodes ?? [];
     },
 
-    async fetchSourceManga(sourceId, type = 'POPULAR', page = 1, query = null) {
+    /** Installed sources with the package of the extension that provides each one. */
+    async getSourcesWithPackage() {
+        const data = await gql(
+            `query SourcesWithPackage {
+                sources {
+                    nodes { id name lang extension { pkgName } }
+                }
+            }`,
+        );
+        return (data?.sources?.nodes ?? []).map((node) => ({
+            id: String(node?.id ?? ''),
+            name: node?.name || '',
+            lang: node?.lang || '',
+            pkgName: node?.extension?.pkgName || '',
+        }));
+    },
+
+    /** The source's filter list in engine order, so a list index is the filter's position. */
+    async getSourceFilters(sourceId) {
+        const data = await gql(
+            `query SourceFilters($id: LongString!) {
+                source(id: $id) {
+                    id
+                    filters {
+                        __typename
+                        ... on CheckBoxFilter { name }
+                        ... on GroupFilter {
+                            name
+                            filters {
+                                __typename
+                                ... on CheckBoxFilter { name }
+                            }
+                        }
+                    }
+                }
+            }`,
+            { id: String(sourceId) },
+        );
+        return data?.source?.filters ?? [];
+    },
+
+    /**
+     * The source's own settings in engine order. Saved text values (such as an API key) are reduced
+     * to "hasValue" here so they are never handed to the screens.
+     */
+    async getSourcePreferences(sourceId) {
+        const data = await gql(
+            `query SourcePreferences($id: LongString!) {
+                source(id: $id) {
+                    id
+                    preferences {
+                        __typename
+                        ... on EditTextPreference { key title currentValue }
+                    }
+                }
+            }`,
+            { id: String(sourceId) },
+        );
+        return (data?.source?.preferences ?? []).map((pref, position) => ({
+            position,
+            type: pref?.__typename || '',
+            key: pref?.key || '',
+            title: pref?.title || '',
+            hasValue: typeof pref?.currentValue === 'string' && pref.currentValue.trim().length > 0,
+        }));
+    },
+
+    async setSourceTextPreference(sourceId, position, value) {
+        await gql(
+            `mutation UpdateSourcePreference($input: UpdateSourcePreferenceInput!) {
+                updateSourcePreference(input: $input) {
+                    source { id }
+                }
+            }`,
+            {
+                input: {
+                    source: String(sourceId),
+                    change: { position: normalizeIntId(position), editTextState: String(value ?? '') },
+                },
+            },
+        );
+        return true;
+    },
+
+    async fetchSourceManga(sourceId, type = 'POPULAR', page = 1, query = null, filters = null) {
         const normalizedType = String(type || 'POPULAR').toUpperCase();
         if (!ALLOWED_SOURCE_MANGA_TYPES.has(normalizedType)) {
             throw new Error(`Unsupported source browse type: ${type}`);
         }
         const safePage = Math.max(1, Math.trunc(Number(page) || 1));
+        if (Array.isArray(filters) && filters.length > 0) {
+            // The engine only applies source filters to a search request.
+            if (normalizedType !== 'SEARCH') {
+                throw new Error('Source filters need the SEARCH browse type.');
+            }
+            const filtered = await gql(
+                `mutation FetchSourceMangaFiltered($source: LongString!, $page: Int!, $query: String, $filters: [FilterChangeInput!]) {
+                    fetchSourceManga(input: { source: $source, type: SEARCH, page: $page, query: $query, filters: $filters }) {
+                        hasNextPage
+                        mangas { id title thumbnailUrl inLibrary sourceId url }
+                    }
+                }`,
+                { source: String(sourceId), page: safePage, query: String(query ?? ''), filters },
+            );
+            return filtered?.fetchSourceManga ?? { hasNextPage: false, mangas: [] };
+        }
         const hasQuery = normalizedType === 'SEARCH' || (typeof query === 'string' && query.length > 0);
         const mutation = hasQuery
             ? `mutation FetchSourceManga($source: LongString!, $page: Int!, $query: String) {
@@ -1017,6 +1117,59 @@ export const api = {
             );
             return data?.trackers?.nodes ?? [];
         }
+    },
+
+    /** Finishes a browser sign-in. callbackUrl is the full address the tracker sent the browser back to. */
+    async loginTrackerOAuth(trackerId, callbackUrl) {
+        const data = await gql(
+            `mutation LoginTrackerOAuth($input: LoginTrackerOAuthInput!) {
+                loginTrackerOAuth(input: $input) {
+                    isLoggedIn
+                    tracker { id name isLoggedIn }
+                }
+            }`,
+            { input: { trackerId: normalizeIntId(trackerId), callbackUrl: String(callbackUrl ?? '') } },
+        );
+        return data?.loginTrackerOAuth ?? { isLoggedIn: false };
+    },
+
+    /** Value of an engine-wide note, or null when it was never written. */
+    async getGlobalMeta(key) {
+        // "meta(key)" fails for a missing key, so ask for the list filtered to this key instead.
+        const data = await gql(
+            `query GlobalMeta($key: String!) {
+                metas(condition: { key: $key }) {
+                    nodes { key value }
+                }
+            }`,
+            { key: String(key) },
+        );
+        const node = (data?.metas?.nodes ?? []).find((n) => n?.key === String(key));
+        return typeof node?.value === 'string' ? node.value : null;
+    },
+
+    async setGlobalMeta(key, value) {
+        await gql(
+            `mutation SetGlobalMeta($input: SetGlobalMetaInput!) {
+                setGlobalMeta(input: $input) {
+                    meta { key value }
+                }
+            }`,
+            { input: { meta: { key: String(key), value: String(value ?? '') } } },
+        );
+        return true;
+    },
+
+    async deleteGlobalMeta(key) {
+        await gql(
+            `mutation DeleteGlobalMeta($input: DeleteGlobalMetaInput!) {
+                deleteGlobalMeta(input: $input) {
+                    meta { key }
+                }
+            }`,
+            { input: { key: String(key) } },
+        );
+        return true;
     },
 
     async searchTracker(trackerId, query) {

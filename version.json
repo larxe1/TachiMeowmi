@@ -1,7 +1,7 @@
 {
-  "version": "1.0.16",
-  "build": 21,
+  "version": "1.0.17",
+  "build": 22,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.16: reworked phone Vault, missing-cover repair with phone-to-PC cover sync over Drive, and NHentai Favorites inside the Vault. Unlocking the phone Vault now closes the sheet and shows Vault categories directly on Home alongside normal shelves with a shield mark, matching the PC app. Tapping the shield while unlocked opens a short menu with Lock Vault, Hidden Categories, and NHentai Favorites. Phone cover repair retries broken or missing library covers automatically after sync and from Fix missing covers in Home overflow and Settings > Advanced, leaving working and custom covers untouched. Cached library covers (including Vault titles) upload to the private Drive app folder with hashed names so the Windows app can fill missing covers it cannot download directly. NHentai Favorites (Android v1) opens a read-only list inside the unlocked Vault using the installed extension and lets you import selected favorites into an existing Vault shelf."
+  "releaseNotes": "TachiMeowmi v1.0.17: portable cover addresses across sync, chapter order fix, Vault screenshot setting, PC browser tracker sign-in, and PC NHentai Favorites. Only http/https cover addresses now cross devices over sync so Suwayomi local paths no longer blank phone covers; existing foreign cover paths count as missing and self-heal on repair. Chapter order is converted to the phone numbering on export, synced positions no longer overwrite existing chapters on the phone, and titles with duplicate positions auto-refresh once per session. Android Vault screenshots now follow Settings > Security > Secure screen while keeping app-switcher previews hidden on Android 13+; the Vault badge and docs are updated to match. Windows adds browser OAuth sign-in for trackers (with a sync warning when entries are skipped for signed-out trackers) and NHentai Favorites inside the unlocked Vault using an API key or the engine browser."
 }

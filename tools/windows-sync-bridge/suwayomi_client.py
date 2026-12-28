@@ -298,8 +298,10 @@ def _encode_backup_manga(manga: SyncMangaV1, cat_name_to_idx: dict[str, int]) ->
     for g in manga.genre:
         parts.append(_pb_string_field(7, g))
     parts.append(_pb_varint_field(8, manga.status))
-    if manga.thumbnailUrl is not None:
-        parts.append(_pb_string_field(9, manga.thumbnailUrl))
+    # Only a real web address is stored; another device's local cover path would never load here.
+    import_cover_url = portable_cover_url(manga.thumbnailUrl)
+    if import_cover_url is not None:
+        parts.append(_pb_string_field(9, import_cover_url))
     parts.append(_pb_varint_field(13, manga.dateAdded))
     for ch in manga.chapters:
         parts.append(_pb_message_field(16, _encode_backup_chapter(ch)))
@@ -591,6 +593,46 @@ def _track_sig(
         "startDate": int(start_date),
         "finishDate": int(finish_date),
     }
+
+
+def phone_source_order(pc_order: int, pc_highest_order: int) -> int:
+    """Convert Suwayomi's chapter order into the order the phone uses.
+
+    Suwayomi counts from the first chapter (1 = oldest). The phone counts from the latest chapter
+    (0 = newest). Sent unchanged, the two numberings got mixed inside one title and the phone listed
+    Chapter 1 next to Chapter 51 with false "Missing chapters" gaps between them.
+    """
+    if pc_order <= 0 or pc_highest_order <= 0:
+        return 0
+    return max(pc_highest_order - pc_order, 0)
+
+
+def portable_cover_url(url: str | None) -> str | None:
+    """Return ``url`` only when it is a web address that also works on another device.
+
+    Suwayomi reports covers as a path on its own local server ("/api/v1/manga/12/thumbnail"). On the
+    phone that path points nowhere, so syncing it blanks the cover there. Device-local files are the
+    same story. Anything that is not http(s) is therefore treated as "no cover address".
+    """
+    if url is None:
+        return None
+    if url.strip().lower().startswith(("http://", "https://")):
+        return url
+    return None
+
+
+def _comparable_meta_sig(sig: Any) -> Any:
+    """Make a signature saved by an older version comparable with one built today.
+
+    Older versions stored the PC-only cover path inside the signature. Without this, the first sync
+    after updating would see every title as edited on the PC and bump all of their timestamps.
+    """
+    if isinstance(sig, dict) and sig.get("thumbnailUrl") is not None:
+        cleaned = portable_cover_url(str(sig.get("thumbnailUrl")))
+        if cleaned != sig.get("thumbnailUrl"):
+            sig = dict(sig)
+            sig["thumbnailUrl"] = cleaned
+    return sig
 
 
 def _manga_meta_sig(manga: SyncMangaV1) -> dict[str, Any]:
@@ -1102,6 +1144,7 @@ def build_local_envelope(
 
         chapters: list[SyncChapterV1] = []
         history: list[SyncHistoryV1] = []
+        highest_order = max((ch.source_order for ch in m.chapters), default=0)
         for ch in m.chapters:
             prev_ch = prev_chapters.get(ch.url)
             cur_sig = _chapter_sig(ch.is_read, ch.is_bookmarked, ch.last_page_read)
@@ -1122,7 +1165,7 @@ def build_local_envelope(
                     bookmark=ch.is_bookmarked,
                     lastPageRead=ch.last_page_read,
                     chapterNumber=ch.chapter_number,
-                    sourceOrder=ch.source_order,
+                    sourceOrder=phone_source_order(ch.source_order, highest_order),
                     dateFetch=ch.fetched_at_ms,
                     dateUpload=ch.upload_date_ms,
                     lastModifiedAt=last_mod,
@@ -1179,7 +1222,7 @@ def build_local_envelope(
             description=m.description,
             genre=list(m.genre),
             status=m.status,
-            thumbnailUrl=m.thumbnail_url,
+            thumbnailUrl=portable_cover_url(m.thumbnail_url),
             favorite=m.in_library,
             dateAdded=m.in_library_at_ms,
             viewerFlags=0,
@@ -1193,7 +1236,7 @@ def build_local_envelope(
             initialized=m.initialized,
         )
         cur_meta_sig = _manga_meta_sig(candidate)
-        if prev_entry is not None and prev_entry.get("metaSig") == cur_meta_sig:
+        if prev_entry is not None and _comparable_meta_sig(prev_entry.get("metaSig")) == cur_meta_sig:
             candidate.updatedAt = _to_int64(prev_entry.get("updatedAt"), 0)
         elif prev_entry is not None:
             # Only metadata/category changes bump manga.updatedAt; chapter reads never do.
@@ -1426,7 +1469,7 @@ def build_snapshot_from_library(
                 description=m.description,
                 genre=list(m.genre),
                 status=m.status,
-                thumbnailUrl=m.thumbnail_url,
+                thumbnailUrl=portable_cover_url(m.thumbnail_url),
                 favorite=m.in_library,
                 categories=list(m.category_names),
                 updateStrategy=m.update_strategy,

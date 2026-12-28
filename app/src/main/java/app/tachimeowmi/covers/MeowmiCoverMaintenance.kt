@@ -211,7 +211,23 @@ class MeowmiCoverMaintenance(
     private fun coverState(manga: Manga): CoverState {
         val hasCustomCover = coverCache.hasCustomCover(manga.id)
         val header = if (hasCustomCover) null else coverCache.getCoverFile(manga.thumbnailUrl)?.let(::readHeader)
-        return MeowmiCoverSync.classify(hasCustomCover, manga.thumbnailUrl, header)
+        return MeowmiCoverSync.classify(
+            hasCustomCover = hasCustomCover,
+            thumbnailUrl = manga.thumbnailUrl,
+            cachedHeader = header,
+            coverIsOnThisDevice = manga.source == LocalSource.ID || isExistingDeviceCover(manga.thumbnailUrl),
+        )
+    }
+
+    /** True when a non-web cover address is a real file or media item on this phone. */
+    private fun isExistingDeviceCover(url: String?): Boolean {
+        val address = url?.trim().orEmpty()
+        return when {
+            address.startsWith("content://", ignoreCase = true) -> true
+            address.startsWith("file://", ignoreCase = true) -> File(address.substring("file://".length)).isFile
+            address.startsWith("/") -> File(address).isFile
+            else -> false
+        }
     }
 
     private fun uploadableCoverFile(manga: Manga): File? {
