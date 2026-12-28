@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,7 +36,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
 import androidx.core.graphics.ColorUtils
 import cafe.adriel.voyager.navigator.LocalNavigator
@@ -45,7 +43,8 @@ import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.presentation.components.AppBar
-import eu.kanade.presentation.components.AppBarActions
+import eu.kanade.presentation.components.MeowmiRowDivider
+import eu.kanade.presentation.components.MeowmiSectionGroup
 import eu.kanade.presentation.more.settings.screen.about.AboutScreen
 import eu.kanade.presentation.util.LocalBackPress
 import eu.kanade.presentation.util.Screen
@@ -106,17 +105,6 @@ object SettingsMainScreen : Screen() {
                 AppBar(
                     title = stringResource(MR.strings.label_settings),
                     navigateUp = backPress::invoke,
-                    actions = {
-                        AppBarActions(
-                            listOf(
-                                AppBar.Action(
-                                    title = stringResource(MR.strings.action_search),
-                                    icon = MaterialSymbols.Rounded.Search,
-                                    onClick = { navigator.navigate(SettingsSearchScreen(), twoPane) },
-                                ),
-                            ),
-                        )
-                    },
                     scrollBehavior = scrollBehavior,
                 )
             },
@@ -138,7 +126,8 @@ object SettingsMainScreen : Screen() {
 
                 LaunchedEffect(selectedSectionIndex) {
                     if (selectedSectionIndex >= 0) {
-                        state.animateScrollToItem(selectedSectionIndex)
+                        // The search field is the first list item, so sections start at index 1.
+                        state.animateScrollToItem(selectedSectionIndex + 1)
                         if (selectedSectionIndex > 0) {
                             // Lift scroll
                             topBarState.contentOffset = topBarState.heightOffsetLimit
@@ -151,6 +140,11 @@ object SettingsMainScreen : Screen() {
                     contentPadding = contentPadding + PaddingValues(top = 8.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    item(key = "settings-search") {
+                        SettingsSearchField(
+                            onClick = { navigator.navigate(SettingsSearchScreen(), twoPane) },
+                        )
+                    }
                     items(
                         items = sections,
                         key = { it.titleRes },
@@ -176,54 +170,64 @@ object SettingsMainScreen : Screen() {
         twoPane: Boolean,
         onItemClick: (Item) -> Unit,
     ) {
-        Column(
+        MeowmiSectionGroup(
+            title = title,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            items.fastForEachIndexed { index, item ->
+                val selected = twoPane && selectedScreenClass == item.screen::class
+                val previousSelected =
+                    index > 0 && twoPane && selectedScreenClass == items[index - 1].screen::class
+                if (index > 0 && !selected && !previousSelected) {
+                    MeowmiRowDivider(startIndent = 64.dp)
+                }
+                SettingsCategoryRow(
+                    item = item,
+                    selected = selected,
+                    showChevron = !twoPane,
+                    onClick = { onItemClick(item) },
+                )
+            }
+        }
+    }
+
+    /**
+     * Search sits in the list as a full-width field, not behind an app bar icon, so it is the first thing seen.
+     */
+    @Composable
+    private fun SettingsSearchField(onClick: () -> Unit) {
+        Surface(
+            onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            ),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.3.sp,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                ),
+            Row(
+                modifier = Modifier
+                    .sizeIn(minHeight = 48.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    items.fastForEachIndexed { index, item ->
-                        val selected = twoPane && selectedScreenClass == item.screen::class
-                        val previousSelected =
-                            index > 0 && twoPane && selectedScreenClass == items[index - 1].screen::class
-                        if (index > 0 && !selected && !previousSelected) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 64.dp, end = 16.dp),
-                                thickness = 1.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                            )
-                        }
-                        SettingsCategoryRow(
-                            item = item,
-                            selected = selected,
-                            showChevron = !twoPane,
-                            onClick = { onItemClick(item) },
-                        )
-                    }
-                }
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = stringResource(MR.strings.action_search_settings),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

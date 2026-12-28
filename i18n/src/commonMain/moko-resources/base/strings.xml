@@ -1173,4 +1173,22 @@
     <string name="meowmi_widget_recent_updates">Recent Updates</string>
     <string name="meowmi_widget_refresh">Refresh</string>
     <string name="meowmi_widget_more_chapters">+%1$d more</string>
+    <string name="meowmi_more_section_sync">Sync and backup</string>
+    <string name="meowmi_setup_title">Welcome to %1$s</string>
+    <string name="meowmi_setup_subtitle">Pick a storage folder, then start reading.</string>
+    <string name="meowmi_setup_storage">Storage</string>
+    <string name="meowmi_setup_storage_folder">Downloads and backups</string>
+    <string name="meowmi_setup_permissions">Permissions</string>
+    <string name="meowmi_setup_permission_install">Install apps</string>
+    <string name="meowmi_setup_permission_install_summary">Needed to add extensions</string>
+    <string name="meowmi_setup_permission_notifications">Notifications</string>
+    <string name="meowmi_setup_permission_notifications_summary">New chapters and download progress</string>
+    <string name="meowmi_setup_permission_background">Background activity</string>
+    <string name="meowmi_setup_permission_background_summary">Keeps long updates and downloads running</string>
+    <string name="meowmi_setup_permission_allowed">Allowed</string>
+    <string name="meowmi_setup_action_allow">Allow</string>
+    <string name="meowmi_setup_action_choose">Choose</string>
+    <string name="meowmi_setup_action_change">Change</string>
+    <string name="meowmi_setup_action_choose_folder">Choose storage folder</string>
+    <string name="meowmi_setup_action_start">Start reading</string>
 </resources>

@@ -9,10 +9,11 @@ Canonical visual and interaction specification for TachiMeowmi (Stage 2 onward).
 - **Minimalist copy, zero handholding.** Controls name their action. Do not add subtitles that repeat a heading, captions under self-explanatory buttons, or verbose status banners. Use single-glyph icons for state (download check, lock shield, source dot) rather than wordy text pills.
 - **Strict text containment.** Every card, cover tile, list row, and flex/grid child enforces `min-w-0` / weighted constraints, clipping, and ellipsis or `maxLines` truncation so long titles never overflow or collide.
 - **The reading cat is the brand.** The seal (black cat reading a book inside a red ring; `ic_launcher_foreground.xml`, `ic_meowmi_mark.xml`, composable `MeowmiSeal`) is the same artwork on Android and PC, regenerated from `tools/brand/`. It appears ONLY in:
-  1. App launcher icon, themed (monochrome) icon, shortcuts, PC window, taskbar, tray and browser tab icons. Notifications use the cat-head glyph (ic_meowmi_notification.xml).
-  2. Startup: the cat blinks, then turns a page (vd_meowmi_splash.xml, about 0.6 s, the one authored motion moment).
+  1. App launcher icon, themed (monochrome) icon, shortcuts, PC window, taskbar, tray and browser tab icons. Notifications use the cat-head glyph (`ic_meowmi_notification.xml`).
+  2. Startup: the cat blinks, then turns a page (`vd_meowmi_splash.xml`, about 0.6 s, the one authored motion moment).
   3. Brand mark in the More header, the Vault lock header and the PC sidebar.
-  4. Empty and loading states (72dp seal above one short line).
+  4. First-run setup header (72dp seal above the welcome title).
+  5. Empty and loading states (72dp seal above one short line).
   Do not place cat motifs, paw icons, or mascots on manga covers, navigation tabs, source rows, or reader chrome.
 
 ## Color Tokens
@@ -232,6 +233,15 @@ Cover aspect ratio is locked to `2:3` across grids and hero cards so covers crop
 - **Slide-over Chapter Drawer**: rapid navigation showing mixed sources and local download glyphs.
 - **Hands-Free Webtoon Auto-Scroll**: floating bar with play/pause and speed slider.
 - **Panel Bookmarks**: one-tap panel snapshot action plus gallery sheet of saved crops.
+
+### 7. More and Settings (Android and PC)
+- **App card first**: the cat seal, the app name, the installed version and the update action share one card at the top of More. There is no separate centred logo header and no separate update card.
+- **Mode tiles**: Downloaded only and Incognito are two side-by-side toggle tiles, not list rows. A tile fills with `primaryContainer` while its mode is on. They stack only when the width cannot hold two (PC under `460px`).
+- **Labelled groups**: the rest of More is grouped as **Library**, **Sync and backup** and **App**. A group is a quiet label (`labelMedium`, `onSurfaceVariant`) above one card (`14dp` to `16dp` radius, `surfaceContainerLow`, `1dp` `outlineVariant` border) whose rows are split by inset dividers. Never put a card inside a group card.
+- **PC layout**: Library and Sync and backup sit in two columns on wide windows and collapse to one column under `1100px`. Links to Settings, Statistics and Panel bookmarks appear on More only when the side rail is hidden (`<= 820px`), because the rail already carries them. Theme is chosen in Settings only.
+- **Settings**: search is a full-width field at the top of the list, not an app bar icon. Categories are grouped cards with tinted icon chips. On PC the settings panel is a plain column of group cards with a `920px` maximum width.
+- **Controls**: on/off settings use a switch on both platforms, never a bare checkbox (a checkbox is kept only for consent and multi-select). The theme mode is a three-part segmented selector (System, Light, Dark). PC dropdowns use the themed select with the drawn chevron.
+- **Shared building blocks**: Android `MeowmiSectionGroup`, `MeowmiRowDivider`, `MeowmiModeTile`, `MeowmiThemeModeSelector` in `eu.kanade.presentation.components`; PC `.more-layout`, `.mode-tile`, `.switch`, `.settings-group`, `.settings-select` in `desktop-webui/styles.css`.
 
 ## Compatibility and Contract Invariants
 

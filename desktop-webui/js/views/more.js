@@ -11,6 +11,8 @@ import {
 } from '../graphql.js';
 import { store } from '../state.js';
 
+const APP_SEAL_HTML = '<img class="more-app-seal" src="/icons/icon-192.png?v=2" width="44" height="44" alt="" aria-hidden="true"/>';
+
 const THEMES = [
     { id: 'charcoal', label: 'Charcoal Dark' },
     { id: 'oled', label: 'OLED Black' },
@@ -547,22 +549,16 @@ export async function renderMoreView(container, params = {}) {
     function renderReadingModesCard() {
         const s = readAppSettings();
         return `
-          <section class="section-card" id="more-modes-card" style="margin-bottom:16px;">
-            <div style="font-size:16px;font-weight:600;margin-bottom:10px;">Reading Modes</div>
-            <label class="mode-toggle-row">
-              <div style="flex:1;min-width:0;">
-                <div style="font-size:14px;font-weight:600;">Downloaded Only</div>
-                <div style="font-size:12px;color:var(--ink-muted);">Show only library series that have locally downloaded chapters.</div>
-              </div>
-              <input type="checkbox" id="mode-downloaded-only-toggle"${s.downloadedOnly ? ' checked' : ''}/>
+          <section class="more-modes" id="more-modes-card" aria-label="Reading modes">
+            <label class="mode-tile">
+              <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19h14"/></svg>
+              <span class="mode-tile-title">Downloaded only</span>
+              <input type="checkbox" class="switch" role="switch" id="mode-downloaded-only-toggle"${s.downloadedOnly ? ' checked' : ''}/>
             </label>
-            <div class="divider" style="margin:10px 0;"></div>
-            <label class="mode-toggle-row">
-              <div style="flex:1;min-width:0;">
-                <div style="font-size:14px;font-weight:600;">Incognito Mode</div>
-                <div style="font-size:12px;color:var(--ink-muted);">Pause saving reading progress and chapter read status while reading.</div>
-              </div>
-              <input type="checkbox" id="mode-incognito-toggle"${s.incognitoMode ? ' checked' : ''}/>
+            <label class="mode-tile">
+              <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18"/><path d="M6 12 7.5 5.5h9L18 12"/><circle cx="7.5" cy="16.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/><path d="M10 16.5h4"/></svg>
+              <span class="mode-tile-title">Incognito</span>
+              <input type="checkbox" class="switch" role="switch" id="mode-incognito-toggle"${s.incognitoMode ? ' checked' : ''}/>
             </label>
           </section>`;
     }
@@ -611,9 +607,9 @@ export async function renderMoreView(container, params = {}) {
         const canBackupAll = bridgeOnline && isSignedIn && hasScope && !isRunning && !syncStatus?.authError;
 
         return `
-          <section class="section-card drive-backup-card" id="more-drive-backup-card" style="margin-bottom:16px;">
+          <section class="section-card drive-backup-card" id="more-drive-backup-card">
             <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-              <div style="min-width:0;flex:1;">
+              <div style="min-width:min(100%, 300px);flex:1;">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                   <span style="font-size:16px;font-weight:600;">Google Drive Backup &amp; Library</span>
                   <span class="chip tnum" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;color:${badgeColor};border-color:${badgeColor};">${store.escapeHtml(badgeLabel)}</span>
@@ -650,22 +646,27 @@ export async function renderMoreView(container, params = {}) {
           </section>`;
     }
 
+    // Shown only when the side rail is hidden (narrow windows); the rail already links to these.
     function renderQuickLinksGrid() {
+        const chevron = '<svg class="line-icon more-quick-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
         return `
-          <section class="more-quick-grid" aria-label="Tools and preferences" style="margin-bottom:16px;">
-            <a class="more-quick-card" href="#more/settings" style="text-decoration:none;color:inherit;">
-              <div style="font-size:15px;font-weight:600;">Settings</div>
-              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Appearance, reader defaults, library, browse filters, sync interval, and trackers.</div>
+          <nav class="more-quick-grid" aria-label="Tools and preferences">
+            <a class="more-quick-card" href="#more/settings">
+              <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/></svg>
+              <span>Settings</span>
+              ${chevron}
             </a>
-            <a class="more-quick-card" href="#more/stats" style="text-decoration:none;color:inherit;">
-              <div style="font-size:15px;font-weight:600;">Reading Statistics</div>
-              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Total series, read progress, downloaded chapters, top sources, and top genres.</div>
+            <a class="more-quick-card" href="#more/stats">
+              <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11"/><path d="M12 20V4"/><path d="M19 20v-6"/></svg>
+              <span>Statistics</span>
+              ${chevron}
             </a>
-            <a class="more-quick-card" href="#more/bookmarks" style="text-decoration:none;color:inherit;">
-              <div style="font-size:15px;font-weight:600;">Panel Bookmarks</div>
-              <div style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Saved manga panels and notes from the reader with quick jump-back links.</div>
+            <a class="more-quick-card" href="#more/bookmarks">
+              <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v16l-5-3.5L7 20z"/></svg>
+              <span>Panel bookmarks</span>
+              ${chevron}
             </a>
-          </section>`;
+          </nav>`;
     }
 
     function renderUpdateSection() {
@@ -673,12 +674,13 @@ export async function renderMoreView(container, params = {}) {
             return `
               <section class="section-card update-card" id="more-update-card">
                 <div class="update-card-header">
+                  ${APP_SEAL_HTML}
                   <div class="update-card-info">
                     <div class="update-title-row">
-                      <span class="update-card-title">App Update</span>
-                      <span class="chip" style="min-height:24px;padding:0 9px;font-size:11px;pointer-events:none;">Standalone</span>
+                      <span class="update-card-title">TachiMeowmi</span>
+                      <span class="update-version-chip">Browser only</span>
                     </div>
-                    <div class="update-card-note">Run TachiMeowmi.exe to enable one-click desktop updates.</div>
+                    <div class="update-card-note">Open TachiMeowmi.exe to get app updates.</div>
                   </div>
                 </div>
               </section>`;
@@ -744,9 +746,10 @@ export async function renderMoreView(container, params = {}) {
         return `
           <section class="section-card update-card" id="more-update-card">
             <div class="update-card-header">
+              ${APP_SEAL_HTML}
               <div class="update-card-info">
                 <div class="update-title-row">
-                  <span class="update-card-title">App Update</span>
+                  <span class="update-card-title">TachiMeowmi</span>
                   <span class="update-version-chip tnum">${store.escapeHtml(versionChip)}</span>
                 </div>
                 <div class="update-status-row ${pres.textClass}">
@@ -768,20 +771,6 @@ export async function renderMoreView(container, params = {}) {
                 <summary class="update-notes-summary">What's new${pres.latestTag ? ` in ${store.escapeHtml(pres.latestTag)}` : ''}</summary>
                 <div class="update-notes-body">${store.escapeHtml(releaseNotes)}</div>
               </details>` : ''}
-          </section>`;
-    }
-
-    function renderThemeCard() {
-        const current = store.getTheme();
-        return `
-          <section class="section-card" style="padding:18px 20px;margin-bottom:16px;">
-            <div style="font-size:16px;font-weight:600;margin-bottom:12px;">Appearance</div>
-            <div class="pill-tabs" id="more-theme-tabs" role="radiogroup" aria-label="Theme">
-              ${THEMES.map((t) => `
-                <button type="button" class="pill-tab${current === t.id ? ' active' : ''}" data-theme-id="${t.id}" role="radio" aria-checked="${current === t.id ? 'true' : 'false'}">
-                  ${store.escapeHtml(t.label)}
-                </button>`).join('')}
-            </div>
           </section>`;
     }
 
@@ -1178,7 +1167,7 @@ export async function renderMoreView(container, params = {}) {
     function renderSyncSection() {
         if (!syncStatus || syncStatus.available === false) {
             return `
-              <section class="section-card" id="more-sync-card" style="padding:18px 20px;margin-bottom:16px;">
+              <section class="section-card" id="more-sync-card">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap;">
                   <div style="font-size:16px;font-weight:600;">Google Drive Cloud Sync</div>
                   <div style="display:flex;align-items:center;gap:8px;">
@@ -1226,7 +1215,7 @@ export async function renderMoreView(container, params = {}) {
         const canSignIn = Boolean(syncStatus.available && hasCreds && !isBusy && !authError);
 
         return `
-          <section class="section-card" id="more-sync-card" style="padding:18px 20px;margin-bottom:16px;">
+          <section class="section-card" id="more-sync-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
               <div style="min-width:0;flex:1;">
                 <div style="font-size:16px;font-weight:600;">Google Drive Cloud Sync</div>
@@ -1264,14 +1253,14 @@ export async function renderMoreView(container, params = {}) {
                      <button type="button" class="btn-ghost" id="sync-logout-btn"${isBusy || authError ? ' disabled' : ''}>Sign Out</button>`
                   : ''}
               <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink);cursor:pointer;margin-left:auto;">
-                <input type="checkbox" id="sync-autosync-toggle"${autoSync ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
+                <input type="checkbox" class="switch" role="switch" id="sync-autosync-toggle"${autoSync ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
                 <span>Auto-sync every ${intervalMin} min</span>
               </label>
             </div>
 
             <div class="sync-backup-settings">
               <label class="sync-toggle-row${!isConnected || authError ? ' is-disabled' : ''}">
-                <input type="checkbox" id="sync-backup-chapters-toggle"${backupChapters ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
+                <input type="checkbox" class="switch" role="switch" id="sync-backup-chapters-toggle"${backupChapters ? ' checked' : ''}${!isConnected || authError ? ' disabled' : ''}/>
                 <span>Back up downloaded chapters to Google Drive (.cbz)</span>
               </label>
               <div class="sync-keep-drive-note" id="sync-keep-drive-note">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
@@ -1305,7 +1294,7 @@ export async function renderMoreView(container, params = {}) {
         const queue = Array.isArray(downloadStatus?.queue) ? downloadStatus.queue : [];
         const isRunning = downloadStatus?.state === 'STARTED';
         return `
-          <section class="section-card" id="more-downloads-card" style="padding:18px 20px;margin-bottom:16px;">
+          <section class="section-card" id="more-downloads-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
               <div>
                 <div style="font-size:16px;font-weight:600;">Downloads</div>
@@ -1349,7 +1338,7 @@ export async function renderMoreView(container, params = {}) {
     function renderCategoriesSection() {
         const editable = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
         return `
-          <section class="section-card" id="more-categories-card" style="padding:18px 20px;margin-bottom:16px;">
+          <section class="section-card" id="more-categories-card">
             <div style="font-size:16px;font-weight:600;margin-bottom:12px;">Categories &amp; Shelves</div>
             <form id="cat-create-form" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
               <input id="cat-new-name" class="search-input" type="text" placeholder="New shelf name" style="flex:1;min-width:180px;" required/>
@@ -1436,14 +1425,14 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-weight:600;">Show Unread Badge</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Display unread chapter counts on library covers.</div>
                   </div>
-                  <input type="checkbox" id="set-show-unread"${s.showUnreadBadge ? ' checked' : ''}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-show-unread"${s.showUnreadBadge ? ' checked' : ''}/>
                 </label>
                 <label class="settings-row" style="cursor:pointer;">
                   <div>
                     <div style="font-weight:600;">Show Downloaded Badge</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Display a download checkmark on series with local chapters.</div>
                   </div>
-                  <input type="checkbox" id="set-show-download"${s.showDownloadBadge ? ' checked' : ''}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-show-download"${s.showDownloadBadge ? ' checked' : ''}/>
                 </label>
               </div>`;
         }
@@ -1526,14 +1515,14 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-weight:600;">Auto-fill missing synopses (MAL / MangaUpdates)</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Automatically look up blank series descriptions via the desktop bridge.</div>
                   </div>
-                  <input type="checkbox" id="set-auto-synopsis"${s.autoFetchSynopsis ? ' checked' : ''}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-auto-synopsis"${s.autoFetchSynopsis ? ' checked' : ''}/>
                 </label>
                 <label class="settings-row" style="cursor:pointer;">
                   <div>
                     <div style="font-weight:600;">Confirm before marking all read</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Ask for confirmation before marking every unread chapter as read.</div>
                   </div>
-                  <input type="checkbox" id="set-confirm-mark-read"${s.confirmMarkRead ? ' checked' : ''}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-confirm-mark-read"${s.confirmMarkRead ? ' checked' : ''}/>
                 </label>
               </div>`;
         }
@@ -1588,7 +1577,7 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-weight:600;">Auto-Sync</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Periodically sync library progress and categories with Google Drive.</div>
                   </div>
-                  <input type="checkbox" id="set-sync-auto"${autoSync ? ' checked' : ''}${disabledAttr}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-sync-auto"${autoSync ? ' checked' : ''}${disabledAttr}/>
                 </label>
                 <div class="settings-row">
                   <div>
@@ -1604,7 +1593,7 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-weight:600;">Back up downloaded chapters (.cbz)</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Mirror newly downloaded chapters to your Google Drive Library.</div>
                   </div>
-                  <input type="checkbox" id="set-sync-backup-dl"${backupDl ? ' checked' : ''}${disabledAttr}/>
+                  <input type="checkbox" class="switch" role="switch" id="set-sync-backup-dl"${backupDl ? ' checked' : ''}${disabledAttr}/>
                 </label>
                 <div class="settings-row">
                   <div class="sync-keep-drive-note" style="margin-top:0;width:100%;">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
@@ -2325,18 +2314,6 @@ export async function renderMoreView(container, params = {}) {
         bindDriveBackupEvents();
         bindUpdateEvents();
 
-        container.querySelector('#more-theme-tabs')?.addEventListener('click', (e) => {
-            const btn = e.target.closest('[data-theme-id]');
-            if (!btn) return;
-            const themeId = btn.dataset.themeId;
-            store.setTheme(themeId);
-            container.querySelectorAll('#more-theme-tabs .pill-tab').forEach((b) => {
-                const active = b.dataset.themeId === themeId;
-                b.classList.toggle('active', active);
-                b.setAttribute('aria-checked', active ? 'true' : 'false');
-            });
-        });
-
         bindSyncEvents();
         bindVaultEvents(container.querySelector('#more-vault-card'));
         bindDownloadEvents();
@@ -2521,16 +2498,25 @@ export async function renderMoreView(container, params = {}) {
           <div class="page-header">
             <h1 style="margin:0;">More</h1>
           </div>
-          ${renderReadingModesCard()}
-          ${renderDriveBackupCard()}
-          ${renderQuickLinksGrid()}
-          ${renderUpdateSection()}
-          ${renderThemeCard()}
-          ${renderSyncSection()}
-          ${renderVaultSection('more-vault-card')}
-          ${renderDownloadsSection()}
-          ${renderCategoriesSection()}
-          ${renderBackupSection()}
+          <div class="more-layout">
+            ${renderUpdateSection()}
+            ${renderReadingModesCard()}
+            ${renderQuickLinksGrid()}
+            <div class="more-columns">
+              <div class="more-column">
+                <h2 class="more-group-label">Library</h2>
+                ${renderDownloadsSection()}
+                ${renderCategoriesSection()}
+              </div>
+              <div class="more-column">
+                <h2 class="more-group-label">Sync and backup</h2>
+                ${renderSyncSection()}
+                ${renderDriveBackupCard()}
+                ${renderBackupSection()}
+                ${renderVaultSection('more-vault-card')}
+              </div>
+            </div>
+          </div>
         `;
         bindEvents();
     }

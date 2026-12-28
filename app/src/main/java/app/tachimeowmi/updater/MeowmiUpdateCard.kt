@@ -52,8 +52,16 @@ private val CardShape = RoundedCornerShape(14.dp)
 private val ActionShape = RoundedCornerShape(10.dp)
 private val ActionPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
 
+/**
+ * App version and updater in one card. On the More screen it doubles as the app's identity: pass the seal as
+ * [leading] and the app name as [title].
+ */
 @Composable
-fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
+fun MeowmiUpdateCard(
+    modifier: Modifier = Modifier,
+    title: String = stringResource(R.string.meowmi_updater_title),
+    leading: (@Composable () -> Unit)? = null,
+) {
     val context = LocalContext.current
     val manager = remember(context) { AppUpdateManager.getInstance(context) }
     val state by manager.state.collectAsState()
@@ -160,6 +168,7 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                leading?.invoke()
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -170,8 +179,12 @@ fun MeowmiUpdateCard(modifier: Modifier = Modifier) {
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = stringResource(R.string.meowmi_updater_title),
-                            style = MaterialTheme.typography.titleSmall,
+                            text = title,
+                            style = if (leading != null) {
+                                MaterialTheme.typography.titleMedium
+                            } else {
+                                MaterialTheme.typography.titleSmall
+                            },
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,

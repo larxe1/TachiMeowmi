@@ -29,9 +29,9 @@ fun PreferenceGroupHeader(title: String, highlighted: Boolean = false) {
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },
-            style = MaterialTheme.typography.labelLarge.copy(
+            style = MaterialTheme.typography.labelMedium.copy(
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.3.sp,
+                letterSpacing = 0.4.sp,
             ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

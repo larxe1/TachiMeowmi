@@ -343,6 +343,8 @@ class MainActivity : BaseActivity() {
                             modifier = Modifier
                                 .padding(contentPadding)
                                 .consumeWindowInsets(contentPadding),
+                            // First-run setup stays open until it is finished.
+                            canGoBack = { it !is OnboardingScreen || preferences.shownOnboardingFlow.get() },
                         )
 
                         // Draw navigation bar scrim when needed

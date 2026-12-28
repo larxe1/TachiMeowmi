@@ -2260,44 +2260,209 @@ img {
     border-bottom: 1px solid var(--outline-variant);
 }
 
-.more-quick-grid {
+/* More overview: app card, mode tiles, then two labelled columns. */
+.more-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 1180px;
+}
+
+.more-layout .section-card,
+.more-layout .vault-card {
+    margin: 0;
+}
+
+.more-layout .drive-backup-card {
+    padding: 18px 20px;
+}
+
+.more-app-seal {
+    width: 44px;
+    height: 44px;
+    border-radius: 11px;
+    object-fit: cover;
+    flex: 0 0 auto;
+}
+
+.more-layout .update-card-title {
+    font-size: 17px;
+}
+
+.more-modes {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
-    margin-bottom: 20px;
+}
+
+.mode-tile {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 56px;
+    min-width: 0;
+    padding: 10px 16px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+    transition: background var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+}
+
+.mode-tile:hover {
+    border-color: var(--outline);
+}
+
+.mode-tile .line-icon {
+    color: var(--ink-muted);
+}
+
+.mode-tile-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.mode-tile:has(.switch:checked) {
+    background: var(--primary-container);
+    border-color: transparent;
+    color: var(--on-primary-container);
+}
+
+.mode-tile:has(.switch:checked) .line-icon {
+    color: inherit;
+}
+
+.more-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 20px;
+    align-items: start;
+}
+
+.more-column {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.more-group-label {
+    margin: 4px 4px 0;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--ink-muted);
+}
+
+/* The side rail already links to these, so the list only shows when the rail is hidden. */
+.more-quick-grid {
+    display: none;
+    flex-direction: column;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+    overflow: hidden;
 }
 
 .more-quick-card {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 14px 16px;
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    border: 1px solid var(--outline-variant);
-    text-align: left;
-    min-width: 0;
-    transition: background var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+    min-height: 52px;
+    padding: 0 16px;
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background var(--dur-micro) var(--ease-out);
+}
+
+.more-quick-card + .more-quick-card {
+    border-top: 1px solid var(--outline-variant);
 }
 
 .more-quick-card:hover {
     background: var(--surface-high);
-    border-color: var(--outline);
 }
 
-.mode-toggle-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 12px 16px;
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    border: 1px solid var(--outline-variant);
+.more-quick-card > span {
+    flex: 1;
+    min-width: 0;
 }
 
-.mode-toggle-row + .mode-toggle-row {
-    margin-top: 8px;
+.more-quick-card .line-icon {
+    color: var(--ink-muted);
+}
+
+.more-quick-card .more-quick-chevron {
+    width: 16px;
+    height: 16px;
+}
+
+@media (max-width: 1100px) {
+    .more-columns {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 820px) {
+    .more-quick-grid {
+        display: flex;
+    }
+}
+
+@media (max-width: 460px) {
+    .more-modes {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+/* Switch: one control for every on/off setting. */
+.switch {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 0 0 auto;
+    width: 40px;
+    height: 24px;
+    margin: 0;
+    border-radius: 999px;
+    border: 1px solid var(--outline);
+    background-color: var(--surface-highest);
+    background-image: radial-gradient(circle, var(--ink-muted) 0 7px, transparent 7.5px);
+    background-size: 22px 22px;
+    background-repeat: no-repeat;
+    background-position: 0 0;
+    cursor: pointer;
+    transition: background-color var(--dur-micro) var(--ease-out), background-position var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+}
+
+.switch:checked {
+    background-color: var(--primary);
+    border-color: var(--primary);
+    background-image: radial-gradient(circle, var(--on-primary) 0 8px, transparent 8.5px);
+    background-position: 16px 0;
+}
+
+.switch:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .switch,
+    .mode-tile {
+        transition: none;
+    }
 }
 
 /* Settings Tabs, Groups & Rows */
@@ -2337,20 +2502,48 @@ img {
     border-top: 1px solid var(--outline-variant);
 }
 
+/* The panel is only a column of groups; the groups are the cards. */
+.section-card.settings-panel {
+    max-width: 920px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+}
+
 .settings-select {
+    -webkit-appearance: none;
+    appearance: none;
     min-width: 148px;
     height: 36px;
-    padding: 0 12px;
+    padding: 0 34px 0 12px;
     border-radius: var(--radius-sm);
-    background: var(--surface-high);
+    background-color: var(--surface-high);
+    background-image:
+        linear-gradient(45deg, transparent 50%, var(--ink-muted) 50%),
+        linear-gradient(135deg, var(--ink-muted) 50%, transparent 50%);
+    background-position: right 17px center, right 12px center;
+    background-size: 5px 5px;
+    background-repeat: no-repeat;
     border: 1px solid var(--outline);
     color: var(--ink);
     font-size: 13px;
     cursor: pointer;
+    transition: border-color var(--dur-micro) var(--ease-out);
 }
 
 .settings-select:hover {
     border-color: var(--primary);
+}
+
+.settings-select:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.settings-select option {
+    background: var(--surface-high);
+    color: var(--ink);
 }
 
 /* Drive Backup Status Card */
