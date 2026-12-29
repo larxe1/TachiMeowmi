@@ -160,7 +160,7 @@ function readAppSettings() {
         contentFilterMode: ['safe', 'mixed', 'all'].includes(raw?.contentFilterMode)
             ? raw.contentFilterMode
             : 'safe',
-        preferredLanguage: String(raw?.preferredLanguage || 'all').trim() || 'all',
+        preferredLanguage: String(raw?.preferredLanguage || 'en').trim() || 'en',
         confirmMarkRead: Boolean(raw?.confirmMarkRead),
     };
 }
@@ -1561,10 +1561,10 @@ export async function renderMoreView(container, params = {}) {
                 </div>
                 <div class="settings-row">
                   <div>
-                    <div style="font-weight:600;">Preferred Language</div>
-                    <div style="font-size:12px;color:var(--ink-muted);">Default language filter in Browse Extensions.</div>
+                    <div style="font-weight:600;">Source Language</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Browse lists sources and extensions in this language. Multi-language sources always show.</div>
                   </div>
-                  <select class="settings-select" id="set-pref-lang" aria-label="Preferred language">
+                  <select class="settings-select" id="set-pref-lang" aria-label="Source language">
                     ${LANGUAGES.map((l) => `<option value="${l.value}"${s.preferredLanguage.toLowerCase() === l.value ? ' selected' : ''}>${store.escapeHtml(l.label)}</option>`).join('')}
                   </select>
                 </div>
@@ -1843,8 +1843,8 @@ export async function renderMoreView(container, params = {}) {
             store.showToast('Content warning filter updated.', 'success');
         });
         container.querySelector('#set-pref-lang')?.addEventListener('change', (e) => {
-            store.setAppSettings({ preferredLanguage: e.target.value });
-            store.showToast('Preferred language updated.', 'success');
+            store.setAppSettings({ preferredLanguage: e.target.value, sourceLanguageChosen: true });
+            store.showToast('Source language updated.', 'success');
         });
 
         container.querySelector('#set-sync-auto')?.addEventListener('change', async (e) => {

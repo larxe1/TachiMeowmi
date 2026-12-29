@@ -18,6 +18,28 @@ import {
     otherUploadsOfSameChapter,
     unreadUploadsOfReadChapters,
 } from '../chapter-groups.js';
+import {
+    DOWNLOAD_MODE_PRIORITY,
+    DOWNLOAD_MODE_SPREAD,
+    LINKED_SOURCES_META_KEY,
+    MAX_LINKED_SOURCES,
+    clearedWork,
+    isLinked,
+    linkSource,
+    mergeLinkedChapters,
+    migrateWork,
+    migrationProgressPlan,
+    moveSource,
+    pickDownloadCopies,
+    progressMirrorPlan,
+    serializeWork,
+    setCheckAllSources,
+    setDownloadMode,
+    sourceKey,
+    unlinkSource,
+    workFromMeta,
+} from '../linked-sources.js';
+import { filterSourcesByLanguage, normalizeLanguageChoice } from '../source-languages.js';
 
 const PLAY_ICON = `
 <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
@@ -51,6 +73,27 @@ const TRASH_ICON = `
 const CHECK_ICON = `
 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M4.5 10.5l3.5 3.5 7.5-8"/>
+</svg>`;
+
+// The Google Drive mark, in its own colours so it reads at a glance beside the green check.
+const DRIVE_ICON = `
+<svg viewBox="0 0 87.3 78" width="15" height="14" aria-hidden="true">
+  <path fill="#0066da" d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8h-27.5c0 1.55.4 3.1 1.2 4.5z"/>
+  <path fill="#00ac47" d="m43.65 25-13.75-23.8c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44a9.06 9.06 0 0 0 -1.2 4.5h27.5z"/>
+  <path fill="#ea4335" d="m73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5h-27.502l5.852 11.5z"/>
+  <path fill="#00832d" d="m43.65 25 13.75-23.8c-1.35-.8-2.9-1.2-4.5-1.2h-18.5c-1.6 0-3.15.45-4.5 1.2z"/>
+  <path fill="#2684fc" d="m59.8 53h-32.3l-13.75 23.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z"/>
+  <path fill="#ffba00" d="m73.4 26.5-12.7-22c-.8-1.4-1.95-2.5-3.3-3.3l-13.75 23.8 16.15 28h27.45c0-1.55-.4-3.1-1.2-4.5z"/>
+</svg>`;
+
+const MOVE_UP_ICON = `
+<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3.5 10l4.5-4.5 4.5 4.5"/>
+</svg>`;
+
+const MOVE_DOWN_ICON = `
+<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3.5 6l4.5 4.5L12.5 6"/>
 </svg>`;
 
 const TRACKER_NAMES = {
@@ -163,6 +206,30 @@ function getTrackRecords(manga) {
     return Array.isArray(raw) ? [...raw] : [];
 }
 
+/** A source's name without the language tag the engine appends ("Name (EN)"). */
+function sourceNameOf(manga) {
+    return manga?.source?.name
+        || String(manga?.source?.displayName || '').replace(/\s*\([A-Za-z-]{2,12}\)$/, '');
+}
+
+// With "Check all linked sources" on, a title's backups are checked for new chapters when its page
+// opens, at most this often while the app stays open. Keyed by the backup's id on the engine.
+const LINKED_RECHECK_MS = 6 * 60 * 60 * 1000;
+const linkedCheckedAt = new Map();
+
+/** Runs `task` over `items`, a few at a time, so a search does not hit every source at once. */
+async function runInPool(items, size, task) {
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const index = next;
+            next += 1;
+            await task(items[index], index);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+}
+
 function normalizeChapterLabel(name) {
     return String(name || '')
         .replace(/\.cbz$/i, '')
@@ -266,6 +333,10 @@ export async function renderMangaView(container, params = {}) {
     // Which translation group's uploads this title shows when several groups upload the same chapter.
     // Saved with the title on the engine, so it is read once the title has loaded.
     let groupChoice = BEST_AVAILABLE;
+    // The sources this title is read from, as saved with the title on the engine, and the engine's
+    // entry for each backup: { entry, manga, status }, where manga is null until it is found.
+    let work = null;
+    let linked = [];
     let syncStatus = null;
     let driveBackupMap = new Map();
     let hydratedUnlockedExtras = false;
@@ -290,20 +361,26 @@ export async function renderMangaView(container, params = {}) {
 
     async function refreshDriveBackups() {
         if (!manga || destroyed) return;
-        const mangaKey = getMangaKey();
-        const [sRes, dRes] = await Promise.all([
+        // A linked source keeps its own Drive copies, under its own address.
+        const titles = [manga, ...linked.map((item) => item.manga).filter(Boolean)];
+        const [sRes, ...backups] = await Promise.all([
             syncBridge.getStatus().catch(() => null),
-            driveBridge.getMangaBackups(mangaKey, manga.title || '').catch(() => null),
+            ...titles.map((m) => driveBridge
+                .getMangaBackups(`${m.sourceId || ''}|${m.url || ''}`, m.title || '')
+                .catch(() => null)),
         ]);
         if (destroyed) return;
         if (sRes) syncStatus = sRes;
-        if (dRes?.ok && Array.isArray(dRes.chapters)) {
-            const nextMap = await buildDriveBackupMap(manga, dRes.chapters);
+        const nextMap = new Map();
+        for (let i = 0; i < titles.length; i += 1) {
+            const dRes = backups[i];
+            if (!dRes?.ok || !Array.isArray(dRes.chapters)) continue;
+            for (const [chId, entry] of await buildDriveBackupMap(titles[i], dRes.chapters)) {
+                nextMap.set(chId, entry);
+            }
             if (destroyed) return;
-            driveBackupMap = nextMap;
-        } else {
-            driveBackupMap = new Map();
         }
+        driveBackupMap = nextMap;
         renderChapterList();
     }
 
@@ -713,6 +790,7 @@ export async function renderMangaView(container, params = {}) {
         if (destroyed) return () => {};
         manga = mRes;
         groupChoice = choiceFromMeta(manga?.meta);
+        work = workFromMeta(manga?.meta);
         categories = Array.isArray(cRes) ? cRes : (cRes?.nodes || []);
         trackers = Array.isArray(tRes) ? tRes : [];
         if (vRes?.vault) vaultState = vRes.vault;
@@ -723,6 +801,7 @@ export async function renderMangaView(container, params = {}) {
                 if (!destroyed && refreshed) {
                     manga = refreshed;
                     groupChoice = choiceFromMeta(manga.meta);
+                    work = workFromMeta(manga.meta);
                 }
             } catch {
                 // Keep initial data if auto-refresh fails.
@@ -740,54 +819,292 @@ export async function renderMangaView(container, params = {}) {
         return () => { destroyed = true; };
     }
 
-    // One row per chapter: several groups' uploads of the same chapter are folded into one.
+    function entryKey(entry) {
+        return sourceKey(entry?.sourceId, entry?.url);
+    }
+
+    function ownEntry() {
+        return { sourceId: String(manga?.sourceId ?? ''), url: String(manga?.url ?? ''), title: manga?.title || '' };
+    }
+
+    /** The backups saved for this title. A note written for another entry does not apply to this one. */
+    function backupEntries() {
+        if (!isLinked(work)) return [];
+        return entryKey(work.sources[0]) === entryKey(ownEntry()) ? work.sources.slice(1) : [];
+    }
+
+    /** The saved links when they are this entry's own; otherwise the note without them. */
+    function ownWork() {
+        if (!work) return null;
+        return backupEntries().length > 0 ? work : { ...work, sources: [] };
+    }
+
+    function linkedMangas() {
+        return linked.map((item) => item.manga).filter(Boolean);
+    }
+
+    /** Every chapter of the title, on all of its sources. */
+    function allChapters() {
+        return [manga, ...linkedMangas()].flatMap((m) => getChapters(m));
+    }
+
+    function findChapter(chapterId) {
+        const id = Number(chapterId);
+        return allChapters().find((c) => Number(c.id) === id) || null;
+    }
+
+    // A backup's chapters carry which entry they belong to and its place in the list, so a row can
+    // open, download or mark the right copy.
+    function tagLinkedChapters() {
+        linked.forEach((item, i) => {
+            for (const ch of item.manga ? getChapters(item.manga) : []) {
+                ch.linkedMangaId = Number(item.manga.id);
+                ch.linkedRank = i + 1;
+            }
+        });
+    }
+
+    let installedSources = null;
+    async function getInstalledSources() {
+        if (!installedSources) {
+            const res = await api.getSources();
+            installedSources = Array.isArray(res) ? res : (res?.nodes || []);
+        }
+        return installedSources;
+    }
+
+    // Loads one backup. With `online` off only what the engine already holds is read, which is quick;
+    // a backup this PC has not seen, or has no chapters for, is then left `pending` for a second pass
+    // that asks its source.
+    async function loadLinkedSource(entry, { refresh = false, online = true } = {}) {
+        try {
+            let found = await api.resolveLinkedManga(entry, {
+                searchTitle: online ? (entry.title || manga?.title || '') : '',
+            });
+            const empty = Boolean(found) && getChapters(found).length === 0;
+            if (found && online && (refresh || empty)) {
+                try {
+                    found = (await api.refreshManga(found.id)) || found;
+                    linkedCheckedAt.set(Number(found.id), Date.now());
+                } catch {
+                    // The chapters the engine already has stay listed.
+                }
+            }
+            return { entry, manga: found, status: found ? 'ready' : 'missing', pending: !online && (!found || empty) };
+        } catch {
+            return { entry, manga: null, status: 'error', pending: !online };
+        }
+    }
+
+    async function loadLinkedSources(options = {}) {
+        const loaded = await Promise.all(backupEntries().map((entry) => loadLinkedSource(entry, options)));
+        if (destroyed) return;
+        linked = loaded;
+        tagLinkedChapters();
+        if (linked.some((item) => !item.manga && !item.pending)) {
+            // Tells a backup whose source is not installed here from one that could not be found.
+            await getInstalledSources().catch(() => []);
+        }
+    }
+
+    // The second pass for backups the engine did not have: their source is asked for them. It runs
+    // after the page is drawn, so a slow or missing source never holds the page back.
+    async function completeLinkedSources() {
+        const pending = linked.filter((item) => item.pending);
+        if (pending.length === 0) return;
+        await Promise.all(pending.map(async (item) => {
+            const loaded = await loadLinkedSource(item.entry);
+            const at = linked.indexOf(item);
+            if (at >= 0) linked[at] = loaded;
+        }));
+        if (destroyed) return;
+        tagLinkedChapters();
+        if (linked.some((item) => !item.manga)) {
+            await getInstalledSources().catch(() => []);
+        }
+        await markOtherUploadsOfReadChapters();
+        if (destroyed) return;
+        render();
+        void refreshDriveBackups();
+    }
+
+    // One row per chapter: several groups' uploads of the same chapter are folded into one, and so are
+    // the copies of a chapter on the title's other sources.
     function getArrangement() {
-        return arrangeChapters(getChapters(manga), groupChoice);
+        const own = arrangeChapters(getChapters(manga), groupChoice);
+        const backups = linkedMangas();
+        if (backups.length === 0) {
+            return { ...own, linked: false, orderById: null, copySets: [] };
+        }
+        const everyUpload = groupChoice === SHOW_EVERY_UPLOAD;
+        const parts = [
+            everyUpload ? arrangeChapters(getChapters(manga), BEST_AVAILABLE) : own,
+            ...backups.map((m) => arrangeChapters(getChapters(m), BEST_AVAILABLE)),
+        ];
+        const merged = mergeLinkedChapters(
+            parts.map((part) => ({ chapters: part.shown, uploadsByShownId: part.uploadsByShownId })),
+        );
+        if (!everyUpload) {
+            return {
+                ...own,
+                linked: true,
+                shown: merged.shown,
+                uploadsByShownId: merged.copiesByShownId,
+                orderById: merged.orderById,
+                copySets: [...merged.copiesByShownId.values()],
+            };
+        }
+        // "Every upload" lists each copy as its own row, in the place of the chapter it is a copy of.
+        const shown = [];
+        const orderById = new Map();
+        for (const row of merged.shown) {
+            const copies = merged.copiesByShownId.get(Number(row.id)) || [row];
+            copies.forEach((copy, i) => {
+                shown.push(copy);
+                orderById.set(Number(copy.id), merged.orderById.get(Number(row.id)) + (i / (copies.length + 1)));
+            });
+        }
+        return { ...own, linked: true, shown, uploadsByShownId: new Map(), orderById, copySets: [] };
+    }
+
+    /** Reading order of the listed chapters, oldest first: the merged order when sources are linked. */
+    function orderOf(arrangement) {
+        return (ch) => (arrangement.orderById
+            ? (arrangement.orderById.get(Number(ch.id)) ?? 0)
+            : (Number(ch.sourceOrder) || 0));
+    }
+
+    /** The other uploads and linked-source copies the row of `chapterId` stands for. */
+    function otherCopiesOf(chapterId) {
+        const id = Number(chapterId);
+        const arrangement = getArrangement();
+        if (arrangement.linked) {
+            return (arrangement.uploadsByShownId.get(id) || []).filter((c) => Number(c.id) !== id);
+        }
+        return groupChoice === SHOW_EVERY_UPLOAD ? [] : otherUploadsOfSameChapter(getChapters(manga), id);
+    }
+
+    /** Where a chapter opens: in the entry that holds it, as part of this title when it is a copy. */
+    function readerHash(chapterId) {
+        const owner = Number(findChapter(chapterId)?.linkedMangaId) || mangaId;
+        return `#reader/${owner}/${chapterId}${linkedMangas().length > 0 ? `?work=${mangaId}` : ''}`;
+    }
+
+    // Every copy of a chapter agrees on what was read: a chapter finished on one source is finished
+    // on the others, so switching source never brings a read chapter back as unread.
+    async function mirrorLinkedProgress() {
+        const { copySets } = getArrangement();
+        if (copySets.length === 0) return;
+        const plan = progressMirrorPlan(copySets);
+        try {
+            if (plan.read.length > 0) {
+                await api.updateChapters(plan.read.map((c) => Number(c.id)), { isRead: true });
+                for (const c of plan.read) c.isRead = true;
+            }
+            if (plan.bookmark.length > 0) {
+                await api.updateChapters(plan.bookmark.map((c) => Number(c.id)), { isBookmarked: true });
+                for (const c of plan.bookmark) c.isBookmarked = true;
+            }
+            for (const { chapter, lastPageRead } of plan.pages) {
+                await api.updateChapter(Number(chapter.id), { lastPageRead });
+                chapter.lastPageRead = lastPageRead;
+            }
+        } catch {
+            // The copies are brought into step on a later visit.
+        }
     }
 
     // A chapter read in one group's upload is finished, so the other groups' uploads of it are marked
     // read too. Otherwise the uploads folded away keep counting as unread.
     async function markOtherUploadsOfReadChapters() {
         if (!manga || groupChoice === SHOW_EVERY_UPLOAD) return;
-        const unread = unreadUploadsOfReadChapters(getChapters(manga));
-        if (unread.length === 0) return;
-        try {
-            await api.updateChapters(unread.map((c) => Number(c.id)), { isRead: true });
-            for (const c of unread) c.isRead = true;
-        } catch {
-            // The list still shows each chapter once; the hidden uploads are marked on a later visit.
+        const unread = [manga, ...linkedMangas()].flatMap((m) => unreadUploadsOfReadChapters(getChapters(m)));
+        if (unread.length > 0) {
+            try {
+                await api.updateChapters(unread.map((c) => Number(c.id)), { isRead: true });
+                for (const c of unread) c.isRead = true;
+            } catch {
+                // The list still shows each chapter once; the hidden uploads are marked on a later visit.
+            }
         }
+        await mirrorLinkedProgress();
     }
 
+    // With "Check all linked sources" on, the backups are checked for new chapters in the background.
+    async function recheckLinkedSources() {
+        if (!ownWork()?.checkAllSources) return;
+        const due = linked.filter((item) => item.manga
+            && Date.now() - (linkedCheckedAt.get(Number(item.manga.id)) || 0) > LINKED_RECHECK_MS);
+        if (due.length === 0) return;
+        let changed = false;
+        await Promise.all(due.map(async (item) => {
+            linkedCheckedAt.set(Number(item.manga.id), Date.now());
+            try {
+                const fresh = await api.refreshManga(item.manga.id);
+                if (fresh && linked.includes(item)) {
+                    item.manga = fresh;
+                    changed = true;
+                }
+            } catch {
+                // The chapters already known stay listed.
+            }
+        }));
+        if (destroyed || !changed) return;
+        tagLinkedChapters();
+        await markOtherUploadsOfReadChapters();
+        if (!destroyed) render();
+    }
+
+    if (manga && !isMangaHiddenByVault(manga, vaultState)) {
+        await loadLinkedSources({ online: false });
+        if (destroyed) return () => {};
+    }
     await markOtherUploadsOfReadChapters();
     if (destroyed) return () => {};
 
     function getFilteredChapters() {
-        const list = getArrangement().shown.filter((ch) => {
+        const arrangement = getArrangement();
+        const order = orderOf(arrangement);
+        const list = arrangement.shown.filter((ch) => {
             if (chapterFilter === 'unread') return !ch.isRead;
             if (chapterFilter === 'downloaded') return Boolean(ch.isDownloaded);
             if (chapterFilter === 'bookmarked') return Boolean(ch.isBookmarked);
             if (chapterFilter === 'drive') return driveBackupMap.has(Number(ch.id));
             return true;
         });
-        list.sort((a, b) => {
-            const diff = (Number(b.sourceOrder) || 0) - (Number(a.sourceOrder) || 0);
-            return sortNewestFirst ? diff : -diff;
-        });
+        list.sort((a, b) => (sortNewestFirst ? order(b) - order(a) : order(a) - order(b)));
         return list;
     }
 
     function getPrimaryStartChapter() {
-        const all = getArrangement().shown.sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
+        const arrangement = getArrangement();
+        const order = orderOf(arrangement);
+        const all = arrangement.shown.sort((a, b) => order(a) - order(b));
         const firstUnread = all.find((c) => !c.isRead);
         return firstUnread || all[0] || null;
+    }
+
+    /** How many listed chapters have a copy in Google Drive. */
+    function driveRowCount() {
+        return getArrangement().shown.filter((ch) => driveBackupMap.has(Number(ch.id))).length;
     }
 
     function renderChapterList() {
         const listEl = container.querySelector('#manga-chapter-list');
         if (!listEl) return;
         const list = getFilteredChapters();
-        const uploadsByShownId = getArrangement().uploadsByShownId;
+        const arrangement = getArrangement();
+        const uploadsByShownId = arrangement.uploadsByShownId;
+        // With several sources, each row says which one its chapter is read from.
+        const sourceNames = arrangement.linked
+            ? [manga, ...linked.map((item) => item.manga)].map((m) => sourceNameOf(m))
+            : [];
+        const uploadsTitle = arrangement.linked
+            ? 'Other copies of this chapter'
+            : "Other groups' uploads of this chapter";
+        const uploadsWord = (n) => (arrangement.linked
+            ? (n === 1 ? 'copy' : 'copies')
+            : (n === 1 ? 'upload' : 'uploads'));
         if (list.length === 0) {
             listEl.innerHTML = `<div style="padding:28px;text-align:center;color:var(--ink-muted);font-size:14px;">No chapters match this filter.</div>`;
             return;
@@ -799,6 +1116,8 @@ export async function renderMangaView(container, params = {}) {
                 : (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
             const dateStr = toEpochMs(ch.uploadDate) ? store.formatRelativeTime(toEpochMs(ch.uploadDate)) : '';
             const metaParts = [];
+            const sourceName = sourceNames[Number(ch.linkedRank) || 0] || '';
+            if (sourceName) metaParts.push(sourceName);
             if (ch.scanlator) metaParts.push(ch.scanlator);
             if (dateStr) metaParts.push(dateStr);
             const pageProgress = (!ch.isRead && Number(ch.lastPageRead) > 0)
@@ -820,16 +1139,15 @@ export async function renderMangaView(container, params = {}) {
                   <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                     <span style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${chTitle}</span>
                     ${ch.isBookmarked ? `<span style="color:var(--primary);display:inline-flex;flex:0 0 auto;" aria-label="Bookmarked">${BOOKMARK_FILLED_ICON}</span>` : ''}
-                    ${ch.isDownloaded ? `<span style="color:var(--tertiary);display:inline-flex;flex:0 0 auto;" title="Downloaded" aria-label="Downloaded">${CHECK_ICON}</span>` : ''}
-                    ${driveEntry ? `<span class="badge-drive-inline" data-drive-badge="${ch.id}">In Drive</span>` : ''}
-                    ${otherUploads > 0 ? `<button type="button" class="chapter-uploads-btn tnum" data-stop-row="1" data-chapter-uploads="${ch.id}" title="Other groups' uploads of this chapter" aria-label="${otherUploads} more upload${otherUploads === 1 ? '' : 's'} of this chapter">+${otherUploads}</button>` : ''}
+                    ${ch.isDownloaded ? `<span class="chapter-state-icon is-local" data-local-badge="${ch.id}" title="Downloaded to this PC" aria-label="Downloaded to this PC" role="img">${CHECK_ICON}</span>` : ''}
+                    ${driveEntry ? `<span class="chapter-state-icon is-drive" data-drive-badge="${ch.id}" title="In Google Drive" aria-label="In Google Drive" role="img">${DRIVE_ICON}</span>` : ''}
+                    ${otherUploads > 0 ? `<button type="button" class="chapter-uploads-btn tnum" data-stop-row="1" data-chapter-uploads="${ch.id}" title="${uploadsTitle}" aria-label="${otherUploads} more ${uploadsWord(otherUploads)} of this chapter">+${otherUploads}</button>` : ''}
                   </div>
                   <div class="tnum" style="font-size:12px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                     ${store.escapeHtml(metaParts.join(' · '))}${pageProgress ? `${metaParts.length ? ' · ' : ''}${store.escapeHtml(pageProgress)}` : ''}
                   </div>
                 </div>
                 <div style="flex:0 0 auto;display:flex;align-items:center;gap:4px;" data-stop-row="1">
-                  ${driveEntry ? `<button type="button" class="btn-secondary chapter-drive-btn" data-read-drive="${ch.id}" title="Read from Google Drive">Read from Drive</button>` : ''}
                   ${canBackupToDrive ? `<button type="button" class="btn-ghost chapter-drive-btn" data-backup-drive="${ch.id}" title="Back up chapter to Google Drive">Back up to Drive</button>` : ''}
                   <button type="button" class="btn-ghost" data-toggle-read="${ch.id}" title="${ch.isRead ? 'Mark unread' : 'Mark read'}" aria-label="${ch.isRead ? 'Mark unread' : 'Mark read'}" style="width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${ch.isRead ? 'var(--primary)' : 'inherit'};">${CHECK_ICON}</button>
                   <button type="button" class="btn-ghost" data-toggle-bookmark="${ch.id}" title="${ch.isBookmarked ? 'Remove bookmark' : 'Bookmark'}" aria-label="${ch.isBookmarked ? 'Remove bookmark' : 'Bookmark'}" style="width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:${ch.isBookmarked ? 'var(--primary)' : 'inherit'};">${ch.isBookmarked ? BOOKMARK_FILLED_ICON : BOOKMARK_ICON}</button>
@@ -840,15 +1158,14 @@ export async function renderMangaView(container, params = {}) {
 
         const driveChip = container.querySelector('#manga-ch-filters [data-cf="drive"]');
         if (driveChip) {
-            driveChip.textContent = driveBackupMap.size > 0
-                ? `In Drive (${driveBackupMap.size})`
-                : 'In Drive';
+            const inDrive = driveRowCount();
+            driveChip.textContent = inDrive > 0 ? `In Drive (${inDrive})` : 'In Drive';
         }
 
         listEl.querySelectorAll('[data-chapter-row]').forEach((row) => {
             row.addEventListener('click', (e) => {
                 if (e.target.closest('[data-stop-row]')) return;
-                store.navigate(`#reader/${mangaId}/${row.dataset.chapterRow}`);
+                store.navigate(readerHash(row.dataset.chapterRow));
             });
         });
 
@@ -856,11 +1173,6 @@ export async function renderMangaView(container, params = {}) {
             btn.addEventListener('click', () => openChapterUploadsModal(Number(btn.dataset.chapterUploads)));
         });
 
-        listEl.querySelectorAll('[data-read-drive]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                store.navigate(`#reader/${mangaId}/${btn.dataset.readDrive}?source=drive`);
-            });
-        });
 
         listEl.querySelectorAll('[data-backup-drive]').forEach((btn) => {
             btn.addEventListener('click', async () => {
@@ -883,14 +1195,12 @@ export async function renderMangaView(container, params = {}) {
         listEl.querySelectorAll('[data-toggle-read]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const chId = Number(btn.dataset.toggleRead);
-                const ch = getChapters(manga).find((c) => Number(c.id) === chId);
+                const ch = findChapter(chId);
                 if (!ch) return;
                 try {
-                    // A row standing for several groups' uploads of one chapter marks all of them.
+                    // A row standing for several uploads or copies of one chapter marks all of them.
                     const next = !ch.isRead;
-                    const others = groupChoice === SHOW_EVERY_UPLOAD
-                        ? []
-                        : otherUploadsOfSameChapter(getChapters(manga), chId).filter((c) => Boolean(c.isRead) !== next);
+                    const others = otherCopiesOf(chId).filter((c) => Boolean(c.isRead) !== next);
                     if (others.length > 0) {
                         await api.updateChapters([chId, ...others.map((c) => Number(c.id))], { isRead: next });
                     } else {
@@ -908,11 +1218,22 @@ export async function renderMangaView(container, params = {}) {
         listEl.querySelectorAll('[data-toggle-bookmark]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const chId = Number(btn.dataset.toggleBookmark);
-                const ch = getChapters(manga).find((c) => Number(c.id) === chId);
+                const ch = findChapter(chId);
                 if (!ch) return;
                 try {
-                    await api.updateChapter(chId, { isBookmarked: !ch.isBookmarked });
-                    ch.isBookmarked = !ch.isBookmarked;
+                    const next = !ch.isBookmarked;
+                    // The copies on the title's other sources follow, so the bookmark stays on the row
+                    // whichever copy is listed.
+                    const others = getArrangement().linked
+                        ? otherCopiesOf(chId).filter((c) => Boolean(c.isBookmarked) !== next)
+                        : [];
+                    if (others.length > 0) {
+                        await api.updateChapters([chId, ...others.map((c) => Number(c.id))], { isBookmarked: next });
+                    } else {
+                        await api.updateChapter(chId, { isBookmarked: next });
+                    }
+                    ch.isBookmarked = next;
+                    for (const c of others) c.isBookmarked = next;
                     renderChapterList();
                 } catch (err) {
                     store.showToast(err?.message || 'Could not update bookmark.', 'error');
@@ -923,7 +1244,7 @@ export async function renderMangaView(container, params = {}) {
         listEl.querySelectorAll('[data-toggle-dl]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const chId = Number(btn.dataset.toggleDl);
-                const ch = getChapters(manga).find((c) => Number(c.id) === chId);
+                const ch = findChapter(chId);
                 if (!ch) return;
                 btn.disabled = true;
                 try {
@@ -994,13 +1315,21 @@ export async function renderMangaView(container, params = {}) {
     }
 
     function openChapterUploadsModal(shownId) {
-        const uploads = getArrangement().uploadsByShownId.get(shownId) || [];
+        const arrangement = getArrangement();
+        const uploads = arrangement.uploadsByShownId.get(shownId) || [];
         if (uploads.length === 0) return;
+        const sourceNames = [manga, ...linked.map((item) => item.manga)].map((m) => sourceNameOf(m));
+        const copyName = (ch) => {
+            const group = String(ch.scanlator || '').trim();
+            if (!arrangement.linked) return group || 'Unknown group';
+            const source = sourceNames[Number(ch.linkedRank) || 0] || 'Source';
+            return group ? `${source} · ${group}` : source;
+        };
         const first = uploads[0];
         const heading = first.name
             || (first.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(first.chapterNumber)}` : 'Chapter');
         store.openModal(`
-          <h2 style="margin:0 0 4px;font-size:18px;font-weight:600;">Uploads of This Chapter</h2>
+          <h2 style="margin:0 0 4px;font-size:18px;font-weight:600;">${arrangement.linked ? 'Copies of This Chapter' : 'Uploads of This Chapter'}</h2>
           <p style="margin:0 0 12px;font-size:13px;color:var(--ink-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${store.escapeHtml(heading)}</p>
           <div class="chapter-group-options">
             ${uploads.map((ch) => {
@@ -1011,7 +1340,7 @@ export async function renderMangaView(container, params = {}) {
                 ].filter(Boolean).join(' · ');
                 return `
                   <button type="button" class="chapter-upload-option" data-open-upload="${ch.id}">
-                    <span class="chapter-group-option-name">${store.escapeHtml(String(ch.scanlator || '').trim() || 'Unknown group')}</span>
+                    <span class="chapter-group-option-name">${store.escapeHtml(copyName(ch))}</span>
                     ${details ? `<span class="chapter-group-option-summary tnum">${store.escapeHtml(details)}</span>` : ''}
                   </button>`;
             }).join('')}
@@ -1024,7 +1353,7 @@ export async function renderMangaView(container, params = {}) {
             modal.querySelectorAll('[data-open-upload]').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     store.closeModal();
-                    store.navigate(`#reader/${mangaId}/${btn.dataset.openUpload}`);
+                    store.navigate(readerHash(btn.dataset.openUpload));
                 });
             });
         });
@@ -1067,17 +1396,591 @@ export async function renderMangaView(container, params = {}) {
     }
 
     async function markAllChaptersRead() {
-        const ids = getChapters(manga).filter((c) => !c.isRead).map((c) => Number(c.id));
+        const ids = allChapters().filter((c) => !c.isRead).map((c) => Number(c.id));
         if (ids.length === 0) return;
         try {
             await api.updateChapters(ids, { isRead: true });
-            for (const c of getChapters(manga)) {
+            for (const c of allChapters()) {
                 c.isRead = true;
             }
             store.showToast('Marked all chapters read.', 'success');
             render();
         } catch (err) {
             store.showToast(err?.message || 'Could not update chapters.', 'error');
+        }
+    }
+
+    // ---- Sources: the same series on other sources, linked into this title ----
+
+    function chapterCountText(title) {
+        const count = arrangeChapters(getChapters(title), BEST_AVAILABLE).shown.length;
+        return `${count} chapter${count === 1 ? '' : 's'}`;
+    }
+
+    /** The title's sources in order, the title's own entry first, as rows for the page and the dialog. */
+    function sourceRows() {
+        const own = { name: sourceNameOf(manga) || 'Source', detail: chapterCountText(manga), ready: true };
+        return [own, ...linked.map((item) => {
+            if (item.manga) {
+                return {
+                    name: sourceNameOf(item.manga) || 'Source',
+                    detail: item.pending ? 'Loading chapters...' : chapterCountText(item.manga),
+                    ready: true,
+                };
+            }
+            if (item.pending) {
+                return { name: item.entry.title || 'Linked source', detail: 'Looking for it on its source...', ready: true };
+            }
+            const installed = (installedSources || []).find((s) => String(s.id) === item.entry.sourceId);
+            if (!installed && installedSources) {
+                return {
+                    name: item.entry.title || 'Source not installed',
+                    detail: 'Its source is not installed on this PC. Install the extension under Browse.',
+                    ready: false,
+                };
+            }
+            return {
+                name: installed?.name || installed?.displayName || 'Source',
+                detail: item.status === 'error'
+                    ? 'Could not be loaded. Check the connection, then retry.'
+                    : 'Not found on this PC yet.',
+                ready: false,
+            };
+        })];
+    }
+
+    function sourceRowHtml(row, index, actionsHtml = '') {
+        return `
+          <div class="browse-row source-row${row.ready ? '' : ' is-missing'}" data-source-row="${index}">
+            <span class="source-rank tnum" aria-hidden="true">${index + 1}</span>
+            <div class="browse-row-text">
+              <div class="browse-row-title-line">
+                <span class="browse-row-title">${store.escapeHtml(row.name)}</span>
+                <span class="browse-row-flag">${index === 0 ? 'Primary' : `Backup ${index}`}</span>
+              </div>
+              <div class="browse-row-meta">${store.escapeHtml(row.detail)}</div>
+            </div>
+            ${actionsHtml ? `<div class="browse-row-actions">${actionsHtml}</div>` : ''}
+          </div>`;
+    }
+
+    function renderSourcesSection() {
+        const slot = container.querySelector('#manga-sources-section');
+        if (!slot || !manga) return;
+        // Links belong to a library title: they are saved with it and synced with it.
+        if (!manga.inLibrary) {
+            slot.hidden = true;
+            slot.innerHTML = '';
+            return;
+        }
+        slot.hidden = false;
+        const rows = sourceRows();
+        const isLinkedTitle = rows.length > 1;
+        const retryHtml = (i) => (rows[i].ready
+            ? ''
+            : `<button type="button" class="btn-secondary" data-retry-source="${i}">Retry</button>`);
+
+        slot.innerHTML = `
+          <div class="browse-group-head">
+            <h2 class="more-group-label">Sources${isLinkedTitle ? ` <span class="tnum browse-count">${rows.length}</span>` : ''}</h2>
+            ${isLinkedTitle ? `
+              <div class="detail-head-actions">
+                <button type="button" class="btn-ghost browse-head-action" id="sources-manage-btn">Manage</button>
+                <button type="button" class="btn-ghost browse-head-action" id="sources-add-btn">Add Source</button>
+                <button type="button" class="btn-ghost browse-head-action" id="sources-migrate-btn">Migrate</button>
+              </div>` : ''}
+          </div>
+          <div class="settings-group source-list">
+            ${isLinkedTitle
+                ? rows.map((row, i) => sourceRowHtml(row, i, retryHtml(i))).join('')
+                : `<div class="browse-row source-row">
+                    <div class="browse-row-text">
+                      <div class="browse-row-title">${store.escapeHtml(rows[0].name)}</div>
+                      <div class="browse-row-meta">Add the same series from another source to fill in missing chapters, or migrate to replace this source.</div>
+                    </div>
+                    <div class="browse-row-actions">
+                      <button type="button" class="btn-secondary" id="sources-add-btn">Add Source</button>
+                      <button type="button" class="btn-secondary" id="sources-migrate-btn">Migrate</button>
+                    </div>
+                  </div>`}
+          </div>
+        `;
+
+        slot.querySelector('#sources-manage-btn')?.addEventListener('click', openManageSourcesModal);
+        slot.querySelector('#sources-add-btn')?.addEventListener('click', () => openFindSourceModal('link'));
+        slot.querySelector('#sources-migrate-btn')?.addEventListener('click', () => openFindSourceModal('migrate'));
+        slot.querySelectorAll('[data-retry-source]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                btn.textContent = 'Retrying...';
+                await retryLinkedSource(Number(btn.dataset.retrySource) - 1);
+            });
+        });
+    }
+
+    async function retryLinkedSource(linkedIndex) {
+        const item = linked[linkedIndex];
+        if (!item) return;
+        installedSources = null;
+        const loaded = await loadLinkedSource(item.entry);
+        if (destroyed) return;
+        if (linked[linkedIndex] === item) linked[linkedIndex] = loaded;
+        tagLinkedChapters();
+        await getInstalledSources().catch(() => []);
+        if (destroyed) return;
+        if (loaded.manga) {
+            await markOtherUploadsOfReadChapters();
+            if (destroyed) return;
+            void refreshDriveBackups();
+        } else {
+            store.showToast('That source could not be loaded on this PC.', 'warning');
+        }
+        render();
+    }
+
+    async function saveWork(nextWork) {
+        const note = serializeWork(nextWork);
+        await api.setLinkedSources(mangaId, note);
+        work = nextWork;
+        const others = Array.isArray(manga.meta) ? manga.meta.filter((m) => m?.key !== LINKED_SOURCES_META_KEY) : [];
+        manga.meta = [...others, { key: LINKED_SOURCES_META_KEY, value: note }];
+    }
+
+    // A title hidden in the Vault by itself, rather than through a shelf, is hidden by its address on
+    // its source. The entry that replaces it has another address, so it would show in the library.
+    function wouldLeaveVault(target) {
+        const locked = { ...vaultState, isUnlocked: false };
+        if (!isMangaHiddenByVault(manga, locked)) return false;
+        return !isMangaHiddenByVault({ ...target, categories: manga.categories }, locked);
+    }
+
+    // Makes `target` the title's library entry: it joins the library with this entry's shelves and
+    // tracking. Shelves and tracking are a convenience; the move goes on without them.
+    async function carryLibraryEntry(target) {
+        await api.updateManga(target.id, { inLibrary: true });
+        const shelfIds = (manga.categories?.nodes || manga.categories || [])
+            .map((c) => Number(c.id))
+            .filter((id) => Number.isFinite(id) && id !== 0);
+        if (shelfIds.length > 0) {
+            await api.setMangaCategories(target.id, shelfIds).catch(() => null);
+        }
+        const tracked = new Set(getTrackRecords(target).map((rec) => Number(rec.trackerId)));
+        for (const rec of getTrackRecords(manga)) {
+            if (tracked.has(Number(rec.trackerId)) || !rec.remoteId) continue;
+            await api.bindTrack(target.id, rec.trackerId, rec.remoteId).catch(() => null);
+        }
+    }
+
+    /** Adds a search result as the title's last backup. Returns true when it was linked. */
+    async function linkCandidateSource(candidate) {
+        const entry = {
+            sourceId: String(candidate?.sourceId ?? ''),
+            url: String(candidate?.url ?? ''),
+            title: candidate?.title || '',
+        };
+        const before = ownWork();
+        const nextWork = linkSource(before, ownEntry(), entry, Date.now());
+        if (!nextWork || nextWork === before) {
+            store.showToast(
+                backupEntries().length + 1 >= MAX_LINKED_SOURCES
+                    ? `A title can have up to ${MAX_LINKED_SOURCES} sources.`
+                    : 'That source is already linked to this title.',
+                'info',
+            );
+            return false;
+        }
+        try {
+            let full = null;
+            try {
+                full = await api.refreshManga(candidate.id);
+            } catch {
+                full = await api.getManga(candidate.id);
+            }
+            if (!full) throw new Error('Could not load that title.');
+            if (isLinked(workFromMeta(full.meta))) {
+                store.showToast('That title has linked sources of its own. Unlink them on its page first.', 'warning');
+                return false;
+            }
+            await saveWork(nextWork);
+            // It is read as part of this title now, so it no longer needs its own place in the library.
+            if (full.inLibrary) {
+                await api.updateManga(full.id, { inLibrary: false });
+                full.inLibrary = false;
+            }
+            linkedCheckedAt.set(Number(full.id), Date.now());
+            linked = [...linked, { entry: nextWork.sources[nextWork.sources.length - 1], manga: full, status: 'ready' }];
+            tagLinkedChapters();
+            await markOtherUploadsOfReadChapters();
+            if (destroyed) return true;
+            store.closeModal();
+            store.showToast(`Linked ${sourceNameOf(full) || 'the source'}.`, 'success');
+            render();
+            void refreshDriveBackups();
+            return true;
+        } catch (err) {
+            store.showToast(err?.message || 'Could not link that source.', 'error');
+            return false;
+        }
+    }
+
+    async function unlinkSourceAt(sourceIndex) {
+        const before = ownWork();
+        const entry = before?.sources?.[sourceIndex];
+        if (!entry || sourceIndex === 0) return false;
+        try {
+            await saveWork(unlinkSource(before, entry, Date.now()));
+        } catch (err) {
+            store.showToast(err?.message || 'Could not unlink that source.', 'error');
+            return false;
+        }
+        linked = linked.filter((item) => entryKey(item.entry) !== entryKey(entry));
+        tagLinkedChapters();
+        store.showToast('Source unlinked.', 'info');
+        return true;
+    }
+
+    // The first source is the title's library entry. Moving a backup to the top therefore moves the
+    // entry: the backup joins the library, and this entry leaves it but stays linked as a backup.
+    async function promoteFirstSource(moved) {
+        const item = linked.find((l) => entryKey(l.entry) === entryKey(moved.sources[0]));
+        if (!item?.manga) {
+            store.showToast('That source is not loaded on this PC yet, so it cannot be first.', 'warning');
+            return false;
+        }
+        const target = item.manga;
+        if (wouldLeaveVault(target)) {
+            store.showToast('This title is hidden in the Vault on its own. Hide it through a shelf first, so it stays hidden after the move.', 'warning');
+            return false;
+        }
+        await carryLibraryEntry(target);
+        await api.setLinkedSources(target.id, serializeWork(moved));
+        await api.setLinkedSources(mangaId, serializeWork(clearedWork(work, Date.now())));
+        await api.updateManga(mangaId, { inLibrary: false });
+        if (destroyed) return true;
+        store.closeModal();
+        store.showToast(`${sourceNameOf(target) || 'That source'} is now the first source.`, 'success');
+        store.navigate(`#manga/${target.id}`);
+        return true;
+    }
+
+    /** Moves a source up (-1) or down (+1). Returns 'moved', 'promoted' or '' when nothing changed. */
+    async function moveSourceAt(sourceIndex, delta) {
+        const before = ownWork();
+        const moved = moveSource(before, sourceIndex, delta, Date.now());
+        if (!moved || moved === before) return '';
+        try {
+            if (entryKey(moved.sources[0]) !== entryKey(ownEntry())) {
+                return (await promoteFirstSource(moved)) ? 'promoted' : '';
+            }
+            await saveWork(moved);
+        } catch (err) {
+            store.showToast(err?.message || 'Could not reorder the sources.', 'error');
+            return '';
+        }
+        const byKey = new Map(linked.map((item) => [entryKey(item.entry), item]));
+        linked = moved.sources.slice(1)
+            .map((entry) => byKey.get(entryKey(entry)) || { entry, manga: null, status: 'missing' });
+        tagLinkedChapters();
+        return 'moved';
+    }
+
+    function openManageSourcesModal() {
+        const rows = sourceRows();
+        if (rows.length < 2) return;
+        const current = ownWork();
+        store.openModal(`
+          <h2 class="modal-title">Manage Sources</h2>
+          <p class="source-dialog-note">Each chapter is read from the first source that has it. Move a source up to prefer it. The first source is the title's place in your library.</p>
+          <div class="settings-group source-list">
+            ${rows.map((row, i) => sourceRowHtml(row, i, `
+              <button type="button" class="btn-ghost source-icon-btn" data-move-source="${i}" data-move-delta="-1" title="Move up" aria-label="Move ${store.escapeHtml(row.name)} up"${i === 0 ? ' disabled' : ''}>${MOVE_UP_ICON}</button>
+              <button type="button" class="btn-ghost source-icon-btn" data-move-source="${i}" data-move-delta="1" title="Move down" aria-label="Move ${store.escapeHtml(row.name)} down"${i === rows.length - 1 ? ' disabled' : ''}>${MOVE_DOWN_ICON}</button>
+              ${i > 0 ? `<button type="button" class="btn-ghost source-unlink-btn" data-unlink-source="${i}">Unlink</button>` : ''}
+            `)).join('')}
+          </div>
+          <label class="source-option">
+            <span class="source-option-text">
+              <span class="source-option-name">Downloads</span>
+              <span class="source-option-hint">Which source a batch of downloads comes from.</span>
+            </span>
+            <select id="sources-mode-select" class="search-input">
+              <option value="${DOWNLOAD_MODE_PRIORITY}"${current?.downloadMode === DOWNLOAD_MODE_SPREAD ? '' : ' selected'}>Priority: first source that has it</option>
+              <option value="${DOWNLOAD_MODE_SPREAD}"${current?.downloadMode === DOWNLOAD_MODE_SPREAD ? ' selected' : ''}>Spread: share between sources</option>
+            </select>
+          </label>
+          <label class="source-option">
+            <span class="source-option-text">
+              <span class="source-option-name">Check all linked sources</span>
+              <span class="source-option-hint">Look for new chapters on the backups too, not only on the first source.</span>
+            </span>
+            <input type="checkbox" id="sources-check-all"${current?.checkAllSources ? ' checked' : ''}/>
+          </label>
+          <div class="modal-footer">
+            <button type="button" class="btn-secondary" id="sources-manage-add">Add Source</button>
+            <button type="button" class="btn-primary" id="sources-manage-done">Done</button>
+          </div>
+        `, (modal) => {
+            const setBusy = (busy) => {
+                modal.querySelectorAll('button, select, input').forEach((el) => { el.disabled = busy; });
+            };
+            modal.querySelector('#sources-manage-done')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#sources-manage-add')?.addEventListener('click', () => openFindSourceModal('link'));
+
+            modal.querySelectorAll('[data-move-source]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    setBusy(true);
+                    const result = await moveSourceAt(Number(btn.dataset.moveSource), Number(btn.dataset.moveDelta));
+                    if (destroyed || result === 'promoted') return;
+                    if (result === 'moved') render();
+                    openManageSourcesModal();
+                });
+            });
+
+            modal.querySelectorAll('[data-unlink-source]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    setBusy(true);
+                    const done = await unlinkSourceAt(Number(btn.dataset.unlinkSource));
+                    if (destroyed) return;
+                    if (done) {
+                        render();
+                        void refreshDriveBackups();
+                    }
+                    if (linked.length > 0) {
+                        openManageSourcesModal();
+                    } else {
+                        store.closeModal();
+                    }
+                });
+            });
+
+            modal.querySelector('#sources-mode-select')?.addEventListener('change', async (ev) => {
+                try {
+                    await saveWork(setDownloadMode(ownWork(), ev.target.value, Date.now()));
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not save the download setting.', 'error');
+                }
+            });
+
+            modal.querySelector('#sources-check-all')?.addEventListener('change', async (ev) => {
+                try {
+                    await saveWork(setCheckAllSources(ownWork(), ev.target.checked, Date.now()));
+                    if (ev.target.checked) void recheckLinkedSources();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not save the setting.', 'error');
+                }
+            });
+        });
+    }
+
+    /** The installed sources a title is searched on: the language chosen in Settings, not this source. */
+    async function getSearchableSources() {
+        const settings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        const listed = filterSourcesByLanguage(
+            await getInstalledSources(),
+            normalizeLanguageChoice(settings?.preferredLanguage),
+        ).shown;
+        return listed.filter((s) => String(s.id) !== '0' && String(s.id) !== String(manga.sourceId));
+    }
+
+    function isSourceOfThisTitle(candidate) {
+        const key = sourceKey(candidate?.sourceId, candidate?.url);
+        return key === entryKey(ownEntry()) || backupEntries().some((entry) => entryKey(entry) === key);
+    }
+
+    // One dialog finds the series on the other sources, to link it ('link') or to move to it ('migrate').
+    function openFindSourceModal(mode) {
+        const migrating = mode === 'migrate';
+        let results = [];
+        let searchSeq = 0;
+        let busy = false;
+        const sourceLabel = (source) => source?.name || source?.displayName || 'Source';
+
+        store.openModal(`
+          <h2 class="modal-title">${migrating ? 'Migrate to Another Source' : 'Add a Source'}</h2>
+          <p class="source-dialog-note">${migrating
+              ? 'Pick the same series on another source. Your progress, bookmarks, shelves and tracking move to it, and the current source is removed from this title.'
+              : 'Pick the same series on another source. Its chapters are merged into this title and fill in for the ones the first source is missing.'}</p>
+          <form id="source-find-form" class="source-find-form">
+            <input id="source-find-input" class="search-input" type="search" value="${store.escapeHtml(manga.title || '')}" placeholder="Search title" aria-label="Title to search for"/>
+            <button type="submit" class="btn-primary" id="source-find-submit">Search</button>
+          </form>
+          <div id="source-find-results" class="source-find-results" aria-live="polite"></div>
+          <div class="modal-footer">
+            <button type="button" class="btn-secondary" id="source-find-close">Close</button>
+          </div>
+        `, (modal) => {
+            const box = modal.querySelector('#source-find-results');
+            const input = modal.querySelector('#source-find-input');
+            const submit = modal.querySelector('#source-find-submit');
+            const names = (list) => store.escapeHtml(list.map((entry) => sourceLabel(entry.source)).join(', '));
+
+            const paint = () => {
+                if (!box) return;
+                const withMatches = results.filter((entry) => entry.status === 'done' && entry.mangas.length > 0);
+                const searching = results.filter((entry) => entry.status === 'loading');
+                const empty = results.filter((entry) => entry.status === 'done' && entry.mangas.length === 0);
+                const failed = results.filter((entry) => entry.status === 'error');
+                box.innerHTML = `
+                  ${withMatches.map((entry) => `
+                    <div class="source-find-group">
+                      <div class="source-find-source">${store.escapeHtml(sourceLabel(entry.source))}</div>
+                      ${entry.mangas.slice(0, 5).map((m, i) => {
+                          const cover = resolveAssetUrl(m.thumbnailUrl);
+                          return `
+                            <div class="source-find-row">
+                              ${cover
+                                  ? `<img class="source-find-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy"/>`
+                                  : `<div class="source-find-cover"></div>`}
+                              <div class="source-find-title" title="${store.escapeHtml(m.title || '')}">${store.escapeHtml(m.title || 'Untitled')}</div>
+                              ${isSourceOfThisTitle(m)
+                                  ? `<span class="browse-row-flag">Linked</span>`
+                                  : `<button type="button" class="btn-secondary" data-pick-source="${results.indexOf(entry)}:${i}"${busy ? ' disabled' : ''}>${migrating ? 'Migrate' : 'Link'}</button>`}
+                            </div>`;
+                      }).join('')}
+                    </div>`).join('')}
+                  ${searching.length > 0 ? `<div class="source-find-status">Searching ${searching.length} source${searching.length === 1 ? '' : 's'}...</div>` : ''}
+                  ${results.length > 0 && searching.length === 0 && withMatches.length === 0 ? `<div class="source-find-status">No source has a match. Try a shorter or alternative title.</div>` : ''}
+                  ${empty.length > 0 && withMatches.length > 0 ? `<div class="source-find-status">No match on ${names(empty)}.</div>` : ''}
+                  ${failed.length > 0 ? `<div class="source-find-status is-error">Could not search ${names(failed)}.</div>` : ''}
+                `;
+                box.querySelectorAll('[data-pick-source]').forEach((btn) => {
+                    btn.addEventListener('click', async () => {
+                        if (busy) return;
+                        const [entryIndex, mangaIndex] = btn.dataset.pickSource.split(':').map(Number);
+                        const candidate = results[entryIndex]?.mangas[mangaIndex];
+                        if (!candidate) return;
+                        if (migrating) {
+                            openMigrateConfirmModal(candidate, sourceLabel(results[entryIndex].source));
+                            return;
+                        }
+                        busy = true;
+                        paint();
+                        const done = await linkCandidateSource(candidate);
+                        busy = false;
+                        if (!done && !destroyed) paint();
+                    });
+                });
+            };
+
+            const runSearch = async (query) => {
+                const text = String(query || '').trim();
+                if (!text) return;
+                searchSeq += 1;
+                const seq = searchSeq;
+                if (submit) submit.disabled = true;
+                try {
+                    const sources = await getSearchableSources();
+                    if (destroyed || seq !== searchSeq) return;
+                    if (sources.length === 0) {
+                        results = [];
+                        if (box) box.innerHTML = `<div class="source-find-status">No other source is installed. Install one under Browse, then search again.</div>`;
+                        return;
+                    }
+                    results = sources.map((source) => ({ source, status: 'loading', mangas: [] }));
+                    paint();
+                    await runInPool(results, 6, async (entry) => {
+                        try {
+                            const found = await api.fetchSourceManga(String(entry.source.id), 'SEARCH', 1, text);
+                            entry.mangas = (found?.mangas || []).filter((m) => !isMangaHiddenByVault(m, vaultState));
+                            entry.status = 'done';
+                        } catch {
+                            entry.status = 'error';
+                        }
+                        if (!destroyed && seq === searchSeq) paint();
+                    });
+                } catch (err) {
+                    if (box && seq === searchSeq) {
+                        box.innerHTML = `<div class="source-find-status is-error">${store.escapeHtml(err?.message || 'Could not load the installed sources.')}</div>`;
+                    }
+                } finally {
+                    if (submit && seq === searchSeq) submit.disabled = false;
+                }
+            };
+
+            modal.querySelector('#source-find-close')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#source-find-form')?.addEventListener('submit', (ev) => {
+                ev.preventDefault();
+                void runSearch(input?.value);
+            });
+            // The dialog opens already searching for the title; the box is for trying another spelling.
+            void runSearch(manga.title);
+        });
+    }
+
+    function openMigrateConfirmModal(candidate, targetSourceName) {
+        store.openModal(`
+          <h2 class="modal-title">Migrate This Title</h2>
+          <p class="source-dialog-note">Move <strong>${store.escapeHtml(manga.title || 'this title')}</strong> from ${store.escapeHtml(sourceNameOf(manga) || 'its source')} to <strong>${store.escapeHtml(candidate.title || 'the selected title')}</strong> on ${store.escapeHtml(targetSourceName)}?</p>
+          <p class="source-dialog-note">Read chapters, bookmarks, shelves and tracking move over. ${store.escapeHtml(sourceNameOf(manga) || 'The current source')} is removed from this title and from your library. Chapters already downloaded from it stay on this PC until you delete them.</p>
+          <div class="modal-footer">
+            <button type="button" class="btn-secondary" id="migrate-cancel">Cancel</button>
+            <button type="button" class="btn-primary" id="migrate-confirm">Migrate</button>
+          </div>
+        `, (modal) => {
+            modal.querySelector('#migrate-cancel')?.addEventListener('click', () => openFindSourceModal('migrate'));
+            modal.querySelector('#migrate-confirm')?.addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                btn.textContent = 'Migrating...';
+                const done = await migrateToSource(candidate);
+                if (!done && !destroyed) {
+                    btn.disabled = false;
+                    btn.textContent = 'Migrate';
+                }
+            });
+        });
+    }
+
+    /** Replaces this entry with `candidate`: the old source is dropped from the title entirely. */
+    async function migrateToSource(candidate) {
+        try {
+            let target = null;
+            try {
+                target = await api.refreshManga(candidate.id);
+            } catch {
+                target = await api.getManga(candidate.id);
+            }
+            if (!target || getChapters(target).length === 0) {
+                store.showToast('That source returned no chapters, so nothing was moved.', 'warning');
+                return false;
+            }
+            const targetEntry = { sourceId: String(target.sourceId ?? ''), url: String(target.url ?? ''), title: target.title || '' };
+            const isOwnBackup = backupEntries().some((entry) => entryKey(entry) === entryKey(targetEntry));
+            if (!isOwnBackup && isLinked(workFromMeta(target.meta))) {
+                store.showToast('That title has linked sources of its own. Unlink them on its page first.', 'warning');
+                return false;
+            }
+            if (wouldLeaveVault(target)) {
+                store.showToast('This title is hidden in the Vault on its own. Hide it through a shelf first, so it stays hidden after the move.', 'warning');
+                return false;
+            }
+
+            // The new entry takes over what was read, on any of the title's sources.
+            const plan = migrationProgressPlan(allChapters(), getChapters(target));
+            if (plan.read.length > 0) {
+                await api.updateChapters(plan.read.map((c) => Number(c.id)), { isRead: true });
+            }
+            if (plan.bookmark.length > 0) {
+                await api.updateChapters(plan.bookmark.map((c) => Number(c.id)), { isBookmarked: true });
+            }
+            for (const { chapter, lastPageRead } of plan.pages) {
+                await api.updateChapter(Number(chapter.id), { lastPageRead });
+            }
+
+            await carryLibraryEntry(target);
+            const now = Date.now();
+            const nextWork = migrateWork(ownWork(), ownEntry(), targetEntry, now);
+            if (nextWork) await api.setLinkedSources(target.id, serializeWork(nextWork));
+            if (work) await api.setLinkedSources(mangaId, serializeWork(clearedWork(work, now)));
+            await api.updateManga(mangaId, { inLibrary: false });
+            if (destroyed) return true;
+            store.closeModal();
+            store.showToast(`Migrated to ${sourceNameOf(target) || 'the new source'}.`, 'success');
+            store.navigate(`#manga/${target.id}`);
+            return true;
+        } catch (err) {
+            store.showToast(err?.message || 'Could not migrate this title.', 'error');
+            return false;
         }
     }
 
@@ -1150,6 +2053,23 @@ export async function renderMangaView(container, params = {}) {
         hydratedUnlockedExtras = true;
         void refreshDriveBackups();
         void hydrateAutoSynopsis();
+        void hydrateLinkedSources();
+    }
+
+    // The title's other sources are loaded with the page. A title that opened behind the Vault gate
+    // loads them here, once it is unlocked.
+    async function hydrateLinkedSources() {
+        if (backupEntries().length > 0 && linked.length === 0) {
+            await loadLinkedSources({ online: false });
+            if (destroyed) return;
+            await markOtherUploadsOfReadChapters();
+            if (destroyed) return;
+            render();
+            void refreshDriveBackups();
+        }
+        await completeLinkedSources();
+        if (destroyed) return;
+        void recheckLinkedSources();
     }
 
     function render() {
@@ -1161,7 +2081,7 @@ export async function renderMangaView(container, params = {}) {
         const cover = resolveAssetUrl(manga.thumbnailUrl);
         const title = store.escapeHtml(manga.title || 'Untitled');
         const authors = [manga.author, manga.artist && manga.artist !== manga.author ? manga.artist : null].filter(Boolean).join(' · ');
-        const sourceName = manga.source?.name || String(manga.source?.displayName || '').replace(/\s*\([A-Za-z-]{2,12}\)$/, '');
+        const sourceName = sourceNameOf(manga);
         const statusRaw = manga.status ? String(manga.status).replace(/_/g, ' ').toLowerCase() : '';
         const status = statusRaw && statusRaw !== 'unknown' ? statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1) : '';
         const genres = Array.isArray(manga.genre) ? manga.genre : [];
@@ -1212,6 +2132,8 @@ export async function renderMangaView(container, params = {}) {
 
           <section class="detail-section" id="manga-tracking-section"></section>
 
+          <section class="detail-section" id="manga-sources-section"></section>
+
           <section class="detail-section">
             <div class="detail-chapters-head">
               <h2 class="more-group-label">Chapters <span class="tnum browse-count">${allChapters.length}</span></h2>
@@ -1225,7 +2147,7 @@ export async function renderMangaView(container, params = {}) {
                 <button type="button" class="chip${chapterFilter === 'unread' ? ' active' : ''}" data-cf="unread">Unread</button>
                 <button type="button" class="chip${chapterFilter === 'downloaded' ? ' active' : ''}" data-cf="downloaded">Downloaded</button>
                 <button type="button" class="chip${chapterFilter === 'bookmarked' ? ' active' : ''}" data-cf="bookmarked">Bookmarked</button>
-                <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveBackupMap.size > 0 ? `In Drive (${driveBackupMap.size})` : 'In Drive'}</button>
+                <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveRowCount() > 0 ? `In Drive (${driveRowCount()})` : 'In Drive'}</button>
               </div>
               <div class="detail-head-actions">
                 <button type="button" class="btn-ghost browse-head-action" id="manga-sort-btn">${sortNewestFirst ? 'Newest First' : 'Oldest First'}</button>
@@ -1237,7 +2159,7 @@ export async function renderMangaView(container, params = {}) {
         `;
 
         container.querySelector('#manga-start-btn')?.addEventListener('click', () => {
-            if (startChapter) store.navigate(`#reader/${mangaId}/${startChapter.id}`);
+            if (startChapter) store.navigate(readerHash(startChapter.id));
         });
 
         container.querySelector('#manga-library-btn')?.addEventListener('click', async (e) => {
@@ -1266,7 +2188,11 @@ export async function renderMangaView(container, params = {}) {
                 if (updated) {
                     manga = updated;
                     groupChoice = choiceFromMeta(manga.meta);
+                    work = workFromMeta(manga.meta);
                 }
+                // The title's other sources are checked for new chapters as well.
+                await loadLinkedSources({ refresh: true });
+                if (destroyed) return;
                 await markOtherUploadsOfReadChapters();
                 store.showToast('Series refreshed.', 'success');
                 render();
@@ -1283,7 +2209,13 @@ export async function renderMangaView(container, params = {}) {
         container.querySelector('#manga-group-btn')?.addEventListener('click', () => openChapterGroupModal());
 
         container.querySelector('#manga-dl-unread-btn')?.addEventListener('click', async () => {
-            const ids = getArrangement().shown.filter((c) => !c.isRead && !c.isDownloaded).map((c) => Number(c.id));
+            const arrangement = getArrangement();
+            const wanted = arrangement.shown.filter((c) => !c.isRead && !c.isDownloaded);
+            // With several sources, the download setting decides which copy of each chapter is fetched.
+            const ids = (arrangement.linked
+                ? pickDownloadCopies(wanted, arrangement.uploadsByShownId, ownWork()?.downloadMode, (c) => Number(c.linkedRank) || 0)
+                : wanted
+            ).map((c) => Number(c.id));
             if (ids.length === 0) {
                 store.showToast('All unread chapters are already downloaded.', 'info');
                 return;
@@ -1337,6 +2269,7 @@ export async function renderMangaView(container, params = {}) {
 
         renderSynopsisArea();
         renderTrackingSection();
+        renderSourcesSection();
         renderChapterList();
         ensureUnlockedExtras();
     }

@@ -1499,16 +1499,33 @@ def merge_manga(
     )
 
 
+def _fill_missing_source_titles(winner: list[SyncWorkSourceV1], other: list[SyncWorkSourceV1]) -> None:
+    """Give the winning links a title only the other side knows; the links stay the winner's.
+
+    A linked title's name travels with the link so a device that never opened it can add it by name.
+    """
+    known = {
+        (s.source, s.url): s.extra.get("title")
+        for s in other
+        if str(s.extra.get("title") or "").strip()
+    }
+    for src in winner:
+        if not str(src.extra.get("title") or "").strip() and (src.source, src.url) in known:
+            src.extra = {**src.extra, "title": known[(src.source, src.url)]}
+
+
 def merge_unified_work(local: SyncUnifiedWorkV1, remote: SyncUnifiedWorkV1) -> SyncUnifiedWorkV1:
     """Symmetrically merge two SyncUnifiedWorkV1 records by updatedAt with lexicographic tie-break."""
     if local.updatedAt > remote.updatedAt:
         res = SyncUnifiedWorkV1.from_dict(local.to_dict())
         res.sources = sorted(res.sources, key=lambda s: (s.priority, s.source, s.url))
+        _fill_missing_source_titles(res.sources, remote.sources)
         res.extra = _merge_extra(remote.extra, local.extra)
         return res
     if remote.updatedAt > local.updatedAt:
         res = SyncUnifiedWorkV1.from_dict(remote.to_dict())
         res.sources = sorted(res.sources, key=lambda s: (s.priority, s.source, s.url))
+        _fill_missing_source_titles(res.sources, local.sources)
         res.extra = _merge_extra(local.extra, remote.extra)
         return res
 
@@ -1603,6 +1620,49 @@ def _merge_tombstone_entry(
         extras[key] = _merge_extra_symmetric(extras.get(key, {}), extra)
 
 
+def _merge_unified_works(
+    local: SyncEnvelopeV1,
+    remote: SyncEnvelopeV1,
+) -> tuple[list[SyncUnifiedWorkV1], list[SyncWorkTombstoneV1]]:
+    """Merge both sides' linked sources: the later change to a title wins, and so does a later removal."""
+    work_tombstones: dict[tuple[int, str], int] = {}
+    work_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
+    for tb in list(local.deletedUnifiedWorks) + list(remote.deletedUnifiedWorks):
+        key = (tb.primarySource, tb.primaryUrl)
+        _merge_tombstone_entry(work_tombstones, work_tb_extra, key, tb.deletedAt, tb.extra)
+
+    work_map: dict[tuple[int, str], SyncUnifiedWorkV1] = {}
+    for w in list(local.unifiedWorks) + list(remote.unifiedWorks):
+        key = (w.primarySource, w.primaryUrl)
+        existing = work_map.get(key)
+        if existing:
+            work_map[key] = merge_unified_work(existing, w)
+        else:
+            copied = SyncUnifiedWorkV1.from_dict(w.to_dict())
+            copied.sources.sort(key=lambda s: (s.priority, s.source, s.url))
+            work_map[key] = copied
+
+    surviving_works: list[SyncUnifiedWorkV1] = []
+    surviving_work_tombstones: dict[tuple[int, str], int] = dict(work_tombstones)
+    for key in sorted(work_map.keys()):
+        work = work_map[key]
+        deleted_at = surviving_work_tombstones.get(key)
+        if deleted_at is not None and deleted_at > work.updatedAt:
+            continue
+        surviving_work_tombstones.pop(key, None)
+        surviving_works.append(work)
+    surviving_work_tombstones_list = [
+        SyncWorkTombstoneV1(
+            primarySource=k[0],
+            primaryUrl=k[1],
+            deletedAt=surviving_work_tombstones[k],
+            extra=work_tb_extra.get(k, {}),
+        )
+        for k in sorted(surviving_work_tombstones.keys())
+    ]
+    return surviving_works, surviving_work_tombstones_list
+
+
 def canonicalize_envelope(envelope: SyncEnvelopeV1) -> SyncEnvelopeV1:
     """Return a deep copy of ``envelope`` with all arrays in canonical deterministic order."""
     res = SyncEnvelopeV1.from_dict(envelope.to_dict())
@@ -1636,8 +1696,14 @@ def merge_envelopes(
     device_id: str | None = None,
     platform: str = "windows",
     preserve_remote_android_only: bool = False,
+    merge_unified_works: bool = False,
 ) -> SyncEnvelopeV1:
-    """Deterministically and symmetrically merge local and remote SyncEnvelopeV1 payloads."""
+    """Deterministically and symmetrically merge local and remote SyncEnvelopeV1 payloads.
+
+    With ``preserve_remote_android_only`` the structures only the phone keeps are copied from
+    ``remote`` as they are. ``merge_unified_works`` takes linked sources out of that set: the desktop
+    app keeps them too, so they are merged like everything else both sides can change.
+    """
     # Extension repos & tombstones (keyed by normalized indexUrl)
     repo_tombstones: dict[str, int] = {}
     repo_tb_extra: dict[str, dict[str, Any]] = {}
@@ -1779,8 +1845,8 @@ def merge_envelopes(
         surviving_manga.append(manga)
 
     # Unified works & Panel bookmarks
-    if preserve_remote_android_only:
-        # Windows Sync Bridge preserves Android-only structures verbatim.
+    if preserve_remote_android_only and not merge_unified_works:
+        # Kept verbatim: this side has no linked sources of its own to merge in.
         surviving_works = sorted(
             [SyncUnifiedWorkV1.from_dict(w.to_dict()) for w in remote.unifiedWorks],
             key=lambda w: (w.primarySource, w.primaryUrl),
@@ -1791,6 +1857,11 @@ def merge_envelopes(
             [SyncWorkTombstoneV1.from_dict(tb.to_dict()) for tb in remote.deletedUnifiedWorks],
             key=lambda tb: (tb.primarySource, tb.primaryUrl),
         )
+    else:
+        surviving_works, surviving_work_tombstones_list = _merge_unified_works(local, remote)
+
+    if preserve_remote_android_only:
+        # Windows Sync Bridge preserves Android-only structures verbatim.
         surviving_bookmarks = sorted(
             [SyncPanelBookmarkV1.from_dict(b.to_dict()) for b in remote.panelBookmarks],
             key=lambda b: b.bookmarkKey,
@@ -1800,42 +1871,6 @@ def merge_envelopes(
             key=lambda tb: tb.bookmarkKey,
         )
     else:
-        work_tombstones: dict[tuple[int, str], int] = {}
-        work_tb_extra: dict[tuple[int, str], dict[str, Any]] = {}
-        for tb in list(local.deletedUnifiedWorks) + list(remote.deletedUnifiedWorks):
-            key = (tb.primarySource, tb.primaryUrl)
-            _merge_tombstone_entry(work_tombstones, work_tb_extra, key, tb.deletedAt, tb.extra)
-
-        work_map: dict[tuple[int, str], SyncUnifiedWorkV1] = {}
-        for w in list(local.unifiedWorks) + list(remote.unifiedWorks):
-            key = (w.primarySource, w.primaryUrl)
-            existing = work_map.get(key)
-            if existing:
-                work_map[key] = merge_unified_work(existing, w)
-            else:
-                copied = SyncUnifiedWorkV1.from_dict(w.to_dict())
-                copied.sources.sort(key=lambda s: (s.priority, s.source, s.url))
-                work_map[key] = copied
-
-        surviving_works = []
-        surviving_work_tombstones: dict[tuple[int, str], int] = dict(work_tombstones)
-        for key in sorted(work_map.keys()):
-            work = work_map[key]
-            deleted_at = surviving_work_tombstones.get(key)
-            if deleted_at is not None and deleted_at > work.updatedAt:
-                continue
-            surviving_work_tombstones.pop(key, None)
-            surviving_works.append(work)
-        surviving_work_tombstones_list = [
-            SyncWorkTombstoneV1(
-                primarySource=k[0],
-                primaryUrl=k[1],
-                deletedAt=surviving_work_tombstones[k],
-                extra=work_tb_extra.get(k, {}),
-            )
-            for k in sorted(surviving_work_tombstones.keys())
-        ]
-
         bm_tombstones: dict[str, int] = {}
         bm_tb_extra: dict[str, dict[str, Any]] = {}
         for tb in list(local.deletedPanelBookmarks) + list(remote.deletedPanelBookmarks):
@@ -2035,10 +2070,12 @@ def merge_windows_with_remote(
 ) -> SyncEnvelopeV1:
     """Merge a Suwayomi-derived Windows envelope with a Drive envelope.
 
-    Preserves Android-only structures verbatim: unifiedWorks,
-    deletedUnifiedWorks, panelBookmarks, deletedPanelBookmarks, category
-    shelfKind/isHiddenVault, manga viewerFlags/chapterFlags,
-    extensionStorePriority, and unknown extra keys.
+    Preserves Android-only structures verbatim: panelBookmarks,
+    deletedPanelBookmarks, category shelfKind/isHiddenVault, manga
+    viewerFlags/chapterFlags, extensionStorePriority, and unknown extra keys.
+
+    Linked sources (unifiedWorks, deletedUnifiedWorks) are merged, not copied: the desktop app links
+    sources too, and reports its own links and removals in ``local``.
     """
     return merge_envelopes(
         local,
@@ -2047,6 +2084,7 @@ def merge_windows_with_remote(
         device_id=device_id,
         platform="windows",
         preserve_remote_android_only=True,
+        merge_unified_works=True,
     )
 
 

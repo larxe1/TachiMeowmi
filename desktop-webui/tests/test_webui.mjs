@@ -837,7 +837,8 @@ test('more.js enforces Keep-Drive-Copy policy and reader/manga expose Drive cont
     assert.match(readerJs, /Reading Online/);
     assert.match(readerJs, /tachimeowmi:driveProgress:/);
     assert.match(mangaJs, /data-cf="drive"/);
-    assert.match(mangaJs, /Read from Drive/);
+    // The reader picks the Drive copy by itself, so the chapter list carries no Drive reading button.
+    assert.doesNotMatch(mangaJs, /Read from Drive/);
     assert.match(mangaJs, /Back up to Drive/);
     assert.equal(/driveBridge\.deleteChapterBackup/.test(mangaJs), false, 'Local download delete must not auto-delete Drive copy');
 });
@@ -900,7 +901,7 @@ test('store appSettings and synopsesCache normalize values and dispatch settings
         assert.equal(defaults.showUnreadBadge, true);
         assert.equal(defaults.showDownloadBadge, true);
         assert.equal(defaults.contentFilterMode, 'safe');
-        assert.equal(defaults.preferredLanguage, 'all');
+        assert.equal(defaults.preferredLanguage, 'en');
         assert.equal(defaults.confirmMarkRead, false);
 
         const updated = store.setAppSettings({

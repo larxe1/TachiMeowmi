@@ -621,14 +621,14 @@ object MeowmiSyncMerger {
     ): SyncUnifiedWorkV1 {
         if (local.updatedAt > remote.updatedAt) {
             return local.copy(
-                sources = local.sources.sortedWith(
+                sources = withMissingTitlesFrom(local.sources, remote.sources).sortedWith(
                     compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
                 ),
             )
         }
         if (remote.updatedAt > local.updatedAt) {
             return remote.copy(
-                sources = remote.sources.sortedWith(
+                sources = withMissingTitlesFrom(remote.sources, local.sources).sortedWith(
                     compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
                 ),
             )
@@ -644,6 +644,7 @@ object MeowmiSyncMerger {
                     source = ws.source,
                     url = ws.url,
                     priority = minOf(prev.priority, ws.priority),
+                    title = preferNonBlankNullableMin(prev.title, ws.title),
                 )
             }
         }
@@ -657,6 +658,25 @@ object MeowmiSyncMerger {
                 compareBy<SyncWorkSourceV1>({ it.priority }, { it.source }, { it.url }),
             ),
         )
+    }
+
+    /**
+     * A linked title's name travels with the link so a device that never opened it can add it. The side
+     * whose links win may not know a name the other side does; the links stay the winner's, and only a
+     * missing name is filled in.
+     */
+    private fun withMissingTitlesFrom(
+        winner: List<SyncWorkSourceV1>,
+        other: List<SyncWorkSourceV1>,
+    ): List<SyncWorkSourceV1> {
+        if (winner.none { it.title.isNullOrBlank() }) return winner
+        val known = other
+            .filterNot { it.title.isNullOrBlank() }
+            .associate { (it.source to it.url) to it.title }
+        if (known.isEmpty()) return winner
+        return winner.map { ws ->
+            if (ws.title.isNullOrBlank()) ws.copy(title = known[ws.source to ws.url]) else ws
+        }
     }
 
     private fun mergePanelBookmarks(

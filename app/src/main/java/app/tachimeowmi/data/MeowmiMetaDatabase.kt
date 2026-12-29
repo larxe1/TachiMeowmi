@@ -92,6 +92,7 @@ internal interface MeowmiMetaStore {
     )
     fun updateWorkDownloadMode(workId: Long, mode: DownloadMode, now: Long)
     fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long)
+    fun touchWork(workId: Long, now: Long)
 
     fun getAllSourceHealth(): Map<Long, SourceHealthRecord>
     fun upsertSourceHealth(record: SourceHealthRecord)
@@ -233,6 +234,14 @@ class MeowmiMetaDatabase internal constructor(
         now: Long = System.currentTimeMillis(),
     ) = synchronized(lock) {
         store.updateWorkCheckAllSources(workId, enabled, now)
+    }
+
+    /** Records when the links of a work last changed, and changes nothing else about it. */
+    fun touchWork(
+        workId: Long,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        store.touchWork(workId, now)
     }
 
     fun getAllSourceHealth(): Map<Long, SourceHealthRecord> = synchronized(lock) {
@@ -903,6 +912,18 @@ private class SqliteMeowmiMetaStore(
     override fun updateWorkCheckAllSources(workId: Long, enabled: Boolean, now: Long) {
         val values = ContentValues().apply {
             put("check_all_sources", if (enabled) 1 else 0)
+            put("updated_at", now)
+        }
+        writableDatabase.update(
+            "meowmi_work",
+            values,
+            "work_id = ?",
+            arrayOf(workId.toString()),
+        )
+    }
+
+    override fun touchWork(workId: Long, now: Long) {
+        val values = ContentValues().apply {
             put("updated_at", now)
         }
         writableDatabase.update(
@@ -1640,6 +1661,12 @@ private class InMemoryMeowmiMetaStore : MeowmiMetaStore {
         val existing = works[workId] ?: return
         works[workId] = existing.copy(checkAllSources = enabled)
         workUpdatedAt[workId] = now
+    }
+
+    override fun touchWork(workId: Long, now: Long) {
+        if (workId in works) {
+            workUpdatedAt[workId] = now
+        }
     }
 
     override fun getAllSourceHealth(): Map<Long, SourceHealthRecord> = LinkedHashMap(sourceHealth)

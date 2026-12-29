@@ -149,6 +149,9 @@ import kotlin.time.Duration.Companion.seconds
 /** Titles whose scrambled chapter positions were already sent for repair in this app session. */
 private val chapterOrderRepairTried: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
+/** Linked sources that arrived through sync without chapters and were already read in this app session. */
+private val linkedChapterFetchTried: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
 @AssistedInject
 class MangaViewModel(
     @Assisted private val mangaId: Long,
@@ -257,6 +260,9 @@ class MangaViewModel(
 
     private val trackedMangaIds = MutableStateFlow(setOf(mangaId))
 
+    /** Counts up when the chapters of a linked source change behind the flows this screen follows. */
+    private val linkedSourcesRefresh = MutableStateFlow(0)
+
     private val _linkSearchState = MutableStateFlow(LinkSearchState())
     val linkSearchState: StateFlow<LinkSearchState> = _linkSearchState.asStateFlow()
 
@@ -293,7 +299,8 @@ class MangaViewModel(
         mangaAndChapters,
         meowmiMultiSourceRepository.worksFlow,
         meowmiSourceHealthTracker.healthFlow,
-    ) { primary, works, healthMap ->
+        linkedSourcesRefresh,
+    ) { primary, works, healthMap, _ ->
         buildMultiSourceUiData(primary, works, healthMap)
     }
         .onEach { data ->
@@ -467,6 +474,39 @@ class MangaViewModel(
             } else if (manga.description.isNullOrBlank()) {
                 triggerAutoSynopsisFetch(manga)
             }
+
+            fetchChaptersOfEmptyLinkedSources(loadedState)
+        }
+    }
+
+    /**
+     * A source linked on another device arrives through sync as a bare entry with no chapters, so the
+     * merged list would show nothing from it. Its chapters are read here when the title is opened, once
+     * per app session; a source that cannot be reached is tried again after the app restarts.
+     */
+    private suspend fun fetchChaptersOfEmptyLinkedSources(state: State.Success) {
+        val emptySources = state.linkedSources.filter { it.mangaId != mangaId && it.chapterCount == 0 }
+        var fetchedAny = false
+        for (linked in emptySources) {
+            if (!linkedChapterFetchTried.add(linked.mangaId)) continue
+            val linkedManga = getManga.await(linked.mangaId) ?: continue
+            val update = updateMangaFromRemote(
+                source = sourceManager.getOrStub(linkedManga.source),
+                manga = linkedManga,
+                fetchDetails = !linkedManga.initialized,
+                fetchChapters = true,
+                manualFetch = false,
+            )
+            val failure = update.exceptionOrNull()
+            if (failure is CancellationException) throw failure
+            if (failure != null) continue
+
+            // Chapters already read on the title count as read on the source that just got its list.
+            meowmiMultiSourceRepository.mirrorProgressWithPrimary(linked.mangaId)
+            fetchedAny = true
+        }
+        if (fetchedAny) {
+            linkedSourcesRefresh.update { it + 1 }
         }
     }
 

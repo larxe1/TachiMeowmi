@@ -144,6 +144,8 @@ data class SyncWorkSourceV1(
     val source: Long,
     val url: String,
     val priority: Int = 1,
+    /** The linked title's name, so a device that has never opened it can add it by name. */
+    val title: String? = null,
 )
 
 @Serializable

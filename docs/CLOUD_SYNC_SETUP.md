@@ -172,10 +172,11 @@ Run these commands from the repository root:
 
 Because Suwayomi-Server does not model every TachiMeowmi Android feature, the bridge preserves these fields verbatim during every merge:
 
-- Unified Multi-Source links (`unifiedWorks` and `deletedUnifiedWorks`)
 - Panel Bookmarks (`panelBookmarks` and `deletedPanelBookmarks`)
 - Category `shelfKind` and `isHiddenVault`
 - Manga `viewerFlags`, `chapterFlags`, and `tracks`
+
+Multi-source links (`unifiedWorks` and `deletedUnifiedWorks`) are not in that list: the desktop app can link, reorder, and unlink a title's sources too, so the bridge merges them with the phone's and the later change wins. See "Linked Sources" in `tools/windows-sync-bridge/README.md`.
 
 ---
 

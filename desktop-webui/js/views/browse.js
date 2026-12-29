@@ -6,6 +6,14 @@ import {
     resolveAssetUrl,
     vaultBridge,
 } from '../graphql.js';
+import {
+    ALL_LANGUAGES,
+    filterSourcesByLanguage,
+    languageGroupRank,
+    matchesLanguageChoice,
+    normalizeLanguageChoice,
+    sourceLanguageChoices,
+} from '../source-languages.js';
 import { store } from '../state.js';
 
 const KEIYOUSHI_STORE_URL = 'https://github.com/keiyoushi/extensions/raw/repo/index.pb';
@@ -168,6 +176,8 @@ export async function renderBrowseView(container, params = {}) {
     let globalSearchQuery = '';
     let globalResults = [];
     let globalSearching = false;
+    // Counts searches, so an answer that arrives late is dropped once a newer search has started.
+    let globalSearchSeq = 0;
 
     // Extensions tab state
     const initialSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
@@ -175,8 +185,25 @@ export async function renderBrowseView(container, params = {}) {
         ? initialSettings.contentFilterMode
         : 'safe';
     let extFilter = '';
-    const rawPrefLang = String(initialSettings?.preferredLanguage || 'all').trim();
-    let extLang = rawPrefLang && rawPrefLang.toLowerCase() !== 'all' ? rawPrefLang.toUpperCase() : 'all';
+    // The language chosen in Settings. It decides which sources are listed and searched, and presets
+    // the Extensions dropdown.
+    let sourceLanguage = normalizeLanguageChoice(initialSettings?.preferredLanguage);
+    // The Extensions dropdown: 'all' lists every language, otherwise an upper-case code ('ALL' is the
+    // multi-language entry).
+    let extLang = sourceLanguage === ALL_LANGUAGES ? 'all' : sourceLanguage.toUpperCase();
+
+    /** The sources listed and searched: the chosen language, multi-language ones and the local source. */
+    function getListedSources() {
+        return filterSourcesByLanguage(sources, sourceLanguage);
+    }
+
+    function matchesExtensionLanguage(ext) {
+        if (extLang === 'all') return true;
+        const code = (ext?.lang || 'other').toUpperCase();
+        if (extLang === 'ALL') return code === 'ALL';
+        // A multi-language extension carries the chosen language too, so it stays in the list.
+        return matchesLanguageChoice(code, extLang);
+    }
 
     function matchesContentFilter(ext) {
         const warning = String(ext?.contentWarning || '').toUpperCase();
@@ -192,10 +219,21 @@ export async function renderBrowseView(container, params = {}) {
         contentFilterMode = ['safe', 'mixed', 'all'].includes(next?.contentFilterMode)
             ? next.contentFilterMode
             : 'safe';
-        const nextLang = String(next?.preferredLanguage || 'all').trim();
-        extLang = nextLang && nextLang.toLowerCase() !== 'all' ? nextLang.toUpperCase() : 'all';
+        const nextLanguage = normalizeLanguageChoice(next?.preferredLanguage);
+        const languageChanged = nextLanguage !== sourceLanguage;
+        if (languageChanged) {
+            sourceLanguage = nextLanguage;
+            extLang = sourceLanguage === ALL_LANGUAGES ? 'all' : sourceLanguage.toUpperCase();
+        }
         if (activeTab === 'extensions') {
             void renderExtensionsTab(false);
+        } else if (languageChanged && activeTab === 'sources' && !selectedSource) {
+            // Results of a search belong to the sources that were listed when it ran.
+            globalSearchSeq += 1;
+            globalSearching = false;
+            globalSearchQuery = '';
+            globalResults = [];
+            void renderSourcesTab();
         }
     }
 
@@ -237,8 +275,9 @@ export async function renderBrowseView(container, params = {}) {
             }
         }
 
+        const { shown: listed, hiddenCount } = getListedSources();
         const q = sourceFilter.trim().toLowerCase();
-        const filtered = sources.filter((s) => {
+        const filtered = listed.filter((s) => {
             if (!q) return true;
             return `${s.displayName || ''} ${s.name || ''} ${s.lang || ''}`.toLowerCase().includes(q);
         });
@@ -246,27 +285,49 @@ export async function renderBrowseView(container, params = {}) {
         const byLang = new Map();
         for (const s of filtered) {
             const lang = languageLabel(s.lang);
-            if (!byLang.has(lang)) byLang.set(lang, []);
-            byLang.get(lang).push(s);
+            if (!byLang.has(lang)) byLang.set(lang, { rank: languageGroupRank(s.lang), list: [] });
+            byLang.get(lang).list.push(s);
         }
-        const sortedLangs = Array.from(byLang.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+        const everyLanguage = sourceLanguage === ALL_LANGUAGES;
+        // With one language chosen it leads, followed by the multi-language and local sources.
+        const sortedLangs = Array.from(byLang.entries())
+            .sort((a, b) => (everyLanguage ? 0 : a[1].rank - b[1].rank) || a[0].localeCompare(b[0]))
+            .map(([lang, group]) => [lang, group.list]);
         // A filter only earns its place once the list is long enough to scan.
-        const showSourceFilter = sources.length >= 8 || Boolean(q);
+        const showSourceFilter = listed.length >= 8 || Boolean(q);
+        const languageChoices = sourceLanguageChoices(sources, sourceLanguage);
+        // The picker appears once there is something to choose between, or something it is hiding.
+        const showLanguagePicker = hiddenCount > 0 || languageChoices.length > 1;
+        const chosenLanguageLabel = everyLanguage ? '' : languageLabel(sourceLanguage);
+        const chosenBase = sourceLanguage.split('-')[0];
+        const languageOptionsHtml = languageChoices
+            .map((code) => ({ code, label: languageLabel(code) }))
+            .sort((a, b) => a.label.localeCompare(b.label))
+            .map(({ code, label }) => {
+                const selected = !everyLanguage && code === chosenBase ? ' selected' : '';
+                return `<option value="${store.escapeHtml(code)}"${selected}>${store.escapeHtml(label)}</option>`;
+            })
+            .join('');
 
         body.innerHTML = `
           <form id="global-search-form" class="browse-search-bar">
             <label class="browse-search">
               <span class="browse-search-icon">${SEARCH_ICON}</span>
-              <input id="global-search-input" class="search-input" type="search" placeholder="Search every installed source" aria-label="Search every installed source" value="${store.escapeHtml(globalSearchQuery)}"/>
+              <input id="global-search-input" class="search-input" type="search" placeholder="Search every source below for a manga" aria-label="Search every listed source for a manga" value="${store.escapeHtml(globalSearchQuery)}"/>
             </label>
             <button type="submit" class="btn-primary"${globalSearching ? ' disabled' : ''}>${globalSearching ? 'Searching...' : 'Search All'}</button>
-            ${globalResults.length > 0 ? `<button type="button" class="btn-ghost" id="global-search-clear">Clear</button>` : ''}
+            <button type="button" class="btn-ghost" id="global-search-clear"${globalResults.length > 0 ? '' : ' hidden'}>Clear</button>
           </form>
           <div id="global-search-results" class="browse-global-results">${renderGlobalResultsHtml()}</div>
 
-          ${showSourceFilter ? `
+          ${showSourceFilter || showLanguagePicker ? `
             <div class="browse-filter-row">
-              <input id="source-filter-input" class="search-input" type="search" placeholder="Filter sources" aria-label="Filter sources" value="${store.escapeHtml(sourceFilter)}"/>
+              ${showSourceFilter ? `<input id="source-filter-input" class="search-input" type="search" placeholder="Filter sources" aria-label="Filter sources" value="${store.escapeHtml(sourceFilter)}"/>` : ''}
+              ${showLanguagePicker ? `
+                <select id="source-language-select" class="settings-select" aria-label="Source language">
+                  ${languageOptionsHtml}
+                  <option value="${ALL_LANGUAGES}"${everyLanguage ? ' selected' : ''}>All languages</option>
+                </select>` : ''}
             </div>` : ''}
 
           ${filtered.length === 0
@@ -276,7 +337,13 @@ export async function renderBrowseView(container, params = {}) {
                       <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Sources come from extensions.</p>
                       <button type="button" class="btn-primary" id="goto-extensions-btn">Open Extensions</button>
                     </div>`
-                  : `<div class="empty-state"><p style="margin:0;color:var(--ink-muted);font-size:14px;">No sources match.</p></div>`)
+                  : listed.length === 0
+                      ? `<div class="empty-state">
+                          <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No ${store.escapeHtml(chosenLanguageLabel)} sources installed</h3>
+                          <p class="tnum" style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">${hiddenCount} source${hiddenCount === 1 ? '' : 's'} in other languages ${hiddenCount === 1 ? 'is' : 'are'} hidden. Pick another language above, or install an extension.</p>
+                          <button type="button" class="btn-primary" id="goto-extensions-btn">Open Extensions</button>
+                        </div>`
+                      : `<div class="empty-state"><p style="margin:0;color:var(--ink-muted);font-size:14px;">No sources match.</p></div>`)
               : `<div class="browse-groups">${sortedLangs.map(([lang, list]) => `
                   <section class="browse-group">
                     <h2 class="more-group-label">${store.escapeHtml(lang)}</h2>
@@ -290,7 +357,9 @@ export async function renderBrowseView(container, params = {}) {
                           <span class="browse-row-chevron">${CHEVRON_ICON}</span>
                         </button>`).join('')}
                     </div>
-                  </section>`).join('')}</div>`}
+                  </section>`).join('')}
+                  ${hiddenCount > 0 ? `<p class="browse-note tnum">${hiddenCount} source${hiddenCount === 1 ? '' : 's'} in other languages ${hiddenCount === 1 ? 'is' : 'are'} hidden. Change the language above to see ${hiddenCount === 1 ? 'it' : 'them'}.</p>` : ''}
+                </div>`}
         `;
 
         body.querySelector('#goto-extensions-btn')?.addEventListener('click', () => {
@@ -309,54 +378,26 @@ export async function renderBrowseView(container, params = {}) {
             }
         });
 
+        body.querySelector('#source-language-select')?.addEventListener('change', (e) => {
+            const picked = normalizeLanguageChoice(e.target.value);
+            if (picked === sourceLanguage) return;
+            // Saved as a deliberate choice, so "All languages" stays chosen.
+            store.setAppSettings({ preferredLanguage: picked, sourceLanguageChosen: true });
+            // The settings event redraws the list; this covers a window that cannot deliver it.
+            onSettingsChanged();
+        });
+
         body.querySelector('#global-search-clear')?.addEventListener('click', () => {
+            globalSearchSeq += 1;
+            globalSearching = false;
             globalSearchQuery = '';
             globalResults = [];
             renderSourcesTab();
         });
 
-        body.querySelector('#global-search-form')?.addEventListener('submit', async (e) => {
+        body.querySelector('#global-search-form')?.addEventListener('submit', (e) => {
             e.preventDefault();
-            const qVal = body.querySelector('#global-search-input')?.value.trim() || '';
-            if (!qVal || sources.length === 0) return;
-            globalSearchQuery = qVal;
-            globalSearching = true;
-            globalResults = sources.map((s) => ({ source: s, status: 'loading', mangas: [], error: null }));
-            const resBox = body.querySelector('#global-search-results');
-            if (resBox) resBox.innerHTML = renderGlobalResultsHtml();
-
-            await Promise.allSettled(sources.map(async (s, i) => {
-                try {
-                    const data = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, qVal);
-                    if (destroyed) return;
-                    globalResults[i] = {
-                        source: s,
-                        status: 'done',
-                        mangas: (data?.mangas || []).slice(0, 8),
-                        error: null,
-                    };
-                } catch (err) {
-                    if (destroyed) return;
-                    globalResults[i] = {
-                        source: s,
-                        status: 'error',
-                        mangas: [],
-                        error: err?.message || 'Failed',
-                    };
-                }
-                const box = container.querySelector('#global-search-results');
-                if (box && !selectedSource && activeTab === 'sources') {
-                    box.innerHTML = renderGlobalResultsHtml();
-                }
-            }));
-            globalSearching = false;
-            if (!destroyed && !selectedSource && activeTab === 'sources') {
-                const submitBtn = container.querySelector('#global-search-form button[type="submit"]');
-                if (submitBtn) {
-                    submitBtn.disabled = false;
-                    submitBtn.textContent = 'Search All';
-                }
-            }
+            void runGlobalSearch(body.querySelector('#global-search-input')?.value || '');
         });
 
         body.querySelectorAll('[data-open-source]').forEach((row) => {
@@ -373,6 +414,48 @@ export async function renderBrowseView(container, params = {}) {
                 loadSourcePage(true);
             });
         });
+    }
+
+    function paintGlobalSearch() {
+        if (destroyed || selectedSource || activeTab !== 'sources') return;
+        const box = container.querySelector('#global-search-results');
+        if (box) box.innerHTML = renderGlobalResultsHtml();
+        const submitBtn = container.querySelector('#global-search-form button[type="submit"]');
+        if (submitBtn) {
+            submitBtn.disabled = globalSearching;
+            submitBtn.textContent = globalSearching ? 'Searching...' : 'Search All';
+        }
+        const clearBtn = container.querySelector('#global-search-clear');
+        if (clearBtn) clearBtn.hidden = globalResults.length === 0;
+    }
+
+    /** Searches every listed source for a title. Home sends its search box here too. */
+    async function runGlobalSearch(rawQuery) {
+        const qVal = String(rawQuery || '').trim();
+        const targets = getListedSources().shown;
+        if (!qVal || targets.length === 0) return;
+        const seq = ++globalSearchSeq;
+        globalSearchQuery = qVal;
+        globalSearching = true;
+        globalResults = targets.map((s) => ({ source: s, status: 'loading', mangas: [], error: null }));
+        paintGlobalSearch();
+
+        await Promise.allSettled(targets.map(async (s, i) => {
+            let entry;
+            try {
+                const data = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, qVal);
+                entry = { source: s, status: 'done', mangas: (data?.mangas || []).slice(0, 8), error: null };
+            } catch (err) {
+                entry = { source: s, status: 'error', mangas: [], error: err?.message || 'Failed' };
+            }
+            // A newer search, or a cleared one, owns the results now.
+            if (destroyed || seq !== globalSearchSeq) return;
+            globalResults[i] = entry;
+            paintGlobalSearch();
+        }));
+        if (destroyed || seq !== globalSearchSeq) return;
+        globalSearching = false;
+        paintGlobalSearch();
     }
 
     function renderGlobalResultsHtml() {
@@ -570,15 +653,16 @@ export async function renderBrowseView(container, params = {}) {
 
         const filtered = extensions.filter((e) => {
             if (!matchesContentFilter(e)) return false;
-            if (extLang !== 'all' && (e.lang || 'other').toUpperCase() !== extLang) return false;
             if (q && !`${e.name || ''} ${e.pkgName || ''} ${e.lang || ''}`.toLowerCase().includes(q)) return false;
             return true;
         });
         const hiddenByContentCount = extensions.filter((e) => !matchesContentFilter(e)).length;
 
+        // What is installed is always listed, so it can be updated or removed whatever its language.
+        // The language only narrows what is offered for install.
         const updatesList = filtered.filter((e) => e.isInstalled && e.hasUpdate);
         const installedList = filtered.filter((e) => e.isInstalled && !e.hasUpdate);
-        const availableList = filtered.filter((e) => !e.isInstalled);
+        const availableList = filtered.filter((e) => !e.isInstalled && matchesExtensionLanguage(e));
 
         body.innerHTML = `
           <div class="browse-groups">
@@ -871,7 +955,7 @@ export async function renderBrowseView(container, params = {}) {
 
     async function runMigrateSearch() {
         if (!migrateManga || !migrateQuery.trim()) return;
-        const targets = sources.filter((s) => String(s.id) !== String(migrateManga.sourceId));
+        const targets = getListedSources().shown.filter((s) => String(s.id) !== String(migrateManga.sourceId));
         if (!targets.length) {
             store.showToast('Install another source to search alternatives.', 'info');
             return;
@@ -903,7 +987,7 @@ export async function renderBrowseView(container, params = {}) {
 
     // Main Shell
     container.innerHTML = `
-      <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <div class="page-header browse-header">
         <h1 style="margin:0;">Browse</h1>
         <div class="pill-tabs" id="browse-main-tabs" role="tablist" aria-label="Browse sections">
           <button type="button" class="pill-tab${activeTab === 'sources' ? ' active' : ''}" data-tab="sources">Sources</button>
@@ -942,6 +1026,9 @@ export async function renderBrowseView(container, params = {}) {
     } else if (activeTab === 'migrate') {
         await renderMigrateTab();
     } else {
+        const openingQuery = params?.sourceId ? '' : String(params?.query || '').trim();
+        // Set first, so the search box is drawn already holding what Home sent.
+        if (openingQuery) globalSearchQuery = openingQuery;
         await renderSourcesTab();
         if (params?.sourceId && sources.length > 0) {
             const match = sources.find((s) => String(s.id) === String(params.sourceId));
@@ -954,6 +1041,9 @@ export async function renderBrowseView(container, params = {}) {
                 sourceHasNext = false;
                 await loadSourcePage(true);
             }
+        } else if (openingQuery) {
+            // Home sends what was typed in its search box here. Not awaited: results fill in as they arrive.
+            void runGlobalSearch(openingQuery);
         }
     }
 

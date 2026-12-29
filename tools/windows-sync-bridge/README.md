@@ -50,10 +50,25 @@ See `START-HERE.txt` for the portable zip quick-start sheet.
 
 The bridge never strips or overwrites Android-only sync structures when merging with Suwayomi:
 
-- `unifiedWorks` and `deletedUnifiedWorks`
 - `panelBookmarks` and `deletedPanelBookmarks`
 - Category `shelfKind` and `isHiddenVault`
 - Manga `viewerFlags`, `chapterFlags`, and `tracks`
+
+## Linked Sources
+
+A title can be read from several sources (`unifiedWorks`). The phone and the desktop app can both
+link, reorder and unlink them, so the bridge merges them instead of copying the phone's:
+
+- The desktop app keeps a title's links in the entry's notes on Suwayomi, under `meowmi.linkedSources`.
+  The bridge reads that note into `unifiedWorks`, and writes links made on the phone back into it.
+- The later change to a title's links wins. A removal is only sent when the desktop app recorded one
+  (`deletedUnifiedWorks`); a title that simply has no note removes nothing.
+- Links end on this PC when the merge carries a later removal, or a later copy of the title with every
+  other source unlinked. The phone reports its last link being removed the second way.
+- A linked title's name travels with the link (`title` on a source), so a device that has never opened
+  it can add it by name. The side whose links win keeps a name only the other side knows.
+- The bridge never creates the linked titles on Suwayomi. The desktop app finds them, or searches
+  their source for them, when the title is opened.
 
 ## Tests
 

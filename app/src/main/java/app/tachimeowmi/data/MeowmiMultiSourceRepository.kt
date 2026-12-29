@@ -25,6 +25,12 @@ import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.domain.track.interactor.UpsertTrack
 import kotlin.time.Clock
 
+/** One source of a work that arrived through sync, already matched to an entry on this device. */
+data class SyncedWorkSource(
+    val mangaId: Long,
+    val sourceId: Long,
+)
+
 @Inject
 @SingleIn(AppScope::class)
 class MeowmiMultiSourceRepository(
@@ -61,16 +67,37 @@ class MeowmiMultiSourceRepository(
         secondaryMangaId: Long,
         secondarySourceId: Long,
     ): UnifiedWork = mutationMutex.withLock {
+        val work = linkSourceLocked(
+            primaryMangaId = primaryMangaId,
+            secondaryMangaId = secondaryMangaId,
+            secondarySourceId = secondarySourceId,
+            stamp = System.currentTimeMillis(),
+        )
+        refreshWorks()
+        work
+    }
+
+    /**
+     * Links [secondaryMangaId] under the work [primaryMangaId] belongs to, creating that work when there
+     * is none. [stamp] becomes the time of the change only when a link was really added or corrected, so
+     * repeating a link that already exists never looks like a new edit to sync.
+     */
+    private suspend fun linkSourceLocked(
+        primaryMangaId: Long,
+        secondaryMangaId: Long,
+        secondarySourceId: Long,
+        stamp: Long,
+    ): UnifiedWork {
         val primaryManga = getManga.await(primaryMangaId)
         val existingWork = database.getWorkByMangaId(primaryMangaId)
         val work = existingWork ?: database.createWork(
             primaryMangaId = primaryMangaId,
             primarySourceId = primaryManga?.source ?: 0L,
+            now = stamp,
         )
 
         if (secondaryMangaId == primaryMangaId) {
-            refreshWorks()
-            return@withLock database.getWorkById(work.workId) ?: work
+            return database.getWorkById(work.workId) ?: work
         }
 
         // If secondary was previously attached to a different work, detach it cleanly without deleting downloads.
@@ -91,8 +118,10 @@ class MeowmiMultiSourceRepository(
                     priority = nextPriority,
                 ),
             )
+            database.touchWork(currentWork.workId, stamp)
         } else if (existingLink.sourceId != secondarySourceId) {
             database.upsertWorkSourceLink(existingLink.copy(sourceId = secondarySourceId))
+            database.touchWork(currentWork.workId, stamp)
         }
 
         // Secondary manga stays non-favorite so the library never shows duplicate cards; downloads stay untouched.
@@ -113,8 +142,7 @@ class MeowmiMultiSourceRepository(
             secondMangaId = secondaryMangaId,
         )
 
-        refreshWorks()
-        database.getWorkById(currentWork.workId) ?: currentWork
+        return database.getWorkById(currentWork.workId) ?: currentWork
     }
 
     suspend fun unlinkSource(workId: Long, mangaId: Long) = mutationMutex.withLock {
@@ -123,7 +151,17 @@ class MeowmiMultiSourceRepository(
     }
 
     suspend fun reorderSources(workId: Long, orderedMangaIds: List<Long>): UnifiedWork? = mutationMutex.withLock {
-        val work = database.getWorkById(workId) ?: return@withLock null
+        val reordered = reorderSourcesLocked(workId, orderedMangaIds, System.currentTimeMillis())
+        refreshWorks()
+        reordered
+    }
+
+    private suspend fun reorderSourcesLocked(
+        workId: Long,
+        orderedMangaIds: List<Long>,
+        stamp: Long,
+    ): UnifiedWork? {
+        val work = database.getWorkById(workId) ?: return null
         val existingIds = work.sources.map { it.mangaId }.toSet()
         val sanitizedOrder = buildList {
             for (id in orderedMangaIds) {
@@ -137,7 +175,7 @@ class MeowmiMultiSourceRepository(
                 }
             }
         }
-        if (sanitizedOrder.isEmpty()) return@withLock work
+        if (sanitizedOrder.isEmpty()) return work
 
         val newPrimaryMangaId = sanitizedOrder.first()
         if (newPrimaryMangaId != work.primaryMangaId) {
@@ -151,9 +189,9 @@ class MeowmiMultiSourceRepository(
             workId = workId,
             primaryMangaId = newPrimaryMangaId,
             orderedMangaIds = sanitizedOrder,
+            now = stamp,
         )
-        refreshWorks()
-        database.getWorkById(workId)
+        return database.getWorkById(workId)
     }
 
     suspend fun setDownloadMode(workId: Long, mode: DownloadMode) = mutationMutex.withLock {
@@ -164,6 +202,113 @@ class MeowmiMultiSourceRepository(
     suspend fun setCheckAllSources(workId: Long, enabled: Boolean) = mutationMutex.withLock {
         database.updateWorkCheckAllSources(workId, enabled)
         refreshWorks()
+    }
+
+    /**
+     * Makes the links of a title match a work that arrived through sync.
+     *
+     * [primary] leads the work and [backups] follow in priority order. Sources that are missing are
+     * linked, the order is taken over (a source promoted on another device is promoted here the same
+     * lossless way), and sources the work no longer lists are unlinked unless [keepLinked] holds one
+     * back. The work then carries [updatedAt], the time of the change it came from, not the time it was
+     * applied: an applied sync that looked like a fresh local edit would beat a change another device
+     * made in between.
+     *
+     * The local work that is carried on is the one [primary] already belongs to, or else one led by a
+     * source now listed as a backup, which is how a promotion made elsewhere arrives. Nothing is applied
+     * when [primary] sits in a work led by a title this work does not list, or over a local edit newer
+     * than [updatedAt]; a later sync settles those. Until the last step the work keeps its earlier
+     * time, so an apply interrupted halfway is simply applied again.
+     *
+     * @return the work as it stands afterwards, or null when nothing was applied.
+     */
+    suspend fun applySyncedWork(
+        primary: SyncedWorkSource,
+        backups: List<SyncedWorkSource>,
+        downloadMode: DownloadMode,
+        checkAllSources: Boolean,
+        updatedAt: Long,
+        keepLinked: suspend (WorkSourceLink) -> Boolean = { false },
+    ): UnifiedWork? = mutationMutex.withLock {
+        val wanted = buildList {
+            add(primary)
+            for (backup in backups) {
+                if (none { it.mangaId == backup.mangaId }) add(backup)
+            }
+        }
+        val wantedIds = wanted.map { it.mangaId }
+
+        val ownWork = database.getWorkByMangaId(primary.mangaId)
+        if (ownWork != null && ownWork.primaryMangaId !in wantedIds) return@withLock null
+        val existing = ownWork ?: wantedIds.drop(1).firstNotNullOfOrNull { mangaId ->
+            database.getWorkByMangaId(mangaId)?.takeIf { it.primaryMangaId == mangaId }
+        }
+        if (existing == null && wanted.size < 2) return@withLock null
+
+        val previousStamp = existing?.let { database.getWorkUpdatedAtMap()[it.workId] }
+        if (existing?.primaryMangaId == primary.mangaId && previousStamp != null && previousStamp > updatedAt) {
+            return@withLock null
+        }
+        val interimStamp = if (previousStamp == null) updatedAt else minOf(previousStamp, updatedAt)
+
+        val anchorMangaId = existing?.primaryMangaId ?: primary.mangaId
+        for (source in wanted) {
+            if (source.mangaId == anchorMangaId) continue
+            linkSourceLocked(
+                primaryMangaId = anchorMangaId,
+                secondaryMangaId = source.mangaId,
+                secondarySourceId = source.sourceId,
+                stamp = interimStamp,
+            )
+        }
+
+        val workId = database.getWorkByMangaId(primary.mangaId)?.workId ?: return@withLock null
+        val reordered = reorderSourcesLocked(workId, wantedIds, interimStamp) ?: return@withLock null
+        for (link in reordered.sources) {
+            if (link.mangaId !in wantedIds && !keepLinked(link)) {
+                unlinkSourceLocked(workId, link.mangaId, interimStamp)
+            }
+        }
+        database.updateWorkDownloadMode(workId, downloadMode, interimStamp)
+        database.updateWorkCheckAllSources(workId, checkAllSources, interimStamp)
+        database.touchWork(workId, updatedAt)
+        refreshWorks()
+        database.getWorkById(workId)
+    }
+
+    /**
+     * Ends every link of the work led by [primaryMangaId] after another device ended them. The title
+     * itself stays in the library exactly as it is; only its linked sources are let go, and nothing
+     * they downloaded is deleted. A work changed here after [deletedAt] is kept, and so is a work the
+     * title is merely one linked source of.
+     *
+     * @return whether a work was dissolved.
+     */
+    suspend fun dissolveWork(primaryMangaId: Long, deletedAt: Long): Boolean = mutationMutex.withLock {
+        val work = database.getWorkByMangaId(primaryMangaId) ?: return@withLock false
+        if (work.primaryMangaId != primaryMangaId) return@withLock false
+        val changedAt = database.getWorkUpdatedAtMap()[work.workId] ?: 0L
+        if (changedAt > deletedAt) return@withLock false
+        for (link in work.sources) {
+            database.deleteWorkSourceLink(work.workId, link.mangaId)
+        }
+        database.deleteWork(work.workId)
+        refreshWorks()
+        true
+    }
+
+    /**
+     * Carries read marks, bookmarks and page positions between a linked source and the title leading its
+     * work. Needed once a linked source that arrived through sync has had its chapters read from the
+     * source: there was nothing to match when the link itself was applied.
+     */
+    suspend fun mirrorProgressWithPrimary(linkedMangaId: Long) = mutationMutex.withLock {
+        val work = database.getWorkByMangaId(linkedMangaId) ?: return@withLock
+        if (work.primaryMangaId == linkedMangaId) return@withLock
+        mirrorChapterProgressBidirectionally(
+            firstMangaId = work.primaryMangaId,
+            secondMangaId = linkedMangaId,
+        )
     }
 
     suspend fun syncReadProgressAcrossWork(
@@ -206,7 +351,11 @@ class MeowmiMultiSourceRepository(
         }
     }
 
-    private suspend fun unlinkSourceLocked(workId: Long, mangaId: Long) {
+    private suspend fun unlinkSourceLocked(
+        workId: Long,
+        mangaId: Long,
+        stamp: Long = System.currentTimeMillis(),
+    ) {
         val work = database.getWorkById(workId) ?: return
         val remaining = work.sources
             .filterNot { it.mangaId == mangaId }
@@ -227,6 +376,7 @@ class MeowmiMultiSourceRepository(
                 workId = workId,
                 primaryMangaId = nextPrimaryId,
                 orderedMangaIds = remaining.map { it.mangaId },
+                now = stamp,
             )
         }
 
@@ -237,6 +387,7 @@ class MeowmiMultiSourceRepository(
             workId = workId,
             primaryMangaId = updatedPrimary,
             orderedMangaIds = remaining.map { it.mangaId },
+            now = stamp,
         )
     }
 

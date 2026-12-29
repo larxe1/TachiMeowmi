@@ -32,7 +32,10 @@ const DEFAULT_APP_SETTINGS = Object.freeze({
     showUnreadBadge: true,
     showDownloadBadge: true,
     contentFilterMode: 'safe',
-    preferredLanguage: 'all',
+    // The language of the sources and extensions Browse lists; 'all' lists every language.
+    preferredLanguage: 'en',
+    // True once the language was picked by hand, so a saved 'all' is a decision and not the old default.
+    sourceLanguageChosen: false,
     confirmMarkRead: false,
 });
 
@@ -77,6 +80,10 @@ function normalizeAppSettings(raw) {
     const sort = String(src.libraryDefaultSort ?? '');
     const filter = String(src.contentFilterMode ?? '').toLowerCase();
     const lang = typeof src.preferredLanguage === 'string' ? src.preferredLanguage.trim().toLowerCase() : '';
+    const sourceLanguageChosen = src.sourceLanguageChosen === true;
+    // 'all' used to be the saved default and only preset the Extensions dropdown. It now decides which
+    // sources are listed, so an 'all' nobody picked by hand is read as the new default.
+    const savedLanguage = lang === 'all' && !sourceLanguageChosen ? '' : lang;
     return {
         incognitoMode: src.incognitoMode !== undefined
             ? Boolean(src.incognitoMode)
@@ -96,7 +103,8 @@ function normalizeAppSettings(raw) {
             ? Boolean(src.showDownloadBadge)
             : DEFAULT_APP_SETTINGS.showDownloadBadge,
         contentFilterMode: VALID_CONTENT_FILTERS.has(filter) ? filter : DEFAULT_APP_SETTINGS.contentFilterMode,
-        preferredLanguage: lang || DEFAULT_APP_SETTINGS.preferredLanguage,
+        preferredLanguage: savedLanguage || DEFAULT_APP_SETTINGS.preferredLanguage,
+        sourceLanguageChosen,
         confirmMarkRead: src.confirmMarkRead !== undefined
             ? Boolean(src.confirmMarkRead)
             : DEFAULT_APP_SETTINGS.confirmMarkRead,

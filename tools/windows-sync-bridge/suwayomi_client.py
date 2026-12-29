@@ -35,6 +35,9 @@ from sync_merger import (
     SyncMangaV1,
     SyncSourceV1,
     SyncTrackV1,
+    SyncUnifiedWorkV1,
+    SyncWorkSourceV1,
+    SyncWorkTombstoneV1,
     normalize_pkg_name,
     normalize_repo_url,
 )
@@ -472,6 +475,23 @@ class SuwayomiChapter:
 
 
 @dataclass
+class LinkedSourcesNote:
+    """The sources a library title is read from, as the desktop app saves them with the title.
+
+    ``sources`` lists (source id, url, title) in reading order, the title's own entry first. Fewer
+    than two means the title is not linked, and ``updated_at_ms`` is then when its links ended.
+    ``retired`` lists (source id, url, retired-at ms) for entries that used to be the title's own
+    entry, before another source was moved to the top or the title was migrated.
+    """
+
+    updated_at_ms: int = 0
+    download_mode: str = "WATERFALL_FAILOVER"
+    check_all_sources: bool = False
+    sources: list[tuple[int, str, str]] = field(default_factory=list)
+    retired: list[tuple[int, str, int]] = field(default_factory=list)
+
+
+@dataclass
 class SuwayomiManga:
     id: int
     source_id: int
@@ -497,6 +517,11 @@ class SuwayomiManga:
     chapter_group_choice_at_ms: int = 0
     # False when the engine did not report the entry's notes, so the choice is unknown, not absent.
     chapter_group_choice_known: bool = False
+    # The other sources the title is read from, as the desktop app keeps them in the entry's notes.
+    # None while the title was never linked on this PC.
+    linked_sources: LinkedSourcesNote | None = None
+    # False when the engine did not report the entry's notes, so the links are unknown, not absent.
+    linked_sources_known: bool = False
 
 
 class MangaPresenceStatus(str, Enum):
@@ -690,6 +715,252 @@ def plan_chapter_group_choice_updates(
         if is_newer or settled_tie:
             updates.append((lm.id, sm.chapterGroupChoice, chosen_at))
     return updates
+
+
+# Where the desktop app keeps the other sources a title is read from (see
+# desktop-webui/js/linked-sources.js, which reads and writes the same note).
+LINKED_SOURCES_META_KEY = "meowmi.linkedSources"
+LINKED_SOURCES_DOWNLOAD_MODES = ("WATERFALL_FAILOVER", "SPREAD_ANTI_THROTTLE")
+# The engine keeps a note in a short text column. A note that would not fit is written without the
+# titles, which are only there to find a linked title on a PC that has not seen it yet.
+LINKED_SOURCES_NOTE_MAX_LENGTH = 3500
+
+
+def _linked_source_identity(item: Any) -> tuple[int, str] | None:
+    if not isinstance(item, dict):
+        return None
+    source_id = _parse_strict_int64(item.get("s"))
+    url = item.get("u")
+    if source_id is None or not isinstance(url, str) or not url:
+        return None
+    return source_id, url
+
+
+def parse_linked_sources(node: dict[str, Any]) -> tuple[LinkedSourcesNote | None, bool]:
+    """Read (note, known) from a manga node's ``meta`` list. A note that cannot be read counts as none."""
+    raw_meta = node.get("meta")
+    if not isinstance(raw_meta, list):
+        return None, False
+    value: str | None = None
+    for item in raw_meta:
+        if (
+            isinstance(item, dict)
+            and item.get("key") == LINKED_SOURCES_META_KEY
+            and isinstance(item.get("value"), str)
+        ):
+            value = item["value"]
+    if value is None or not value.strip():
+        return None, True
+    try:
+        raw = json.loads(value)
+    except ValueError:
+        return None, True
+    if not isinstance(raw, dict):
+        return None, True
+
+    sources: list[tuple[int, str, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for item in raw.get("src") if isinstance(raw.get("src"), list) else []:
+        identity = _linked_source_identity(item)
+        if identity is None or identity in seen:
+            continue
+        seen.add(identity)
+        title = item.get("t")
+        sources.append((identity[0], identity[1], title.strip() if isinstance(title, str) else ""))
+
+    retired: dict[tuple[int, str], int] = {}
+    for item in raw.get("gone") if isinstance(raw.get("gone"), list) else []:
+        identity = _linked_source_identity(item)
+        retired_at = _parse_strict_int64(item.get("at")) if isinstance(item, dict) else None
+        if identity is None or retired_at is None or retired_at <= 0:
+            continue
+        retired[identity] = max(retired.get(identity, 0), retired_at)
+
+    mode = raw.get("mode")
+    return (
+        LinkedSourcesNote(
+            updated_at_ms=max(0, _parse_strict_int64(raw.get("at")) or 0),
+            download_mode=mode if mode in LINKED_SOURCES_DOWNLOAD_MODES else LINKED_SOURCES_DOWNLOAD_MODES[0],
+            check_all_sources=raw.get("all") is True,
+            sources=sources,
+            retired=[(key[0], key[1], retired[key]) for key in sorted(retired)],
+        ),
+        True,
+    )
+
+
+def serialize_linked_sources(note: LinkedSourcesNote) -> str:
+    """The note to store for ``note``, in the form the desktop app reads."""
+
+    def build(with_titles: bool) -> str:
+        return json.dumps(
+            {
+                "v": 1,
+                "at": int(note.updated_at_ms),
+                "mode": note.download_mode,
+                "all": bool(note.check_all_sources),
+                # Source ids are 64-bit numbers, which the desktop app can only keep exact as text.
+                "src": [
+                    {"s": str(source_id), "u": url, "t": title}
+                    if with_titles and title
+                    else {"s": str(source_id), "u": url}
+                    for source_id, url, title in note.sources
+                ],
+                "gone": [
+                    {"s": str(source_id), "u": url, "at": int(retired_at)}
+                    for source_id, url, retired_at in note.retired
+                ],
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    full = build(True)
+    return full if len(full) <= LINKED_SOURCES_NOTE_MAX_LENGTH else build(False)
+
+
+def _is_linked_title(manga: SuwayomiManga) -> bool:
+    """True when the entry's note links it to other sources, with itself as the first source."""
+    note = manga.linked_sources
+    return note is not None and len(note.sources) >= 2 and note.sources[0][:2] == (manga.source_id, manga.url)
+
+
+def build_linked_sources_for_envelope(
+    library: SuwayomiLibraryData,
+) -> tuple[list[SyncUnifiedWorkV1], list[SyncWorkTombstoneV1]]:
+    """This PC's linked sources and the removals it recorded, as the sync file carries them.
+
+    A removal is only ever one the desktop app wrote down: links that ended on a title, or an entry
+    that stopped being a title's own. A title with no note says nothing, so nothing is removed for it.
+    """
+    works: list[SyncUnifiedWorkV1] = []
+    removed: dict[tuple[int, str], int] = {}
+    for manga in library.mangas:
+        note = manga.linked_sources
+        if note is None or not manga.in_library:
+            continue
+        own = (manga.source_id, manga.url)
+        if _is_linked_title(manga):
+            works.append(
+                SyncUnifiedWorkV1(
+                    primarySource=manga.source_id,
+                    primaryUrl=manga.url,
+                    downloadMode=note.download_mode,
+                    checkAllSources=note.check_all_sources,
+                    updatedAt=note.updated_at_ms,
+                    sources=[
+                        SyncWorkSourceV1(
+                            source=source_id,
+                            url=url,
+                            priority=index,
+                            extra={"title": title} if title else {},
+                        )
+                        for index, (source_id, url, title) in enumerate(note.sources)
+                    ],
+                )
+            )
+        elif len(note.sources) < 2 and note.updated_at_ms > 0:
+            removed[own] = max(removed.get(own, 0), note.updated_at_ms)
+        for source_id, url, retired_at in note.retired:
+            if retired_at > 0:
+                removed[(source_id, url)] = max(removed.get((source_id, url), 0), retired_at)
+    tombstones = [
+        SyncWorkTombstoneV1(primarySource=key[0], primaryUrl=key[1], deletedAt=removed[key])
+        for key in sorted(removed)
+    ]
+    return works, tombstones
+
+
+def plan_linked_source_updates(
+    library: SuwayomiLibraryData,
+    merged: SyncEnvelopeV1,
+) -> list[tuple[int, str]]:
+    """List (manga id, note) for library titles whose merged linked sources differ from the engine's.
+
+    The merge already weighed this PC's own links, so a merged set is written when it is newer, or
+    equally old but different (a tie the merge settled). Links end on this PC only when the merge
+    carries a removal later than them, or a later copy of the title with every other source unlinked,
+    which is how the phone reports its last link being removed. A title the other side simply does not
+    mention keeps its links. A title whose notes the engine did not report is skipped, because its
+    links are unknown.
+
+    Only the note is written. The engine's entries for the linked titles are found, or created by a
+    search of their source, when the desktop app opens the title.
+    """
+    works = {(w.primarySource, w.primaryUrl): w for w in merged.unifiedWorks}
+    removed_at_by_key = {(tb.primarySource, tb.primaryUrl): tb.deletedAt for tb in merged.deletedUnifiedWorks}
+    updates: list[tuple[int, str]] = []
+    for manga in library.mangas:
+        if not manga.in_library or not manga.linked_sources_known:
+            continue
+        own = (manga.source_id, manga.url)
+        note = manga.linked_sources
+        linked_here = _is_linked_title(manga)
+        local_at = note.updated_at_ms if note is not None else 0
+
+        work = works.get(own)
+        if work is not None:
+            backups: list[SyncWorkSourceV1] = []
+            seen = {own}
+            for src in sorted(work.sources, key=lambda s: (s.priority, s.source, s.url)):
+                if (src.source, src.url) not in seen:
+                    seen.add((src.source, src.url))
+                    backups.append(src)
+            if work.updatedAt < local_at:
+                continue
+            if not backups:
+                if linked_here and work.updatedAt > local_at:
+                    updates.append((manga.id, _ended_links_note(note, work.updatedAt)))
+                continue
+            # A title travels with a link so a device that never saw the linked entry can search for it.
+            # The phone's copy of a link may not carry one; the title this PC already knows is kept then.
+            titles = {(s, u): t for s, u, t in (note.sources if note is not None else []) if t}
+            for src in work.sources:
+                sent_title = str(src.extra.get("title") or "").strip()
+                if sent_title:
+                    titles[(src.source, src.url)] = sent_title
+
+            mode = (
+                work.downloadMode
+                if work.downloadMode in LINKED_SOURCES_DOWNLOAD_MODES
+                else LINKED_SOURCES_DOWNLOAD_MODES[0]
+            )
+            wanted = LinkedSourcesNote(
+                updated_at_ms=work.updatedAt,
+                download_mode=mode,
+                check_all_sources=work.checkAllSources,
+                sources=[(own[0], own[1], titles.get(own) or manga.title)]
+                + [(src.source, src.url, titles.get((src.source, src.url), "")) for src in backups],
+                retired=list(note.retired) if note is not None else [],
+            )
+            unchanged = (
+                linked_here
+                and work.updatedAt == local_at
+                and [s[:2] for s in note.sources] == [s[:2] for s in wanted.sources]
+                and note.download_mode == wanted.download_mode
+                and note.check_all_sources == wanted.check_all_sources
+            )
+            if not unchanged:
+                updates.append((manga.id, serialize_linked_sources(wanted)))
+            continue
+
+        removed_at = removed_at_by_key.get(own)
+        if linked_here and removed_at is not None and removed_at > local_at:
+            updates.append((manga.id, _ended_links_note(note, removed_at)))
+    return updates
+
+
+def _ended_links_note(note: LinkedSourcesNote, ended_at_ms: int) -> str:
+    """The note of a title whose links ended at ``ended_at_ms``; its settings and history stay."""
+    return serialize_linked_sources(
+        LinkedSourcesNote(
+            updated_at_ms=ended_at_ms,
+            download_mode=note.download_mode,
+            check_all_sources=note.check_all_sources,
+            sources=[],
+            retired=list(note.retired),
+        )
+    )
 
 
 def _manga_meta_sig(manga: SyncMangaV1) -> dict[str, Any]:
@@ -1016,6 +1287,7 @@ def parse_library_response(
             genres = [str(g) for g in raw_genre if g is not None] if isinstance(raw_genre, list) else []
             source_name = str(source_obj.get("name") or "")
             group_choice, group_choice_at_ms, group_choice_known = parse_chapter_group_choice(node)
+            linked_sources, linked_sources_known = parse_linked_sources(node)
 
             mangas.append(
                 SuwayomiManga(
@@ -1040,6 +1312,8 @@ def parse_library_response(
                     chapter_group_choice=group_choice,
                     chapter_group_choice_at_ms=group_choice_at_ms,
                     chapter_group_choice_known=group_choice_known,
+                    linked_sources=linked_sources,
+                    linked_sources_known=linked_sources_known,
                 )
             )
 
@@ -1325,6 +1599,8 @@ def build_local_envelope(
                 SyncMangaTombstoneV1(source=_to_int64(src_str), url=url, deletedAt=ts)
             )
 
+    unified_works, deleted_unified_works = build_linked_sources_for_envelope(library)
+
     return SyncEnvelopeV1(
         schemaVersion=1,
         updatedAt=ts,
@@ -1334,6 +1610,8 @@ def build_local_envelope(
         deletedCategories=deleted_categories,
         manga=sync_manga,
         deletedManga=deleted_manga,
+        unifiedWorks=unified_works,
+        deletedUnifiedWorks=deleted_unified_works,
         extensionRepos=sync_repos,
         deletedExtensionRepos=deleted_repos,
         extensions=sync_exts,
@@ -2712,6 +2990,23 @@ class SuwayomiClient:
                     },
                 },
             },
+        )
+
+    def set_linked_sources(self, manga_id: int, note: str) -> None:
+        """Store the sources a title is read from in the entry's notes, where the desktop app reads them."""
+        self._ensure_ui_login()
+        mutation = """
+        mutation SetLinkedSources($input: SetMangaMetaInput!) {
+          setMangaMeta(input: $input) {
+            meta {
+              key
+            }
+          }
+        }
+        """
+        self._post_graphql(
+            mutation,
+            {"input": {"meta": {"mangaId": manga_id, "key": LINKED_SOURCES_META_KEY, "value": note}}},
         )
 
     def set_manga_in_library(self, manga_id: int, in_library: bool) -> None:

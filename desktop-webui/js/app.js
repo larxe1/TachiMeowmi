@@ -56,7 +56,13 @@ function parseRoute(rawHash) {
         if (segments[1] === 'source' && segments[2]) {
             return { name: 'browse', nav: 'browse', params: { tab: 'sources', sourceId: segments[2] } };
         }
-        return { name: 'browse', nav: 'browse', params: { tab: segments[1] || 'sources' } };
+        // "#browse?q=title" is how Home hands its search box to the sources.
+        const query = (queryParams.get('q') || '').trim();
+        return {
+            name: 'browse',
+            nav: 'browse',
+            params: { tab: segments[1] || 'sources', ...(query ? { query } : {}) },
+        };
     }
     if (segments[0] === 'drive') {
         if (segments[1] === 'read' && segments[2] && segments[3]) {
@@ -83,6 +89,9 @@ function parseRoute(rawHash) {
     }
     if (segments[0] === 'reader' && segments[1] && segments[2]) {
         const source = queryParams.get('source') || '';
+        // "?work=<id>" names the title a chapter is read as part of, when the chapter is a copy from
+        // one of that title's linked sources.
+        const work = queryParams.get('work') || '';
         return {
             name: 'reader',
             nav: null,
@@ -90,6 +99,7 @@ function parseRoute(rawHash) {
                 mangaId: segments[1],
                 chapterId: segments[2],
                 ...(source ? { source } : {}),
+                ...(work ? { work } : {}),
             },
         };
     }

@@ -18,6 +18,7 @@ import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.data.SyncEntityType
 import app.tachimeowmi.data.SyncSnapshotRecord
 import app.tachimeowmi.data.SyncTombstoneRecord
+import app.tachimeowmi.data.SyncedWorkSource
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -1416,6 +1417,7 @@ class MeowmiCloudSyncManager(
                         source = linkedManga.source,
                         url = linkedManga.url,
                         priority = link.priority,
+                        title = linkedManga.title.takeIf { it.isNotBlank() },
                     )
                 }
                 val updatedAt = workUpdatedAtMap[work.workId]?.takeIf { it > 0L }
@@ -2281,57 +2283,66 @@ class MeowmiCloudSyncManager(
     }
 
     private suspend fun applyUnifiedWorks(merged: SyncEnvelopeV1) {
-        // Delete tombstoned works locally
+        val plan = MeowmiSyncedWorks.plan(merged.unifiedWorks)
+
+        // Links that ended on another device. A title promoted or migrated elsewhere leaves the same
+        // marker for the source that used to lead it, while that source lives on inside the new work;
+        // such a work is rearranged below, not taken apart here.
         for (tomb in merged.deletedUnifiedWorks) {
+            if ((tomb.primarySource to tomb.primaryUrl) in plan.linkedKeys) continue
             val primaryManga = mangaRepository.getMangaByUrlAndSourceId(tomb.primaryUrl, tomb.primarySource)
                 ?: continue
-            val existingWork = metaDatabase.getWorkByMangaId(primaryManga.id) ?: continue
-            for (link in existingWork.sources) {
-                meowmiMultiSourceRepository.unlinkSource(existingWork.workId, link.mangaId)
-            }
+            meowmiMultiSourceRepository.dissolveWork(primaryManga.id, tomb.deletedAt)
         }
 
-        // Apply active unified works
-        for (syncWork in merged.unifiedWorks) {
+        for (planned in plan.works) {
+            val syncWork = planned.work
             val primaryManga = mangaRepository.getMangaByUrlAndSourceId(
                 syncWork.primaryUrl,
                 syncWork.primarySource,
             ) ?: continue
             if (MeowmiSampleDataManager.isSampleManga(primaryManga)) continue
 
-            val sortedSources = syncWork.sources.sortedBy { it.priority }
-            val orderedMangaIds = mutableListOf<Long>()
-            orderedMangaIds.add(primaryManga.id)
-
-            var workId: Long? = metaDatabase.getWorkByMangaId(primaryManga.id)?.workId
-            for (src in sortedSources) {
-                val linkedManga = mangaRepository.getMangaByUrlAndSourceId(src.url, src.source) ?: continue
-                if (MeowmiSampleDataManager.isSampleManga(linkedManga)) continue
-                if (linkedManga.id !in orderedMangaIds) {
-                    orderedMangaIds.add(linkedManga.id)
-                }
-                if (linkedManga.id != primaryManga.id) {
-                    val linkedWork = meowmiMultiSourceRepository.linkSource(
-                        primaryMangaId = primaryManga.id,
-                        secondaryMangaId = linkedManga.id,
-                        secondarySourceId = linkedManga.source,
-                    )
-                    workId = linkedWork.workId
-                }
+            val backups = ArrayList<SyncedWorkSource>(planned.backups.size)
+            for (src in planned.backups) {
+                val linkedManga = mangaRepository.getMangaByUrlAndSourceId(src.url, src.source)
+                    ?: insertLinkedSourceManga(src, primaryManga)
+                    ?: continue
+                if (linkedManga.id == primaryManga.id || MeowmiSampleDataManager.isSampleManga(linkedManga)) continue
+                backups.add(SyncedWorkSource(mangaId = linkedManga.id, sourceId = linkedManga.source))
             }
-
-            val resolvedWorkId = workId ?: continue
-            val orderedFromRemote = sortedSources.mapNotNull { src ->
-                mangaRepository.getMangaByUrlAndSourceId(src.url, src.source)?.id
-            }
-            val finalOrder = if (orderedFromRemote.isNotEmpty()) orderedFromRemote else orderedMangaIds
-            meowmiMultiSourceRepository.reorderSources(resolvedWorkId, finalOrder)
 
             val parsedMode = DownloadMode.entries.firstOrNull { it.name == syncWork.downloadMode }
                 ?: DownloadMode.WATERFALL_FAILOVER
-            meowmiMultiSourceRepository.setDownloadMode(resolvedWorkId, parsedMode)
-            meowmiMultiSourceRepository.setCheckAllSources(resolvedWorkId, syncWork.checkAllSources)
+            meowmiMultiSourceRepository.applySyncedWork(
+                primary = SyncedWorkSource(mangaId = primaryManga.id, sourceId = primaryManga.source),
+                backups = backups,
+                downloadMode = parsedMode,
+                checkAllSources = syncWork.checkAllSources,
+                updatedAt = syncWork.updatedAt,
+                // Sample titles are never part of a sync file, so their absence from it says nothing.
+                keepLinked = { link ->
+                    getMangaOrNull(link.mangaId)?.let { MeowmiSampleDataManager.isSampleManga(it) } == true
+                },
+            )
         }
+    }
+
+    /**
+     * A source linked on another device can be a title this device has never opened. It is added as a
+     * bare entry outside the library so the link can exist here too; its details and chapters are read
+     * from the source the first time the linked title is opened. A title of the local source is a folder
+     * on one device and cannot be added from another.
+     */
+    private suspend fun insertLinkedSourceManga(src: SyncWorkSourceV1, primaryManga: Manga): Manga? {
+        if (src.source == LocalSource.ID || src.url.isBlank()) return null
+        return networkToLocalManga(
+            Manga.create().copy(
+                source = src.source,
+                url = src.url,
+                title = src.title?.takeIf { it.isNotBlank() } ?: primaryManga.title,
+            ),
+        )
     }
 
     private suspend fun applyPanelBookmarks(

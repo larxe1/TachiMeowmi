@@ -54,6 +54,7 @@ from suwayomi_client import (
     encode_mihon_backup_gz,
     normalize_graphql_url,
     plan_chapter_group_choice_updates,
+    plan_linked_source_updates,
     plan_suwayomi_updates,
 )
 from sync_merger import SyncEnvelopeV1, merge_windows_with_remote, normalize_pkg_name
@@ -1142,6 +1143,14 @@ def run_sync_once(
                 suwayomi.set_chapter_group_choice(manga_id, group_choice, chosen_at)
             except SuwayomiError as exc:
                 warnings.append(f"Translation group choice not applied for manga {manga_id}: {exc}")
+                break
+
+        # Best-effort: the other sources each title is read from, as linked on the phone or another PC.
+        for manga_id, linked_note in plan_linked_source_updates(current_library, merged):
+            try:
+                suwayomi.set_linked_sources(manga_id, linked_note)
+            except SuwayomiError as exc:
+                warnings.append(f"Linked sources not applied for manga {manga_id}: {exc}")
                 break
         # Best-effort tracker sync for trackers logged in on Suwayomi.
         if patch_plan.track_updates:

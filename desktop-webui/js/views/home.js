@@ -370,6 +370,31 @@ export async function renderHomeView(container) {
         return filtered;
     }
 
+    // The search box filters the library as it is typed in. The same words can be sent to the sources,
+    // which is how a title that is not in the library yet is found and added.
+    function searchSources() {
+        const q = searchQuery.trim();
+        if (!q) return;
+        store.navigate(`#browse?q=${encodeURIComponent(q)}`);
+    }
+
+    function updateFindRow() {
+        const row = container.querySelector('#home-find-row');
+        if (!row) return;
+        const q = searchQuery.trim();
+        if (!q) {
+            row.innerHTML = '';
+            return;
+        }
+        row.innerHTML = `
+          <button type="button" class="btn-ghost home-find-btn" id="home-find-btn">
+            ${SEARCH_ICON}
+            <span class="home-find-label">Search sources for “${store.escapeHtml(q)}”</span>
+            <kbd aria-hidden="true">Enter</kbd>
+          </button>`;
+        row.querySelector('#home-find-btn')?.addEventListener('click', searchSources);
+    }
+
     function updateGrid() {
         const gridEl = container.querySelector('#home-grid-container');
         if (!gridEl) return;
@@ -377,6 +402,7 @@ export async function renderHomeView(container) {
         if (list.length === 0) {
             const visibleCount = getVisibleLibrary().length;
             const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
+            const q = searchQuery.trim();
             gridEl.innerHTML = downloadedEmpty
                 ? `
                   <div class="empty-state" style="padding:48px 16px;">
@@ -386,21 +412,26 @@ export async function renderHomeView(container) {
                   </div>`
                 : `
                   <div class="empty-state" style="padding:48px 16px;">
-                    <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">No matching titles</h3>
-                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">Try a different shelf or search term.</p>
-                    <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
+                    <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">${q ? 'Not in your library' : 'No matching titles'}</h3>
+                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">${q ? 'Search your sources to find it and add it.' : 'Try a different shelf or search term.'}</p>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                      ${q ? `<button type="button" class="btn-primary" id="home-grid-find">Search Sources</button>` : ''}
+                      <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
+                    </div>
                   </div>`;
             gridEl.querySelector('#home-disable-dl-only')?.addEventListener('click', () => {
                 if (typeof store.setAppSettings === 'function') {
                     store.setAppSettings({ downloadedOnly: false });
                 }
             });
+            gridEl.querySelector('#home-grid-find')?.addEventListener('click', searchSources);
             gridEl.querySelector('#home-reset-filters')?.addEventListener('click', () => {
                 activeCategoryId = 'all';
                 searchQuery = '';
                 const input = container.querySelector('#home-search');
                 if (input) input.value = '';
                 updateChips();
+                updateFindRow();
                 updateGrid();
             });
             return;
@@ -459,7 +490,7 @@ export async function renderHomeView(container) {
               <h1>Home</h1>
               <label class="library-search">
                 ${SEARCH_ICON}
-                <input id="home-search" class="search-input" type="search" placeholder="Filter library" value="${store.escapeHtml(searchQuery)}" aria-label="Filter library" aria-keyshortcuts="Control+k Meta+k /"/>
+                <input id="home-search" class="search-input" type="search" placeholder="Search library or find new manga" value="${store.escapeHtml(searchQuery)}" aria-label="Search library. Press Enter to search your sources for new manga." aria-keyshortcuts="Control+k Meta+k /"/>
                 <kbd aria-hidden="true">Ctrl K</kbd>
               </label>
               <select id="home-sort" class="settings-select" aria-label="Sort library">
@@ -470,6 +501,8 @@ export async function renderHomeView(container) {
               </select>
               ${homeVaultBtnHtml}
           </div>
+
+          <div id="home-find-row" class="home-find-row" aria-live="polite"></div>
 
           ${continueManga ? renderContinueHero(continueManga) : ''}
 
@@ -490,7 +523,13 @@ export async function renderHomeView(container) {
 
         container.querySelector('#home-search')?.addEventListener('input', (e) => {
             searchQuery = e.target.value || '';
+            updateFindRow();
             updateGrid();
+        });
+        container.querySelector('#home-search')?.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' || e.isComposing) return;
+            e.preventDefault();
+            searchSources();
         });
 
         container.querySelector('#home-sort')?.addEventListener('change', (e) => {
@@ -514,6 +553,7 @@ export async function renderHomeView(container) {
         });
         bindHomeVaultButton();
         updateChips();
+        updateFindRow();
         updateGrid();
     }
 

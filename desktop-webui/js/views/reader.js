@@ -7,6 +7,7 @@ import {
     choiceFromMeta,
     otherUploadsOfSameChapter,
 } from '../chapter-groups.js';
+import { isLinked, mergeLinkedChapters, sourceKey, workFromMeta } from '../linked-sources.js';
 
 const BACK_ICON = `
 <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -179,6 +180,12 @@ export async function renderReaderView(container, params = {}) {
     const mangaId = isDriveOnlyMode ? 0 : Number(params?.mangaId);
     const chapterId = isDriveOnlyMode ? 0 : Number(params?.chapterId);
     const requestedSource = String(params?.source || '').toLowerCase();
+    // The title this chapter is read as part of. It differs from the chapter's own entry when the
+    // chapter is a copy from one of that title's linked sources.
+    const requestedWorkId = Number(params?.work);
+    const workId = !isDriveOnlyMode && Number.isFinite(requestedWorkId) && requestedWorkId > 0
+        ? requestedWorkId
+        : mangaId;
 
     if (!isDriveOnlyMode && (!Number.isFinite(mangaId) || !Number.isFinite(chapterId) || mangaId <= 0 || chapterId <= 0)) {
         container.innerHTML = `<div class="empty-state"><h2>Invalid chapter</h2><a class="btn-secondary" href="#home" style="text-decoration:none;margin-top:12px;">Back to Home</a></div>`;
@@ -192,6 +199,10 @@ export async function renderReaderView(container, params = {}) {
     let allUploads = [];
     // The translation group chosen for the title, read from the title once it has loaded.
     let titleGroupChoice = BEST_AVAILABLE;
+    // Set when the title is read from several sources: chaptersAsc is then their merged list, and
+    // linkedCopies the other copies of the chapter being read.
+    let isLinkedTitle = false;
+    let linkedCopies = [];
     let currentChapter = null;
     let activeDriveFolderId = initialDriveFolderId;
     let pageSource = isDriveOnlyMode ? 'drive' : 'online';
@@ -216,14 +227,64 @@ export async function renderReaderView(container, params = {}) {
                 ? `#drive/${encodeURIComponent(activeDriveFolderId)}`
                 : '#drive';
         }
-        return `#manga/${mangaId}`;
+        return `#manga/${workId}`;
     }
 
     function getChapterHash(targetId) {
         if (isDriveOnlyMode) {
             return buildDriveReadHash(activeDriveFolderId, targetId);
         }
-        return `#reader/${mangaId}/${targetId}`;
+        if (!isLinkedTitle) {
+            return `#reader/${mangaId}/${targetId}`;
+        }
+        // The next chapter may be a copy held by another of the title's sources.
+        const target = chaptersAsc.find((c) => String(c.id) === String(targetId));
+        return `#reader/${Number(target?.linkedMangaId) || workId}/${targetId}?work=${workId}`;
+    }
+
+    // A title read from several sources has one chapter list, merged from all of them, so the next
+    // chapter can come from another source. Without links, the list of the chapter's own entry stands.
+    async function loadLinkedTitle(openedGroupChoice) {
+        try {
+            const primary = workId === mangaId ? manga : await api.getManga(workId);
+            const work = workFromMeta(primary?.meta);
+            const keyOf = (entry) => sourceKey(entry?.sourceId, entry?.url);
+            if (!primary || !isLinked(work) || keyOf(work.sources[0]) !== keyOf(primary)) return;
+
+            const backups = (await Promise.all(work.sources.slice(1).map((entry) => (
+                workId !== mangaId && keyOf(entry) === keyOf(manga)
+                    ? manga
+                    : api.resolveLinkedManga(entry).catch(() => null)
+            )))).filter(Boolean);
+            if (backups.length === 0) return;
+
+            const primaryChoice = choiceFromMeta(primary.meta);
+            const parts = [primary, ...backups].map((title, rank) => {
+                const uploads = [...(title?.chapters?.nodes || title?.chapters || [])]
+                    .sort((a, b) => (Number(a.sourceOrder) || 0) - (Number(b.sourceOrder) || 0));
+                if (rank > 0) {
+                    for (const ch of uploads) ch.linkedMangaId = Number(title.id);
+                }
+                // The group being read is followed on its own source; the other sources show their best upload.
+                let choice = BEST_AVAILABLE;
+                if (Number(title.id) === mangaId) choice = openedGroupChoice;
+                else if (rank === 0) choice = primaryChoice;
+                const arranged = arrangeChapters(uploads, choice === SHOW_EVERY_UPLOAD ? BEST_AVAILABLE : choice, chapterId);
+                return { chapters: arranged.shown, uploadsByShownId: arranged.uploadsByShownId };
+            });
+            const merged = mergeLinkedChapters(parts, chapterId);
+            if (!merged.shown.some((c) => Number(c.id) === chapterId)) return;
+
+            chaptersAsc = [...merged.shown].sort((a, b) => (
+                merged.orderById.get(Number(a.id)) - merged.orderById.get(Number(b.id))
+            ));
+            linkedCopies = primaryChoice === SHOW_EVERY_UPLOAD
+                ? []
+                : (merged.copiesByShownId.get(chapterId) || []).filter((c) => Number(c.id) !== chapterId);
+            isLinkedTitle = true;
+        } catch {
+            // The chapter still opens, with the chapters of its own source.
+        }
     }
 
     let prefs = {
@@ -459,8 +520,13 @@ export async function renderReaderView(container, params = {}) {
     // Finishing a chapter finishes the other translation groups' uploads of it as well, so they do not
     // stay behind as unread. A failed write is picked up the next time the series page opens.
     function markOtherUploadsRead() {
-        if (titleGroupChoice === SHOW_EVERY_UPLOAD) return;
-        const others = otherUploadsOfSameChapter(allUploads, chapterId).filter((c) => !c.isRead);
+        // With linked sources, the copies on the title's other sources are finished too.
+        let others = linkedCopies;
+        if (!isLinkedTitle) {
+            if (titleGroupChoice === SHOW_EVERY_UPLOAD) return;
+            others = otherUploadsOfSameChapter(allUploads, chapterId);
+        }
+        others = others.filter((c) => !c.isRead);
         if (others.length === 0) return;
         for (const c of others) c.isRead = true;
         api.updateChapters(others.map((c) => Number(c.id)), { isRead: true }).catch(() => {
@@ -1007,6 +1073,8 @@ export async function renderReaderView(container, params = {}) {
                 : titleGroupChoice;
             chaptersAsc = arrangeChapters(allUploads, groupChoice, chapterId).shown;
             currentChapter = opened;
+            await loadLinkedTitle(groupChoice);
+            if (destroyed) return () => {};
 
             const initialRes = await loadChapterPagesForPref(activeSourcePref);
             if (destroyed) return () => {};

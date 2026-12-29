@@ -8,6 +8,7 @@ import {
     foldedCounts,
     hiddenUploadIds,
 } from './chapter-groups.js';
+import { LINKED_SOURCES_META_KEY } from './linked-sources.js';
 
 const GRAPHQL_ENDPOINT = '/api/graphql';
 const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
@@ -719,6 +720,53 @@ export const api = {
             },
         );
         return true;
+    },
+
+    /**
+     * Saves the sources a title is read from in the entry's notes. Sync reads the note and carries the
+     * links to the other devices. `note` comes from serializeWork in linked-sources.js.
+     */
+    async setLinkedSources(mangaId, note) {
+        await gql(
+            `mutation SetLinkedSources($input: SetMangaMetaInput!) {
+                setMangaMeta(input: $input) {
+                    meta { key value }
+                }
+            }`,
+            { input: { meta: { mangaId: normalizeIntId(mangaId), key: LINKED_SOURCES_META_KEY, value: String(note ?? '') } } },
+        );
+        return true;
+    },
+
+    /**
+     * The engine's entry for a title on a source, by its address there, or null when the engine has
+     * never seen it. A title linked on another device is found this way.
+     */
+    async findMangaBySource(sourceId, url) {
+        const data = await gql(
+            `query FindMangaBySource($sourceId: LongString!, $url: String!) {
+                mangas(condition: { sourceId: $sourceId, url: $url }) {
+                    nodes { id title inLibrary sourceId url }
+                }
+            }`,
+            { sourceId: String(sourceId), url: String(url ?? '') },
+        );
+        const nodes = data?.mangas?.nodes ?? [];
+        return nodes.length > 0 ? nodes[0] : null;
+    },
+
+    /**
+     * The engine's full entry for a linked source, or null when it cannot be found. A title linked on
+     * the phone may never have been opened on this PC: with `searchTitle`, the source is searched for
+     * it, which is what makes the engine record the title.
+     */
+    async resolveLinkedManga(entry, { searchTitle = '' } = {}) {
+        let row = await this.findMangaBySource(entry?.sourceId, entry?.url);
+        if (!row && String(searchTitle || '').trim()) {
+            const found = await this.fetchSourceManga(String(entry.sourceId), 'SEARCH', 1, String(searchTitle).trim());
+            row = (found?.mangas || []).find((m) => String(m?.url ?? '') === String(entry.url)) || null;
+        }
+        return row ? this.getManga(row.id) : null;
     },
 
     async getSources() {
