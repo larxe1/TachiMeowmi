@@ -177,13 +177,23 @@ class MangaScreen(
             onFilterButtonClicked = viewModel::showSettingsDialog,
             onRefresh = viewModel::fetchAllFromSource,
             onContinueReading = {
-                val nextUnread = viewModel.getNextUnreadChapter()
-                if (nextUnread != null) {
-                    val unified = successState.unifiedChaptersByChapterId[nextUnread.id]
+                val target = viewModel.getNextUnreadChapter() ?: successState.lastReadChapter
+                if (target != null) {
+                    val unified = successState.unifiedChaptersByChapterId[target.id]
                     if (unified != null) {
                         viewModel.openUnifiedChapter(context, unified)
                     } else {
-                        openChapter(context, nextUnread)
+                        openChapter(context, target)
+                    }
+                }
+            },
+            onContinueLastRead = successState.lastReadChapter?.let { lastRead ->
+                {
+                    val unified = successState.unifiedChaptersByChapterId[lastRead.id]
+                    if (unified != null) {
+                        viewModel.openUnifiedChapter(context, unified)
+                    } else {
+                        openChapter(context, lastRead)
                     }
                 }
             },
@@ -215,6 +225,12 @@ class MangaScreen(
             onChapterGroupClicked = { showChapterGroupDialog = true },
             onChapterUploadsClicked = { chapterUploadsFor = it.id },
             onFetchSynopsisClicked = viewModel::fetchSynopsisFromTrackers,
+            onOpenSimilarLibraryManga = { similarMangaId ->
+                navigator.push(MangaScreen(similarMangaId))
+            },
+            onSearchSimilarTitle = { title ->
+                navigator.push(GlobalSearchScreen(title))
+            },
         )
 
         var showScanlatorsDialog by remember { mutableStateOf(false) }
@@ -239,6 +255,8 @@ class MangaScreen(
                     onConfirm = { include, _ ->
                         viewModel.moveMangaToCategoriesAndAddToLibrary(dialog.manga, include)
                     },
+                    requireSelection = true,
+                    onCreateCategory = viewModel::createCategory,
                 )
             }
             is MangaViewModel.Dialog.DeleteChapters -> {

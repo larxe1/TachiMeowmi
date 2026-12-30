@@ -4,6 +4,7 @@ import {
     filterCategoriesByVault,
     filterMangasByVault,
     getAllMangaTags,
+    hasRequiredCategorySelection,
     resolveAssetUrl,
     tagsBridge,
     trackerTagsFromMeta,
@@ -137,14 +138,17 @@ function getContinueReadingManga(mangas) {
 function getChapterProgress(ch) {
     if (!ch) return { pct: 0, label: '' };
     const pageCount = Number(ch.pageCount) || 0;
-    const lastPage = Number(ch.lastPageRead) || 0;
+    const lastPage = Math.max(0, Number(ch.lastPageRead) || 0);
     const chLabel = ch.chapterNumber > 0
         ? `Ch. ${store.formatChapterNum(ch.chapterNumber)}`
         : (ch.name || 'Latest chapter');
     if (pageCount > 0) {
         const current = Math.min(pageCount, Math.max(1, lastPage + 1));
         const pct = Math.round((current / pageCount) * 100);
-        return { pct, label: `${chLabel} · ${pct}%` };
+        return { pct, label: `${chLabel} · Page ${current} / ${pageCount}` };
+    }
+    if (lastPage > 0) {
+        return { pct: 0, label: `${chLabel} · Page ${lastPage + 1}` };
     }
     return { pct: 0, label: chLabel };
 }
@@ -157,6 +161,7 @@ function readSettings() {
         libraryDefaultSort: VALID_SORTS.has(raw?.libraryDefaultSort) ? raw.libraryDefaultSort : 'lastRead',
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
+        showContinueReading: raw?.showContinueReading !== false,
     };
 }
 
@@ -190,7 +195,7 @@ function renderContinueHero(manga) {
       </div>
       <button type="button" class="btn-primary" data-resume-manga="${manga.id}" data-resume-chapter="${ch.id}" style="flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;">
         ${PLAY_ICON}
-        <span>Resume</span>
+        <span>Continue where I left off</span>
       </button>
     </section>`;
 }
@@ -881,65 +886,135 @@ export async function renderHomeView(container, params = {}) {
     function openBulkShelvesModal(rawIds) {
         const ids = sanitizeTargetIds(rawIds);
         if (ids.length === 0) return;
-        const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
         const heading = ids.length === 1 ? 'Change Shelves' : `Change Shelves (${ids.length} series)`;
         const firstManga = ids.length === 1
             ? mangas.find((m) => Number(m.id) === ids[0])
             : null;
-        const preChecked = new Set(
-            (firstManga?.categories?.nodes || firstManga?.categories || []).map((c) => Number(c.id)),
+        const selectedCatIds = new Set(
+            (firstManga?.categories?.nodes || firstManga?.categories || [])
+                .map((c) => Number(c.id))
+                .filter((cid) => Number.isFinite(cid) && cid > 0),
         );
 
-        store.openModal(`
-          <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">${store.escapeHtml(heading)}</h2>
-          ${customCats.length === 0
-              ? `<p style="margin:0 0 16px;font-size:14px;color:var(--ink-muted);">No custom shelves yet. Create them under More.</p>
-                 <div style="display:flex;justify-content:flex-end;"><button type="button" class="btn-secondary" id="bulk-cat-close">Close</button></div>`
-              : `<form id="bulk-cat-form" style="display:flex;flex-direction:column;gap:10px;">
-                  ${ids.length > 1 ? `<p style="margin:0;font-size:12px;color:var(--ink-muted);">Replaces shelves on all ${ids.length} selected visible series.</p>` : ''}
-                  ${customCats.map((c) => `
-                    <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;cursor:pointer;font-size:14px;">
-                      <input type="checkbox" name="catIds" value="${c.id}"${preChecked.has(Number(c.id)) ? ' checked' : ''}/>
-                      <span>${store.escapeHtml(c.name || 'Shelf')}</span>
-                    </label>`).join('')}
-                  <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
-                    <button type="button" class="btn-secondary" id="bulk-cat-close">Cancel</button>
-                    <button type="submit" class="btn-primary" id="bulk-cat-save">Save</button>
-                  </div>
-                </form>`}
-        `, (modal) => {
-            modal.querySelector('#bulk-cat-close')?.addEventListener('click', () => store.closeModal());
-            modal.querySelector('#bulk-cat-form')?.addEventListener('submit', async (ev) => {
-                ev.preventDefault();
-                const safeIds = sanitizeTargetIds(ids);
-                const allowedCatIds = new Set(
-                    filterCategoriesByVault(categories, vaultState).map((c) => Number(c.id)),
-                );
-                const chosenCatIds = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
-                    .map((el) => Number(el.value))
-                    .filter((cid) => Number.isFinite(cid) && allowedCatIds.has(cid));
-                const saveBtn = modal.querySelector('#bulk-cat-save');
-                if (saveBtn) saveBtn.disabled = true;
-                try {
-                    let okCount = 0;
-                    for (const id of safeIds) {
-                        const updated = await api.setMangaCategories(id, chosenCatIds);
-                        const target = mangas.find((m) => Number(m.id) === id);
-                        if (target && updated?.categories) {
-                            target.categories = updated.categories;
-                        }
-                        okCount += 1;
+        const renderBulkModal = () => {
+            const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) > 0);
+            const hasSelection = hasRequiredCategorySelection([...selectedCatIds]);
+            store.openModal(`
+              <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">${store.escapeHtml(heading)}</h2>
+              <form id="bulk-cat-form" style="display:flex;flex-direction:column;gap:10px;">
+                ${ids.length > 1 ? `<p style="margin:0;font-size:12px;color:var(--ink-muted);">Replaces shelves on all ${ids.length} selected visible series.</p>` : ''}
+                <div class="cat-picker-list" style="display:flex;flex-direction:column;gap:4px;max-height:42vh;overflow-y:auto;">
+                  ${customCats.length === 0
+                      ? `<p style="margin:0;font-size:13px;color:var(--ink-muted);">No custom categories yet. Create one below.</p>`
+                      : customCats.map((c) => `
+                        <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;cursor:pointer;font-size:14px;">
+                          <input type="checkbox" name="catIds" value="${c.id}"${selectedCatIds.has(Number(c.id)) ? ' checked' : ''}/>
+                          <span>${store.escapeHtml(c.name || 'Shelf')}</span>
+                        </label>`).join('')}
+                </div>
+                <div class="cat-create-row">
+                  <input id="bulk-cat-new-name" class="input-field" type="text" maxlength="60" placeholder="+ Create new category" aria-label="New category name"/>
+                  <button type="button" class="btn-secondary" id="bulk-cat-new-add">Add</button>
+                </div>
+                <p class="cat-picker-helper" id="bulk-cat-helper"${hasSelection ? ' hidden' : ''}>Select at least one category</p>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+                  <button type="button" class="btn-secondary" id="bulk-cat-close">Cancel</button>
+                  <button type="submit" class="btn-primary" id="bulk-cat-save"${hasSelection ? '' : ' disabled'}>Save</button>
+                </div>
+              </form>
+            `, (modal) => {
+                const syncSaveState = () => {
+                    const checked = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
+                        .map((el) => Number(el.value));
+                    selectedCatIds.clear();
+                    for (const cid of checked) {
+                        if (Number.isFinite(cid) && cid > 0) selectedCatIds.add(cid);
                     }
-                    store.closeModal();
-                    store.showToast(`Updated shelves for ${okCount} series.`, 'success');
-                    updateChips();
-                    updateGrid();
-                } catch (err) {
-                    store.showToast(err?.message || 'Could not update shelves.', 'error');
-                    if (saveBtn) saveBtn.disabled = false;
-                }
+                    const valid = hasRequiredCategorySelection(checked);
+                    const saveBtn = modal.querySelector('#bulk-cat-save');
+                    const helper = modal.querySelector('#bulk-cat-helper');
+                    if (saveBtn) saveBtn.disabled = !valid;
+                    if (helper) helper.hidden = valid;
+                };
+                modal.querySelectorAll('input[name="catIds"]').forEach((el) => {
+                    el.addEventListener('change', syncSaveState);
+                });
+                const createNewCat = async () => {
+                    const input = modal.querySelector('#bulk-cat-new-name');
+                    const addBtn = modal.querySelector('#bulk-cat-new-add');
+                    const name = String(input?.value || '').trim();
+                    if (!name) {
+                        store.showToast('Enter a category name.', 'warning');
+                        input?.focus();
+                        return;
+                    }
+                    if (categories.some((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase())) {
+                        store.showToast('A category with that name already exists.', 'warning');
+                        return;
+                    }
+                    if (addBtn) addBtn.disabled = true;
+                    try {
+                        const created = await api.createCategory(name);
+                        if (!created || !(Number(created.id) > 0)) {
+                            throw new Error('Could not create category.');
+                        }
+                        categories = [...categories, created];
+                        selectedCatIds.add(Number(created.id));
+                        store.showToast(`Created "${created.name || name}".`, 'success');
+                        renderBulkModal();
+                    } catch (err) {
+                        store.showToast(err?.message || 'Could not create category.', 'error');
+                        if (addBtn) addBtn.disabled = false;
+                    }
+                };
+                modal.querySelector('#bulk-cat-new-add')?.addEventListener('click', () => { void createNewCat(); });
+                modal.querySelector('#bulk-cat-new-name')?.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        void createNewCat();
+                    }
+                });
+                modal.querySelector('#bulk-cat-close')?.addEventListener('click', () => store.closeModal());
+                modal.querySelector('#bulk-cat-form')?.addEventListener('submit', async (ev) => {
+                    ev.preventDefault();
+                    const safeIds = sanitizeTargetIds(ids);
+                    const allowedCatIds = new Set(
+                        filterCategoriesByVault(categories, vaultState)
+                            .map((c) => Number(c.id))
+                            .filter((cid) => Number.isFinite(cid) && cid > 0),
+                    );
+                    const chosenCatIds = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
+                        .map((el) => Number(el.value))
+                        .filter((cid) => Number.isFinite(cid) && cid > 0 && allowedCatIds.has(cid));
+                    if (!hasRequiredCategorySelection(chosenCatIds)) {
+                        syncSaveState();
+                        return;
+                    }
+                    const saveBtn = modal.querySelector('#bulk-cat-save');
+                    if (saveBtn) saveBtn.disabled = true;
+                    try {
+                        let okCount = 0;
+                        for (const id of safeIds) {
+                            const updated = await api.setMangaCategories(id, chosenCatIds);
+                            const target = mangas.find((m) => Number(m.id) === id);
+                            if (target && updated?.categories) {
+                                target.categories = updated.categories;
+                            }
+                            okCount += 1;
+                        }
+                        store.closeModal();
+                        store.showToast(`Updated shelves for ${okCount} series.`, 'success');
+                        updateChips();
+                        updateGrid();
+                    } catch (err) {
+                        store.showToast(err?.message || 'Could not update shelves.', 'error');
+                        if (saveBtn) saveBtn.disabled = false;
+                    }
+                });
             });
-        });
+        };
+
+        renderBulkModal();
     }
 
     function openBulkRemoveConfirmModal(rawIds) {
@@ -1389,7 +1464,7 @@ export async function renderHomeView(container, params = {}) {
           <div id="home-tag-panel" class="tag-panel" hidden></div>
           <div id="home-active-tags" class="chip-row active-tag-strip" aria-label="Active tag filters" hidden></div>
 
-          ${continueManga ? renderContinueHero(continueManga) : ''}
+          ${appSettings.showContinueReading !== false && continueManga ? renderContinueHero(continueManga) : ''}
 
           <div class="library-options">
             <div class="chip-row" id="home-chip-row" role="group" aria-label="Shelves">${chipsHtml}</div>

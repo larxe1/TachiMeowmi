@@ -19,6 +19,30 @@ const DEFAULT_BRIDGE_API_BASE = 'http://127.0.0.1:4568';
 
 export const TRACKER_TAGS_META_KEY = 'meowmi_tracker_tags_v1';
 
+/**
+ * Determines whether reading to [pageIndex] (0-based) in a chapter of [pageCount] pages
+ * counts as read. Skips trailing credits pages while preserving exact resume position.
+ */
+export function shouldCountChapterRead(pageIndex, pageCount, advancingToNext = false) {
+    const idx = Number(pageIndex);
+    const count = Number(pageCount);
+    if (!Number.isFinite(count) || count <= 0) return false;
+    if (!Number.isFinite(idx)) return false;
+    if (count === 1) return idx >= 0;
+    if (advancingToNext) return idx >= 0;
+    return idx >= 1;
+}
+
+/**
+ * Returns true when at least one non-default custom category ID (> 0) is selected.
+ */
+export function hasRequiredCategorySelection(ids) {
+    return Array.isArray(ids) && ids.some((id) => {
+        const n = Number(id);
+        return Number.isFinite(n) && n > 0;
+    });
+}
+
 function dedupeTagStrings(list) {
     if (!Array.isArray(list)) return [];
     const seen = new Set();
@@ -537,6 +561,7 @@ query MangaDetail($id: Int!) {
                 isRead
                 isBookmarked
                 isDownloaded
+                lastReadAt
                 lastPageRead
                 pageCount
                 sourceOrder
@@ -2219,6 +2244,18 @@ export const tagsBridge = {
         return syncRequest('/tags/lookup', {
             method: 'POST',
             body,
+        });
+    },
+};
+
+export const similarBridge = {
+    lookup({ title, anilistId } = {}) {
+        return syncRequest('/similar/lookup', {
+            method: 'POST',
+            body: {
+                title: String(title ?? ''),
+                anilistId: Number(anilistId) || 0,
+            },
         });
     },
 };

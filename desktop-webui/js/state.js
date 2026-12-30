@@ -31,6 +31,7 @@ const DEFAULT_APP_SETTINGS = Object.freeze({
     libraryDefaultSort: 'lastRead',
     showUnreadBadge: true,
     showDownloadBadge: true,
+    showContinueReading: true,
     contentFilterMode: 'safe',
     // The language of the sources and extensions Browse lists; 'all' lists every language.
     preferredLanguage: 'en',
@@ -102,6 +103,9 @@ function normalizeAppSettings(raw) {
         showDownloadBadge: src.showDownloadBadge !== undefined
             ? Boolean(src.showDownloadBadge)
             : DEFAULT_APP_SETTINGS.showDownloadBadge,
+        showContinueReading: src.showContinueReading !== undefined
+            ? Boolean(src.showContinueReading)
+            : DEFAULT_APP_SETTINGS.showContinueReading,
         contentFilterMode: VALID_CONTENT_FILTERS.has(filter) ? filter : DEFAULT_APP_SETTINGS.contentFilterMode,
         preferredLanguage: savedLanguage || DEFAULT_APP_SETTINGS.preferredLanguage,
         sourceLanguageChosen,

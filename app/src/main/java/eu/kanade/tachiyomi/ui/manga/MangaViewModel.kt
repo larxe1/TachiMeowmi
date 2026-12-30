@@ -19,8 +19,12 @@ import app.tachimeowmi.data.ChapterVariant
 import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiSimilarWorksFetcher
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
 import app.tachimeowmi.data.MeowmiSynopsisFetcher
+import app.tachimeowmi.data.MeowmiVaultController
+import app.tachimeowmi.data.SimilarWorkItem
 import app.tachimeowmi.data.SourceHealthRecord
 import app.tachimeowmi.data.SynopsisFetchResult
 import app.tachimeowmi.data.UnifiedChapter
@@ -30,6 +34,9 @@ import app.tachimeowmi.sync.MeowmiChapterOrder
 import app.tachimeowmi.ui.manga.LinkCandidateUi
 import app.tachimeowmi.ui.manga.LinkSearchState
 import app.tachimeowmi.ui.manga.LinkedSourceUi
+import app.tachimeowmi.ui.manga.matchSimilarWorkToLibraryId
+import app.tachimeowmi.ui.manga.normalizeSimilarMatchTitle
+import app.tachimeowmi.ui.manga.selectLastReadChapter
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
@@ -40,6 +47,7 @@ import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactoryKey
 import eu.kanade.core.preference.asState
 import eu.kanade.core.util.addOrRemove
 import eu.kanade.core.util.insertSeparators
+import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.chapter.interactor.GetAvailableScanlators
 import eu.kanade.domain.chapter.interactor.SetReadStatus
 import eu.kanade.domain.manga.interactor.GetExcludedScanlators
@@ -88,6 +96,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
@@ -117,6 +126,7 @@ import tachiyomi.core.common.preference.mapAsCheckboxState
 import tachiyomi.core.common.util.lang.SubscriberGate
 import tachiyomi.core.common.util.lang.pausedWhileUnsubscribed
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.category.interactor.CreateCategoryWithName
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
 import tachiyomi.domain.category.model.Category
@@ -129,8 +139,10 @@ import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.chapter.service.calculateChapterGap
 import tachiyomi.domain.chapter.service.getChapterSort
 import tachiyomi.domain.chapter.service.missingChaptersCount
+import tachiyomi.domain.history.interactor.GetHistory
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetDuplicateLibraryManga
+import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.GetMangaWithChapters
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
@@ -158,6 +170,7 @@ class MangaViewModel(
     @Assisted private val isFromSource: Boolean,
     @AppCoroutineScope private val appScope: CoroutineScope,
     private val context: Context,
+    private val basePreferences: BasePreferences,
     private val libraryPreferences: LibraryPreferences,
     trackPreferences: TrackPreferences,
     readerPreferences: ReaderPreferences,
@@ -176,6 +189,9 @@ class MangaViewModel(
     private val updateChapter: UpdateChapter,
     private val updateManga: UpdateManga,
     private val getCategories: GetCategories,
+    private val createCategoryWithName: CreateCategoryWithName,
+    private val getHistory: GetHistory,
+    private val getLibraryManga: GetLibraryManga,
     private val getTracks: GetTracks,
     private val addTracks: AddTracks,
     private val setMangaCategories: SetMangaCategories,
@@ -188,6 +204,9 @@ class MangaViewModel(
     private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
     private val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator,
     private val meowmiSynopsisFetcher: MeowmiSynopsisFetcher,
+    private val meowmiShelfRepository: MeowmiShelfRepository,
+    private val meowmiVaultController: MeowmiVaultController,
+    private val meowmiSimilarWorksFetcher: MeowmiSimilarWorksFetcher,
     private val getManga: GetManga,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val networkToLocalManga: NetworkToLocalManga,
@@ -240,6 +259,12 @@ class MangaViewModel(
     private val isRefreshingData = MutableStateFlow(false)
 
     private val isFetchingSynopsis = MutableStateFlow(false)
+
+    private val similarWorks = MutableStateFlow<List<SimilarWorkItem>>(emptyList())
+
+    private val isLoadingSimilarWorks = MutableStateFlow(false)
+
+    private var similarWorksJob: Job? = null
 
     private val downloadStates = MutableStateFlow(emptyMap<Long, Download.State>())
 
@@ -333,17 +358,43 @@ class MangaViewModel(
         .distinctUntilChanged()
         .onStart { emit(0 to false) }
 
+    private val historyReadAtByChapterId = mangaAndChapters
+        .flowOn(Dispatchers.IO)
+        .combine(linkedSourcesRefresh) { _, _ ->
+            try {
+                getHistory.await(mangaId)
+                    .associate { it.chapterId to (it.readAt?.toEpochMilliseconds() ?: Long.MIN_VALUE) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+        .flowOn(Dispatchers.IO)
+
+    private val similarWorksState = combine(
+        similarWorks,
+        isLoadingSimilarWorks,
+        basePreferences.incognitoMode.changes(),
+    ) { items, loading, incognito ->
+        if (incognito) {
+            emptyList<SimilarWorkItem>() to false
+        } else {
+            items to loading
+        }
+    }
+
     val state: StateFlow<State> = combine(
-        combine(mangaAndChapters, multiSourceData, ::Pair),
+        combine(mangaAndChapters, multiSourceData, historyReadAtByChapterId, ::Triple),
         scanlators,
         trackers,
-        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
+        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), similarWorksState, ::Triple),
         combine(dialog, isRefreshingData, isFetchingSynopsis, ::Triple),
     ) {
-            (mangaAndChapters, multiSource),
+            (mangaAndChapters, multiSource, historyByChapterId),
             (availableScanlators, excludedScanlators, groupChoice),
             (trackingCount, hasLoggedInTrackers),
-            (selectedIds, downloads),
+            (selectedIds, downloads, similarState),
             (dialog, isRefreshingData, isFetchingSynopsis),
         ->
         var chapterUploads = emptyMap<Long, List<ChapterList.Item>>()
@@ -392,11 +443,16 @@ class MangaViewModel(
                 uploads
             }
         }
+        val lastReadChapter = selectLastReadChapter(
+            chapters = effectiveChapters.map { it.chapter },
+            historyReadAtByChapterId = historyByChapterId,
+        )
         State.Success(
             manga = mangaAndChapters.manga,
             source = mangaAndChapters.source,
             isFromSource = isFromSource,
             chapters = effectiveChapters,
+            lastReadChapter = lastReadChapter,
             availableScanlators = availableScanlators,
             excludedScanlators = excludedScanlators,
             chapterGroupChoice = groupChoice,
@@ -408,6 +464,8 @@ class MangaViewModel(
             hasLoggedInTrackers = hasLoggedInTrackers,
             isRefreshingData = isRefreshingData,
             isFetchingSynopsis = isFetchingSynopsis,
+            similarWorks = similarState.first,
+            isLoadingSimilarWorks = similarState.second,
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
             unifiedWork = multiSource.unifiedWork,
@@ -446,10 +504,33 @@ class MangaViewModel(
                 .collect { downloadProgress[it.chapter.id] = it.progress }
         }
 
+        viewModelScope.launch(Dispatchers.Default) {
+            var wasUnlocked = meowmiVaultController.isUnlocked.value
+            meowmiVaultController.isUnlocked.drop(1).collect { unlocked ->
+                if (wasUnlocked && !unlocked) {
+                    similarWorksJob?.cancel()
+                    similarWorks.value = emptyList()
+                    isLoadingSimilarWorks.value = false
+                }
+                wasUnlocked = unlocked
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            basePreferences.incognitoMode.changes().collect { incognito ->
+                if (incognito) {
+                    similarWorksJob?.cancel()
+                    similarWorks.value = emptyList()
+                    isLoadingSimilarWorks.value = false
+                }
+            }
+        }
+
         viewModelScope.launch {
             // The state loads the entry and its chapters anyway, so they aren't queried separately
             val loadedState = state.filterIsInstance<State.Success>().first()
             val manga = loadedState.manga
+            loadSimilarWorks(manga)
             val needRefreshInfo = !manga.initialized
             // A title whose chapter positions were mixed by an earlier sync repairs itself here: reading
             // the list from the source again rewrites every position. Tried once per app session. Every
@@ -507,6 +588,74 @@ class MangaViewModel(
         }
         if (fetchedAny) {
             linkedSourcesRefresh.update { it + 1 }
+        }
+    }
+
+    private fun loadSimilarWorks(manga: Manga) {
+        if (basePreferences.incognitoMode.get()) {
+            similarWorks.value = emptyList()
+            isLoadingSimilarWorks.value = false
+            return
+        }
+        similarWorksJob?.cancel()
+        similarWorksJob = viewModelScope.launch(Dispatchers.IO) {
+            val vaultCategoryIds = meowmiShelfRepository.hiddenCategoryIds()
+            val mangaCategoryIds = getCategories.await(manga.id).map { it.id }
+            if (mangaCategoryIds.any { it in vaultCategoryIds }) {
+                similarWorks.value = emptyList()
+                isLoadingSimilarWorks.value = false
+                return@launch
+            }
+            if (basePreferences.incognitoMode.get()) {
+                similarWorks.value = emptyList()
+                isLoadingSimilarWorks.value = false
+                return@launch
+            }
+
+            isLoadingSimilarWorks.value = true
+            try {
+                val anilistId = getTracks.await(manga.id)
+                    .firstOrNull { it.trackerId == trackerManager.aniList.id && it.remoteId > 0L }
+                    ?.remoteId
+                    ?.toInt()
+                val rawItems = meowmiSimilarWorksFetcher.fetchSimilarWorks(
+                    mangaId = manga.id,
+                    title = manga.title,
+                    anilistId = anilistId,
+                )
+                if (basePreferences.incognitoMode.get()) {
+                    similarWorks.value = emptyList()
+                    return@launch
+                }
+                val currentVaultIds = meowmiShelfRepository.hiddenCategoryIds()
+                val nonVaultLibrary = getLibraryManga.await().filter { entry ->
+                    entry.categories.none { it in currentVaultIds }
+                }
+                val visibleIds = nonVaultLibrary.mapTo(HashSet()) { it.id }
+                val titleToId = HashMap<String, Long>(nonVaultLibrary.size)
+                for (entry in nonVaultLibrary) {
+                    val key = normalizeSimilarMatchTitle(entry.manga.title)
+                    if (key.isNotEmpty() && key !in titleToId) {
+                        titleToId[key] = entry.id
+                    }
+                }
+                similarWorks.value = rawItems.map { item ->
+                    item.copy(
+                        libraryMangaId = matchSimilarWorkToLibraryId(
+                            item = item,
+                            visibleLibraryIds = visibleIds,
+                            visibleTitleToMangaId = titleToId,
+                        ),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Failed loading similar works for manga=${manga.id}" }
+                similarWorks.value = emptyList()
+            } finally {
+                isLoadingSimilarWorks.value = false
+            }
         }
     }
 
@@ -648,31 +797,23 @@ class MangaViewModel(
                     }
                 }
 
-                // Now check if user previously set categories, when available
+                // Now check if user previously set a non-Default category
                 val categories = getCategories()
                 val defaultCategoryId = libraryPreferences.defaultCategory.get().toLong()
-                val defaultCategory = categories.find { it.id == defaultCategoryId }
+                val defaultCategory = categories.find { it.id == defaultCategoryId && it.id != 0L }
                 when {
-                    // Default category set
+                    // Explicit non-Default category configured
                     defaultCategory != null -> {
                         val result = updateManga.awaitUpdateFavorite(manga.id, true)
                         if (!result) return@launch
                         moveMangaToCategory(defaultCategory)
+                        // Finally match with enhanced tracking when available
+                        appScope.launch { addTracks.bindEnhancedTrackers(manga, state.source) }
                     }
 
-                    // Automatic 'Default' or no categories
-                    defaultCategoryId == 0L || categories.isEmpty() -> {
-                        val result = updateManga.awaitUpdateFavorite(manga.id, true)
-                        if (!result) return@launch
-                        moveMangaToCategory(null)
-                    }
-
-                    // Choose a category
+                    // Never silently add to Default (0L) or when no custom categories exist
                     else -> showChangeCategoryDialog()
                 }
-
-                // Finally match with enhanced tracking when available
-                appScope.launch { addTracks.bindEnhancedTrackers(manga, state.source) }
             }
         }
     }
@@ -744,11 +885,53 @@ class MangaViewModel(
     }
 
     fun moveMangaToCategoriesAndAddToLibrary(manga: Manga, categories: List<Long>) {
-        moveMangaToCategory(categories)
-        if (manga.favorite) return
+        val validCategoryIds = categories.filter { it > 0L }.distinct()
+        if (validCategoryIds.isEmpty()) {
+            showChangeCategoryDialog()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            setMangaCategories.await(manga.id, validCategoryIds)
+            if (manga.favorite) return@launch
+            val added = updateManga.awaitUpdateFavorite(manga.id, true)
+            if (added) {
+                val currentSource = successState?.source ?: sourceManager.getOrStub(manga.source)
+                appScope.launch { addTracks.bindEnhancedTrackers(manga, currentSource) }
+            }
+        }
+    }
 
-        viewModelScope.launch {
-            updateManga.awaitUpdateFavorite(manga.id, true)
+    fun createCategory(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existingMatch = getCategories().firstOrNull { it.name.equals(trimmed, ignoreCase = true) }
+            val createdCategory = if (existingMatch != null) {
+                existingMatch
+            } else {
+                when (createCategoryWithName.await(trimmed)) {
+                    is CreateCategoryWithName.Result.Success -> {
+                        getCategories().firstOrNull { it.name.equals(trimmed, ignoreCase = true) }
+                    }
+                    is CreateCategoryWithName.Result.InternalError -> {
+                        snackbarHostState.showSnackbar(context.stringResource(MR.strings.internal_error))
+                        return@launch
+                    }
+                }
+            }
+            val currentDialog = dialog.value
+            if (currentDialog is Dialog.ChangeCategory) {
+                val refreshedCategories = getCategories()
+                val selectedIds = currentDialog.initialSelection
+                    .filter { it is CheckboxState.State.Checked || it is CheckboxState.TriState.Include }
+                    .mapTo(mutableSetOf()) { it.value.id }
+                if (createdCategory != null) {
+                    selectedIds.add(createdCategory.id)
+                }
+                dialog.value = currentDialog.copy(
+                    initialSelection = refreshedCategories.mapAsCheckboxState { it.id in selectedIds },
+                )
+            }
         }
     }
 
@@ -1763,6 +1946,7 @@ class MangaViewModel(
             val source: Source,
             val isFromSource: Boolean,
             val chapters: List<ChapterList.Item>,
+            val lastReadChapter: Chapter? = null,
             val availableScanlators: Set<String>,
             val excludedScanlators: Set<String>,
             val chapterGroupChoice: String = MeowmiChapterGroups.BEST_AVAILABLE,
@@ -1774,6 +1958,8 @@ class MangaViewModel(
             val hasLoggedInTrackers: Boolean = false,
             val isRefreshingData: Boolean = false,
             val isFetchingSynopsis: Boolean = false,
+            val similarWorks: List<SimilarWorkItem> = emptyList(),
+            val isLoadingSimilarWorks: Boolean = false,
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
             val unifiedWork: UnifiedWork? = null,
@@ -1818,6 +2004,10 @@ class MangaViewModel(
 
             val hasReadChapters by lazy {
                 chapters.fastAny { it.chapter.read }
+            }
+
+            val nextUnreadChapter by lazy {
+                chapters.getNextUnread(manga)
             }
 
             val missingChapterCount by lazy {

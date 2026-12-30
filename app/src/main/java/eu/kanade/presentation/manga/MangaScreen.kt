@@ -2,9 +2,13 @@ package eu.kanade.presentation.manga
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallExtendedFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.animateFloatingActionButton
 import androidx.compose.runtime.Composable
@@ -38,21 +44,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastMap
 import app.tachimeowmi.data.UnifiedChapter
 import app.tachimeowmi.ui.manga.MeowmiRankedSourcesStrip
+import app.tachimeowmi.ui.manga.MeowmiSimilarWorksSection
 import app.tachimeowmi.ui.manga.chapterGroupChoiceLabel
 import app.tachimeowmi.ui.manga.chapterGroupMoreUploadsLabel
 import app.tachimeowmi.ui.manga.chapterGroupSummary
+import app.tachimeowmi.ui.manga.shouldShowContinueWhereLeftOff
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterHeader
@@ -147,6 +158,13 @@ fun MangaScreen(
 
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
+
+    // Continue where I left off
+    onContinueLastRead: (() -> Unit)? = null,
+
+    // Similar & Related Works
+    onOpenSimilarLibraryManga: ((Long) -> Unit)? = null,
+    onSearchSimilarTitle: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val onCopyTagToClipboard: (tag: String) -> Unit = {
@@ -197,6 +215,9 @@ fun MangaScreen(
             onChapterGroupClicked = onChapterGroupClicked,
             onChapterUploadsClicked = onChapterUploadsClicked,
             onFetchSynopsisClicked = onFetchSynopsisClicked,
+            onContinueLastRead = onContinueLastRead,
+            onOpenSimilarLibraryManga = onOpenSimilarLibraryManga,
+            onSearchSimilarTitle = onSearchSimilarTitle,
         )
     } else {
         MangaScreenLargeImpl(
@@ -240,6 +261,9 @@ fun MangaScreen(
             onChapterGroupClicked = onChapterGroupClicked,
             onChapterUploadsClicked = onChapterUploadsClicked,
             onFetchSynopsisClicked = onFetchSynopsisClicked,
+            onContinueLastRead = onContinueLastRead,
+            onOpenSimilarLibraryManga = onOpenSimilarLibraryManga,
+            onSearchSimilarTitle = onSearchSimilarTitle,
         )
     }
 }
@@ -305,6 +329,13 @@ private fun MangaScreenSmallImpl(
 
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
+
+    // Continue where I left off
+    onContinueLastRead: (() -> Unit)? = null,
+
+    // Similar & Related Works
+    onOpenSimilarLibraryManga: ((Long) -> Unit)? = null,
+    onSearchSimilarTitle: ((String) -> Unit)? = null,
 ) {
     val chapterListState = rememberLazyListState()
 
@@ -464,6 +495,24 @@ private fun MangaScreenSmallImpl(
                         )
                     }
 
+                    val lastRead = state.lastReadChapter
+                    if (
+                        lastRead != null &&
+                        onContinueLastRead != null &&
+                        shouldShowContinueWhereLeftOff(lastRead, state.nextUnreadChapter)
+                    ) {
+                        item(
+                            key = "meowmi-continue-last-read",
+                            contentType = "meowmi-continue-last-read",
+                        ) {
+                            ContinueWhereLeftOffCard(
+                                chapter = lastRead,
+                                onClick = onContinueLastRead,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
                     if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
                         item(
                             key = "meowmi-ranked-sources",
@@ -491,6 +540,24 @@ private fun MangaScreenSmallImpl(
                             isFetchingSynopsis = state.isFetchingSynopsis,
                             onFetchSynopsisClicked = onFetchSynopsisClicked,
                         )
+                    }
+
+                    if (
+                        (state.isLoadingSimilarWorks || state.similarWorks.isNotEmpty()) &&
+                        onOpenSimilarLibraryManga != null &&
+                        onSearchSimilarTitle != null
+                    ) {
+                        item(
+                            key = "meowmi-similar-works",
+                            contentType = "meowmi-similar-works",
+                        ) {
+                            MeowmiSimilarWorksSection(
+                                items = state.similarWorks,
+                                isLoading = state.isLoadingSimilarWorks,
+                                onOpenInLibrary = onOpenSimilarLibraryManga,
+                                onSearchSources = onSearchSimilarTitle,
+                            )
+                        }
                     }
 
                     item(
@@ -597,6 +664,13 @@ fun MangaScreenLargeImpl(
 
     // Synopsis fetch
     onFetchSynopsisClicked: (() -> Unit)? = null,
+
+    // Continue where I left off
+    onContinueLastRead: (() -> Unit)? = null,
+
+    // Similar & Related Works
+    onOpenSimilarLibraryManga: ((Long) -> Unit)? = null,
+    onSearchSimilarTitle: ((String) -> Unit)? = null,
 ) {
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
@@ -713,6 +787,18 @@ fun MangaScreenLargeImpl(
                             onTrackingClicked = onTrackingClicked,
                             onEditIntervalClicked = onEditIntervalClicked,
                         )
+                        val lastRead = state.lastReadChapter
+                        if (
+                            lastRead != null &&
+                            onContinueLastRead != null &&
+                            shouldShowContinueWhereLeftOff(lastRead, state.nextUnreadChapter)
+                        ) {
+                            ContinueWhereLeftOffCard(
+                                chapter = lastRead,
+                                onClick = onContinueLastRead,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                        }
                         if (onManageSourcesClicked != null && state.linkedSources.isNotEmpty()) {
                             MeowmiRankedSourcesStrip(
                                 linkedSources = state.linkedSources,
@@ -730,6 +816,18 @@ fun MangaScreenLargeImpl(
                             isFetchingSynopsis = state.isFetchingSynopsis,
                             onFetchSynopsisClicked = onFetchSynopsisClicked,
                         )
+                        if (
+                            (state.isLoadingSimilarWorks || state.similarWorks.isNotEmpty()) &&
+                            onOpenSimilarLibraryManga != null &&
+                            onSearchSimilarTitle != null
+                        ) {
+                            MeowmiSimilarWorksSection(
+                                items = state.similarWorks,
+                                isLoading = state.isLoadingSimilarWorks,
+                                onOpenInLibrary = onOpenSimilarLibraryManga,
+                                onSearchSources = onSearchSimilarTitle,
+                            )
+                        }
                     }
                 },
                 endContent = {
@@ -958,5 +1056,68 @@ private fun onChapterItemClick(
         chapterItem.selected -> onToggleSelection(false)
         isAnyChapterSelected -> onToggleSelection(true)
         else -> onChapterClicked(chapterItem.chapter)
+    }
+}
+
+@Composable
+private fun ContinueWhereLeftOffCard(
+    chapter: Chapter,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pageNumber = chapter.lastPageRead + 1
+    val subtitle = if (chapter.isRecognizedNumber) {
+        stringResource(
+            MR.strings.meowmi_continue_chapter_page,
+            formatChapterNumber(chapter.chapterNumber),
+            pageNumber,
+        )
+    } else {
+        stringResource(MR.strings.meowmi_continue_page_only, pageNumber)
+    }
+    val shape = RoundedCornerShape(12.dp)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.RoundedFilled.PlayArrow,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(MR.strings.meowmi_continue_where_i_left_off),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }

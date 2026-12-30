@@ -166,7 +166,7 @@ test('linked reading writes same-page movement only to the actual source manga',
     window.dispatchEvent(new Event('pagehide'));
     f.cleanup();
     await flushReaderProgress();
-    assert.deepEqual(f.saves, [[7, { lastPageRead: 1 }]]);
+    assert.deepEqual(f.saves, [[7, { lastPageRead: 1, isRead: true }]]);
     const time = f.anchors[0][1].updatedAt;
     assert.ok(time > 0);
     assert.deepEqual(f.anchors, [[23, { ...anchor, offsetPpm: 500000, updatedAt: time }]]);
@@ -195,7 +195,7 @@ test('switching to Drive clears the old jump target and keeps the picker usable'
     f.move(900);
     f.cleanup();
     await flushReaderProgress();
-    assert.deepEqual(f.saves, [[7, { lastPageRead: 0 }], [7, { lastPageRead: 1 }]]);
+    assert.deepEqual(f.saves, [[7, { lastPageRead: 0 }], [7, { lastPageRead: 1, isRead: true }]]);
     assert.equal(f.anchors.length, 1);
     assert.equal(f.anchors[0][1].page, 0);
 });
@@ -241,29 +241,27 @@ test('lazy picker can jump and return to the precise original spot without finis
     assert.equal(f.el('#reader-tools-return').hidden, true);
     f.cleanup();
     await flushReaderProgress();
-    assert.deepEqual(f.saves, [[7, { lastPageRead: 1 }]]);
+    assert.deepEqual(f.saves, [[7, { lastPageRead: 1, isRead: true }]]);
     assert.equal(f.anchors[0][1].offsetPpm, 250000);
 });
 
-test('jumping to the long last image saves progress but only its end finishes this chapter and copies', async t => {
+test('jumping into the long last image counts as read while preserving exact position and copies', async t => {
     const f = await fixture(t);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     f.click('#reader-page-counter');
     f.click('previewPage2');
     t.mock.timers.tick(500);
     await flushReaderProgress();
-    assert.deepEqual(f.saves, [[7, { lastPageRead: 2 }]]);
-    assert.deepEqual(f.copies, []);
+    assert.deepEqual(f.saves, [[7, { lastPageRead: 2, isRead: true }]]);
+    assert.deepEqual(f.copies, [[[70], { isRead: true }]]);
     f.move(2700);
     window.dispatchEvent(new Event('pagehide'));
     await flushReaderProgress();
-    assert.deepEqual(f.saves[1], [7, { lastPageRead: 2 }]);
-    assert.deepEqual(f.copies, []);
+    assert.deepEqual(f.saves[1], [7, { lastPageRead: 2, isRead: true }]);
     f.move(2900);
     f.cleanup();
     await flushReaderProgress();
     assert.deepEqual(f.saves[2], [7, { lastPageRead: 2, isRead: true }]);
-    assert.deepEqual(f.copies, [[[70], { isRead: true }]]);
 });
 
 test('auto-scroll finishes a short last page at a fractional end before the last DOM scroll event', async t => {

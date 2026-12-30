@@ -1333,4 +1333,22 @@
     <string name="meowmi_connected_accounts">Connected accounts</string>
     <string name="meowmi_import_mangadex_follows">Import MangaDex follows</string>
     <string name="meowmi_import_follows">Import follows</string>
+    <string name="meowmi_category_required_helper">Select at least one category to organize your library.</string>
+    <string name="meowmi_category_new_label">New category</string>
+    <string name="meowmi_category_create_action">Create</string>
+    <string name="meowmi_category_exists_error">A category with this name already exists.</string>
+    <string name="meowmi_continue_where_left_off">Continue where you left off</string>
+    <string name="meowmi_continue_where_i_left_off">Continue where I left off</string>
+    <string name="meowmi_continue_action">Continue</string>
+    <string name="meowmi_continue_dismiss">Dismiss</string>
+    <string name="meowmi_continue_chapter_page">Ch. %1$s &#183; Page %2$d</string>
+    <string name="meowmi_continue_chapter_only">Ch. %1$s</string>
+    <string name="meowmi_continue_page_only">Page %1$d</string>
+    <string name="meowmi_similar_works_title">Similar &amp; Related Works</string>
+    <string name="meowmi_similar_works_in_library">In Library</string>
+    <string name="meowmi_similar_works_open_library">Open in Library</string>
+    <string name="meowmi_similar_works_search_sources">Search Sources</string>
+    <string name="meowmi_similar_works_no_synopsis">No synopsis available.</string>
+    <string name="meowmi_similar_works_close">Close</string>
+    <string name="meowmi_similar_works_loading">Finding similar works&#8230;</string>
 </resources>

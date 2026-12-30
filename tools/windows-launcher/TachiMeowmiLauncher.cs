@@ -10084,6 +10084,812 @@ namespace TachiMeowmiLauncher
             }
         }
     }
+
+    // Placed inside the test-extracted region so MangaDexRelayTests.cs can test SimilarWorksService offline.
+    delegate string SimilarHttpTransport(string method, string url, string jsonBody);
+    delegate DateTime SimilarClock();
+
+    class SimilarWorksService
+    {
+        private const string UserAgent = "TachiMeowmi-Desktop/1.0";
+        private const int HttpTimeoutMs = 15000;
+        private const int AniListRateGapMs = 700;
+
+        public const string AniListEndpoint = "https://graphql.anilist.co";
+        public const int MaxItems = 16;
+        public const int MaxTagsPerItem = 8;
+        public const int AniListMinTagRank = 55;
+        public const int MaxSynopsisChars = 360;
+        public const int MaxCacheEntries = 100;
+        public static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(30);
+
+        private const string SimFieldsFragment =
+            "fragment simFields on Media { id type format status chapters averageScore isAdult " +
+            "description(asHtml: false) coverImage { large medium } genres " +
+            "tags { name rank isMediaSpoiler isGeneralSpoiler } " +
+            "title { english romaji native } synonyms }";
+
+        private const string AniListByIdQuery =
+            "query ($id: Int) { Media(id: $id, type: MANGA, isAdult: false) { " +
+            "id title { english romaji native } synonyms " +
+            "relations { edges { relationType(version: 3) node { ...simFields } } } " +
+            "recommendations(sort: RATING_DESC, perPage: 16) { nodes { rating mediaRecommendation { ...simFields } } } " +
+            "} } " + SimFieldsFragment;
+
+        private const string AniListSearchQuery =
+            "query ($search: String) { Page(page: 1, perPage: 5) { " +
+            "media(search: $search, type: MANGA, isAdult: false, sort: SEARCH_MATCH) { " +
+            "id title { english romaji native } synonyms " +
+            "relations { edges { relationType(version: 3) node { ...simFields } } } " +
+            "recommendations(sort: RATING_DESC, perPage: 16) { nodes { rating mediaRecommendation { ...simFields } } } " +
+            "} } } " + SimFieldsFragment;
+
+        private static readonly Regex HtmlLineBreakRegex =
+            new Regex(@"<\s*(?:br\s*/?|/\s*p|/\s*div)\s*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HtmlTagRegex =
+            new Regex(@"<[^>]+>", RegexOptions.Compiled);
+        private static readonly Regex WhitespaceCollapseRegex =
+            new Regex(@"\s+", RegexOptions.Compiled);
+        private static readonly Regex DigitRunRegex =
+            new Regex(@"\d+", RegexOptions.Compiled);
+
+        private static readonly object HostRateLock = new object();
+        private static DateTime nextAllowedAniListUtc = DateTime.MinValue;
+
+        private class CacheEntry
+        {
+            public DateTime CachedUtc;
+            public bool Found;
+            public List<object> Items;
+        }
+
+        private class RankedTag
+        {
+            public string Name;
+            public int Score;
+            public int Index;
+        }
+
+        private readonly object cacheLock = new object();
+        private readonly Dictionary<string, CacheEntry> cache =
+            new Dictionary<string, CacheEntry>(StringComparer.Ordinal);
+        private readonly SimilarHttpTransport transport;
+        private readonly bool skipRateLimit;
+        private readonly SimilarClock clock;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        public SimilarWorksService()
+            : this(null, false, null)
+        {
+        }
+
+        public SimilarWorksService(SimilarHttpTransport transport, bool skipRateLimit)
+            : this(transport, skipRateLimit, null)
+        {
+        }
+
+        public SimilarWorksService(SimilarHttpTransport transport, bool skipRateLimit, SimilarClock clock)
+        {
+            this.transport = transport;
+            this.skipRateLimit = skipRateLimit;
+            this.clock = clock;
+            this.serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        private DateTime NowUtc()
+        {
+            return clock != null ? clock() : DateTime.UtcNow;
+        }
+
+        public static string NormalizeTitleForMatch(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return "";
+            string s = title.Replace('\u00D7', 'x')
+                            .Replace("'", "")
+                            .Replace("\u2019", "")
+                            .Replace("\u2018", "")
+                            .ToLowerInvariant();
+            StringBuilder sb = new StringBuilder(s.Length);
+            bool prevSpace = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+                else
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static List<string> ExtractDigitTokens(string normalized)
+        {
+            List<string> digits = new List<string>();
+            if (string.IsNullOrEmpty(normalized)) return digits;
+            MatchCollection matches = DigitRunRegex.Matches(normalized);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                digits.Add(matches[i].Value);
+            }
+            return digits;
+        }
+
+        private static int LevenshteinDistance(string a, string b)
+        {
+            int n = a.Length;
+            int m = b.Length;
+            if (n == 0) return m;
+            if (m == 0) return n;
+
+            int[] prev = new int[m + 1];
+            int[] curr = new int[m + 1];
+            for (int j = 0; j <= m; j++) prev[j] = j;
+
+            for (int i = 1; i <= n; i++)
+            {
+                curr[0] = i;
+                char ca = a[i - 1];
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = (ca == b[j - 1]) ? 0 : 1;
+                    int del = prev[j] + 1;
+                    int ins = curr[j - 1] + 1;
+                    int sub = prev[j - 1] + cost;
+                    int best = del < ins ? del : ins;
+                    if (sub < best) best = sub;
+                    curr[j] = best;
+                }
+                int[] swap = prev;
+                prev = curr;
+                curr = swap;
+            }
+            return prev[m];
+        }
+
+        public static bool IsStrictTitleMatch(string queryTitle, string candidateTitle, out double score)
+        {
+            score = 0.0;
+            string na = NormalizeTitleForMatch(queryTitle);
+            string nb = NormalizeTitleForMatch(candidateTitle);
+            if (na.Length == 0 || nb.Length == 0)
+            {
+                return false;
+            }
+            if (string.Equals(na, nb, StringComparison.Ordinal))
+            {
+                score = 1.0;
+                return true;
+            }
+
+            string compactA = na.Replace(" ", "");
+            string compactB = nb.Replace(" ", "");
+            if (compactA.Length > 0 && string.Equals(compactA, compactB, StringComparison.Ordinal))
+            {
+                score = 0.98;
+                return true;
+            }
+
+            int maxLen = Math.Max(na.Length, nb.Length);
+            double levSim = 1.0 - ((double)LevenshteinDistance(na, nb) / (double)maxLen);
+
+            List<string> digitsA = ExtractDigitTokens(na);
+            List<string> digitsB = ExtractDigitTokens(nb);
+            if (digitsA.Count != digitsB.Count)
+            {
+                score = Math.Max(0.0, 0.4 * levSim);
+                return false;
+            }
+            for (int i = 0; i < digitsA.Count; i++)
+            {
+                if (!string.Equals(digitsA[i], digitsB[i], StringComparison.Ordinal))
+                {
+                    score = Math.Max(0.0, 0.4 * levSim);
+                    return false;
+                }
+            }
+
+            string[] tokensA = na.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] tokensB = nb.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            Dictionary<string, int> countsB = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < tokensB.Length; i++)
+            {
+                int c;
+                countsB[tokensB[i]] = countsB.TryGetValue(tokensB[i], out c) ? (c + 1) : 1;
+            }
+            int common = 0;
+            for (int i = 0; i < tokensA.Length; i++)
+            {
+                int c;
+                if (countsB.TryGetValue(tokensA[i], out c) && c > 0)
+                {
+                    common++;
+                    countsB[tokensA[i]] = c - 1;
+                }
+            }
+            double dice = (tokensA.Length + tokensB.Length) > 0
+                ? (2.0 * common) / (double)(tokensA.Length + tokensB.Length)
+                : 0.0;
+
+            score = (0.5 * levSim) + (0.5 * dice);
+            if ((levSim >= 0.85 && dice >= 0.80) || (levSim >= 0.90 && tokensA.Length == tokensB.Length))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static string CleanSynopsis(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+
+            string text = raw.Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ");
+            text = HtmlLineBreakRegex.Replace(text, " ");
+            text = HtmlTagRegex.Replace(text, "");
+            text = WebUtility.HtmlDecode(text);
+            text = text.Replace('\u00A0', ' ');
+            text = WhitespaceCollapseRegex.Replace(text, " ").Trim();
+
+            if (text.Length == 0) return null;
+            if (text.Length <= MaxSynopsisChars) return text;
+
+            int cut = MaxSynopsisChars - 3;
+            int lastSpace = text.LastIndexOf(' ', cut);
+            if (lastSpace >= cut - 60 && lastSpace > 0)
+            {
+                cut = lastSpace;
+            }
+            return text.Substring(0, cut).TrimEnd() + "...";
+        }
+
+        public static string MapRelationLabel(string relationType)
+        {
+            if (string.IsNullOrWhiteSpace(relationType)) return "Related";
+            string key = relationType.Trim().ToUpperInvariant();
+            if (key == "PREQUEL") return "Prequel";
+            if (key == "SEQUEL") return "Sequel";
+            if (key == "SPIN_OFF") return "Spin-off";
+            if (key == "SIDE_STORY") return "Side story";
+            if (key == "ALTERNATIVE") return "Alternative";
+            if (key == "PARENT") return "Parent story";
+            if (key == "SUMMARY") return "Summary";
+            return "Related";
+        }
+
+        public static List<string> ExtractTags(Dictionary<string, object> media)
+        {
+            List<string> result = new List<string>();
+            if (media == null) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            object genresObj;
+            if (media.TryGetValue("genres", out genresObj) && genresObj is System.Collections.IEnumerable &&
+                !(genresObj is string) && !(genresObj is Dictionary<string, object>))
+            {
+                foreach (object g in (System.Collections.IEnumerable)genresObj)
+                {
+                    string gs = g as string;
+                    if (string.IsNullOrWhiteSpace(gs)) continue;
+                    string cleaned = WhitespaceCollapseRegex.Replace(gs.Trim(), " ");
+                    if (cleaned.Length > 0 && seen.Add(cleaned))
+                    {
+                        result.Add(cleaned);
+                        if (result.Count >= MaxTagsPerItem) return result;
+                    }
+                }
+            }
+
+            List<RankedTag> ranked = new List<RankedTag>();
+            object tagsObj;
+            if (media.TryGetValue("tags", out tagsObj) && tagsObj is System.Collections.IEnumerable &&
+                !(tagsObj is string) && !(tagsObj is Dictionary<string, object>))
+            {
+                int idx = 0;
+                foreach (object tObj in (System.Collections.IEnumerable)tagsObj)
+                {
+                    Dictionary<string, object> tag = tObj as Dictionary<string, object>;
+                    if (tag == null) continue;
+                    if (GetDictBool(tag, "isMediaSpoiler") || GetDictBool(tag, "isGeneralSpoiler")) continue;
+                    int rank = GetDictInt(tag, "rank", 0);
+                    if (rank < AniListMinTagRank) continue;
+                    string name = GetDictString(tag, "name").Trim();
+                    if (name.Length == 0) continue;
+                    name = WhitespaceCollapseRegex.Replace(name, " ");
+                    RankedTag rt = new RankedTag();
+                    rt.Name = name;
+                    rt.Score = rank;
+                    rt.Index = idx++;
+                    ranked.Add(rt);
+                }
+            }
+
+            ranked.Sort(delegate(RankedTag a, RankedTag b)
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                if (seen.Add(ranked[i].Name))
+                {
+                    result.Add(ranked[i].Name);
+                    if (result.Count >= MaxTagsPerItem) break;
+                }
+            }
+            return result;
+        }
+
+        private static string ExtractPreferredTitle(Dictionary<string, object> media)
+        {
+            if (media == null) return "";
+            object titleObj;
+            if (!media.TryGetValue("title", out titleObj) || !(titleObj is Dictionary<string, object>)) return "";
+            Dictionary<string, object> t = (Dictionary<string, object>)titleObj;
+            string en = GetDictString(t, "english").Trim();
+            if (en.Length > 0) return en;
+            string ro = GetDictString(t, "romaji").Trim();
+            if (ro.Length > 0) return ro;
+            return GetDictString(t, "native").Trim();
+        }
+
+        private static List<string> ExtractCandidateTitles(Dictionary<string, object> media)
+        {
+            List<string> titles = new List<string>();
+            if (media == null) return titles;
+            object titleObj;
+            if (media.TryGetValue("title", out titleObj) && titleObj is Dictionary<string, object>)
+            {
+                Dictionary<string, object> t = (Dictionary<string, object>)titleObj;
+                AddIfNonEmpty(titles, GetDictString(t, "english"));
+                AddIfNonEmpty(titles, GetDictString(t, "romaji"));
+                AddIfNonEmpty(titles, GetDictString(t, "native"));
+            }
+            object synObj;
+            if (media.TryGetValue("synonyms", out synObj) && synObj is System.Collections.IEnumerable &&
+                !(synObj is string) && !(synObj is Dictionary<string, object>))
+            {
+                foreach (object s in (System.Collections.IEnumerable)synObj)
+                {
+                    AddIfNonEmpty(titles, s != null ? Convert.ToString(s) : "");
+                }
+            }
+            return titles;
+        }
+
+        private static List<object> ExtractSynonyms(Dictionary<string, object> media)
+        {
+            List<object> list = new List<object>();
+            if (media == null) return list;
+            object synObj;
+            if (!media.TryGetValue("synonyms", out synObj) || !(synObj is System.Collections.IEnumerable) ||
+                synObj is string || synObj is Dictionary<string, object>)
+            {
+                return list;
+            }
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (object s in (System.Collections.IEnumerable)synObj)
+            {
+                if (s == null) continue;
+                string trimmed = Convert.ToString(s).Trim();
+                if (trimmed.Length > 0 && seen.Add(trimmed))
+                {
+                    list.Add(trimmed);
+                }
+            }
+            return list;
+        }
+
+        private static string ExtractCoverUrl(Dictionary<string, object> media)
+        {
+            if (media == null) return null;
+            object covObj;
+            if (!media.TryGetValue("coverImage", out covObj) || !(covObj is Dictionary<string, object>)) return null;
+            Dictionary<string, object> cov = (Dictionary<string, object>)covObj;
+            string large = GetDictString(cov, "large").Trim();
+            if (large.Length > 0) return large;
+            string medium = GetDictString(cov, "medium").Trim();
+            if (medium.Length > 0) return medium;
+            return null;
+        }
+
+        private static Dictionary<string, object> ParseMediaItem(Dictionary<string, object> node, string relation, int seedId)
+        {
+            if (node == null) return null;
+            int id = GetDictInt(node, "id", 0);
+            if (id <= 0) return null;
+            if (seedId > 0 && id == seedId) return null;
+
+            string type = GetDictString(node, "type").Trim().ToUpperInvariant();
+            if (type != "MANGA") return null;
+            if (GetDictBool(node, "isAdult")) return null;
+
+            string title = ExtractPreferredTitle(node);
+            if (title.Length == 0) return null;
+
+            int averageScore = GetDictInt(node, "averageScore", 0);
+            int chapters = GetDictInt(node, "chapters", 0);
+            string status = GetDictString(node, "status").Trim();
+            string format = GetDictString(node, "format").Trim();
+            string synopsis = CleanSynopsis(GetDictString(node, "description"));
+            List<string> tags = ExtractTags(node);
+            List<object> tagObjects = new List<object>(tags.Count);
+            for (int i = 0; i < tags.Count; i++) tagObjects.Add(tags[i]);
+
+            Dictionary<string, object> item = new Dictionary<string, object>();
+            item["anilistId"] = id;
+            item["title"] = title;
+            item["synonyms"] = ExtractSynonyms(node);
+            item["coverUrl"] = ExtractCoverUrl(node);
+            item["averageScore"] = averageScore > 0 ? (object)averageScore : null;
+            item["chapters"] = chapters > 0 ? (object)chapters : null;
+            item["status"] = status.Length > 0 ? status : null;
+            item["format"] = format.Length > 0 ? format : null;
+            item["relation"] = relation;
+            item["synopsis"] = synopsis;
+            item["tags"] = tagObjects;
+            return item;
+        }
+
+        public static List<object> ExtractItemsFromSeed(Dictionary<string, object> seedMedia)
+        {
+            List<object> items = new List<object>();
+            if (seedMedia == null) return items;
+
+            int seedId = GetDictInt(seedMedia, "id", 0);
+            HashSet<int> seenIds = new HashSet<int>();
+            if (seedId > 0) seenIds.Add(seedId);
+
+            // Relations first so explicit labels (Sequel, Spin-off, etc.) win over generic "Similar"
+            object relObj;
+            if (seedMedia.TryGetValue("relations", out relObj) && relObj is Dictionary<string, object>)
+            {
+                Dictionary<string, object> rel = (Dictionary<string, object>)relObj;
+                object edgesObj;
+                if (rel.TryGetValue("edges", out edgesObj) && edgesObj is System.Collections.IEnumerable &&
+                    !(edgesObj is string) && !(edgesObj is Dictionary<string, object>))
+                {
+                    foreach (object edgeObj in (System.Collections.IEnumerable)edgesObj)
+                    {
+                        if (items.Count >= MaxItems) break;
+                        Dictionary<string, object> edge = edgeObj as Dictionary<string, object>;
+                        if (edge == null) continue;
+                        Dictionary<string, object> node = edge.ContainsKey("node")
+                            ? edge["node"] as Dictionary<string, object> : null;
+                        if (node == null) continue;
+                        int nodeId = GetDictInt(node, "id", 0);
+                        if (nodeId <= 0 || seenIds.Contains(nodeId)) continue;
+                        string relation = MapRelationLabel(GetDictString(edge, "relationType"));
+                        Dictionary<string, object> item = ParseMediaItem(node, relation, seedId);
+                        if (item != null)
+                        {
+                            seenIds.Add(nodeId);
+                            items.Add(item);
+                        }
+                    }
+                }
+            }
+
+            if (items.Count >= MaxItems) return items;
+
+            object recObj;
+            if (seedMedia.TryGetValue("recommendations", out recObj) && recObj is Dictionary<string, object>)
+            {
+                Dictionary<string, object> rec = (Dictionary<string, object>)recObj;
+                object nodesObj;
+                if (rec.TryGetValue("nodes", out nodesObj) && nodesObj is System.Collections.IEnumerable &&
+                    !(nodesObj is string) && !(nodesObj is Dictionary<string, object>))
+                {
+                    foreach (object recNodeObj in (System.Collections.IEnumerable)nodesObj)
+                    {
+                        if (items.Count >= MaxItems) break;
+                        Dictionary<string, object> recNode = recNodeObj as Dictionary<string, object>;
+                        if (recNode == null) continue;
+                        Dictionary<string, object> mediaRec = recNode.ContainsKey("mediaRecommendation")
+                            ? recNode["mediaRecommendation"] as Dictionary<string, object> : null;
+                        if (mediaRec == null) continue;
+                        int nodeId = GetDictInt(mediaRec, "id", 0);
+                        if (nodeId <= 0 || seenIds.Contains(nodeId)) continue;
+                        Dictionary<string, object> item = ParseMediaItem(mediaRec, "Similar", seedId);
+                        if (item != null)
+                        {
+                            seenIds.Add(nodeId);
+                            items.Add(item);
+                        }
+                    }
+                }
+            }
+
+            return items;
+        }
+
+        public static Dictionary<string, object> SelectBestSearchMatch(string queryTitle, System.Collections.IEnumerable mediaList)
+        {
+            if (string.IsNullOrWhiteSpace(queryTitle) || mediaList == null) return null;
+            double bestScore = -1.0;
+            Dictionary<string, object> bestMedia = null;
+            foreach (object obj in mediaList)
+            {
+                Dictionary<string, object> media = obj as Dictionary<string, object>;
+                if (media == null) continue;
+                List<string> candidates = ExtractCandidateTitles(media);
+                double mediaBest = -1.0;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    double score;
+                    if (IsStrictTitleMatch(queryTitle, candidates[i], out score) && score > mediaBest)
+                    {
+                        mediaBest = score;
+                    }
+                }
+                if (mediaBest > bestScore)
+                {
+                    bestScore = mediaBest;
+                    bestMedia = media;
+                }
+            }
+            return bestMedia;
+        }
+
+        public Dictionary<string, object> Lookup(string title, int anilistId)
+        {
+            string cleanTitle = (title ?? "").Trim();
+            if (anilistId <= 0 && cleanTitle.Length == 0)
+            {
+                Dictionary<string, object> bad = new Dictionary<string, object>();
+                bad["ok"] = false;
+                bad["error"] = "Expected 'title' or 'anilistId'.";
+                return bad;
+            }
+
+            string cacheKey;
+            if (anilistId > 0)
+            {
+                cacheKey = "id:" + anilistId.ToString(CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                string norm = NormalizeTitleForMatch(cleanTitle);
+                cacheKey = "title:" + (norm.Length > 0 ? norm : cleanTitle.ToLowerInvariant());
+            }
+
+            DateTime now = NowUtc();
+            lock (cacheLock)
+            {
+                CacheEntry cached;
+                if (cache.TryGetValue(cacheKey, out cached))
+                {
+                    if ((now - cached.CachedUtc) < CacheTtl)
+                    {
+                        return BuildSuccess(cached.Found, cached.Items);
+                    }
+                    cache.Remove(cacheKey);
+                }
+            }
+
+            try
+            {
+                Dictionary<string, object> vars = new Dictionary<string, object>();
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                if (anilistId > 0)
+                {
+                    vars["id"] = anilistId;
+                    reqBody["query"] = AniListByIdQuery;
+                }
+                else
+                {
+                    vars["search"] = cleanTitle;
+                    reqBody["query"] = AniListSearchQuery;
+                }
+                reqBody["variables"] = vars;
+
+                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody);
+                Dictionary<string, object> data = root != null && root.ContainsKey("data")
+                    ? root["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> seed = null;
+
+                if (data != null)
+                {
+                    if (anilistId > 0)
+                    {
+                        seed = data.ContainsKey("Media") ? data["Media"] as Dictionary<string, object> : null;
+                    }
+                    else
+                    {
+                        Dictionary<string, object> page = data.ContainsKey("Page")
+                            ? data["Page"] as Dictionary<string, object> : null;
+                        if (page != null && page.ContainsKey("media") && page["media"] is System.Collections.IEnumerable)
+                        {
+                            seed = SelectBestSearchMatch(cleanTitle, (System.Collections.IEnumerable)page["media"]);
+                        }
+                    }
+                }
+
+                bool found = seed != null;
+                List<object> items = found ? ExtractItemsFromSeed(seed) : new List<object>();
+
+                CacheStore(cacheKey, NowUtc(), found, items);
+                return BuildSuccess(found, items);
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound)
+                {
+                    List<object> empty = new List<object>();
+                    CacheStore(cacheKey, NowUtc(), false, empty);
+                    return BuildSuccess(false, empty);
+                }
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "AniList similar lookup failed: " + ex.Message;
+                return err;
+            }
+            catch (Exception ex)
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "AniList similar lookup failed: " + ex.Message;
+                return err;
+            }
+        }
+
+        private void CacheStore(string key, DateTime cachedUtc, bool found, List<object> items)
+        {
+            lock (cacheLock)
+            {
+                if (cache.Count >= MaxCacheEntries && !cache.ContainsKey(key))
+                {
+                    List<string> expired = new List<string>();
+                    string oldestKey = null;
+                    DateTime oldestTime = DateTime.MaxValue;
+                    foreach (KeyValuePair<string, CacheEntry> kv in cache)
+                    {
+                        if ((cachedUtc - kv.Value.CachedUtc) >= CacheTtl)
+                        {
+                            expired.Add(kv.Key);
+                        }
+                        else if (kv.Value.CachedUtc < oldestTime)
+                        {
+                            oldestTime = kv.Value.CachedUtc;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    for (int i = 0; i < expired.Count; i++)
+                    {
+                        cache.Remove(expired[i]);
+                    }
+                    if (cache.Count >= MaxCacheEntries && oldestKey != null)
+                    {
+                        cache.Remove(oldestKey);
+                    }
+                }
+                CacheEntry entry = new CacheEntry();
+                entry.CachedUtc = cachedUtc;
+                entry.Found = found;
+                entry.Items = new List<object>(items);
+                cache[key] = entry;
+            }
+        }
+
+        private static Dictionary<string, object> BuildSuccess(bool found, List<object> items)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["ok"] = true;
+            payload["found"] = found;
+            payload["items"] = items != null ? new List<object>(items) : new List<object>();
+            return payload;
+        }
+
+        private void WaitForAniListRateLimit()
+        {
+            if (skipRateLimit) return;
+            int waitMs = 0;
+            lock (HostRateLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                if (nextAllowedAniListUtc <= now)
+                {
+                    nextAllowedAniListUtc = now.AddMilliseconds(AniListRateGapMs);
+                }
+                else
+                {
+                    waitMs = (int)Math.Ceiling((nextAllowedAniListUtc - now).TotalMilliseconds);
+                    nextAllowedAniListUtc = nextAllowedAniListUtc.AddMilliseconds(AniListRateGapMs);
+                }
+            }
+            if (waitMs > 0) Thread.Sleep(waitMs);
+        }
+
+        private Dictionary<string, object> HttpPostJson(string url, object bodyObj)
+        {
+            string jsonBody = serializer.Serialize(bodyObj);
+            string raw;
+            if (transport != null)
+            {
+                raw = transport("POST", url, jsonBody);
+            }
+            else
+            {
+                WaitForAniListRateLimit();
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.UserAgent = UserAgent;
+                req.Accept = "application/json";
+                req.ContentType = "application/json; charset=utf-8";
+                req.CookieContainer = null;
+                req.Timeout = HttpTimeoutMs;
+                req.ReadWriteTimeout = HttpTimeoutMs;
+                byte[] payload = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = payload.Length;
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(payload, 0, payload.Length);
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    raw = sr.ReadToEnd();
+                }
+            }
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            return serializer.Deserialize<Dictionary<string, object>>(raw);
+        }
+
+        private static void AddIfNonEmpty(List<string> list, string val)
+        {
+            if (!string.IsNullOrWhiteSpace(val)) list.Add(val.Trim());
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]) ?? "";
+        }
+
+        private static bool GetDictBool(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return false;
+            object val = dict[key];
+            if (val is bool) return (bool)val;
+            bool parsed;
+            return bool.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), out parsed) && parsed;
+        }
+
+        private static int GetDictInt(Dictionary<string, object> dict, string key, int defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            object val = dict[key];
+            try
+            {
+                if (val is int) return (int)val;
+                if (val is long)
+                {
+                    long lv = (long)val;
+                    if (lv > int.MaxValue) return int.MaxValue;
+                    if (lv < int.MinValue) return int.MinValue;
+                    return (int)lv;
+                }
+                if (val is decimal) return (int)Math.Round((decimal)val);
+                if (val is double) return (int)Math.Round((double)val);
+                int parsed;
+                if (int.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+    }
     // </mangadex-follows>
 
     class SyncHttpServer : IDisposable
@@ -10103,6 +10909,7 @@ namespace TachiMeowmiLauncher
         private readonly VaultService vaultService;
         private readonly SynopsisService synopsisService;
         private readonly TagLookupService tagLookupService;
+        private readonly SimilarWorksService similarWorksService;
         private readonly PanelBookmarkStore bookmarkStore;
         private readonly MangaDexService mangaDexService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
@@ -10125,6 +10932,7 @@ namespace TachiMeowmiLauncher
             this.vaultService = (syncService != null && syncService.Vault != null) ? syncService.Vault : new VaultService();
             this.synopsisService = new SynopsisService();
             this.tagLookupService = new TagLookupService();
+            this.similarWorksService = new SimilarWorksService();
             this.bookmarkStore = new PanelBookmarkStore();
             // MangaDex asks apps to name themselves honestly, so this is not a browser-like identity.
             this.mangaDexService = new MangaDexService(
@@ -10889,6 +11697,34 @@ namespace TachiMeowmiLauncher
                 Dictionary<string, object> lookupRes = tagLookupService.Lookup(title, anilistId, malId, muId);
                 bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
                 int statusCode = ok ? 200 : ((anilistId <= 0 && malId <= 0 && muId <= 0 && string.IsNullOrWhiteSpace(title)) ? 400 : 502);
+                WriteJson(resp, statusCode, lookupRes);
+                return;
+            }
+
+            if (method == "POST" && path == "/similar/lookup")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string title = body.ContainsKey("title") && body["title"] != null
+                    ? Convert.ToString(body["title"]).Trim() : "";
+                int anilistId = ParsePositiveInt(body, "anilistId");
+
+                if (anilistId <= 0 && string.IsNullOrWhiteSpace(title))
+                {
+                    Dictionary<string, object> bad = new Dictionary<string, object>();
+                    bad["ok"] = false;
+                    bad["error"] = "Expected 'title' or 'anilistId'.";
+                    WriteJson(resp, 400, bad);
+                    return;
+                }
+
+                Dictionary<string, object> lookupRes = similarWorksService.Lookup(title, anilistId);
+                bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
+                int statusCode = ok ? 200 : 502;
                 WriteJson(resp, statusCode, lookupRes);
                 return;
             }

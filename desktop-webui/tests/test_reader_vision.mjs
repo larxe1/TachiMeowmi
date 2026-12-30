@@ -322,7 +322,7 @@ test('a repeated closing page supports a real cross-chapter return to that page'
     const back = await f.open(7);
     assert.equal(f.element('#reader-page-counter').textContent, 'Pages 2 / 2');
     back();
-    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.calls, [[7, { lastPageRead: 1, isRead: true }]]);
 });
 
 test('Incognito removes the suggestion and chapter note entry and blocks old actions', async t => {

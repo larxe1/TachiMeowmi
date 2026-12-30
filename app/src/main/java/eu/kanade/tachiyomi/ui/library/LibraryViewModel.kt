@@ -1,9 +1,11 @@
 package eu.kanade.tachiyomi.ui.library
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
+import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.chapters.MeowmiChapterFolder
@@ -40,6 +42,7 @@ import eu.kanade.core.util.fastFilterNot
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.chapter.interactor.SetReadStatus
 import eu.kanade.domain.manga.interactor.UpdateManga
+import eu.kanade.presentation.library.components.ContinueReadingBanner
 import eu.kanade.presentation.library.components.LibraryToolbarTitle
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.tachiyomi.data.cache.CoverCache
@@ -96,6 +99,7 @@ import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.model.applyFilter
+import tachiyomi.domain.manga.model.asMangaCover
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracksPerManga
 import tachiyomi.domain.track.model.Track
@@ -138,6 +142,12 @@ class LibraryViewModel(
             meowmiShelfRepository.ensureDefaultShelvesExist()
             sampleDataManager.seedIfEmptyAndNotDismissed()
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = preferences.context
+                .getSharedPreferences(CONTINUE_BANNER_PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_DISMISSED_BANNER, null)
+            dismissedBannerKey.value = saved
+        }
     }
 
     private val subscriberGate = SubscriberGate()
@@ -146,6 +156,7 @@ class LibraryViewModel(
     private val activeShelf = MutableStateFlow<SmartShelf?>(null)
     private val tagFilterState = MutableStateFlow(TagFilterState())
     private val tagEnrichmentProgress = MutableStateFlow(TagEnrichmentProgress())
+    private val dismissedBannerKey = MutableStateFlow<String?>(null)
     private var tagFetchJob: Job? = null
     val shelfSettings = smartShelfPreferences.state
 
@@ -306,6 +317,78 @@ class LibraryViewModel(
             }
         }
 
+        val bannerFromHistory = aux.history.firstOrNull { entry -> entry.mangaId in visibleFavoritesById }
+        val bannerFromLibrary = visibleFavorites
+            .filter { it.libraryManga.lastRead != null }
+            .maxByOrNull { it.libraryManga.lastRead!!.toEpochMilliseconds() }
+        val historyReadMs = bannerFromHistory?.readAt?.toEpochMilliseconds() ?: Long.MIN_VALUE
+        val libraryReadMs = bannerFromLibrary?.libraryManga?.lastRead?.toEpochMilliseconds() ?: Long.MIN_VALUE
+        val continueReadingBanner = when {
+            bannerFromHistory != null && historyReadMs >= libraryReadMs -> {
+                val chapter = withContext(Dispatchers.IO) {
+                    try {
+                        getChaptersByMangaId.await(bannerFromHistory.mangaId)
+                            .firstOrNull { it.id == bannerFromHistory.chapterId }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                ContinueReadingBanner(
+                    dismissKey = "${bannerFromHistory.mangaId}:${bannerFromHistory.chapterId}:$historyReadMs",
+                    mangaId = bannerFromHistory.mangaId,
+                    chapterId = bannerFromHistory.chapterId,
+                    title = bannerFromHistory.title,
+                    chapterNumber = bannerFromHistory.chapterNumber,
+                    lastPageRead = chapter?.lastPageRead ?: 0,
+                    coverData = bannerFromHistory.coverData,
+                )
+            }
+            bannerFromLibrary != null -> {
+                val libManga = bannerFromLibrary.libraryManga
+                val chapters = withContext(Dispatchers.IO) {
+                    try {
+                        getChaptersByMangaId.await(libManga.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+                val historyByChapter = withContext(Dispatchers.IO) {
+                    try {
+                        getHistory.await(libManga.id)
+                            .associate { it.chapterId to (it.readAt?.toEpochMilliseconds() ?: Long.MIN_VALUE) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                }
+                val targetChapter = chapters
+                    .filter { it.lastPageRead > 0 }
+                    .maxWithOrNull(
+                        compareBy<Chapter>(
+                            { historyByChapter[it.id] ?: Long.MIN_VALUE },
+                            { it.dateFetch.toEpochMilliseconds() },
+                            { it.chapterNumber },
+                        ),
+                    )
+                    ?: chapters.getNextUnread(libManga.manga, downloadManager)
+                ContinueReadingBanner(
+                    dismissKey = "${libManga.id}:${targetChapter?.id ?: -1L}:$libraryReadMs",
+                    mangaId = libManga.id,
+                    chapterId = targetChapter?.id,
+                    title = libManga.manga.title,
+                    chapterNumber = targetChapter?.chapterNumber,
+                    lastPageRead = targetChapter?.lastPageRead ?: 0,
+                    coverData = libManga.manga.asMangaCover(),
+                )
+            }
+            else -> null
+        }
+
         val allCategoryCounts = mutableMapOf<Long, Int>()
         favorites.forEach { item ->
             item.libraryManga.categories.forEach { catId ->
@@ -349,6 +432,7 @@ class LibraryViewModel(
             shelfMeta = aux.shelfMeta,
             visibleCategoryCounts = visibleCategoryCounts,
             continueReading = continueReading,
+            continueReadingBanner = continueReadingBanner,
             isVaultUnlocked = aux.isVaultUnlocked,
             vaultCategoryIds = allHiddenCategoryIds,
             vaultCategories = vaultCategories,
@@ -373,12 +457,12 @@ class LibraryViewModel(
         library,
         combine(searchQuery, selection, dialog, ::Triple),
         combine(activeCategoryIndex, displayPreferences, hasActiveFilters, ::Triple),
-        combine(tagFilterState, tagEnrichmentProgress, ::Pair),
+        combine(tagFilterState, tagEnrichmentProgress, dismissedBannerKey, ::Triple),
     ) {
             library,
             (searchQuery, selection, dialog),
             (activeCategoryIndex, display, hasActiveFilters),
-            (tagFilter, tagProgress),
+            (tagFilter, tagProgress, dismissedKey),
         ->
         State(
             isLoading = library == null,
@@ -394,6 +478,7 @@ class LibraryViewModel(
             groupedFavorites = library?.groupedFavorites.orEmpty(),
             tagFilter = tagFilter,
             tagEnrichmentProgress = tagProgress,
+            dismissedBannerKey = dismissedKey,
         )
     }
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State())
@@ -706,6 +791,35 @@ class LibraryViewModel(
         return withContext(Dispatchers.Default) { chapters.getNextUnread(manga, downloadManager) }
     }
 
+    suspend fun getContinueChapter(mangaId: Long): Chapter? = withContext(Dispatchers.IO) {
+        val libManga = state.value.libraryData.favoritesById[mangaId]?.libraryManga ?: return@withContext null
+        val chapters = chapterFolder.shown(
+            libManga.manga,
+            getChaptersByMangaId.await(mangaId, applyScanlatorFilter = true),
+        )
+        val historyByChapter = getHistory.await(mangaId)
+            .associate { it.chapterId to (it.readAt?.toEpochMilliseconds() ?: Long.MIN_VALUE) }
+        chapters
+            .filter { it.lastPageRead > 0 }
+            .maxWithOrNull(
+                compareBy<Chapter>(
+                    { historyByChapter[it.id] ?: Long.MIN_VALUE },
+                    { it.dateFetch.toEpochMilliseconds() },
+                    { it.chapterNumber },
+                ),
+            )
+            ?: chapters.getNextUnread(libManga.manga, downloadManager)
+    }
+
+    fun dismissContinueReadingBanner(dismissKey: String) {
+        dismissedBannerKey.value = dismissKey
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.context
+                .getSharedPreferences(CONTINUE_BANNER_PREFS, Context.MODE_PRIVATE)
+                .edit { putString(KEY_DISMISSED_BANNER, dismissKey) }
+        }
+    }
+
     /**
      * Queues the amount specified of unread chapters from the list of selected manga
      */
@@ -807,12 +921,15 @@ class LibraryViewModel(
      * @param removeCategories the categories to remove in all mangas.
      */
     fun setMangaCategories(mangaList: List<Manga>, addCategories: List<Long>, removeCategories: List<Long>) {
+        val validAdd = addCategories.filter { it > 0L }
         appScope.launch {
             mangaList.forEach { manga ->
                 val categoryIds = getCategoryIds(manga)
                     .subtract(removeCategories.toSet())
-                    .plus(addCategories)
-                    .toList()
+                    .plus(validAdd)
+                    .filter { it > 0L }
+                    .distinct()
+                if (categoryIds.isEmpty()) return@forEach
 
                 setMangaCategories.await(manga.id, categoryIds)
             }
@@ -1159,6 +1276,7 @@ class LibraryViewModel(
         val shelfMeta: Map<Long, ShelfCategoryMeta> = emptyMap(),
         val visibleCategoryCounts: Map<Long, Int> = emptyMap(),
         val continueReading: List<ContinueReadingItem> = emptyList(),
+        val continueReadingBanner: ContinueReadingBanner? = null,
         val isVaultUnlocked: Boolean = false,
         val vaultCategoryIds: Set<Long> = emptySet(),
         val vaultCategories: List<VaultCategoryItem> = emptyList(),
@@ -1185,6 +1303,7 @@ class LibraryViewModel(
         private val groupedFavorites: Map<Category, List</* LibraryItem */ Long>> = emptyMap(),
         val tagFilter: TagFilterState = TagFilterState(),
         val tagEnrichmentProgress: TagEnrichmentProgress = TagEnrichmentProgress(),
+        val dismissedBannerKey: String? = null,
     ) {
         val displayedCategories: List<Category> = groupedFavorites.keys.toList()
 
@@ -1202,6 +1321,9 @@ class LibraryViewModel(
         val selectedManga by lazy { selection.mapNotNull { libraryData.favoritesById[it]?.libraryManga?.manga } }
 
         val continueReading: List<ContinueReadingItem> = libraryData.continueReading
+
+        val continueReadingBanner: ContinueReadingBanner? = libraryData.continueReadingBanner
+            ?.takeUnless { it.dismissKey == dismissedBannerKey }
 
         val isVaultUnlocked: Boolean = libraryData.isVaultUnlocked
 
@@ -1299,6 +1421,8 @@ class LibraryViewModel(
     }
 
     companion object {
+        private const val CONTINUE_BANNER_PREFS = "meowmi_continue_banner"
+        private const val KEY_DISMISSED_BANNER = "dismissed_banner_key"
         private const val MAX_CONTINUE_READING_ITEMS = 8
         private val STATUS_SHELF_ORDER = listOf(
             ShelfKind.READING,

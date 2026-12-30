@@ -1,4 +1,4 @@
-import { api, bookmarksBridge, driveBridge, resolveAssetUrl } from '../graphql.js';
+import { api, bookmarksBridge, driveBridge, resolveAssetUrl, shouldCountChapterRead } from '../graphql.js';
 // Reading activity: only the displayed chapter reports activity, never its propagated copies.
 import { isMangaHiddenByVault, vaultBridge } from '../graphql.js';
 import { isPublicReadingRoute, observeReadingPage, pendingActivity, trackActivity } from '../reading-activity.js';
@@ -669,15 +669,29 @@ export async function renderReaderView(container, params = {}) {
         const patch = { lastPageRead: effectivePage };
         // Jumping to the top of a long final strip is not the same as reading its end.
         deferredFinish = null;
-        if (allowFinish && effectivePage === pages.length - 1 && (prefs.mode !== 'webtoon' || finished)) {
-            const image = imageAt(effectivePage);
-            if (activityPage && (!image || typeof image.complete === 'boolean') && !activityPage.ready()) {
-                // Persist the location now. Only a still-visible, successfully decoded final page can finish.
-                deferredFinish = { image, pageIdx, offsetPpm, finished };
-            } else patch.isRead = true;
+        let skipActivityReadyStrip = false;
+        const isFinalPage = effectivePage === pages.length - 1 && (prefs.mode !== 'webtoon' || finished);
+        if (allowFinish) {
+            if (isFinalPage) {
+                const image = imageAt(effectivePage);
+                if (activityPage && (!image || typeof image.complete === 'boolean') && !activityPage.ready()) {
+                    // Persist the location now. Only a still-visible, successfully decoded final page can finish.
+                    deferredFinish = { image, pageIdx, offsetPpm, finished };
+                } else patch.isRead = true;
+            } else if (shouldCountChapterRead(effectivePage, pages.length, false)) {
+                patch.isRead = true;
+                skipActivityReadyStrip = true;
+            }
         }
-        activity?.move(patch.isRead === true, !autoScrolling);
-        pendingProgress = { patch, offsetPpm, chapterUrl: anchorChapterUrl(), pageCount: pages.length };
+        const activityComplete = patch.isRead === true && (!skipActivityReadyStrip || !activityPage || activityPage.ready());
+        activity?.move(activityComplete, !autoScrolling);
+        pendingProgress = {
+            patch,
+            offsetPpm,
+            chapterUrl: anchorChapterUrl(),
+            pageCount: pages.length,
+            skipActivityReadyStrip,
+        };
         // Keep continuous auto-scroll durable, even without a pause between events.
         if (!persistDeadline) persistDeadline = Date.now() + 5000;
         persistTimer = setTimeout(() => flushPending(true), Math.min(450, Math.max(0, persistDeadline - Date.now())));
@@ -690,11 +704,11 @@ export async function renderReaderView(container, params = {}) {
             activity?.flush();
             return true;
         }
-        const { patch, offsetPpm, chapterUrl, pageCount } = pending;
+        const { patch, offsetPpm, chapterUrl, pageCount, skipActivityReadyStrip } = pending;
         if (isDriveOnlyMode) return saveDriveProgress(driveFileId, patch.lastPageRead);
-        const finalImage = patch.isRead && activityPage ? imageAt(patch.lastPageRead) : null;
-        if (patch.isRead && activityPage && (!finalImage || typeof finalImage.complete === 'boolean') &&
-            !activityPage.ready()) {
+        const finalImage = patch.isRead && activityPage && !skipActivityReadyStrip ? imageAt(patch.lastPageRead) : null;
+        if (patch.isRead && activityPage && !skipActivityReadyStrip &&
+            (!finalImage || typeof finalImage.complete === 'boolean') && !activityPage.ready()) {
             delete patch.isRead;
             activity?.move(false, false);
         }
@@ -705,6 +719,28 @@ export async function renderReaderView(container, params = {}) {
         const result = enqueueProgress(mangaId, chapterId, patch, anchor);
         if (patch.isRead || document.hidden || debounced !== true) activity?.flush(result);
         return result;
+    }
+
+    function flushMarkReadForNextChapter() {
+        if (isDriveOnlyMode || isIncognitoEnabled() || !currentChapter || !pages.length) {
+            return flushPending();
+        }
+        const effectivePage = getEffectivePage(currentPage);
+        if (!currentChapter.isRead && shouldCountChapterRead(effectivePage, pages.length, true)) {
+            const offsetPpm = pendingProgress?.offsetPpm ?? null;
+            const chapterUrl = pendingProgress?.chapterUrl ?? anchorChapterUrl();
+            clearPersistTimer();
+            const patch = { lastPageRead: effectivePage, isRead: true };
+            currentChapter.isRead = true;
+            markOtherUploadsRead();
+            const anchor = chapterUrl && offsetPpm != null
+                ? encodeReadingAnchor(chapterUrl, effectivePage, pages.length, offsetPpm)
+                : null;
+            const result = enqueueProgress(mangaId, chapterId, patch, anchor);
+            activity?.flush(result);
+            return result;
+        }
+        return flushPending();
     }
 
     // Finishing a chapter finishes the other translation groups' uploads of it as well, so they do not
@@ -780,6 +816,7 @@ export async function renderReaderView(container, params = {}) {
         if (!choice || !ownsChapter()) return;
         const position = webtoonPosition(stage, images) || { page: currentPage, offsetPpm: 0 };
         if (choice.next) {
+            flushMarkReadForNextChapter();
             sendReturn(visionTitle, Number(next.id), { ...position, skip: true, fromId: chapterId });
             store.navigate(getChapterHash(next.id));
         } else {
@@ -1041,8 +1078,7 @@ export async function renderReaderView(container, params = {}) {
             return;
         }
         if (target >= pages.length && next) {
-            if (pages.length) schedulePersist(pages.length - 1);
-            void Promise.resolve(flushPending()).finally(() => {
+            void Promise.resolve(flushMarkReadForNextChapter()).finally(() => {
                 if (!destroyed) store.navigate(getChapterHash(next.id));
             });
             return;
@@ -1536,7 +1572,9 @@ export async function renderReaderView(container, params = {}) {
         if (prev) store.navigate(getChapterHash(prev.id));
     });
     container.querySelector('#reader-next-ch')?.addEventListener('click', () => {
-        if (next) store.navigate(getChapterHash(next.id));
+        if (!next) return;
+        flushMarkReadForNextChapter();
+        store.navigate(getChapterHash(next.id));
     });
     container.querySelector('#reader-scrubber')?.addEventListener('input', (e) => {
         goToPage(Number(e.target.value) - 1);

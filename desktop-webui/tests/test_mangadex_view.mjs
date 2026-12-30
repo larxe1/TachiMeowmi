@@ -259,9 +259,10 @@ test('only ticked titles that are still on screen are added, shelf first', async
         stage.querySelector('#md-add').fire('click');
         await settle();
         const modal = calls.modals[0];
-        // The Vault is locked: its shelf is neither offered nor named.
-        assert.ok(modal.html.includes('Default'));
+        // The Vault is locked: its shelf is neither offered nor named. Default (0) is never offered.
+        assert.equal(modal.html.includes('Default'), false);
         assert.ok(modal.html.includes('Reading'));
+        assert.ok(modal.html.includes('+ Create new category'));
         assert.equal(modal.html.includes('Private'), false);
         modal.pick = 3;
         modal.submit();

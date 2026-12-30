@@ -163,6 +163,13 @@ namespace TachiMeowmiLauncher
                 ParseListIdCases();
                 PublicListUnauthenticated(dir);
                 PublicDetailsUnauthenticatedDedupCapAndSplit(dir);
+                SimilarWorksDirectIdAndSearchMatch();
+                SimilarWorksHtmlAndSynopsisCap();
+                SimilarWorksFiltersAdultAndNonManga();
+                SimilarWorksTagFiltering();
+                SimilarWorksDedupSeedExclusionAndCap();
+                SimilarWorksRelationLabels();
+                SimilarWorksCacheAndErrors();
             }
             catch (Exception ex)
             {
@@ -876,6 +883,279 @@ namespace TachiMeowmiLauncher
             Check(((List<object>)splitResult["titles"]).Count == 75, "75 healthy titles returned after skipping bad 25 batch");
             Check(sizes.Count == 5 && sizes[0] == 100 && sizes[1] == 50 && sizes[2] == 25 && sizes[3] == 25 && sizes[4] == 50,
                 "public details split sequence was 100 -> 50 -> 25 (skip), 25 (ok), 50 (ok)");
+        }
+
+        static string BuildSimilarNodeJson(int id, string type, bool isAdult, string english, string romaji, string nativeTitle, string description, string largeCover, string mediumCover, int avgScore, int chapters, string status, string format, string genresJson, string tagsJson, string synonymsJson)
+        {
+            string enPart = english != null ? "\"" + english + "\"" : "null";
+            string roPart = romaji != null ? "\"" + romaji + "\"" : "null";
+            string naPart = nativeTitle != null ? "\"" + nativeTitle + "\"" : "null";
+            string descPart = description != null ? "\"" + description + "\"" : "null";
+            string lgPart = largeCover != null ? "\"" + largeCover + "\"" : "null";
+            string mdPart = mediumCover != null ? "\"" + mediumCover + "\"" : "null";
+            string scorePart = avgScore > 0 ? avgScore.ToString(CultureInfo.InvariantCulture) : "0";
+            string chPart = chapters > 0 ? chapters.ToString(CultureInfo.InvariantCulture) : "null";
+            string statusPart = status != null ? "\"" + status + "\"" : "null";
+            string formatPart = format != null ? "\"" + format + "\"" : "null";
+            string gPart = genresJson != null ? genresJson : "[]";
+            string tPart = tagsJson != null ? tagsJson : "[]";
+            string sPart = synonymsJson != null ? synonymsJson : "[]";
+            return "{\"id\":" + id.ToString(CultureInfo.InvariantCulture) +
+                   ",\"type\":\"" + type + "\",\"format\":" + formatPart + ",\"status\":" + statusPart +
+                   ",\"chapters\":" + chPart + ",\"averageScore\":" + scorePart +
+                   ",\"isAdult\":" + (isAdult ? "true" : "false") +
+                   ",\"description\":" + descPart +
+                   ",\"coverImage\":{\"large\":" + lgPart + ",\"medium\":" + mdPart + "}" +
+                   ",\"genres\":" + gPart + ",\"tags\":" + tPart +
+                   ",\"title\":{\"english\":" + enPart + ",\"romaji\":" + roPart + ",\"native\":" + naPart + "}" +
+                   ",\"synonyms\":" + sPart + "}";
+        }
+
+        static void SimilarWorksDirectIdAndSearchMatch()
+        {
+            List<string> bodies = new List<string>();
+            SimilarWorksService svc = new SimilarWorksService(delegate(string method, string url, string body)
+            {
+                Check(method == "POST" && url == SimilarWorksService.AniListEndpoint, "similar lookup posts to AniList GraphQL");
+                bodies.Add(body ?? "");
+                if (body != null && body.IndexOf("Media(id:", StringComparison.Ordinal) >= 0)
+                {
+                    string relNode = BuildSimilarNodeJson(
+                        101, "MANGA", false, "English Rel", "Romaji Rel", "Native Rel",
+                        "A <i>great</i> story.", "https://img/l.jpg", "https://img/m.jpg",
+                        86, 200, "FINISHED", "MANGA", "[\"Action\"]", "[]", "[\"Alt One\",\"Alt One\",\"Alt Two\"]");
+                    string recNode = BuildSimilarNodeJson(
+                        102, "MANGA", false, null, "Romaji Only", "Native Fallback",
+                        "Rec synopsis.", null, "https://img/m2.jpg",
+                        0, 0, "RELEASING", "ONE_SHOT", "[]", "[]", "[]");
+                    string nativeNode = BuildSimilarNodeJson(
+                        103, "MANGA", false, "", "  ", "Native Only",
+                        null, null, null,
+                        75, 12, null, null, "[]", "[]", "[]");
+                    return "{\"data\":{\"Media\":{\"id\":100,\"title\":{\"english\":\"Seed\"},\"synonyms\":[]," +
+                           "\"relations\":{\"edges\":[{\"relationType\":\"SEQUEL\",\"node\":" + relNode + "}]}," +
+                           "\"recommendations\":{\"nodes\":[{\"rating\":10,\"mediaRecommendation\":" + recNode + "}," +
+                           "{\"rating\":5,\"mediaRecommendation\":" + nativeNode + "}]}}}}";
+                }
+                string badMatch = BuildSimilarNodeJson(201, "MANGA", false, "Berserk of Gluttony", null, null, null, null, null, 70, 50, "RELEASING", "MANGA", "[]", "[]", "[]");
+                string exactSynNode = BuildSimilarNodeJson(202, "MANGA", false, "Spy Family", "SPY\u00D7FAMILY", null, null, null, null, 85, 100, "RELEASING", "MANGA", "[]", "[]", "[\"Spy x Family Alt\"]");
+                string exactRec = BuildSimilarNodeJson(203, "MANGA", false, "Matched Rec", null, null, "Cool rec", "https://img/r.jpg", null, 88, 90, "FINISHED", "MANGA", "[\"Drama\"]", "[]", "[]");
+                return "{\"data\":{\"Page\":{\"media\":[" + badMatch + ",{\"id\":202,\"title\":{\"english\":\"Spy Family\",\"romaji\":\"SPY\\u00D7FAMILY\",\"native\":null},\"synonyms\":[\"Spy x Family Alt\"]," +
+                       "\"relations\":{\"edges\":[]},\"recommendations\":{\"nodes\":[{\"rating\":9,\"mediaRecommendation\":" + exactRec + "}]}}]}}}";
+            }, true, null);
+
+            Dictionary<string, object> byId = svc.Lookup("Ignored Title", 100);
+            Check(S(byId, "ok") == "True" && S(byId, "found") == "True", "direct ID lookup succeeds");
+            Check(bodies.Count == 1 && bodies[0].IndexOf("Media(id:", StringComparison.Ordinal) >= 0, "direct ID uses Media(id:) query");
+            List<object> items = (List<object>)byId["items"];
+            Check(items.Count == 3, "direct ID returns 3 items: " + items.Count);
+
+            Dictionary<string, object> i0 = (Dictionary<string, object>)items[0];
+            Check(S(i0, "anilistId") == "101" && S(i0, "title") == "English Rel" &&
+                  S(i0, "coverUrl") == "https://img/l.jpg" && S(i0, "averageScore") == "86" &&
+                  S(i0, "chapters") == "200" && S(i0, "status") == "FINISHED" &&
+                  S(i0, "format") == "MANGA" && S(i0, "relation") == "Sequel" &&
+                  S(i0, "synopsis") == "A great story.", "item 0 fields parsed accurately");
+            Check(((List<object>)i0["synonyms"]).Count == 2, "synonyms deduped");
+
+            Dictionary<string, object> i1 = (Dictionary<string, object>)items[1];
+            Check(S(i1, "title") == "Romaji Only" && S(i1, "coverUrl") == "https://img/m2.jpg" &&
+                  i1["averageScore"] == null && i1["chapters"] == null &&
+                  S(i1, "relation") == "Similar", "item 1 falls back to romaji/medium and nulls <=0 score/chapters");
+
+            Dictionary<string, object> i2 = (Dictionary<string, object>)items[2];
+            Check(S(i2, "title") == "Native Only" && i2["coverUrl"] == null &&
+                  i2["status"] == null && i2["format"] == null && i2["synopsis"] == null,
+                  "item 2 falls back to native and nulls missing fields");
+
+            // Search match: exact normalized match across times symbol
+            Dictionary<string, object> byTitle = svc.Lookup("Spy x Family", 0);
+            Check(S(byTitle, "ok") == "True" && S(byTitle, "found") == "True", "search lookup finds SPY x FAMILY match");
+            Check(((List<object>)byTitle["items"]).Count == 1, "search match returns its recommendation");
+
+            // Search mismatch: "Berserk" must NOT match "Berserk of Gluttony"
+            Dictionary<string, object> miss = svc.Lookup("Berserk", 0);
+            Check(S(miss, "ok") == "True" && S(miss, "found") == "False" && ((List<object>)miss["items"]).Count == 0,
+                "strict title match rejects Berserk vs Berserk of Gluttony");
+        }
+
+        static void SimilarWorksHtmlAndSynopsisCap()
+        {
+            string dirty = "<p>Hello <b>world</b>!<br/>Line 2 &amp; &quot;quoted&quot; &#39;single&#39;.</p>\r\n\n  Extra   spaces.";
+            string cleaned = SimilarWorksService.CleanSynopsis(dirty);
+            Check(cleaned == "Hello world! Line 2 & \"quoted\" 'single'. Extra spaces.", "HTML stripped, entities decoded, whitespace collapsed: " + cleaned);
+
+            Check(SimilarWorksService.CleanSynopsis("   <br><i></i>  ") == null, "tags-only synopsis returns null");
+            Check(SimilarWorksService.CleanSynopsis("") == null, "empty synopsis returns null");
+
+            StringBuilder longText = new StringBuilder();
+            for (int i = 0; i < 80; i++) longText.Append("word").Append(i).Append(' ');
+            string capped = SimilarWorksService.CleanSynopsis(longText.ToString());
+            Check(capped != null && capped.Length <= SimilarWorksService.MaxSynopsisChars && capped.EndsWith("...", StringComparison.Ordinal),
+                "long synopsis capped <= 360 chars with ellipsis: len=" + (capped != null ? capped.Length : -1));
+        }
+
+        static void SimilarWorksFiltersAdultAndNonManga()
+        {
+            string seedJson = "{\"id\":500,\"relations\":{\"edges\":[" +
+                "{\"relationType\":\"ADAPTATION\",\"node\":" + BuildSimilarNodeJson(501, "ANIME", false, "Anime Work", null, null, null, null, null, 80, 12, "FINISHED", "TV", "[]", "[]", "[]") + "}," +
+                "{\"relationType\":\"SIDE_STORY\",\"node\":" + BuildSimilarNodeJson(502, "MANGA", true, "Adult Work", null, null, null, null, null, 80, 12, "FINISHED", "MANGA", "[]", "[]", "[]") + "}," +
+                "{\"relationType\":\"SIDE_STORY\",\"node\":" + BuildSimilarNodeJson(503, "MANGA", false, "Safe Manga", null, null, null, null, null, 80, 12, "FINISHED", "MANGA", "[]", "[]", "[]") + "}" +
+                "]},\"recommendations\":{\"nodes\":[" +
+                "{\"rating\":5,\"mediaRecommendation\":" + BuildSimilarNodeJson(504, "MANGA", true, "Adult Rec", null, null, null, null, null, 80, 12, "FINISHED", "MANGA", "[]", "[]", "[]") + "}," +
+                "{\"rating\":5,\"mediaRecommendation\":" + BuildSimilarNodeJson(505, "ANIME", false, "Anime Rec", null, null, null, null, null, 80, 12, "FINISHED", "TV", "[]", "[]", "[]") + "}" +
+                "]}}";
+            Dictionary<string, object> seed = Json.Deserialize<Dictionary<string, object>>(seedJson);
+            List<object> items = SimilarWorksService.ExtractItemsFromSeed(seed);
+            Check(items.Count == 1 && S((Dictionary<string, object>)items[0], "anilistId") == "503",
+                "only type==MANGA and isAdult==false are kept: count=" + items.Count);
+        }
+
+        static void SimilarWorksTagFiltering()
+        {
+            Dictionary<string, object> media = Json.Deserialize<Dictionary<string, object>>(
+                "{\"genres\":[\"Action\",\"Drama\"],\"tags\":[" +
+                "{\"name\":\"Media Spoiler\",\"rank\":99,\"isMediaSpoiler\":true,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"General Spoiler\",\"rank\":98,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":true}," +
+                "{\"name\":\"Low Rank\",\"rank\":54,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"drama\",\"rank\":90,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"Threshold\",\"rank\":55,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"Magic\",\"rank\":95,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"T1\",\"rank\":80,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"T2\",\"rank\":79,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"T3\",\"rank\":78,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"T4\",\"rank\":77,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                "{\"name\":\"T5\",\"rank\":76,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}" +
+                "]}");
+            List<string> tags = SimilarWorksService.ExtractTags(media);
+            Check(tags.Count == 8, "tags capped at 8: " + tags.Count);
+            Check(tags[0] == "Action" && tags[1] == "Drama" && tags[2] == "Magic" &&
+                  tags[3] == "T1" && tags[7] == "T5",
+                "tags keep genres first, rank desc, dedup case-insensitively: " + string.Join(",", tags.ToArray()));
+            Check(!tags.Contains("Media Spoiler") && !tags.Contains("General Spoiler") && !tags.Contains("Low Rank"),
+                "spoilers and rank < 55 are excluded");
+
+            Dictionary<string, object> thresholdMedia = Json.Deserialize<Dictionary<string, object>>(
+                "{\"genres\":[],\"tags\":[{\"name\":\"At 55\",\"rank\":55,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}]}");
+            List<string> thresholdTags = SimilarWorksService.ExtractTags(thresholdMedia);
+            Check(thresholdTags.Count == 1 && thresholdTags[0] == "At 55", "rank == 55 is included");
+        }
+
+        static void SimilarWorksDedupSeedExclusionAndCap()
+        {
+            StringBuilder edges = new StringBuilder();
+            edges.Append("{\"relationType\":\"PREQUEL\",\"node\":" + BuildSimilarNodeJson(900, "MANGA", false, "Seed Self", null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "},");
+            edges.Append("{\"relationType\":\"SEQUEL\",\"node\":" + BuildSimilarNodeJson(901, "MANGA", false, "Dup Item", null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "},");
+            edges.Append("{\"relationType\":\"SPIN_OFF\",\"node\":" + BuildSimilarNodeJson(901, "MANGA", false, "Dup Item Again", null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "}");
+
+            StringBuilder recs = new StringBuilder();
+            recs.Append("{\"rating\":20,\"mediaRecommendation\":" + BuildSimilarNodeJson(900, "MANGA", false, "Seed Rec", null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "},");
+            recs.Append("{\"rating\":19,\"mediaRecommendation\":" + BuildSimilarNodeJson(901, "MANGA", false, "Dup Rec", null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "}");
+            for (int i = 0; i < 20; i++)
+            {
+                recs.Append(",{\"rating\":10,\"mediaRecommendation\":" + BuildSimilarNodeJson(910 + i, "MANGA", false, "Rec " + i, null, null, null, null, null, 80, 10, "FINISHED", "MANGA", "[]", "[]", "[]") + "}");
+            }
+
+            Dictionary<string, object> seed = Json.Deserialize<Dictionary<string, object>>(
+                "{\"id\":900,\"relations\":{\"edges\":[" + edges + "]},\"recommendations\":{\"nodes\":[" + recs + "]}}");
+            List<object> items = SimilarWorksService.ExtractItemsFromSeed(seed);
+            Check(items.Count == 16, "items capped at 16: " + items.Count);
+            HashSet<string> ids = new HashSet<string>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                Dictionary<string, object> it = (Dictionary<string, object>)items[i];
+                string id = S(it, "anilistId");
+                Check(id != "900", "seed id excluded");
+                Check(ids.Add(id), "no duplicate anilistId: " + id);
+            }
+            Dictionary<string, object> first = (Dictionary<string, object>)items[0];
+            Check(S(first, "anilistId") == "901" && S(first, "relation") == "Sequel",
+                "first occurrence relation (Sequel) wins over duplicate relation/recommendation");
+        }
+
+        static void SimilarWorksRelationLabels()
+        {
+            Check(SimilarWorksService.MapRelationLabel("PREQUEL") == "Prequel", "PREQUEL");
+            Check(SimilarWorksService.MapRelationLabel("SEQUEL") == "Sequel", "SEQUEL");
+            Check(SimilarWorksService.MapRelationLabel("SPIN_OFF") == "Spin-off", "SPIN_OFF");
+            Check(SimilarWorksService.MapRelationLabel("SIDE_STORY") == "Side story", "SIDE_STORY");
+            Check(SimilarWorksService.MapRelationLabel("ALTERNATIVE") == "Alternative", "ALTERNATIVE");
+            Check(SimilarWorksService.MapRelationLabel("PARENT") == "Parent story", "PARENT");
+            Check(SimilarWorksService.MapRelationLabel("SUMMARY") == "Summary", "SUMMARY");
+            Check(SimilarWorksService.MapRelationLabel("CHARACTER") == "Related", "unknown maps to Related");
+            Check(SimilarWorksService.MapRelationLabel("") == "Related", "empty maps to Related");
+            Check(SimilarWorksService.MapRelationLabel(null) == "Related", "null maps to Related");
+        }
+
+        static void SimilarWorksCacheAndErrors()
+        {
+            DateTime now = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc);
+            int calls = 0;
+            bool shouldThrow = false;
+            SimilarWorksService svc = new SimilarWorksService(delegate(string method, string url, string body)
+            {
+                calls++;
+                if (shouldThrow) throw new WebException("boom");
+                return "{\"data\":{\"Media\":{\"id\":777,\"title\":{\"english\":\"Cached\"},\"synonyms\":[]," +
+                       "\"relations\":{\"edges\":[]},\"recommendations\":{\"nodes\":[]}}}}";
+            }, true, delegate() { return now; });
+
+            Dictionary<string, object> emptyErr = svc.Lookup("   ", 0);
+            Check(S(emptyErr, "ok") == "False" && S(emptyErr, "error").Length > 0, "empty input returns ok:false + error");
+            Check(calls == 0, "empty input sends no request");
+
+            // Transient error is NOT cached
+            shouldThrow = true;
+            Dictionary<string, object> errRes = svc.Lookup("", 777);
+            Check(S(errRes, "ok") == "False" && calls == 1, "transport error returns ok:false");
+            shouldThrow = false;
+
+            Dictionary<string, object> first = svc.Lookup("", 777);
+            Check(S(first, "ok") == "True" && calls == 2, "error was not cached; retry fetches");
+
+            // Cache hit within 30 minutes
+            now = now.AddMinutes(29);
+            Dictionary<string, object> hit = svc.Lookup("", 777);
+            Check(S(hit, "ok") == "True" && calls == 2, "cache hit within 30 minutes skips network");
+
+            // Cache expiry at 30 minutes
+            now = now.AddMinutes(1);
+            Dictionary<string, object> expired = svc.Lookup("", 777);
+            Check(S(expired, "ok") == "True" && calls == 3, "cache expires after 30 minutes");
+
+            // Normalized title cache key shares entry across casing/punctuation
+            int titleCalls = 0;
+            SimilarWorksService titleSvc = new SimilarWorksService(delegate(string method, string url, string body)
+            {
+                titleCalls++;
+                return "{\"data\":{\"Page\":{\"media\":[]}}}";
+            }, true, delegate() { return now; });
+            titleSvc.Lookup("Spy x Family!", 0);
+            titleSvc.Lookup("  spy-x: family ", 0);
+            Check(titleCalls == 1, "normalized title cache hit skips second request: " + titleCalls);
+            titleSvc.Lookup("SPY\u00D7FAMILY", 0);
+            titleSvc.Lookup(" spy\u00D7family! ", 0);
+            Check(titleCalls == 2, "times-symbol normalized title cache hit skips duplicate request: " + titleCalls);
+
+            // Bounded cache (max 100 entries) evicts oldest
+            int boundCalls = 0;
+            DateTime boundNow = new DateTime(2026, 12, 30, 13, 0, 0, DateTimeKind.Utc);
+            SimilarWorksService boundSvc = new SimilarWorksService(delegate(string method, string url, string body)
+            {
+                boundCalls++;
+                return "{\"data\":{\"Media\":{\"id\":1,\"title\":{\"english\":\"X\"},\"synonyms\":[]," +
+                       "\"relations\":{\"edges\":[]},\"recommendations\":{\"nodes\":[]}}}}";
+            }, true, delegate() { return boundNow; });
+            for (int i = 1; i <= 101; i++)
+            {
+                boundNow = boundNow.AddSeconds(1);
+                boundSvc.Lookup("", i);
+            }
+            Check(boundCalls == 101, "101 distinct lookups miss cache");
+            boundSvc.Lookup("", 101);
+            Check(boundCalls == 101, "newest entry remains cached");
+            boundSvc.Lookup("", 1);
+            Check(boundCalls == 102, "oldest entry evicted past 100-entry bound");
         }
     }
 }

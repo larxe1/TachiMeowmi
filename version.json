@@ -1,7 +1,7 @@
 {
-  "version": "1.0.23",
-  "build": 28,
+  "version": "1.0.24",
+  "build": 29,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.23: Adds public MangaDex MDList URL and ID import without API login across Android and PC. Adds MangaDex JSON file import (supporting TachiMeowmi exports, /manga/status, /user/follows/manga, /list/{id}, and UUID arrays) with a built-in browser export script helper. Updates the MangaDex personal-client error hint with Dec 4, 2026 token sub format guidance. Cleans up PC source search and browse error messages into readable single-line summaries."
+  "releaseNotes": "TachiMeowmi v1.0.24: Marks chapters read automatically after partial-read progress or when advancing to the next chapter while preserving exact last-page resume positions. Adds a dismissible Continue where you left off banner on Android and PC (with a PC Settings toggle) and a separate series-page resume option. Requires at least one custom category when adding titles to the library or importing lists, with inline category creation in the picker. Adds inline Similar & Related Works carousels on series pages with ratings, chapter counts, library badges, and preview cards."
 }

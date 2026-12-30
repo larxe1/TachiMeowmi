@@ -1,7 +1,7 @@
 // NHentai Favorites: shows the signed-in nhentai account's favorites and adds the chosen ones to a
 // Vault shelf. Lives inside the Vault and shows nothing unless the Vault is unlocked.
 
-import { api, resolveAssetUrl, vaultBridge } from '../graphql.js';
+import { api, hasRequiredCategorySelection, resolveAssetUrl, vaultBridge } from '../graphql.js';
 import {
     NHENTAI_API_KEYS_URL,
     NHENTAI_LOGIN_URL,
@@ -263,7 +263,7 @@ export async function renderNhentaiFavoritesView(container) {
             return;
         }
         if (destroyed || !isVaultOpen(vaultState)) return;
-        const shelves = pickVaultShelves(categories, vaultState);
+        const shelves = pickVaultShelves(categories, vaultState).filter((s) => Number(s.id) > 0);
         if (shelves.length === 0) {
             store.openModal(`
               <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">No Vault shelf on this PC yet</h2>
@@ -283,25 +283,41 @@ export async function renderNhentaiFavoritesView(container) {
                 <input type="radio" name="nh-shelf" value="${esc(shelf.id)}"${index === 0 ? ' checked' : ''}/>
                 <span>${esc(shelf.name)}</span>
               </label>`).join('')}
+            <p class="cat-picker-helper" id="nh-shelf-helper" hidden>Select at least one category to add to library</p>
             <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
               <button type="button" class="btn-secondary" id="nh-shelf-cancel">Cancel</button>
-              <button type="submit" class="btn-primary">Add</button>
+              <button type="submit" class="btn-primary" id="nh-shelf-submit">Add</button>
             </div>
           </form>
         `, (modal) => {
+            const syncValid = () => {
+                const picked = modal.querySelector('input[name="nh-shelf"]:checked')?.value;
+                const valid = hasRequiredCategorySelection(picked ? [picked] : []);
+                const submitBtn = modal.querySelector('#nh-shelf-submit');
+                const helper = modal.querySelector('#nh-shelf-helper');
+                if (submitBtn) submitBtn.disabled = !valid;
+                if (helper) helper.hidden = valid;
+            };
+            (modal.querySelectorAll?.('input[name="nh-shelf"]') || []).forEach((el) => {
+                el.addEventListener('change', syncValid);
+            });
             modal.querySelector('#nh-shelf-cancel')?.addEventListener('click', () => store.closeModal());
             modal.querySelector('#nh-shelf-form')?.addEventListener('submit', (event) => {
                 event.preventDefault();
                 const picked = modal.querySelector('input[name="nh-shelf"]:checked')?.value;
-                const shelf = shelves.find((s) => String(s.id) === String(picked));
+                const shelf = shelves.find((s) => String(s.id) === String(picked) && Number(s.id) > 0);
+                if (!shelf || !hasRequiredCategorySelection([shelf.id])) {
+                    syncValid();
+                    return;
+                }
                 store.closeModal();
-                if (shelf) void runImport(chosen, shelf);
+                void runImport(chosen, shelf);
             });
         });
     }
 
     async function runImport(chosen, shelf) {
-        if (adding || destroyed) return;
+        if (adding || destroyed || !hasRequiredCategorySelection([shelf?.id])) return;
         adding = true;
         updateSelectionUi();
         let result;

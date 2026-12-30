@@ -46,6 +46,7 @@ import eu.kanade.presentation.library.DeleteLibraryMangaDialog
 import eu.kanade.presentation.library.LibrarySettingsDialog
 import eu.kanade.presentation.library.components.LibraryContent
 import eu.kanade.presentation.library.components.LibraryToolbar
+import eu.kanade.presentation.library.components.MeowmiContinueReadingBanner
 import eu.kanade.presentation.manga.components.LibraryBottomActionMenu
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
@@ -117,6 +118,9 @@ data object LibraryTab : Tab {
             defaultCategoryTitle,
         ) {
             state.getCustomCollections(defaultCategoryTitle)
+        }
+        val activeBanner = state.continueReadingBanner.takeIf {
+            shelf == null && !state.selectionMode && state.searchQuery.isNullOrEmpty()
         }
         val showSmartHeader = shelf == null && !state.selectionMode &&
             state.searchQuery.isNullOrEmpty() &&
@@ -302,23 +306,61 @@ data object LibraryTab : Tab {
                                     onClear = { viewModel.applySmartShelf(null) },
                                 )
                             }
-                        } else if (showSmartHeader) {
+                        } else if (activeBanner != null || showSmartHeader) {
                             {
-                                MeowmiSmartHomeHeader(
-                                    continueReading = state.continueReading,
-                                    statusShelves = state.statusShelves,
-                                    customCollections = customCollections,
-                                    activeCategoryId = state.activeCategory?.id,
-                                    onClickContinueManga = { navigator.push(MangaScreen(it)) },
-                                    onClickResumeChapter = { item ->
-                                        context.startActivity(
-                                            ReaderActivity.newIntent(context, item.mangaId, item.chapterId),
+                                Column {
+                                    if (activeBanner != null) {
+                                        MeowmiContinueReadingBanner(
+                                            banner = activeBanner,
+                                            onOpenManga = { navigator.push(MangaScreen(activeBanner.mangaId)) },
+                                            onContinue = {
+                                                val directChapterId = activeBanner.chapterId
+                                                if (directChapterId != null) {
+                                                    context.startActivity(
+                                                        ReaderActivity.newIntent(
+                                                            context,
+                                                            activeBanner.mangaId,
+                                                            directChapterId,
+                                                        ),
+                                                    )
+                                                } else {
+                                                    scope.launch {
+                                                        val ch = viewModel.getContinueChapter(activeBanner.mangaId)
+                                                        if (ch != null) {
+                                                            context.startActivity(
+                                                                ReaderActivity.newIntent(context, ch.mangaId, ch.id),
+                                                            )
+                                                        } else {
+                                                            snackbarHostState.showSnackbar(
+                                                                context.stringResource(MR.strings.no_next_chapter),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDismiss = {
+                                                viewModel.dismissContinueReadingBanner(activeBanner.dismissKey)
+                                            },
                                         )
-                                    },
-                                    onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
-                                    hasSampleManga = state.hasSampleManga,
-                                    onClearSamples = viewModel::clearSampleManga,
-                                )
+                                    }
+                                    if (showSmartHeader) {
+                                        MeowmiSmartHomeHeader(
+                                            continueReading = state.continueReading,
+                                            statusShelves = state.statusShelves,
+                                            customCollections = customCollections,
+                                            activeCategoryId = state.activeCategory?.id,
+                                            onClickContinueManga = { navigator.push(MangaScreen(it)) },
+                                            onClickResumeChapter = { item ->
+                                                context.startActivity(
+                                                    ReaderActivity.newIntent(context, item.mangaId, item.chapterId),
+                                                )
+                                            },
+                                            onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
+                                            hasSampleManga = state.hasSampleManga,
+                                            onClearSamples = viewModel::clearSampleManga,
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             null
@@ -350,6 +392,7 @@ data object LibraryTab : Tab {
                         viewModel.clearSelection()
                         viewModel.setMangaCategories(dialog.manga, include, exclude)
                     },
+                    requireSelection = true,
                 )
             }
             is LibraryViewModel.Dialog.DeleteManga -> {

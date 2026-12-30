@@ -52,7 +52,7 @@ async function fixture(t, { drive = false, privateMode = false, mode = 'paged-lt
 const tick = () => new Promise(resolve => setImmediate(resolve));
 for (const [button, hash] of [['#reader-back-btn', '#manga/1'], ['Escape', '#manga/1'],
     ['#reader-prev-ch', '#reader/1/6'], ['#reader-next-ch', '#reader/1/8']]) {
-    test('fast ' + button + ' saves the outgoing chapter once without finishing it', async t => {
+    test('fast ' + button + ' saves the outgoing chapter once with partial-read completion', async t => {
         const f = await fixture(t);
         f.scrub(4);
         f.scrub(6);
@@ -61,7 +61,7 @@ for (const [button, hash] of [['#reader-back-btn', '#manga/1'], ['Escape', '#man
         f.cleanup();
         await tick();
         assert.deepEqual(f.routes, [hash]);
-        assert.deepEqual(f.calls, [[7, { lastPageRead: 5 }]]);
+        assert.deepEqual(f.calls, [[7, { lastPageRead: 5, isRead: true }]]);
     });
 }
 
@@ -107,10 +107,10 @@ test('host flush waits for queued writes in chapter order, even after cleanup', 
     const close = reader.flushReaderProgress().then(() => { done = true; });
     await tick();
     assert.equal(done, false);
-    assert.deepEqual(f.calls, [[7, { lastPageRead: 1 }]]);
+    assert.deepEqual(f.calls, [[7, { lastPageRead: 1, isRead: true }]]);
     release();
     await close;
-    assert.deepEqual(f.calls, [[7, { lastPageRead: 1 }], [7, { lastPageRead: 5 }]]);
+    assert.deepEqual(f.calls, [[7, { lastPageRead: 1, isRead: true }], [7, { lastPageRead: 5, isRead: true }]]);
 });
 
 test('no movement produces no save on close', async t => {

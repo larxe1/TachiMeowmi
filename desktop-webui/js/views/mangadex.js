@@ -3,7 +3,7 @@
 // is ever changed on the MangaDex account. The launcher talks to MangaDex; this page never sees a
 // token, and the password typed here is passed on once and not kept.
 
-import { api, filterCategoriesByVault, filterMangasByVault, mangaDexBridge, vaultBridge } from '../graphql.js';
+import { api, filterCategoriesByVault, filterMangasByVault, hasRequiredCategorySelection, mangaDexBridge, vaultBridge } from '../graphql.js';
 import {
     MANGADEX_BROWSER_EXPORT_SCRIPT,
     MANGADEX_STATUSES,
@@ -685,51 +685,125 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
     async function chooseShelf() {
         const chosen = visibleCards().filter((c) => selected.has(c.id) && isSelectable(c));
         if (chosen.length === 0 || adding || !source) return;
-        let shelves;
+        let categories;
         try {
-            const [categories, vaultStatus] = await Promise.all([api.getCategories(), vaultBridge.getStatus()]);
+            const [catRes, vaultStatus] = await Promise.all([api.getCategories(), vaultBridge.getStatus()]);
             if (vaultStatus?.ok !== true) throw new Error('vault-unknown');
             vaultState = vaultStatus.vault;
-            shelves = pickDestinationShelves(filterCategoriesByVault(categories, vaultState), vaultState.hiddenCategoryNames);
+            categories = Array.isArray(catRes) ? catRes : [];
         } catch {
             store.showToast('Could not load your shelves.', 'error');
             return;
         }
         if (destroyed) return;
-        store.openModal(`
-          <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Add ${chosen.length} to a shelf</h2>
-          <form id="md-shelf-form" style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;">
-            ${shelves.map((shelf, index) => `
-              <label style="display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;">
-                <input type="radio" name="md-shelf" value="${esc(shelf.id)}"${index === 0 ? ' checked' : ''}/>
-                <span>${esc(shelf.name)}${shelf.isVault ? ' (Vault)' : ''}</span>
-              </label>`).join('')}
-            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
-              <button type="button" class="btn-secondary" id="md-shelf-cancel">Cancel</button>
-              <button type="submit" class="btn-primary">Add</button>
-            </div>
-          </form>
-        `, (modal) => {
-            modal.querySelector('#md-shelf-cancel')?.addEventListener('click', () => store.closeModal());
-            modal.querySelector('#md-shelf-form')?.addEventListener('submit', (event) => {
-                event.preventDefault();
-                const picked = modal.querySelector('input[name="md-shelf"]:checked')?.value;
-                const shelf = shelves.find((s) => String(s.id) === String(picked));
-                store.closeModal();
-                if (shelf) void runImport(chosen, shelf);
+        let selectedShelfId = null;
+
+        const renderShelfModal = () => {
+            const shelves = pickDestinationShelves(
+                filterCategoriesByVault(categories, vaultState),
+                vaultState.hiddenCategoryNames,
+            ).filter((s) => Number(s.id) > 0 && !s.isDefault);
+            if (!shelves.some((s) => Number(s.id) === Number(selectedShelfId))) {
+                selectedShelfId = shelves.length > 0 ? Number(shelves[0].id) : null;
+            }
+            const hasSelection = hasRequiredCategorySelection(selectedShelfId !== null ? [selectedShelfId] : []);
+            store.openModal(`
+              <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Add ${chosen.length} to a category</h2>
+              <form id="md-shelf-form" style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;">
+                ${shelves.length === 0
+                    ? `<p style="margin:0;font-size:13px;color:var(--ink-muted);">No custom categories yet. Create one below.</p>`
+                    : shelves.map((shelf) => `
+                      <label style="display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer;">
+                        <input type="radio" name="md-shelf" value="${esc(shelf.id)}"${Number(shelf.id) === Number(selectedShelfId) ? ' checked' : ''}/>
+                        <span>${esc(shelf.name)}${shelf.isVault ? ' (Vault)' : ''}</span>
+                      </label>`).join('')}
+                <div class="cat-create-row">
+                  <input id="md-shelf-new-name" class="input-field" type="text" maxlength="60" placeholder="+ Create new category" aria-label="New category name"/>
+                  <button type="button" class="btn-secondary" id="md-shelf-new-add">Add</button>
+                </div>
+                <p class="cat-picker-helper" id="md-shelf-helper"${hasSelection ? ' hidden' : ''}>Select at least one category to add to library</p>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+                  <button type="button" class="btn-secondary" id="md-shelf-cancel">Cancel</button>
+                  <button type="submit" class="btn-primary" id="md-shelf-submit"${hasSelection ? '' : ' disabled'}>Add</button>
+                </div>
+              </form>
+            `, (modal) => {
+                const syncValid = () => {
+                    const picked = modal.querySelector('input[name="md-shelf"]:checked')?.value;
+                    const valid = hasRequiredCategorySelection(picked ? [picked] : []);
+                    const submitBtn = modal.querySelector('#md-shelf-submit');
+                    const helper = modal.querySelector('#md-shelf-helper');
+                    if (submitBtn) submitBtn.disabled = !valid;
+                    if (helper) helper.hidden = valid;
+                };
+                (modal.querySelectorAll?.('input[name="md-shelf"]') || []).forEach((el) => {
+                    el.addEventListener('change', () => {
+                        selectedShelfId = Number(el.value);
+                        syncValid();
+                    });
+                });
+                const createNewShelf = async () => {
+                    const input = modal.querySelector('#md-shelf-new-name');
+                    const addBtn = modal.querySelector('#md-shelf-new-add');
+                    const name = String(input?.value || '').trim();
+                    if (!name) {
+                        store.showToast('Enter a category name.', 'warning');
+                        input?.focus();
+                        return;
+                    }
+                    if (categories.some((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase())) {
+                        store.showToast('A category with that name already exists.', 'warning');
+                        return;
+                    }
+                    if (addBtn) addBtn.disabled = true;
+                    try {
+                        const created = await api.createCategory(name);
+                        if (!created || !(Number(created.id) > 0)) {
+                            throw new Error('Could not create category.');
+                        }
+                        categories = [...categories, created];
+                        selectedShelfId = Number(created.id);
+                        store.showToast(`Created "${created.name || name}".`, 'success');
+                        renderShelfModal();
+                    } catch (err) {
+                        store.showToast(err?.message || 'Could not create category.', 'error');
+                        if (addBtn) addBtn.disabled = false;
+                    }
+                };
+                modal.querySelector('#md-shelf-new-add')?.addEventListener('click', () => { void createNewShelf(); });
+                modal.querySelector('#md-shelf-new-name')?.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        void createNewShelf();
+                    }
+                });
+                modal.querySelector('#md-shelf-cancel')?.addEventListener('click', () => store.closeModal());
+                modal.querySelector('#md-shelf-form')?.addEventListener('submit', (event) => {
+                    event.preventDefault();
+                    const picked = modal.querySelector('input[name="md-shelf"]:checked')?.value;
+                    const shelf = shelves.find((s) => String(s.id) === String(picked) && Number(s.id) > 0);
+                    if (!shelf || !hasRequiredCategorySelection([shelf.id])) {
+                        syncValid();
+                        return;
+                    }
+                    store.closeModal();
+                    void runImport(chosen, shelf);
+                });
             });
-        });
+        };
+
+        renderShelfModal();
     }
 
     async function runImport(chosen, shelf) {
-        if (adding || destroyed || !source) return;
+        if (adding || destroyed || !source || !hasRequiredCategorySelection([shelf?.id])) return;
         // The Vault may have been locked while the shelf list was open: check the shelf again.
         const vaultStatus = await vaultBridge.getStatus().catch(() => null);
         const categories = await api.getCategories().catch(() => null);
         if (destroyed) return;
         const stillOffered = vaultStatus?.ok === true && Array.isArray(categories)
             && pickDestinationShelves(filterCategoriesByVault(categories, vaultStatus.vault), [])
-                .some((s) => s.id === shelf.id);
+                .some((s) => Number(s.id) > 0 && !s.isDefault && s.id === shelf.id);
         if (!stillOffered) {
             store.showToast('That shelf is not available right now.', 'error');
             return;

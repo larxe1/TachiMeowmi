@@ -1,15 +1,20 @@
 package eu.kanade.presentation.category.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -25,8 +30,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
 import eu.kanade.core.preference.asToggleableState
 import eu.kanade.presentation.category.visualName
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Add
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.domain.category.model.Category
 import tachiyomi.i18n.MR
@@ -191,8 +200,13 @@ fun ChangeCategoryDialog(
     onDismissRequest: () -> Unit,
     onEditCategories: () -> Unit,
     onConfirm: (List<Long>, List<Long>) -> Unit,
+    requireSelection: Boolean = false,
+    onCreateCategory: ((String) -> Unit)? = null,
 ) {
-    if (initialSelection.isEmpty()) {
+    val filteredInitial = remember(initialSelection, requireSelection) {
+        if (requireSelection) initialSelection.filter { it.value.id != 0L } else initialSelection
+    }
+    if (filteredInitial.isEmpty() && onCreateCategory == null) {
         AlertDialog(
             onDismissRequest = onDismissRequest,
             confirmButton = {
@@ -214,7 +228,30 @@ fun ChangeCategoryDialog(
         )
         return
     }
-    var selection by remember { mutableStateOf(initialSelection) }
+    var selection by remember { mutableStateOf(filteredInitial) }
+    var newCategoryName by remember { mutableStateOf("") }
+
+    LaunchedEffect(filteredInitial) {
+        val previousById = selection.associateBy { it.value.id }
+        selection = filteredInitial.map { incoming ->
+            previousById[incoming.value.id] ?: incoming
+        }
+    }
+
+    val hasSelection = selection.any {
+        it is CheckboxState.State.Checked || it is CheckboxState.TriState.Include
+    }
+    val trimmedNewName = newCategoryName.trim()
+    val newNameExists = trimmedNewName.isNotEmpty() &&
+        selection.any { it.value.name.equals(trimmedNewName, ignoreCase = true) }
+    val canCreateCategory = trimmedNewName.isNotEmpty() && !newNameExists
+    val submitNewCategory = {
+        if (canCreateCategory && onCreateCategory != null) {
+            onCreateCategory(trimmedNewName)
+            newCategoryName = ""
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismissRequest,
         confirmButton = {
@@ -230,16 +267,18 @@ fun ChangeCategoryDialog(
                     Text(text = stringResource(MR.strings.action_cancel))
                 }
                 tachiyomi.presentation.core.components.material.TextButton(
+                    enabled = !requireSelection || hasSelection,
                     onClick = {
+                        val include = selection
+                            .filter { it is CheckboxState.State.Checked || it is CheckboxState.TriState.Include }
+                            .map { it.value.id }
+                            .filter { !requireSelection || it != 0L }
+                        if (requireSelection && include.isEmpty()) return@TextButton
+                        val exclude = selection
+                            .filter { it is CheckboxState.State.None || it is CheckboxState.TriState.None }
+                            .map { it.value.id }
                         onDismissRequest()
-                        onConfirm(
-                            selection
-                                .filter { it is CheckboxState.State.Checked || it is CheckboxState.TriState.Include }
-                                .map { it.value.id },
-                            selection
-                                .filter { it is CheckboxState.State.None || it is CheckboxState.TriState.None }
-                                .map { it.value.id },
-                        )
+                        onConfirm(include, exclude)
                     },
                 ) {
                     Text(text = stringResource(MR.strings.action_ok))
@@ -253,6 +292,24 @@ fun ChangeCategoryDialog(
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
+                if (requireSelection && !hasSelection) {
+                    Text(
+                        text = stringResource(MR.strings.meowmi_category_required_helper),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = MaterialTheme.padding.small),
+                    )
+                }
+
+                if (selection.isEmpty()) {
+                    Text(
+                        text = stringResource(MR.strings.information_empty_category_dialog),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = MaterialTheme.padding.small),
+                    )
+                }
+
                 selection.forEach { checkbox ->
                     val onChange: (CheckboxState<Category>) -> Unit = {
                         val index = selection.indexOf(it)
@@ -287,6 +344,46 @@ fun ChangeCategoryDialog(
                             text = checkbox.value.visualName,
                             modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium),
                         )
+                    }
+                }
+
+                if (onCreateCategory != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = MaterialTheme.padding.medium),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+                    ) {
+                        OutlinedTextField(
+                            value = newCategoryName,
+                            onValueChange = { newCategoryName = it },
+                            label = { Text(text = stringResource(MR.strings.meowmi_category_new_label)) },
+                            singleLine = true,
+                            isError = newNameExists,
+                            supportingText = if (newNameExists) {
+                                { Text(text = stringResource(MR.strings.meowmi_category_exists_error)) }
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submitNewCategory() }),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            enabled = canCreateCategory,
+                            onClick = submitNewCategory,
+                        ) {
+                            Icon(
+                                imageVector = MaterialSymbols.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = stringResource(MR.strings.meowmi_category_create_action),
+                                modifier = Modifier.padding(start = MaterialTheme.padding.extraSmall),
+                            )
+                        }
                     }
                 }
             }

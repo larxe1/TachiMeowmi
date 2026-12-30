@@ -352,6 +352,7 @@ class MeowmiMangaDexFollowsViewModel(
         if (_state.value.selected.isEmpty() || _state.value.isImporting) return
         viewModelScope.launch(Dispatchers.IO) {
             val shelves = shelves()
+            if (shelves.isEmpty()) return@launch
             _state.update { it.copy(dialog = Dialog.ChooseShelf(shelves)) }
         }
     }
@@ -370,6 +371,7 @@ class MeowmiMangaDexFollowsViewModel(
      * shelf never shows up outside it, and a title already in the library is left exactly as it is.
      */
     fun importSelected(categoryId: Long) {
+        if (categoryId <= 0L) return
         val current = _state.value
         val source = current.source ?: return
         val targets = current.visibleCards.filter {
@@ -383,7 +385,7 @@ class MeowmiMangaDexFollowsViewModel(
             var alreadySaved = 0
             var failed = 0
             val shelf = try {
-                shelves().firstOrNull { it.categoryId == categoryId }
+                shelves().firstOrNull { it.categoryId == categoryId && !it.isDefault && it.categoryId > 0L }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -393,7 +395,7 @@ class MeowmiMangaDexFollowsViewModel(
             if (shelf == null) {
                 failed = targets.size
             } else {
-                val categoryIds = if (shelf.isDefault) emptyList() else listOf(shelf.categoryId)
+                val categoryIds = listOf(shelf.categoryId)
                 for (card in targets) {
                     try {
                         val url = MeowmiMangaDexFollows.mangaUrl(card.id)
@@ -572,11 +574,10 @@ class MeowmiMangaDexFollowsViewModel(
     private suspend fun shelves(): List<Shelf> {
         val vaultIds = shelfRepository.hiddenCategoryIds()
         val unlocked = vaultController.isUnlocked.value
-        val named = getCategories.await()
-            .filter { !it.isSystemCategory }
+        return getCategories.await()
+            .filter { !it.isSystemCategory && it.id > 0L }
             .filter { unlocked || it.id !in vaultIds }
             .map { Shelf(categoryId = it.id, name = it.name, isVault = it.id in vaultIds) }
-        return listOf(Shelf(categoryId = DEFAULT_CATEGORY_ID, name = "", isDefault = true)) + named
     }
 
     /** What went wrong; only the sanitized detail from [MangaDexException.ServerError] reaches the screen. */
@@ -662,10 +663,5 @@ class MeowmiMangaDexFollowsViewModel(
     ) {
         /** The cards on screen after the filter, the search and the hide-saved switch. */
         val visibleCards: List<Card> by lazy { MeowmiMangaDexFollows.filter(cards, filter) }
-    }
-
-    private companion object {
-        /** The built-in shelf for titles with no shelf of their own. */
-        const val DEFAULT_CATEGORY_ID = 0L
     }
 }

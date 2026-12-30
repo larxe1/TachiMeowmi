@@ -18,6 +18,7 @@ import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.PanelBookmarkRecord
 import app.tachimeowmi.sync.MeowmiReadingActivity
 import app.tachimeowmi.sync.MeowmiReadingAnchor
+import app.tachimeowmi.ui.reader.MeowmiReadCompletion
 import app.tachimeowmi.ui.reader.MeowmiReaderTools
 import app.tachimeowmi.ui.reader.ReaderPosition
 import app.tachimeowmi.ui.stats.ReadingSession
@@ -472,7 +473,12 @@ class ReaderViewModel(
         val initialOpen = state.value.viewerChapters == null
         val count = chapter.pages.orEmpty().size
         if (initialOpen) {
-            chapter.requestedPage = MeowmiReaderTools.initialPage(chapterPageIndex, chapter.requestedPage, count)
+            val requestedPage = MeowmiReadCompletion.resolveResumePage(
+                requestedPage = chapter.requestedPage,
+                lastPageRead = chapter.chapter.lastPageRead,
+                pageCount = count,
+            )
+            chapter.requestedPage = MeowmiReaderTools.initialPage(chapterPageIndex, requestedPage, count)
         }
 
         // Read only for the initial open, never on adjacent chapter loads or deliberate jumps.
@@ -527,6 +533,8 @@ class ReaderViewModel(
      */
     private fun loadNewChapter(chapter: ReaderChapter) {
         val loader = loader ?: return
+
+        markCurrentChapterReadIfAdvancing(state.value.viewerChapters?.currChapter, chapter)
 
         viewModelScope.launch(Dispatchers.IO) {
             logcat { "Loading ${chapter.chapter.url}" }
@@ -845,17 +853,24 @@ class ReaderViewModel(
 
         if (incognitoMode || page.status is Page.State.Error) return observeActivityPage(page)
 
-        val complete = allowCompletion && readerChapter.pages?.lastIndex == pageIndex
-        val newlyRead = complete && !readerChapter.chapter.read
-        val read = readerChapter.chapter.read || complete
+        val totalPages = readerChapter.pages?.size ?: 0
+        val countedRead = allowCompletion &&
+            MeowmiReadCompletion.shouldCountAsRead(
+                pageIndex = pageIndex,
+                pageCount = totalPages,
+                advancingToNext = false,
+            )
+        val isLastPage = allowCompletion && totalPages > 0 && pageIndex == totalPages - 1
+        val newlyRead = countedRead && !readerChapter.chapter.read
+        val read = readerChapter.chapter.read || countedRead
         // A page change in another chapter would replace that chapter's pending save
         if (pendingProgressChapter != readerChapter) saveChapterProgress()
         readerChapter.update { it.copy(lastPageRead = pageIndex, read = read) }
         pendingProgressSave?.cancel()
 
-        if (complete) {
+        if (newlyRead || isLastPage) {
             pendingProgressChapter = null
-            writeChapterProgress(readerChapter, onComplete = true)
+            writeChapterProgress(readerChapter, onComplete = newlyRead)
         } else {
             pendingProgressChapter = readerChapter
             pendingProgressSave = viewModelScope.launch {
@@ -1043,11 +1058,39 @@ class ReaderViewModel(
         }
     }
 
+    private fun markCurrentChapterReadIfAdvancing(
+        currentChapter: ReaderChapter?,
+        targetChapter: ReaderChapter,
+    ) {
+        if (currentChapter == null || incognitoMode || basePreferences.incognitoMode.get()) return
+        if (currentChapter.chapter.read) return
+        val viewerNext = state.value.viewerChapters?.nextChapter ?: return
+        if (viewerNext.chapter.id != targetChapter.chapter.id) return
+
+        val totalPages = currentChapter.pages?.size ?: 0
+        val currentPageIndex = currentChapter.chapter.lastPageRead.coerceAtLeast(0)
+        val shouldMarkRead = MeowmiReadCompletion.shouldCountAsRead(
+            pageIndex = currentPageIndex,
+            pageCount = totalPages,
+            advancingToNext = true,
+        )
+        if (!shouldMarkRead) return
+
+        if (pendingProgressChapter == currentChapter) {
+            pendingProgressSave?.cancel()
+            pendingProgressChapter = null
+        }
+        currentChapter.update { it.copy(read = true, lastPageRead = currentPageIndex) }
+        writeChapterProgress(currentChapter, onComplete = true)
+    }
+
     /**
      * Called from the activity to load and set the next chapter as active.
      */
     suspend fun loadNextChapter() {
-        val nextChapter = state.value.viewerChapters?.nextChapter ?: return
+        val current = state.value.viewerChapters ?: return
+        val nextChapter = current.nextChapter ?: return
+        markCurrentChapterReadIfAdvancing(current.currChapter, nextChapter)
         loadAdjacent(nextChapter)
     }
 

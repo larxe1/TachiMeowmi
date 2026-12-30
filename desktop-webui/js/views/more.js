@@ -168,6 +168,7 @@ function readAppSettings() {
             : 'lastRead',
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
+        showContinueReading: raw?.showContinueReading !== false,
         contentFilterMode: ['safe', 'mixed', 'all'].includes(raw?.contentFilterMode)
             ? raw.contentFilterMode
             : 'safe',
@@ -1563,6 +1564,13 @@ export async function renderMoreView(container, params = {}) {
               <div class="settings-group">
                 <label class="settings-row" style="cursor:pointer;">
                   <div>
+                    <div style="font-weight:600;">Show "Continue where I left off" banner</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Display the resume hero card for your most recently read series on Home.</div>
+                  </div>
+                  <input type="checkbox" class="switch" role="switch" id="set-show-continue-reading"${s.showContinueReading ? ' checked' : ''}/>
+                </label>
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
                     <div style="font-weight:600;">Auto-fill missing synopses (MAL / MangaUpdates)</div>
                     <div style="font-size:12px;color:var(--ink-muted);">Automatically look up blank series descriptions via the desktop bridge.</div>
                   </div>
@@ -1856,6 +1864,9 @@ export async function renderMoreView(container, params = {}) {
             store.setReaderPref('pageSource', e.target.value);
         });
 
+        container.querySelector('#set-show-continue-reading')?.addEventListener('change', (e) => {
+            store.setAppSettings({ showContinueReading: Boolean(e.target.checked) });
+        });
         container.querySelector('#set-auto-synopsis')?.addEventListener('change', async (e) => {
             const enabled = Boolean(e.target.checked);
             store.setAppSettings({ autoFetchSynopsis: enabled });

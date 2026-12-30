@@ -3,8 +3,11 @@ import {
     api,
     driveBridge,
     filterCategoriesByVault,
+    filterMangasByVault,
+    hasRequiredCategorySelection,
     isMangaHiddenByVault,
     resolveAssetUrl,
+    similarBridge,
     synopsisBridge,
     syncBridge,
     tagsBridge,
@@ -202,6 +205,126 @@ function toEpochMs(value) {
     return n < 1e12 ? n * 1000 : n;
 }
 
+/**
+ * Computes both the most recently read in-progress chapter (even if already counted read
+ * under partial-read rules) and the first unread chapter.
+ */
+export function selectResumeAndNextChapters(chaptersAsc) {
+    const list = Array.isArray(chaptersAsc) ? chaptersAsc : [];
+    const nextUnreadChapter = list.find((c) => c && !c.isRead) || null;
+    let resumeChapter = null;
+    let resumeTs = -1;
+    let resumeIdx = -1;
+    for (let i = 0; i < list.length; i += 1) {
+        const ch = list[i];
+        if (!ch) continue;
+        const lastPage = Number(ch.lastPageRead) || 0;
+        const pageCount = Number(ch.pageCount) || 0;
+        if (lastPage > 0 && pageCount > 0 && lastPage < pageCount - 1) {
+            const ts = toEpochMs(ch.lastReadAt);
+            if (ts > resumeTs || (ts === resumeTs && i > resumeIdx)) {
+                resumeTs = ts;
+                resumeIdx = i;
+                resumeChapter = ch;
+            }
+        }
+    }
+    return {
+        resumeChapter,
+        nextUnreadChapter,
+        startChapter: nextUnreadChapter || resumeChapter || list[0] || null,
+    };
+}
+
+export function formatSimilarRating(averageScore) {
+    const num = Number(averageScore);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    return `★ ${(num / 10).toFixed(1)}`;
+}
+
+const SIMILAR_STATUS_LABELS = {
+    RELEASING: 'Ongoing',
+    FINISHED: 'Finished',
+    HIATUS: 'Hiatus',
+    CANCELLED: 'Cancelled',
+    NOT_YET_RELEASED: 'Upcoming',
+};
+
+export function formatSimilarStatusLabel(status) {
+    const key = String(status || '').trim().toUpperCase();
+    return SIMILAR_STATUS_LABELS[key] || '';
+}
+
+export function formatSimilarChapterBadge(item) {
+    const ch = Number(item?.chapters);
+    if (Number.isFinite(ch) && ch > 0) {
+        return `${Math.trunc(ch)} ch`;
+    }
+    return formatSimilarStatusLabel(item?.status);
+}
+
+const SIMILAR_RELATION_LABELS = {
+    SIMILAR: 'Similar',
+    RECOMMENDATION: 'Similar',
+    SEQUEL: 'Sequel',
+    PREQUEL: 'Prequel',
+    SPIN_OFF: 'Spin-off',
+    SIDE_STORY: 'Side story',
+    ALTERNATIVE: 'Alternative',
+    ADAPTATION: 'Adaptation',
+    PARENT: 'Parent',
+    CHARACTER: 'Character',
+    SUMMARY: 'Summary',
+    OTHER: 'Related',
+};
+
+export function formatSimilarRelationLabel(raw) {
+    const key = String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (SIMILAR_RELATION_LABELS[key]) return SIMILAR_RELATION_LABELS[key];
+    if (!key) return 'Similar';
+    const pretty = key.toLowerCase().replace(/_/g, ' ');
+    return pretty.charAt(0).toUpperCase() + pretty.slice(1);
+}
+
+export function safeSimilarCoverUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    return /^https:\/\//i.test(trimmed) ? trimmed : '';
+}
+
+function normalizeMatchTitle(raw) {
+    return String(raw || '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+}
+
+export function matchSimilarWithLibrary(items, visibleLibrary) {
+    const byTitle = new Map();
+    for (const m of Array.isArray(visibleLibrary) ? visibleLibrary : []) {
+        const key = normalizeMatchTitle(m?.title);
+        const id = Number(m?.id);
+        if (key && Number.isFinite(id) && id > 0 && !byTitle.has(key)) {
+            byTitle.set(key, id);
+        }
+    }
+    return (Array.isArray(items) ? items : []).map((item) => {
+        const norm = normalizeMatchTitle(item?.title);
+        const libraryMangaId = norm && byTitle.has(norm) ? byTitle.get(norm) : null;
+        return { ...item, libraryMangaId };
+    });
+}
+
+function formatShortChapterLabel(ch) {
+    if (!ch) return 'Chapter';
+    const num = Number(ch.chapterNumber);
+    if (Number.isFinite(num) && num > 0) {
+        return `Ch. ${store.formatChapterNum(num)}`;
+    }
+    const name = String(ch.name || '').trim();
+    return name || 'Chapter';
+}
+
 function getChapters(manga) {
     const raw = manga?.chapters?.nodes || manga?.chapters || [];
     return Array.isArray(raw) ? [...raw] : [];
@@ -361,6 +484,256 @@ export async function renderMangaView(container, params = {}) {
     let synopsisSourceUrl = '';
     let isFetchingSynopsis = false;
     let isFetchingTags = false;
+
+    // Similar & Related Works state
+    let similarItems = [];
+    let similarLoading = false;
+    let similarFetched = false;
+    let similarPopoverEl = null;
+    let similarOpenTimer = null;
+    let similarCloseTimer = null;
+    let similarActiveTrigger = null;
+
+    function clearSimilarTimers() {
+        if (similarOpenTimer) {
+            clearTimeout(similarOpenTimer);
+            similarOpenTimer = null;
+        }
+        if (similarCloseTimer) {
+            clearTimeout(similarCloseTimer);
+            similarCloseTimer = null;
+        }
+    }
+
+    function closeSimilarPopover(returnFocus = false) {
+        clearSimilarTimers();
+        const trigger = similarActiveTrigger;
+        similarActiveTrigger = null;
+        if (similarPopoverEl) {
+            if (typeof similarPopoverEl.remove === 'function') {
+                similarPopoverEl.remove();
+            }
+            similarPopoverEl = null;
+        }
+        if (returnFocus && trigger && typeof trigger.focus === 'function') {
+            trigger.focus({ preventScroll: true });
+        }
+    }
+
+    function scheduleCloseSimilarPopover() {
+        if (similarCloseTimer) clearTimeout(similarCloseTimer);
+        similarCloseTimer = setTimeout(() => closeSimilarPopover(false), 140);
+    }
+
+    function canLoadSimilar() {
+        if (!manga || !manga.title) return false;
+        const settings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        if (settings?.incognitoMode || settings?.downloadedOnly) return false;
+        return !isMangaHiddenByVault(manga, { ...vaultState, isUnlocked: false });
+    }
+
+    function openSimilarPopover(item, anchorEl) {
+        if (destroyed || !item || !anchorEl || typeof document === 'undefined' || !document.createElement) return;
+        closeSimilarPopover(false);
+        similarActiveTrigger = anchorEl;
+
+        const cover = safeSimilarCoverUrl(item.coverUrl);
+        const title = store.escapeHtml(item.title || 'Untitled');
+        const relation = store.escapeHtml(formatSimilarRelationLabel(item.relation));
+        const rating = formatSimilarRating(item.averageScore);
+        const chBadge = formatSimilarChapterBadge(item);
+        const statusLabel = formatSimilarStatusLabel(item.status);
+        const synopsis = String(item.synopsis || '').trim();
+        const tags = Array.isArray(item.tags)
+            ? item.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 6)
+            : [];
+        const inLib = Number(item.libraryMangaId) > 0;
+        const ctaHref = inLib
+            ? `#manga/${encodeURIComponent(item.libraryMangaId)}`
+            : `#browse?q=${encodeURIComponent(String(item.title || '').trim())}`;
+        const ctaLabel = inLib ? 'Open in Library' : 'Search Sources';
+
+        const metaChips = [
+            `<span class="similar-chip is-relation">${relation}</span>`,
+            rating ? `<span class="similar-chip is-rating tnum">${store.escapeHtml(rating)}</span>` : '',
+            chBadge ? `<span class="similar-chip tnum">${store.escapeHtml(chBadge)}</span>` : '',
+            statusLabel && statusLabel !== chBadge ? `<span class="similar-chip">${store.escapeHtml(statusLabel)}</span>` : '',
+        ].filter(Boolean).join('');
+
+        const pop = document.createElement('div');
+        pop.className = 'similar-popover';
+        pop.setAttribute('role', 'dialog');
+        pop.setAttribute('aria-label', `Preview of ${String(item.title || 'series')}`);
+        pop.innerHTML = `
+          <div class="similar-popover-head">
+            ${cover
+                ? `<img class="similar-popover-cover" src="${store.escapeHtml(cover)}" alt="" referrerpolicy="no-referrer"/>`
+                : `<div class="similar-popover-cover"></div>`}
+            <div class="similar-popover-meta">
+              <div class="similar-popover-title">${title}</div>
+              <div class="similar-popover-chips">${metaChips}</div>
+            </div>
+          </div>
+          ${synopsis ? `<p class="similar-popover-synopsis">${store.escapeHtml(synopsis)}</p>` : ''}
+          ${tags.length > 0 ? `<div class="similar-popover-tags">${tags.map((t) => `<span class="similar-tag">${store.escapeHtml(t)}</span>`).join('')}</div>` : ''}
+          <a class="btn-primary similar-popover-cta" href="${ctaHref}">${ctaLabel}</a>
+        `;
+
+        pop.addEventListener('mouseenter', () => {
+            if (similarCloseTimer) {
+                clearTimeout(similarCloseTimer);
+                similarCloseTimer = null;
+            }
+        });
+        pop.addEventListener('mouseleave', scheduleCloseSimilarPopover);
+        pop.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                closeSimilarPopover(true);
+            }
+        });
+
+        const host = document.body || container;
+        host.appendChild(pop);
+        similarPopoverEl = pop;
+
+        const rect = typeof anchorEl.getBoundingClientRect === 'function'
+            ? anchorEl.getBoundingClientRect()
+            : { left: 16, top: 16, right: 160, bottom: 240, width: 144, height: 224 };
+        const vw = Number(globalThis.innerWidth) || 1280;
+        const vh = Number(globalThis.innerHeight) || 720;
+        const popW = Number(pop.offsetWidth) || 320;
+        const popH = Number(pop.offsetHeight) || 260;
+        const pad = 12;
+
+        let left = rect.left + (rect.width - popW) / 2;
+        left = Math.max(pad, Math.min(left, vw - popW - pad));
+        let top = rect.bottom + 8;
+        if (top + popH > vh - pad) {
+            const above = rect.top - popH - 8;
+            top = above >= pad ? above : Math.max(pad, vh - popH - pad);
+        }
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function renderSimilarSection() {
+        const slot = container.querySelector('#manga-similar-section');
+        if (!slot) return;
+        if (!canLoadSimilar()) {
+            closeSimilarPopover(false);
+            slot.hidden = true;
+            slot.innerHTML = '';
+            return;
+        }
+        if (similarLoading) {
+            slot.hidden = false;
+            slot.innerHTML = `
+              <div class="browse-group-head">
+                <h2 class="more-group-label">Similar &amp; Related Works</h2>
+              </div>
+              <div class="similar-strip" aria-busy="true" aria-label="Loading similar works">
+                ${Array.from({ length: 5 }, () => `<div class="similar-card similar-shimmer"><div class="similar-cover-wrap"></div><div class="similar-shimmer-line"></div></div>`).join('')}
+              </div>`;
+            return;
+        }
+        if (!similarItems.length) {
+            closeSimilarPopover(false);
+            slot.hidden = true;
+            slot.innerHTML = '';
+            return;
+        }
+        slot.hidden = false;
+        slot.innerHTML = `
+          <div class="browse-group-head">
+            <h2 class="more-group-label">Similar &amp; Related Works</h2>
+          </div>
+          <div class="similar-strip" id="manga-similar-strip">
+            ${similarItems.map((item, idx) => {
+                const cover = safeSimilarCoverUrl(item.coverUrl);
+                const title = store.escapeHtml(item.title || 'Untitled');
+                const rating = formatSimilarRating(item.averageScore);
+                const chBadge = formatSimilarChapterBadge(item);
+                const inLib = Number(item.libraryMangaId) > 0;
+                const href = inLib
+                    ? `#manga/${encodeURIComponent(item.libraryMangaId)}`
+                    : `#browse?q=${encodeURIComponent(String(item.title || '').trim())}`;
+                return `
+                  <a class="similar-card" href="${href}" data-similar-idx="${idx}" aria-label="${title}${rating ? `, ${store.escapeHtml(rating)}` : ''}${chBadge ? `, ${store.escapeHtml(chBadge)}` : ''}">
+                    <div class="similar-cover-wrap">
+                      ${cover
+                          ? `<img class="similar-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer"/>`
+                          : `<div class="similar-cover similar-cover-placeholder">No Cover</div>`}
+                      ${rating ? `<span class="similar-badge-rating tnum">${store.escapeHtml(rating)}</span>` : ''}
+                      ${inLib ? `<span class="similar-badge-lib">In Library</span>` : ''}
+                      ${chBadge ? `<span class="similar-badge-ch tnum">${store.escapeHtml(chBadge)}</span>` : ''}
+                    </div>
+                    <div class="similar-title">${title}</div>
+                  </a>`;
+            }).join('')}
+          </div>`;
+
+        slot.querySelectorAll('[data-similar-idx]').forEach((card) => {
+            const idx = Number(card.dataset.similarIdx);
+            const item = similarItems[idx];
+            if (!item) return;
+            card.addEventListener('mouseenter', () => {
+                clearSimilarTimers();
+                similarOpenTimer = setTimeout(() => openSimilarPopover(item, card), 220);
+            });
+            card.addEventListener('mouseleave', () => {
+                if (similarOpenTimer) {
+                    clearTimeout(similarOpenTimer);
+                    similarOpenTimer = null;
+                }
+                scheduleCloseSimilarPopover();
+            });
+            card.addEventListener('focusin', () => {
+                clearSimilarTimers();
+                openSimilarPopover(item, card);
+            });
+            card.addEventListener('focusout', (ev) => {
+                if (similarPopoverEl && typeof similarPopoverEl.contains === 'function' && similarPopoverEl.contains(ev.relatedTarget)) {
+                    return;
+                }
+                scheduleCloseSimilarPopover();
+            });
+            card.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Escape' && similarPopoverEl) {
+                    ev.preventDefault();
+                    closeSimilarPopover(true);
+                }
+            });
+        });
+    }
+
+    async function hydrateSimilarWorks() {
+        if (destroyed || similarFetched || !canLoadSimilar()) return;
+        similarFetched = true;
+        similarLoading = true;
+        renderSimilarSection();
+        try {
+            const { anilistId } = extractTrackerIds(manga, trackers);
+            const [res, libRes] = await Promise.all([
+                similarBridge.lookup({ title: manga.title || '', anilistId }).catch(() => null),
+                api.getLibrary().catch(() => []),
+            ]);
+            if (destroyed || !canLoadSimilar()) return;
+            const rawItems = res?.ok && Array.isArray(res.items) ? res.items : [];
+            if (rawItems.length === 0) {
+                similarItems = [];
+                return;
+            }
+            const rawLib = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+            const vaultSafeLib = filterMangasByVault(rawLib, { ...vaultState, isUnlocked: false });
+            similarItems = matchSimilarWithLibrary(rawItems, vaultSafeLib);
+        } catch {
+            similarItems = [];
+        } finally {
+            similarLoading = false;
+            if (!destroyed) renderSimilarSection();
+        }
+    }
 
     function getMangaKey() {
         return `${manga?.sourceId || ''}|${manga?.url || ''}`;
@@ -1165,12 +1538,11 @@ export async function renderMangaView(container, params = {}) {
         return list;
     }
 
-    function getPrimaryStartChapter() {
+    function getChapterPair() {
         const arrangement = getArrangement();
         const order = orderOf(arrangement);
-        const all = arrangement.shown.sort((a, b) => order(a) - order(b));
-        const firstUnread = all.find((c) => !c.isRead);
-        return firstUnread || all[0] || null;
+        const all = [...arrangement.shown].sort((a, b) => order(a) - order(b));
+        return selectResumeAndNextChapters(all);
     }
 
     /** How many listed chapters have a copy in Google Drive. */
@@ -1448,40 +1820,140 @@ export async function renderMangaView(container, params = {}) {
         });
     }
 
-    function openCategoriesModal() {
-        const assigned = new Set((manga.categories?.nodes || manga.categories || []).map((c) => Number(c.id)));
-        const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
-        store.openModal(`
-          <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Set Categories</h2>
-          ${customCats.length === 0
-              ? `<p style="margin:0 0 16px;font-size:14px;color:var(--ink-muted);">No custom shelves yet. Create them under More.</p>
-                 <div style="display:flex;justify-content:flex-end;"><button type="button" class="btn-secondary" id="cat-modal-close">Close</button></div>`
-              : `<form id="cat-assign-form" style="display:flex;flex-direction:column;gap:10px;">
-                  ${customCats.map((c) => `
-                    <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;cursor:pointer;font-size:14px;">
-                      <input type="checkbox" name="catIds" value="${c.id}"${assigned.has(Number(c.id)) ? ' checked' : ''}/>
-                      <span>${store.escapeHtml(c.name || 'Shelf')}</span>
-                    </label>`).join('')}
-                  <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
-                    <button type="button" class="btn-secondary" id="cat-modal-close">Cancel</button>
-                    <button type="submit" class="btn-primary">Save</button>
-                  </div>
-                </form>`}
-        `, (modal) => {
-            modal.querySelector('#cat-modal-close')?.addEventListener('click', () => store.closeModal());
-            modal.querySelector('#cat-assign-form')?.addEventListener('submit', async (ev) => {
-                ev.preventDefault();
-                const ids = Array.from(modal.querySelectorAll('input[name="catIds"]:checked')).map((el) => Number(el.value));
-                try {
-                    const updated = await api.setMangaCategories(mangaId, ids);
-                    if (updated?.categories) manga.categories = updated.categories;
-                    store.closeModal();
-                    store.showToast('Shelves updated.', 'success');
-                } catch (err) {
-                    store.showToast(err?.message || 'Could not update shelves.', 'error');
-                }
+    function openCategoryPickerModal({ mode = 'edit' } = {}) {
+        const isAdd = mode === 'add';
+        const titleText = isAdd ? 'Choose Category to Add to Library' : 'Set Categories';
+        const submitLabel = isAdd ? 'Add to Library' : 'Save';
+        const helperText = isAdd
+            ? 'Select at least one category to add to library'
+            : 'Select at least one category';
+        const selectedCatIds = new Set(
+            (manga.categories?.nodes || manga.categories || [])
+                .map((c) => Number(c.id))
+                .filter((cid) => Number.isFinite(cid) && cid > 0),
+        );
+
+        const renderPicker = () => {
+            const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) > 0);
+            const hasSelection = hasRequiredCategorySelection([...selectedCatIds]);
+            store.openModal(`
+              <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">${store.escapeHtml(titleText)}</h2>
+              <form id="cat-assign-form" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="cat-picker-list" style="display:flex;flex-direction:column;gap:4px;max-height:42vh;overflow-y:auto;">
+                  ${customCats.length === 0
+                      ? `<p style="margin:0;font-size:13px;color:var(--ink-muted);">No custom categories yet. Create one below.</p>`
+                      : customCats.map((c) => `
+                        <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;cursor:pointer;font-size:14px;">
+                          <input type="checkbox" name="catIds" value="${c.id}"${selectedCatIds.has(Number(c.id)) ? ' checked' : ''}/>
+                          <span>${store.escapeHtml(c.name || 'Shelf')}</span>
+                        </label>`).join('')}
+                </div>
+                <div class="cat-create-row">
+                  <input id="cat-new-name" class="input-field" type="text" maxlength="60" placeholder="+ Create new category" aria-label="New category name"/>
+                  <button type="button" class="btn-secondary" id="cat-new-add">Add</button>
+                </div>
+                <p class="cat-picker-helper" id="cat-picker-helper"${hasSelection ? ' hidden' : ''}>${store.escapeHtml(helperText)}</p>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+                  <button type="button" class="btn-secondary" id="cat-modal-close">Cancel</button>
+                  <button type="submit" class="btn-primary" id="cat-modal-submit"${hasSelection ? '' : ' disabled'}>${store.escapeHtml(submitLabel)}</button>
+                </div>
+              </form>
+            `, (modal) => {
+                const syncValid = () => {
+                    const checked = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
+                        .map((el) => Number(el.value));
+                    selectedCatIds.clear();
+                    for (const cid of checked) {
+                        if (Number.isFinite(cid) && cid > 0) selectedCatIds.add(cid);
+                    }
+                    const valid = hasRequiredCategorySelection(checked);
+                    const submitBtn = modal.querySelector('#cat-modal-submit');
+                    const helper = modal.querySelector('#cat-picker-helper');
+                    if (submitBtn) submitBtn.disabled = !valid;
+                    if (helper) helper.hidden = valid;
+                };
+                modal.querySelectorAll('input[name="catIds"]').forEach((el) => {
+                    el.addEventListener('change', syncValid);
+                });
+                const createNewCat = async () => {
+                    const input = modal.querySelector('#cat-new-name');
+                    const addBtn = modal.querySelector('#cat-new-add');
+                    const name = String(input?.value || '').trim();
+                    if (!name) {
+                        store.showToast('Enter a category name.', 'warning');
+                        input?.focus();
+                        return;
+                    }
+                    if (categories.some((c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase())) {
+                        store.showToast('A category with that name already exists.', 'warning');
+                        return;
+                    }
+                    if (addBtn) addBtn.disabled = true;
+                    try {
+                        const created = await api.createCategory(name);
+                        if (!created || !(Number(created.id) > 0)) {
+                            throw new Error('Could not create category.');
+                        }
+                        categories = [...categories, created];
+                        selectedCatIds.add(Number(created.id));
+                        store.showToast(`Created "${created.name || name}".`, 'success');
+                        renderPicker();
+                    } catch (err) {
+                        store.showToast(err?.message || 'Could not create category.', 'error');
+                        if (addBtn) addBtn.disabled = false;
+                    }
+                };
+                modal.querySelector('#cat-new-add')?.addEventListener('click', () => { void createNewCat(); });
+                modal.querySelector('#cat-new-name')?.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        void createNewCat();
+                    }
+                });
+                modal.querySelector('#cat-modal-close')?.addEventListener('click', () => store.closeModal());
+                modal.querySelector('#cat-assign-form')?.addEventListener('submit', async (ev) => {
+                    ev.preventDefault();
+                    const allowedCatIds = new Set(
+                        filterCategoriesByVault(categories, vaultState)
+                            .map((c) => Number(c.id))
+                            .filter((cid) => Number.isFinite(cid) && cid > 0),
+                    );
+                    const ids = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
+                        .map((el) => Number(el.value))
+                        .filter((cid) => Number.isFinite(cid) && cid > 0 && allowedCatIds.has(cid));
+                    if (!hasRequiredCategorySelection(ids)) {
+                        syncValid();
+                        return;
+                    }
+                    const submitBtn = modal.querySelector('#cat-modal-submit');
+                    if (submitBtn) submitBtn.disabled = true;
+                    try {
+                        // Assign categories BEFORE setting inLibrary: true so an uncategorized entry is never created.
+                        const updated = await api.setMangaCategories(mangaId, ids);
+                        if (updated?.categories) manga.categories = updated.categories;
+                        if (isAdd) {
+                            await api.updateManga(mangaId, { inLibrary: true });
+                            manga.inLibrary = true;
+                            store.closeModal();
+                            store.showToast('Added to library.', 'success');
+                            render();
+                        } else {
+                            store.closeModal();
+                            store.showToast('Shelves updated.', 'success');
+                        }
+                    } catch (err) {
+                        store.showToast(err?.message || (isAdd ? 'Could not add to library.' : 'Could not update shelves.'), 'error');
+                        if (submitBtn) submitBtn.disabled = false;
+                    }
+                });
             });
-        });
+        };
+
+        renderPicker();
+    }
+
+    function openCategoriesModal() {
+        openCategoryPickerModal({ mode: 'edit' });
     }
 
     async function markAllChaptersRead() {
@@ -2143,6 +2615,7 @@ export async function renderMangaView(container, params = {}) {
         void refreshDriveBackups();
         void hydrateAutoSynopsis();
         void hydrateLinkedSources();
+        void hydrateSimilarWorks();
     }
 
     // The title's other sources are loaded with the page. A title that opened behind the Vault gate
@@ -2180,8 +2653,17 @@ export async function renderMangaView(container, params = {}) {
         const arrangement = getArrangement();
         const allChapters = arrangement.shown;
         const unreadCount = allChapters.filter((c) => !c.isRead).length;
-        const startChapter = getPrimaryStartChapter();
+        const { resumeChapter, nextUnreadChapter, startChapter } = getChapterPair();
+        const showBothActions = Boolean(
+            resumeChapter && nextUnreadChapter && Number(resumeChapter.id) !== Number(nextUnreadChapter.id),
+        );
+        const resumeBtnLabel = resumeChapter
+            ? `Continue ${formatShortChapterLabel(resumeChapter)} (p. ${(Number(resumeChapter.lastPageRead) || 0) + 1})`
+            : '';
         const hasReadAny = allChapters.some((c) => c.isRead || Number(c.lastPageRead) > 0);
+        const nextBtnLabel = nextUnreadChapter
+            ? `Next Unread (${formatShortChapterLabel(nextUnreadChapter)})`
+            : (hasReadAny ? 'Resume Reading' : 'Start Reading');
 
         const facts = [sourceName, status, `${allChapters.length} chapter${allChapters.length === 1 ? '' : 's'}`].filter(Boolean);
 
@@ -2198,10 +2680,19 @@ export async function renderMangaView(container, params = {}) {
               </div>
 
               <div class="detail-actions">
-                ${startChapter ? `
+                ${showBothActions ? `
+                  <button type="button" class="btn-primary detail-read-btn" id="manga-continue-btn">
+                    ${PLAY_ICON}<span>${store.escapeHtml(resumeBtnLabel)}</span>
+                  </button>
+                  <button type="button" class="btn-secondary detail-read-btn" id="manga-start-btn">
+                    <span>${store.escapeHtml(nextBtnLabel)}</span>
+                  </button>` : (resumeChapter ? `
                   <button type="button" class="btn-primary detail-read-btn" id="manga-start-btn">
-                    ${PLAY_ICON}<span>${hasReadAny ? 'Resume Reading' : 'Start Reading'}</span>
-                  </button>` : ''}
+                    ${PLAY_ICON}<span>${store.escapeHtml(resumeBtnLabel)}</span>
+                  </button>` : (startChapter ? `
+                  <button type="button" class="btn-primary detail-read-btn" id="manga-start-btn">
+                    ${PLAY_ICON}<span>${hasReadAny && nextUnreadChapter ? store.escapeHtml(nextBtnLabel) : (hasReadAny ? 'Resume Reading' : 'Start Reading')}</span>
+                  </button>` : ''))}
                 <button type="button" class="${manga.inLibrary || startChapter ? 'btn-secondary' : 'btn-primary'} detail-library-btn" id="manga-library-btn">
                   ${manga.inLibrary ? 'In Library' : 'Add to Library'}
                 </button>
@@ -2222,6 +2713,8 @@ export async function renderMangaView(container, params = {}) {
           <section class="detail-section" id="manga-tracking-section"></section>
 
           <section class="detail-section" id="manga-sources-section"></section>
+
+          <section class="detail-section" id="manga-similar-section" hidden></section>
 
           <section class="detail-section">
             <div class="detail-chapters-head">
@@ -2247,18 +2740,26 @@ export async function renderMangaView(container, params = {}) {
           </section>
         `;
 
+        container.querySelector('#manga-continue-btn')?.addEventListener('click', () => {
+            if (resumeChapter) store.navigate(readerHash(resumeChapter.id));
+        });
+
         container.querySelector('#manga-start-btn')?.addEventListener('click', () => {
-            if (startChapter) store.navigate(readerHash(startChapter.id));
+            const target = showBothActions ? nextUnreadChapter : (resumeChapter || startChapter);
+            if (target) store.navigate(readerHash(target.id));
         });
 
         container.querySelector('#manga-library-btn')?.addEventListener('click', async (e) => {
+            if (!manga.inLibrary) {
+                openCategoryPickerModal({ mode: 'add' });
+                return;
+            }
             const btn = e.currentTarget;
             btn.disabled = true;
             try {
-                const next = !manga.inLibrary;
-                await api.updateManga(mangaId, { inLibrary: next });
-                manga.inLibrary = next;
-                store.showToast(next ? 'Added to library.' : 'Removed from library.', 'success');
+                await api.updateManga(mangaId, { inLibrary: false });
+                manga.inLibrary = false;
+                store.showToast('Removed from library.', 'success');
                 render();
             } catch (err) {
                 store.showToast(err?.message || 'Could not update library status.', 'error');
@@ -2360,19 +2861,33 @@ export async function renderMangaView(container, params = {}) {
         renderTagsSection();
         renderTrackingSection();
         renderSourcesSection();
+        renderSimilarSection();
         renderChapterList();
         ensureUnlockedExtras();
+    }
+
+    function onGlobalViewportOrEscape(ev) {
+        if (destroyed || !similarPopoverEl) return;
+        if (ev?.type === 'keydown' && ev.key === 'Escape') {
+            closeSimilarPopover(true);
+            return;
+        }
+        if (ev?.type === 'scroll' || ev?.type === 'resize') {
+            closeSimilarPopover(false);
+        }
     }
 
     function onVaultChanged(event) {
         if (destroyed) return;
         if (event?.detail && typeof event.detail === 'object') {
             vaultState = event.detail;
+            closeSimilarPopover(false);
             render();
         } else {
             void vaultBridge.getStatus().then((res) => {
                 if (destroyed) return;
                 vaultState = res.vault;
+                closeSimilarPopover(false);
                 render();
             });
         }
@@ -2380,14 +2895,21 @@ export async function renderMangaView(container, params = {}) {
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
+        window.addEventListener('keydown', onGlobalViewportOrEscape);
+        window.addEventListener('scroll', onGlobalViewportOrEscape, true);
+        window.addEventListener('resize', onGlobalViewportOrEscape);
     }
 
     render();
 
     return () => {
         destroyed = true;
+        closeSimilarPopover(false);
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
+            window.removeEventListener('keydown', onGlobalViewportOrEscape);
+            window.removeEventListener('scroll', onGlobalViewportOrEscape, true);
+            window.removeEventListener('resize', onGlobalViewportOrEscape);
         }
     };
 }
