@@ -1,7 +1,7 @@
 {
-  "version": "1.0.30",
-  "build": 35,
+  "version": "1.0.31",
+  "build": 36,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.30: Adds MangaDex review scores (MD) with cross-site link matching and 4-site averages across Android and PC. Switches score lookups to parallel requests with a 5-second per-host timeout and circuit breaker, caches partial results for 24 hours and unrated results so hover previews stop looping, fetches only missing scores by default with a Retry unrated option (concurrency 2), and auto-fetches scores in the background when adding non-Vault titles to the library."
+  "releaseNotes": "TachiMeowmi v1.0.31: Tightens review-score title matching with safe subtitle-prefix and honorific/romaji variant rules across Android and PC, adds MangaUpdates associated-title detail lookup and a MangaUpdates-to-MangaDex/AniList/MAL cross-bridge when direct lookups miss MangaDex, and bumps the review-score cache schema to v2 so stale pre-MangaDex or unrated v1 entries automatically re-fetch."
 }

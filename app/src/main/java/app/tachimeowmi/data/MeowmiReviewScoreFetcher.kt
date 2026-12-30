@@ -141,17 +141,40 @@ internal data class MangaDexMetadata(
     val altTitles: List<String> = emptyList(),
 )
 
+internal data class MangaUpdatesDetail(
+    val seriesId: Long,
+    val title: String? = null,
+    val associatedTitles: List<String> = emptyList(),
+    val score: ReviewSiteScore? = null,
+)
+
+internal data class MangaUpdatesFetchResult(
+    val score: ReviewSiteScore? = null,
+    val seriesId: Long? = null,
+    val discoveredPrimaryTitle: String? = null,
+    val discoveredAltTitles: List<String> = emptyList(),
+)
+
+internal data class SiteFetchResult<T>(
+    val value: T,
+    val hostOk: Boolean,
+    val hostFailedOrSkipped: Boolean,
+)
+
+internal data class PhaseCBridgeOutcome(
+    val mdStats: SiteFetchResult<ReviewSiteScore?>? = null,
+    val anilist: SiteFetchResult<Pair<ReviewSiteScore?, ReviewExcerpt?>>? = null,
+    val mal: SiteFetchResult<ReviewSiteScore?>? = null,
+    val searchHostOk: Boolean = false,
+    val searchHostFailedOrSkipped: Boolean = false,
+    val matchedMetadata: MangaDexMetadata? = null,
+)
+
 private data class HostResponse(
     val body: String? = null,
     val ok: Boolean = false,
     val skipped: Boolean = false,
     val statusCode: Int = 0,
-)
-
-private data class SiteFetchResult<T>(
-    val value: T,
-    val hostOk: Boolean,
-    val hostFailedOrSkipped: Boolean,
 )
 
 private data class MangaAccessCheck(
@@ -276,9 +299,11 @@ class MeowmiReviewScoreFetcher(
         val expandedQueryTitles = mergeQueryTitles(cleanTitle, mdMeta?.altTitles.orEmpty())
         val effectiveMalId = malId ?: mdMeta?.malId
         val effectiveMuId = muId ?: mdMeta?.mangaUpdatesId
-        val shouldRetryAniList = aniListPhaseA.value.first == null &&
-            aniListId == null &&
-            mdMeta?.anilistId != null
+        val retryAniListId = if (aniListPhaseA.value.first == null && aniListId == null) {
+            mdMeta?.anilistId
+        } else {
+            null
+        }
 
         // Phase B: MangaDex stats + MangaUpdates + Jikan/MAL + AniList-by-ID retry in parallel
         val (mdStatsResult, muResult, malResult, aniListRetry) = coroutineScope {
@@ -294,7 +319,7 @@ class MeowmiReviewScoreFetcher(
                 if (effectiveMuId != null || expandedQueryTitles.isNotEmpty()) {
                     fetchMangaUpdates(effectiveMuId, expandedQueryTitles)
                 } else {
-                    SiteFetchResult(null, hostOk = false, hostFailedOrSkipped = false)
+                    SiteFetchResult(MangaUpdatesFetchResult(), hostOk = false, hostFailedOrSkipped = false)
                 }
             }
             val malDeferred = async {
@@ -305,8 +330,8 @@ class MeowmiReviewScoreFetcher(
                 }
             }
             val alRetryDeferred = async {
-                if (shouldRetryAniList) {
-                    fetchAniList(mdMeta?.anilistId, expandedQueryTitles, includeReview)
+                if (retryAniListId != null) {
+                    fetchAniList(retryAniListId, expandedQueryTitles, includeReview)
                 } else {
                     null
                 }
@@ -325,24 +350,70 @@ class MeowmiReviewScoreFetcher(
             aniListPhaseA
         }
 
-        val aniListScore = finalAniListResult.value.first
-        val reviewExcerpt = finalAniListResult.value.second
-        val malScore = malResult.value
-        val muScore = muResult.value
-        val mdScore = mdStatsResult.value
+        var aniListScore = finalAniListResult.value.first
+        var reviewExcerpt = finalAniListResult.value.second
+        var malScore = malResult.value
+        val muFetch = muResult.value
+        val muScore = muFetch.score
+        var mdScore = mdStatsResult.value
+
+        // Phase C: Cross-bridge via MangaUpdates discovered canonical title when Phase A missed MangaDex
+        val phaseC = if (
+            mdMeta == null &&
+            muFetch.seriesId != null &&
+            (!muFetch.discoveredPrimaryTitle.isNullOrBlank() || muFetch.discoveredAltTitles.isNotEmpty())
+        ) {
+            runPhaseCCrossBridge(
+                originalTitle = cleanTitle,
+                muMatch = muFetch,
+                needsAniList = aniListScore == null,
+                needsMal = malScore == null,
+                searchMangaDex = { query, matchTitles ->
+                    fetchMangaDexMetadata(
+                        sourceUuid = null,
+                        title = query,
+                        matchTitles = matchTitles,
+                    )
+                },
+                fetchStats = ::fetchMangaDexStats,
+                fetchAniListById = { id, allKnownTitles ->
+                    fetchAniList(id, allKnownTitles, includeReview)
+                },
+                fetchJikanById = { id, allKnownTitles ->
+                    fetchJikan(id, allKnownTitles)
+                },
+            )
+        } else {
+            null
+        }
+
+        if (phaseC != null) {
+            if (mdScore == null) mdScore = phaseC.mdStats?.value
+            if (aniListScore == null) aniListScore = phaseC.anilist?.value?.first
+            if (reviewExcerpt == null) reviewExcerpt = phaseC.anilist?.value?.second
+            if (malScore == null) malScore = phaseC.mal?.value
+        }
 
         val anyHostSucceeded = mdMetaResult.hostOk ||
             mdStatsResult.hostOk ||
             aniListPhaseA.hostOk ||
             aniListRetry?.hostOk == true ||
             malResult.hostOk ||
-            muResult.hostOk
+            muResult.hostOk ||
+            phaseC?.searchHostOk == true ||
+            phaseC?.mdStats?.hostOk == true ||
+            phaseC?.anilist?.hostOk == true ||
+            phaseC?.mal?.hostOk == true
         val anyHostFailedOrSkipped = mdMetaResult.hostFailedOrSkipped ||
             mdStatsResult.hostFailedOrSkipped ||
             aniListPhaseA.hostFailedOrSkipped ||
             aniListRetry?.hostFailedOrSkipped == true ||
             malResult.hostFailedOrSkipped ||
-            muResult.hostFailedOrSkipped
+            muResult.hostFailedOrSkipped ||
+            phaseC?.searchHostFailedOrSkipped == true ||
+            phaseC?.mdStats?.hostFailedOrSkipped == true ||
+            phaseC?.anilist?.hostFailedOrSkipped == true ||
+            phaseC?.mal?.hostFailedOrSkipped == true
 
         val finalAniList = if (!forceRefresh) aniListScore ?: cached?.anilist else aniListScore
         val finalMal = if (!forceRefresh) malScore ?: cached?.mal else malScore
@@ -355,7 +426,7 @@ class MeowmiReviewScoreFetcher(
         }
 
         val entry = MangaReviewScores(
-            version = CACHE_VERSION,
+            version = CURRENT_SCHEMA_VERSION,
             updatedAt = System.currentTimeMillis(),
             averageScore = avg,
             anilist = finalAniList,
@@ -468,6 +539,7 @@ class MeowmiReviewScoreFetcher(
     private suspend fun fetchMangaDexMetadata(
         sourceUuid: String?,
         title: String,
+        matchTitles: List<String>? = null,
     ): SiteFetchResult<MangaDexMetadata?> {
         if (sourceUuid != null) {
             val request = Request.Builder()
@@ -500,7 +572,15 @@ class MeowmiReviewScoreFetcher(
             .get()
             .build()
         val response = executeRequest(request, MANGADEX_MIN_INTERVAL_MS)
-        val parsed = response.body?.let { parseMangaDexMetadataResponse(it, queryTitle = title) }
+        val effectiveMatchPrimary = matchTitles?.firstOrNull() ?: title
+        val effectiveMatchAlts = if (matchTitles != null) matchTitles.drop(1) else emptyList()
+        val parsed = response.body?.let {
+            parseMangaDexMetadataResponse(
+                jsonText = it,
+                queryTitle = effectiveMatchPrimary,
+                alternativeTitles = effectiveMatchAlts,
+            )
+        }
         return SiteFetchResult(
             value = parsed,
             hostOk = response.ok,
@@ -631,60 +711,112 @@ class MeowmiReviewScoreFetcher(
     private suspend fun fetchMangaUpdates(
         muId: Long?,
         queryTitles: List<String>,
-    ): SiteFetchResult<ReviewSiteScore?> {
-        var anyOk = false
-        var anyFailed = false
-        val seriesId = if (muId != null) {
-            muId
-        } else {
-            val primary = queryTitles.firstOrNull() ?: return SiteFetchResult(
-                value = null,
-                hostOk = false,
-                hostFailedOrSkipped = false,
-            )
-            var matchedId: Long? = null
-            for (query in queryTitles.take(MAX_ALT_SEARCH_ATTEMPTS)) {
-                val payload = buildJsonObject {
-                    put("search", query)
-                    put("perpage", SEARCH_LIMIT)
-                }.toString()
-                val searchRequest = Request.Builder()
-                    .url("$MANGAUPDATES_API_BASE/series/search")
-                    .header("User-Agent", USER_AGENT)
-                    .header("Accept", "application/json")
-                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                    .build()
-                val searchResponse = executeRequest(searchRequest, MANGAUPDATES_MIN_INTERVAL_MS)
-                if (searchResponse.skipped) {
-                    anyFailed = true
-                    break
-                }
-                if (searchResponse.ok) anyOk = true else anyFailed = true
-                matchedId = searchResponse.body?.let {
-                    parseMangaUpdatesSearchBestId(it, primary, queryTitles.drop(1))
-                }
-                if (matchedId != null) break
-            }
-            matchedId ?: return SiteFetchResult(
-                value = null,
-                hostOk = anyOk,
-                hostFailedOrSkipped = anyFailed && !anyOk,
+    ): SiteFetchResult<MangaUpdatesFetchResult> {
+        suspend fun fetchDetail(seriesId: Long): Pair<HostResponse, MangaUpdatesDetail?> {
+            val detailRequest = Request.Builder()
+                .url("$MANGAUPDATES_API_BASE/series/$seriesId")
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            val detailResponse = executeRequest(detailRequest, MANGAUPDATES_MIN_INTERVAL_MS)
+            val detail = detailResponse.body?.let { parseMangaUpdatesSeriesDetail(it) }
+            return detailResponse to detail
+        }
+
+        if (muId != null) {
+            val (detailResponse, detail) = fetchDetail(muId)
+            return SiteFetchResult(
+                value = MangaUpdatesFetchResult(
+                    score = detail?.score,
+                    seriesId = detail?.seriesId ?: muId,
+                    discoveredPrimaryTitle = detail?.title,
+                    discoveredAltTitles = detail?.associatedTitles.orEmpty(),
+                ),
+                hostOk = detailResponse.ok,
+                hostFailedOrSkipped = !detailResponse.ok,
             )
         }
 
-        val detailRequest = Request.Builder()
-            .url("$MANGAUPDATES_API_BASE/series/$seriesId")
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .get()
-            .build()
-        val detailResponse = executeRequest(detailRequest, MANGAUPDATES_MIN_INTERVAL_MS)
-        if (detailResponse.ok) anyOk = true else anyFailed = true
-        val score = detailResponse.body?.let { parseMangaUpdatesSeriesScore(it) }
+        val primary = queryTitles.firstOrNull() ?: return SiteFetchResult(
+            value = MangaUpdatesFetchResult(),
+            hostOk = false,
+            hostFailedOrSkipped = false,
+        )
+        val alts = queryTitles.drop(1)
+        var anyOk = false
+        var anyFailed = false
+        var skipped = false
+        var matchedId: Long? = null
+        val fallbackCandidateIds = linkedSetOf<Long>()
+
+        for (query in queryTitles.take(MAX_ALT_SEARCH_ATTEMPTS)) {
+            val payload = buildJsonObject {
+                put("search", query)
+                put("perpage", SEARCH_LIMIT)
+            }.toString()
+            val searchRequest = Request.Builder()
+                .url("$MANGAUPDATES_API_BASE/series/search")
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val searchResponse = executeRequest(searchRequest, MANGAUPDATES_MIN_INTERVAL_MS)
+            if (searchResponse.skipped) {
+                anyFailed = true
+                skipped = true
+                break
+            }
+            if (searchResponse.ok) anyOk = true else anyFailed = true
+            val body = searchResponse.body ?: continue
+            matchedId = parseMangaUpdatesSearchBestId(body, primary, alts)
+            if (matchedId != null) break
+            for (candidateId in parseMangaUpdatesSearchCandidateIds(body, MU_DETAIL_CANDIDATE_LIMIT)) {
+                fallbackCandidateIds.add(candidateId)
+            }
+        }
+
+        if (matchedId != null) {
+            val (detailResponse, detail) = fetchDetail(matchedId)
+            return SiteFetchResult(
+                value = MangaUpdatesFetchResult(
+                    score = detail?.score,
+                    seriesId = detail?.seriesId ?: matchedId,
+                    discoveredPrimaryTitle = detail?.title,
+                    discoveredAltTitles = detail?.associatedTitles.orEmpty(),
+                ),
+                hostOk = detailResponse.ok,
+                hostFailedOrSkipped = !detailResponse.ok,
+            )
+        }
+
+        if (!skipped) {
+            for (candidateId in fallbackCandidateIds.take(MU_DETAIL_CANDIDATE_LIMIT)) {
+                val (detailResponse, detail) = fetchDetail(candidateId)
+                if (detailResponse.skipped) {
+                    anyFailed = true
+                    break
+                }
+                if (detailResponse.ok) anyOk = true else anyFailed = true
+                if (detail != null && isMangaUpdatesDetailTitleMatch(detail, primary, alts)) {
+                    return SiteFetchResult(
+                        value = MangaUpdatesFetchResult(
+                            score = detail.score,
+                            seriesId = detail.seriesId,
+                            discoveredPrimaryTitle = detail.title,
+                            discoveredAltTitles = detail.associatedTitles,
+                        ),
+                        hostOk = true,
+                        hostFailedOrSkipped = false,
+                    )
+                }
+            }
+        }
+
         return SiteFetchResult(
-            value = score,
-            hostOk = detailResponse.ok,
-            hostFailedOrSkipped = !detailResponse.ok,
+            value = MangaUpdatesFetchResult(),
+            hostOk = anyOk,
+            hostFailedOrSkipped = anyFailed && !anyOk,
         )
     }
 
@@ -786,7 +918,8 @@ class MeowmiReviewScoreFetcher(
 
     companion object {
         const val PREFS_NAME = "meowmi_review_scores"
-        const val CACHE_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
+        const val CACHE_VERSION = CURRENT_SCHEMA_VERSION
         const val CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
         const val PARTIAL_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
         const val CIRCUIT_FAILURE_THRESHOLD = 2
@@ -798,6 +931,12 @@ class MeowmiReviewScoreFetcher(
         private const val CALL_TIMEOUT_SECONDS = 6L
         private const val SEARCH_LIMIT = 5
         private const val MAX_ALT_SEARCH_ATTEMPTS = 2
+        private const val MU_DETAIL_CANDIDATE_LIMIT = 2
+        private const val PHASE_C_MAX_SEARCHES = 2
+        private const val SUBTITLE_PREFIX_MIN_WORDS = 3
+        private const val SUBTITLE_PREFIX_MIN_ALNUM = 18
+        private const val VARIANT_MATCH_MIN_WORDS = 3
+        private const val VARIANT_MATCH_MIN_ALNUM = 14
         private const val LIBRARY_FETCH_CONCURRENCY = 2
 
         private const val MANGADEX_MIN_INTERVAL_MS = 250L
@@ -830,6 +969,13 @@ class MeowmiReviewScoreFetcher(
         private val HTML_TAG_REGEX = Regex("<[^>]+>")
         private val MARKDOWN_DECORATION_REGEX = Regex("""(\*\*|__|~~|`+|#{1,6}\s+|>+\s*)""")
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val SUBTITLE_DELIMITER_REGEX = Regex("""(?::(?!\d)|~| - | \u2014 | \u2013 | \()""")
+        private val HONORIFIC_SUFFIX_REGEX = Regex(
+            """(?:-|\s+)(?:san|chan|kun|sama|sensei|senpai)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val ROMAJI_WO_REGEX = Regex("""\bwo\b""")
+        private val LATIN_OR_HANGUL_REGEX = Regex("""[A-Za-z\uAC00-\uD7AF]""")
 
         private val ANILIST_SCORE_FIELDS = """
             id
@@ -952,6 +1098,88 @@ class MeowmiReviewScoreFetcher(
             }
         }
 
+        internal fun isScoreTitleMatch(query: String, candidate: String): Boolean {
+            // Step A: Exact strict normalized match
+            if (isStrictTitleMatch(query, listOf(candidate))) return true
+
+            // Step B: Safe subtitle-prefix match (>= 3 words AND >= 18 alphanumeric chars)
+            val candidatePrefix = extractSubtitlePrefix(candidate)
+            if (candidatePrefix != null && isSafeSubtitlePrefix(candidatePrefix) &&
+                isStrictTitleMatch(candidatePrefix, listOf(query))
+            ) {
+                return true
+            }
+            val queryPrefix = extractSubtitlePrefix(query)
+            if (queryPrefix != null && isSafeSubtitlePrefix(queryPrefix) &&
+                isStrictTitleMatch(queryPrefix, listOf(candidate))
+            ) {
+                return true
+            }
+
+            // Step C: Safe honorific / romaji particle variant match (both sides >= 3 words & >= 14 alnum chars)
+            val normQuery = MeowmiSynopsisFetcher.normalizeTitle(query)
+            val normCandidate = MeowmiSynopsisFetcher.normalizeTitle(candidate)
+            if (!isLongEnoughForVariantMatch(normQuery) || !isLongEnoughForVariantMatch(normCandidate)) {
+                return false
+            }
+
+            val variantQuery = normalizeTitleVariant(query)
+            val variantCandidate = normalizeTitleVariant(candidate)
+            if (variantQuery.length >= 2 && variantQuery == variantCandidate) return true
+
+            if (candidatePrefix != null) {
+                val variantCandPrefix = normalizeTitleVariant(candidatePrefix)
+                if (isSafeSubtitlePrefix(variantCandPrefix) && variantCandPrefix == variantQuery) return true
+            }
+            if (queryPrefix != null) {
+                val variantQueryPrefix = normalizeTitleVariant(queryPrefix)
+                if (isSafeSubtitlePrefix(variantQueryPrefix) && variantQueryPrefix == variantCandidate) return true
+            }
+            return false
+        }
+
+        internal fun matchesAnyTitle(
+            queryTitle: String,
+            candidateTitles: List<String>,
+            alternativeTitles: List<String> = emptyList(),
+        ): Boolean {
+            val queries = (listOf(queryTitle) + alternativeTitles).filter { it.isNotBlank() }
+            if (queries.isEmpty()) return false
+            return candidateTitles.any { candidate ->
+                candidate.isNotBlank() && queries.any { query -> isScoreTitleMatch(query, candidate) }
+            }
+        }
+
+        private fun extractSubtitlePrefix(raw: String): String? {
+            val match = SUBTITLE_DELIMITER_REGEX.find(raw) ?: return null
+            return raw.substring(0, match.range.first).trim().takeIf { it.isNotEmpty() }
+        }
+
+        private fun countWordsAndAlnum(normalized: String): Pair<Int, Int> {
+            val wordCount = normalized.split(' ').count { it.isNotEmpty() }
+            val alnumCount = normalized.count { it != ' ' }
+            return wordCount to alnumCount
+        }
+
+        private fun isSafeSubtitlePrefix(prefix: String): Boolean {
+            val norm = MeowmiSynopsisFetcher.normalizeTitle(prefix)
+            val (words, alnum) = countWordsAndAlnum(norm)
+            return words >= SUBTITLE_PREFIX_MIN_WORDS && alnum >= SUBTITLE_PREFIX_MIN_ALNUM
+        }
+
+        private fun isLongEnoughForVariantMatch(normalized: String): Boolean {
+            val (words, alnum) = countWordsAndAlnum(normalized)
+            return words >= VARIANT_MATCH_MIN_WORDS && alnum >= VARIANT_MATCH_MIN_ALNUM
+        }
+
+        private fun normalizeTitleVariant(raw: String): String {
+            val stripped = raw.replace(HONORIFIC_SUFFIX_REGEX, "")
+            return MeowmiSynopsisFetcher.normalizeTitle(stripped)
+                .replace(ROMAJI_WO_REGEX, "o")
+                .replace(WHITESPACE_REGEX, " ")
+                .trim()
+        }
+
         fun sortScoreFor(entry: MangaReviewScores?, sort: SmartShelfSort): Double? {
             if (entry == null) return null
             val raw = when (sort) {
@@ -965,12 +1193,20 @@ class MeowmiReviewScoreFetcher(
             return raw?.takeIf { it.isFinite() && it > 0.0 }
         }
 
+        internal fun isEntryVersionValid(entry: MangaReviewScores): Boolean {
+            if (entry.version < 1 || entry.version > CURRENT_SCHEMA_VERSION) return false
+            if (entry.version < CURRENT_SCHEMA_VERSION) {
+                return entry.averageScore != null && entry.mangadex != null
+            }
+            return true
+        }
+
         fun isCacheValid(
             entry: MangaReviewScores?,
             nowMs: Long,
             ttlMs: Long? = null,
         ): Boolean {
-            if (entry == null || entry.version != CACHE_VERSION) return false
+            if (entry == null || !isEntryVersionValid(entry)) return false
             val effectiveTtl = ttlMs ?: if (entry.partial) PARTIAL_CACHE_TTL_MS else CACHE_TTL_MS
             val age = nowMs - entry.updatedAt
             return age in 0L until effectiveTtl
@@ -988,7 +1224,7 @@ class MeowmiReviewScoreFetcher(
             val entry = runCatching {
                 lenientJson.decodeFromString(MangaReviewScores.serializer(), jsonText)
             }.getOrNull() ?: return null
-            if (entry.version != CACHE_VERSION) return null
+            if (!isEntryVersionValid(entry)) return null
             if (nowMs != null && !isCacheValid(entry, nowMs, ttlMs)) return null
             return entry
         }
@@ -1024,6 +1260,116 @@ class MeowmiReviewScoreFetcher(
                     }
                 }
             }
+        }
+
+        internal fun buildPhaseCMangaDexQueries(
+            originalTitle: String,
+            discoveredPrimaryTitle: String?,
+            discoveredAltTitles: List<String>,
+            maxQueries: Int = PHASE_C_MAX_SEARCHES,
+        ): List<String> {
+            if (maxQueries <= 0) return emptyList()
+            val seen = mutableSetOf<String>()
+            val primary = discoveredPrimaryTitle?.trim()?.takeIf { it.isNotEmpty() }
+            val result = mutableListOf<String>()
+            if (primary != null && seen.add(primary.lowercase(Locale.US))) {
+                result.add(primary)
+            }
+            if (result.size < maxQueries) {
+                val origLower = originalTitle.trim().lowercase(Locale.US)
+                val distinctAlts = discoveredAltTitles
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it.lowercase(Locale.US) !in seen }
+                    .distinctBy { it.lowercase(Locale.US) }
+                val preferredAlt = distinctAlts.firstOrNull {
+                    it.lowercase(Locale.US) != origLower && LATIN_OR_HANGUL_REGEX.containsMatchIn(it)
+                } ?: distinctAlts.firstOrNull {
+                    it.lowercase(Locale.US) != origLower
+                } ?: distinctAlts.firstOrNull()
+                if (preferredAlt != null) {
+                    seen.add(preferredAlt.lowercase(Locale.US))
+                    result.add(preferredAlt)
+                }
+            }
+            return result.take(maxQueries)
+        }
+
+        internal suspend fun runPhaseCCrossBridge(
+            originalTitle: String,
+            muMatch: MangaUpdatesFetchResult,
+            needsAniList: Boolean,
+            needsMal: Boolean,
+            searchMangaDex: suspend (query: String, matchTitles: List<String>) -> SiteFetchResult<MangaDexMetadata?>,
+            fetchStats: suspend (uuid: String) -> SiteFetchResult<ReviewSiteScore?>,
+            fetchAniListById: suspend (
+                id: Long,
+                allKnownTitles: List<String>,
+            ) -> SiteFetchResult<Pair<ReviewSiteScore?, ReviewExcerpt?>>,
+            fetchJikanById: suspend (id: Long, allKnownTitles: List<String>) -> SiteFetchResult<ReviewSiteScore?>,
+        ): PhaseCBridgeOutcome {
+            if (muMatch.seriesId == null) return PhaseCBridgeOutcome()
+            val searchQueries = buildPhaseCMangaDexQueries(
+                originalTitle = originalTitle,
+                discoveredPrimaryTitle = muMatch.discoveredPrimaryTitle,
+                discoveredAltTitles = muMatch.discoveredAltTitles,
+            )
+            if (searchQueries.isEmpty()) return PhaseCBridgeOutcome()
+
+            val allKnownTitles = mergeQueryTitles(
+                originalTitle,
+                listOfNotNull(muMatch.discoveredPrimaryTitle) + muMatch.discoveredAltTitles,
+            )
+
+            var anySearchOk = false
+            var anySearchFailed = false
+            var matchedMeta: MangaDexMetadata? = null
+            for (query in searchQueries) {
+                val searchResult = searchMangaDex(query, allKnownTitles)
+                if (searchResult.hostOk) anySearchOk = true
+                if (searchResult.hostFailedOrSkipped) anySearchFailed = true
+                if (searchResult.value != null) {
+                    matchedMeta = searchResult.value
+                    break
+                }
+                if (searchResult.hostFailedOrSkipped && !searchResult.hostOk) {
+                    break
+                }
+            }
+
+            val meta = matchedMeta ?: return PhaseCBridgeOutcome(
+                searchHostOk = anySearchOk,
+                searchHostFailedOrSkipped = anySearchFailed && !anySearchOk,
+            )
+
+            val (mdStatsRes, alRes, malRes) = coroutineScope {
+                val statsDeferred = async { fetchStats(meta.uuid) }
+                val alDeferred = async {
+                    val id = meta.anilistId
+                    if (needsAniList && id != null) {
+                        fetchAniListById(id, allKnownTitles)
+                    } else {
+                        null
+                    }
+                }
+                val malDeferred = async {
+                    val id = meta.malId
+                    if (needsMal && id != null) {
+                        fetchJikanById(id, allKnownTitles)
+                    } else {
+                        null
+                    }
+                }
+                Triple(statsDeferred.await(), alDeferred.await(), malDeferred.await())
+            }
+
+            return PhaseCBridgeOutcome(
+                mdStats = mdStatsRes,
+                anilist = alRes,
+                mal = malRes,
+                searchHostOk = anySearchOk,
+                searchHostFailedOrSkipped = anySearchFailed && !anySearchOk,
+                matchedMetadata = meta,
+            )
         }
 
         internal fun parseMangaDexMetadataResponse(
@@ -1069,7 +1415,7 @@ class MeowmiReviewScoreFetcher(
                 val item = element as? JsonObject ?: continue
                 val attributes = item["attributes"] as? JsonObject ?: continue
                 val candidates = collectAllMangaDexTitles(attributes)
-                if (isStrictTitleMatch(queryTitle, candidates, alternativeTitles)) {
+                if (matchesAnyTitle(queryTitle, candidates, alternativeTitles)) {
                     return item
                 }
             }
@@ -1194,7 +1540,7 @@ class MeowmiReviewScoreFetcher(
                         (syn as? JsonPrimitive)?.contentOrNull?.let(::add)
                     }
                 }
-                if (isStrictTitleMatch(queryTitle, candidates, alternativeTitles)) {
+                if (matchesAnyTitle(queryTitle, candidates, alternativeTitles)) {
                     return media
                 }
             }
@@ -1268,7 +1614,7 @@ class MeowmiReviewScoreFetcher(
                         (syn as? JsonPrimitive)?.contentOrNull?.let(::add)
                     }
                 }
-                if (isStrictTitleMatch(queryTitle, candidates, alternativeTitles)) {
+                if (matchesAnyTitle(queryTitle, candidates, alternativeTitles)) {
                     return item
                 }
             }
@@ -1288,7 +1634,7 @@ class MeowmiReviewScoreFetcher(
                     val record = entry["record"] as? JsonObject ?: continue
                     val seriesId = record.long("series_id")?.takeIf { it > 0L } ?: continue
                     val title = record.string("title") ?: continue
-                    if (isStrictTitleMatch(queryTitle, listOf(title), alternativeTitles)) {
+                    if (matchesAnyTitle(queryTitle, listOf(title), alternativeTitles)) {
                         return seriesId
                     }
                 }
@@ -1296,6 +1642,64 @@ class MeowmiReviewScoreFetcher(
             } catch (_: Exception) {
                 null
             }
+        }
+
+        internal fun parseMangaUpdatesSearchCandidateIds(
+            jsonText: String,
+            limit: Int = MU_DETAIL_CANDIDATE_LIMIT,
+        ): List<Long> {
+            if (limit <= 0) return emptyList()
+            return try {
+                val root = lenientJson.parseToJsonElement(jsonText) as? JsonObject ?: return emptyList()
+                val results = root["results"] as? JsonArray ?: return emptyList()
+                val seen = linkedSetOf<Long>()
+                for (element in results) {
+                    val entry = element as? JsonObject ?: continue
+                    val record = entry["record"] as? JsonObject ?: continue
+                    val seriesId = record.long("series_id")?.takeIf { it > 0L } ?: continue
+                    seen.add(seriesId)
+                    if (seen.size >= limit) break
+                }
+                seen.toList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        internal fun parseMangaUpdatesSeriesDetail(jsonText: String): MangaUpdatesDetail? {
+            return try {
+                val root = lenientJson.parseToJsonElement(jsonText) as? JsonObject ?: return null
+                val seriesId = root.long("series_id")?.takeIf { it > 0L } ?: return null
+                val primaryTitle = root.string("title")?.trim()?.takeIf { it.isNotEmpty() }
+                val seen = mutableSetOf<String>()
+                primaryTitle?.let { seen.add(it.lowercase(Locale.US)) }
+                val associated = buildList {
+                    (root["associated"] as? JsonArray)?.forEach { elem ->
+                        val title = (elem as? JsonObject)?.string("title")?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: return@forEach
+                        if (seen.add(title.lowercase(Locale.US))) {
+                            add(title)
+                        }
+                    }
+                }
+                MangaUpdatesDetail(
+                    seriesId = seriesId,
+                    title = primaryTitle,
+                    associatedTitles = associated,
+                    score = parseMangaUpdatesSeriesScore(jsonText),
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun isMangaUpdatesDetailTitleMatch(
+            detail: MangaUpdatesDetail,
+            queryTitle: String,
+            alternativeTitles: List<String> = emptyList(),
+        ): Boolean {
+            val candidates = listOfNotNull(detail.title) + detail.associatedTitles
+            return matchesAnyTitle(queryTitle, candidates, alternativeTitles)
         }
 
         internal fun parseMangaUpdatesSeriesScore(jsonText: String): ReviewSiteScore? {

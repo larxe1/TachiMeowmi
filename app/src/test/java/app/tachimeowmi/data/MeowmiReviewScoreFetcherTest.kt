@@ -4,6 +4,7 @@ import app.tachimeowmi.ui.home.SmartShelfSort
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldNotContain
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 
 class MeowmiReviewScoreFetcherTest {
@@ -231,7 +232,7 @@ class MeowmiReviewScoreFetcherTest {
 
     @Test
     fun `legacy cached json without mangadex or partial deserializes cleanly`() {
-        val legacyJson = """
+        val v1PreMangaDexJson = """
             {
               "version": 1,
               "updatedAt": 1000,
@@ -239,11 +240,251 @@ class MeowmiReviewScoreFetcherTest {
               "anilist": { "score": 8.2, "rawScore": 82.0, "scale": 100, "remoteId": 42 }
             }
         """.trimIndent()
-        val decoded = MeowmiReviewScoreFetcher.decodeEntry(legacyJson)
+        MeowmiReviewScoreFetcher.decodeEntry(v1PreMangaDexJson).shouldBeNull()
+
+        val v2Json = """
+            {
+              "version": 2,
+              "updatedAt": 1000,
+              "averageScore": 8.2,
+              "anilist": { "score": 8.2, "rawScore": 82.0, "scale": 100, "remoteId": 42 }
+            }
+        """.trimIndent()
+        val decoded = MeowmiReviewScoreFetcher.decodeEntry(v2Json)
         requireNotNull(decoded)
         decoded.mangadex.shouldBeNull()
         decoded.partial shouldBe false
         decoded.anilist?.remoteKey.shouldBeNull()
+    }
+
+    @Test
+    fun `schema version 2 invalidates stale v1 unrated and pre-mangadex entries but keeps v2 unrated`() {
+        val now = 3_000_000_000L
+        val mdScore = ReviewSiteScore(
+            score = 8.4,
+            rawScore = 8.4,
+            scale = 10,
+            remoteKey = "11111111-2222-3333-4444-555555555555",
+        )
+
+        MeowmiReviewScoreFetcher.CURRENT_SCHEMA_VERSION shouldBe 2
+
+        val v1Unrated = MangaReviewScores(
+            version = 1,
+            updatedAt = now,
+            averageScore = null,
+            mangadex = null,
+        )
+        MeowmiReviewScoreFetcher.isCacheValid(v1Unrated, now) shouldBe false
+        MeowmiReviewScoreFetcher.decodeEntry(MeowmiReviewScoreFetcher.encodeEntry(v1Unrated), now).shouldBeNull()
+
+        val v1PreMangaDex = MangaReviewScores(
+            version = 1,
+            updatedAt = now,
+            averageScore = 8.3,
+            anilist = ReviewSiteScore(score = 8.3, rawScore = 83.0, scale = 100),
+            mangadex = null,
+        )
+        MeowmiReviewScoreFetcher.isCacheValid(v1PreMangaDex, now) shouldBe false
+        MeowmiReviewScoreFetcher.decodeEntry(MeowmiReviewScoreFetcher.encodeEntry(v1PreMangaDex), now).shouldBeNull()
+
+        val v1WithMangaDex = MangaReviewScores(
+            version = 1,
+            updatedAt = now,
+            averageScore = 8.4,
+            mangadex = mdScore,
+        )
+        MeowmiReviewScoreFetcher.isCacheValid(v1WithMangaDex, now) shouldBe true
+
+        val v2Unrated = MangaReviewScores(
+            version = MeowmiReviewScoreFetcher.CURRENT_SCHEMA_VERSION,
+            updatedAt = now,
+            averageScore = null,
+            mangadex = null,
+        )
+        MeowmiReviewScoreFetcher.isCacheValid(v2Unrated, now) shouldBe true
+        MeowmiReviewScoreFetcher.decodeEntry(MeowmiReviewScoreFetcher.encodeEntry(v2Unrated), now) shouldBe v2Unrated
+    }
+
+    @Test
+    fun `isScoreTitleMatch accepts safe subtitle honorific and romaji variants and rejects false positives`() {
+        // Real accepted cases
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "An Introvert's Hookup Hiccups",
+            candidate = "An Introvert's Hookup Hiccups: This Gyaru Is Head Over Heels for Me!",
+        ) shouldBe true
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Did You Think You Could Live Normally Even in a World With a 1:5 Male-To-Female Ratio?!",
+            candidate = "Did You Think You Could Live Normally Even in a World With a 1:5 Male-to-Female Ratio?: " +
+                "When Deeply Intense Feelings...",
+        ) shouldBe true
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Tell Me You Like Me More Than Nanami-san",
+            candidate = "Tell Me You Like Me More Than Nanami-chan",
+        ) shouldBe true
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Kimi to Sakura no Hanataba o",
+            candidate = "Kimi to Sakura no Hanataba wo",
+        ) shouldBe true
+
+        // Symmetric direction + other delimiters
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "An Introvert's Hookup Hiccups: Extra Edition",
+            candidate = "An Introvert's Hookup Hiccups",
+        ) shouldBe true
+
+        // False positives that MUST be rejected
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Berserk",
+            candidate = "Berserk of Gluttony",
+        ) shouldBe false
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Berserk",
+            candidate = "Berserk: The Golden Age",
+        ) shouldBe false
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Solo Leveling",
+            candidate = "Solo Leveling: Ragnarok",
+        ) shouldBe false
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "One Piece",
+            candidate = "One Piece: Red",
+        ) shouldBe false
+
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "Kingdom",
+            candidate = "Kingdom Hearts",
+        ) shouldBe false
+
+        // Short strings must not pass honorific/romaji variant matching
+        MeowmiReviewScoreFetcher.isScoreTitleMatch(
+            query = "A B-san",
+            candidate = "A B-chan",
+        ) shouldBe false
+    }
+
+    @Test
+    fun `mangaupdates search candidates and detail associated matching work even when unrated`() {
+        val searchJson = """
+            {
+              "results": [
+                { "record": { "series_id": 111, "title": "Kimi to Sakura no Hanataba o" } },
+                { "record": { "series_id": 222, "title": "Unrelated Series" } },
+                { "record": { "series_id": 333, "title": "Third Result" } }
+              ]
+            }
+        """.trimIndent()
+        val query = "A Bouquet of Cherry Blossoms for You"
+        MeowmiReviewScoreFetcher.parseMangaUpdatesSearchBestId(searchJson, query).shouldBeNull()
+        MeowmiReviewScoreFetcher.parseMangaUpdatesSearchCandidateIds(searchJson) shouldBe listOf(111L, 222L)
+
+        val detailJson = """
+            {
+              "series_id": 111,
+              "title": "Kimi to Sakura no Hanataba o",
+              "associated": [
+                { "title": "Kimi to Sakura no Hanataba o" },
+                { "title": "A Bouquet of Cherry Blossoms for You" },
+                { "title": "Kimi to Sakura no Hanataba wo" }
+              ],
+              "bayesian_rating": 0
+            }
+        """.trimIndent()
+        val detail = MeowmiReviewScoreFetcher.parseMangaUpdatesSeriesDetail(detailJson)
+        requireNotNull(detail)
+        detail.seriesId shouldBe 111L
+        detail.title shouldBe "Kimi to Sakura no Hanataba o"
+        detail.associatedTitles shouldBe listOf(
+            "A Bouquet of Cherry Blossoms for You",
+            "Kimi to Sakura no Hanataba wo",
+        )
+        detail.score.shouldBeNull()
+        MeowmiReviewScoreFetcher.isMangaUpdatesDetailTitleMatch(detail, query) shouldBe true
+        MeowmiReviewScoreFetcher.isMangaUpdatesDetailTitleMatch(detail, "Totally Different") shouldBe false
+    }
+
+    @Test
+    fun `phase c cross-bridge searches mangadex using mu canonical title and backfills stats al and mal`() = runTest {
+        val uuid = "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+        val muMatch = MangaUpdatesFetchResult(
+            score = ReviewSiteScore(score = 8.1, rawScore = 8.1, scale = 10, remoteId = 111L),
+            seriesId = 111L,
+            discoveredPrimaryTitle = "Kimi to Sakura no Hanataba o",
+            discoveredAltTitles = listOf(
+                "A Bouquet of Cherry Blossoms for You",
+                "Kimi to Sakura no Hanataba wo",
+            ),
+        )
+        val queries = MeowmiReviewScoreFetcher.buildPhaseCMangaDexQueries(
+            originalTitle = "A Bouquet of Cherry Blossoms for You",
+            discoveredPrimaryTitle = muMatch.discoveredPrimaryTitle,
+            discoveredAltTitles = muMatch.discoveredAltTitles,
+        )
+        queries shouldBe listOf("Kimi to Sakura no Hanataba o", "Kimi to Sakura no Hanataba wo")
+
+        val mdSearchJson = """
+            {
+              "data": [
+                {
+                  "id": "$uuid",
+                  "attributes": {
+                    "title": { "ja-ro": "Kimi to Sakura no Hanataba wo" },
+                    "altTitles": [],
+                    "links": { "al": "55555", "mal": "77777" }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val mdStats = ReviewSiteScore(score = 8.6, rawScore = 8.6, scale = 10, remoteKey = uuid)
+        val alScore = ReviewSiteScore(score = 8.2, rawScore = 82.0, scale = 100, remoteId = 55555L)
+        val malScore = ReviewSiteScore(score = 8.4, rawScore = 8.4, scale = 10, remoteId = 77777L)
+        val searchedQueries = mutableListOf<String>()
+        var fetchedAlId: Long? = null
+        var fetchedMalId: Long? = null
+
+        val outcome = MeowmiReviewScoreFetcher.runPhaseCCrossBridge(
+            originalTitle = "A Bouquet of Cherry Blossoms for You",
+            muMatch = muMatch,
+            needsAniList = true,
+            needsMal = true,
+            searchMangaDex = { query, matchTitles ->
+                searchedQueries.add(query)
+                val parsed = MeowmiReviewScoreFetcher.parseMangaDexMetadataResponse(
+                    jsonText = mdSearchJson,
+                    queryTitle = matchTitles.first(),
+                    alternativeTitles = matchTitles.drop(1),
+                )
+                SiteFetchResult(parsed, hostOk = true, hostFailedOrSkipped = false)
+            },
+            fetchStats = { id ->
+                id shouldBe uuid
+                SiteFetchResult(mdStats, hostOk = true, hostFailedOrSkipped = false)
+            },
+            fetchAniListById = { id, _ ->
+                fetchedAlId = id
+                SiteFetchResult(alScore to null, hostOk = true, hostFailedOrSkipped = false)
+            },
+            fetchJikanById = { id, _ ->
+                fetchedMalId = id
+                SiteFetchResult(malScore, hostOk = true, hostFailedOrSkipped = false)
+            },
+        )
+
+        searchedQueries shouldBe listOf("Kimi to Sakura no Hanataba o")
+        outcome.searchHostOk shouldBe true
+        outcome.searchHostFailedOrSkipped shouldBe false
+        outcome.mdStats?.value shouldBe mdStats
+        outcome.anilist?.value?.first shouldBe alScore
+        outcome.mal?.value shouldBe malScore
+        fetchedAlId shouldBe 55555L
+        fetchedMalId shouldBe 77777L
     }
 
     @Test

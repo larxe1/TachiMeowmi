@@ -1206,6 +1206,148 @@ namespace TachiMeowmiLauncher
                 if (!(cb1["ok"] is bool) || !(bool)cb1["ok"] || !(cb2["ok"] is bool) || !(bool)cb2["ok"])
                     errors.Add("Circuit breaker initial partial lookups should still return ok=true");
                 ReviewScoreService.ResetCircuitBreakers();
+
+                // (8) IsScoreTitleMatch: subtitle prefixes, honorifics, romaji wo/o, and false-positive rejections
+                if (!ReviewScoreService.IsScoreTitleMatch(
+                    "An Introvert's Hookup Hiccups",
+                    "An Introvert's Hookup Hiccups: This Gyaru Is Head Over Heels for Me!"))
+                {
+                    errors.Add("IsScoreTitleMatch should accept subtitle prefix (An Introvert's Hookup Hiccups)");
+                }
+                if (!ReviewScoreService.IsScoreTitleMatch(
+                    "Did You Think You Could Live Normally Even in a World With a 1:5 Male-To-Female Ratio?!",
+                    "Did You Think You Could Live Normally Even in a World With a 1:5 Male-to-Female Ratio?: When Deeply Intense Feelings..."))
+                {
+                    errors.Add("IsScoreTitleMatch should accept subtitle prefix with internal ratio 1:5");
+                }
+                if (!ReviewScoreService.IsScoreTitleMatch(
+                    "Tell Me You Like Me More Than Nanami-san",
+                    "Tell Me You Like Me More Than Nanami-chan"))
+                {
+                    errors.Add("IsScoreTitleMatch should accept -san vs -chan honorific variant");
+                }
+                if (!ReviewScoreService.IsScoreTitleMatch(
+                    "Kimi to Sakura no Hanataba o",
+                    "Kimi to Sakura no Hanataba wo"))
+                {
+                    errors.Add("IsScoreTitleMatch should accept romaji o vs wo particle variant");
+                }
+                if (ReviewScoreService.IsScoreTitleMatch("Berserk", "Berserk of Gluttony"))
+                    errors.Add("IsScoreTitleMatch should reject Berserk vs Berserk of Gluttony");
+                if (ReviewScoreService.IsScoreTitleMatch("Berserk", "Berserk: The Golden Age"))
+                    errors.Add("IsScoreTitleMatch should reject Berserk vs Berserk: The Golden Age");
+                if (ReviewScoreService.IsScoreTitleMatch("Solo Leveling", "Solo Leveling: Ragnarok"))
+                    errors.Add("IsScoreTitleMatch should reject Solo Leveling vs Solo Leveling: Ragnarok");
+
+                // (9) MU detail associated lookup + Phase C MU -> MangaDex -> AniList cross-bridge
+                ReviewScoreService.ResetCircuitBreakers();
+                string phaseCMdUuid = "44444444-4444-4444-8444-444444444444";
+                bool sawMuDetail = false;
+                bool sawPhaseCMdSearch = false;
+                bool sawPhaseCAniById = false;
+                ReviewScoreService phaseCScores = new ReviewScoreService(
+                    Path.Combine(scoreTempDir, "phasec-cache.json"),
+                    delegate(string method, string url, string body)
+                    {
+                        if (url.Contains("api.mangadex.org/manga?"))
+                        {
+                            if (url.Contains("Kimi%20to%20Sakura%20no%20Hanataba%20o"))
+                            {
+                                sawPhaseCMdSearch = true;
+                                return "{\"data\":[{\"id\":\"" + phaseCMdUuid + "\",\"attributes\":{\"title\":{\"ja-ro\":\"Kimi to Sakura no Hanataba wo\"},\"altTitles\":[],\"links\":{\"al\":\"777001\"}}}]}";
+                            }
+                            return "{\"data\":[]}";
+                        }
+                        if (url.Contains("api.mangadex.org/statistics/manga/" + phaseCMdUuid))
+                        {
+                            return "{\"statistics\":{\"" + phaseCMdUuid + "\":{\"rating\":{\"bayesian\":8.45},\"follows\":1200}}}";
+                        }
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            if (body != null && body.Contains("777001"))
+                            {
+                                sawPhaseCAniById = true;
+                                return "{\"data\":{\"Media\":{\"id\":777001,\"averageScore\":81,\"popularity\":3500,\"siteUrl\":\"https://anilist.co/manga/777001\",\"title\":{\"romaji\":\"Kimi to Sakura no Hanataba wo\"},\"synonyms\":[]}}}";
+                            }
+                            return "{\"data\":{\"Page\":{\"media\":[]}}}";
+                        }
+                        if (url.Contains("api.jikan.moe"))
+                        {
+                            return "{\"data\":[]}";
+                        }
+                        if (url.Contains("api.mangaupdates.com/v1/series/search"))
+                        {
+                            return "{\"results\":[{\"record\":{\"series_id\":555001,\"title\":\"Kimi to Sakura no Hanataba o\",\"bayesian_rating\":8.12,\"rating_votes\":140}}]}";
+                        }
+                        if (url.Contains("api.mangaupdates.com/v1/series/555001"))
+                        {
+                            sawMuDetail = true;
+                            return "{\"series_id\":555001,\"title\":\"Kimi to Sakura no Hanataba o\",\"bayesian_rating\":8.12,\"rating_votes\":140,\"url\":\"https://www.mangaupdates.com/series/555001\",\"associated\":[{\"title\":\"A Bouquet of Cherry Blossoms for You\"}]}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    null);
+
+                Dictionary<string, object> pcRes = phaseCScores.Lookup("A Bouquet of Cherry Blossoms for You", null, 0, 0, 0, false);
+                Dictionary<string, object> pcData = pcRes.ContainsKey("data") ? pcRes["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> pcSites = pcData != null ? pcData["sites"] as Dictionary<string, object> : null;
+                if (!(pcRes["ok"] is bool) || !(bool)pcRes["ok"] || !sawMuDetail || !sawPhaseCMdSearch || !sawPhaseCAniById ||
+                    pcSites == null || !pcSites.ContainsKey("mangaupdates") || !pcSites.ContainsKey("mangadex") || !pcSites.ContainsKey("anilist"))
+                {
+                    errors.Add("Phase C MU->MangaDex->AniList cross-bridge failed: muDetail=" + sawMuDetail +
+                        " mdSearch=" + sawPhaseCMdSearch + " aniById=" + sawPhaseCAniById);
+                }
+                else
+                {
+                    double pcAvg = Convert.ToDouble(pcData["averageScore"], CultureInfo.InvariantCulture);
+                    double pcExpected = ReviewScoreService.ComputeAverageScore(new double[] { 8.12, 8.45, 8.1 }).Value;
+                    if (Math.Abs(pcAvg - pcExpected) > 0.001)
+                        errors.Add("Phase C average mismatch: got " + pcAvg + " expected " + pcExpected);
+                }
+
+                // (10) SchemaVersion = 2 invalidates cached version 1 unrated entries
+                ReviewScoreService.ResetCircuitBreakers();
+                string v1CachePath = Path.Combine(scoreTempDir, "v1-cache.json");
+                long freshNowMs = (long)Math.Round((DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds);
+                string staleKey = "al:0|mal:0|mu:0|md:|t:stale v1 title";
+                string v1CacheJson = "{\"version\":2,\"entries\":{\"" + staleKey + "\":{\"updatedAtMs\":" +
+                    freshNowMs.ToString(CultureInfo.InvariantCulture) +
+                    ",\"hasReviewFetched\":true,\"partial\":false,\"data\":{\"version\":1,\"updatedAt\":" +
+                    freshNowMs.ToString(CultureInfo.InvariantCulture) +
+                    ",\"reviewFetched\":true,\"partial\":false,\"averageScore\":null,\"sites\":{},\"review\":null}}}}";
+                File.WriteAllText(v1CachePath, v1CacheJson, new UTF8Encoding(false));
+
+                int v2RefetchCalls = 0;
+                ReviewScoreService v2Scores = new ReviewScoreService(
+                    v1CachePath,
+                    delegate(string method, string url, string body)
+                    {
+                        Interlocked.Increment(ref v2RefetchCalls);
+                        if (url.Contains("api.mangaupdates.com/v1/series/search"))
+                        {
+                            return "{\"results\":[{\"record\":{\"series_id\":666001,\"title\":\"Stale V1 Title\",\"bayesian_rating\":7.9,\"rating_votes\":80}}]}";
+                        }
+                        if (url.Contains("api.mangadex.org/manga?")) return "{\"data\":[]}";
+                        if (url.Contains("graphql.anilist.co")) return "{\"data\":{\"Page\":{\"media\":[]}}}";
+                        if (url.Contains("api.jikan.moe")) return "{\"data\":[]}";
+                        return "{}";
+                    },
+                    true,
+                    null);
+                Dictionary<string, object> v2Res = v2Scores.Lookup("Stale V1 Title", null, 0, 0, 0, true);
+                Dictionary<string, object> v2Data = v2Res.ContainsKey("data") ? v2Res["data"] as Dictionary<string, object> : null;
+                if (v2RefetchCalls == 0 || v2Data == null ||
+                    Convert.ToInt32(v2Data["version"], CultureInfo.InvariantCulture) != ReviewScoreService.SchemaVersion ||
+                    v2Data["averageScore"] == null)
+                {
+                    errors.Add("SchemaVersion=2 should ignore and re-fetch cached version=1 unrated entry");
+                }
+                int callsAfterV2 = v2RefetchCalls;
+                v2Scores.Lookup("Stale V1 Title", null, 0, 0, 0, true);
+                if (v2RefetchCalls != callsAfterV2)
+                    errors.Add("SchemaVersion=2 entry should be cached after re-fetch");
+                ReviewScoreService.ResetCircuitBreakers();
             }
             catch (Exception ex)
             {
@@ -11289,7 +11431,7 @@ namespace TachiMeowmiLauncher
         public const string MangaDexApiBase = "https://api.mangadex.org";
         public const int MaxReviewChars = 260;
         public const int MaxCacheEntries = 500;
-        public const int SchemaVersion = 1;
+        public const int SchemaVersion = 2;
         public const int CircuitBreakerThreshold = 2;
         public static readonly TimeSpan CircuitBreakerCooldown = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan PartialCacheTtl = TimeSpan.FromHours(24);
@@ -11493,6 +11635,8 @@ namespace TachiMeowmiLauncher
             public int DiscoveredAniListId;
             public long DiscoveredMangaUpdatesId;
             public string DiscoveredMangaDexUuid;
+            public string DiscoveredPrimaryTitle;
+            public List<string> DiscoveredAltTitles;
             public List<string> DiscoveredTitles;
             public double NormalizedScore;
             public bool HasScore;
@@ -11626,6 +11770,139 @@ namespace TachiMeowmiLauncher
             }
         }
 
+        private static readonly Regex HonorificSuffixRegex =
+            new Regex(@"(?:\s+(?:san|chan|kun|sama|sensei|senpai)|(?<=[a-z0-9]{2})(?:san|chan|kun|sama|sensei|senpai))\b", RegexOptions.Compiled);
+        private static readonly Regex RomajiWoParticleRegex =
+            new Regex(@"\bwo\b", RegexOptions.Compiled);
+
+        private static string ExtractFirstSubtitlePrefix(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim();
+            int bestIdx = -1;
+
+            for (int i = 1; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == ':')
+                {
+                    bool prevAlnum = char.IsLetterOrDigit(s[i - 1]);
+                    bool nextAlnum = (i + 1 < s.Length) && char.IsLetterOrDigit(s[i + 1]);
+                    if (prevAlnum && nextAlnum) continue;
+                    bestIdx = i;
+                    break;
+                }
+                if (ch == '~')
+                {
+                    bestIdx = i;
+                    break;
+                }
+                if (i + 2 < s.Length && s[i] == ' ' && s[i + 2] == ' ' &&
+                    (s[i + 1] == '-' || s[i + 1] == '\u2014' || s[i + 1] == '\u2013'))
+                {
+                    bestIdx = i;
+                    break;
+                }
+                if (i + 1 < s.Length && s[i] == ' ' && s[i + 1] == '(')
+                {
+                    bestIdx = i;
+                    break;
+                }
+            }
+
+            if (bestIdx <= 0) return "";
+            return s.Substring(0, bestIdx).Trim();
+        }
+
+        private static void MeasureNormalizedTitle(string normalized, out int wordCount, out int alnumCount)
+        {
+            wordCount = 0;
+            alnumCount = 0;
+            if (string.IsNullOrEmpty(normalized)) return;
+            string[] words = normalized.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            wordCount = words.Length;
+            for (int i = 0; i < words.Length; i++)
+            {
+                alnumCount += words[i].Length;
+            }
+        }
+
+        private static bool HasSafeSubtitlePrefixLength(string prefix)
+        {
+            string norm = SynopsisService.NormalizeTitleForMatch(prefix);
+            int words;
+            int alnum;
+            MeasureNormalizedTitle(norm, out words, out alnum);
+            return words >= 3 && alnum >= 18;
+        }
+
+        private static bool HasSafeVariantLength(string raw)
+        {
+            string norm = SynopsisService.NormalizeTitleForMatch(raw);
+            int words;
+            int alnum;
+            MeasureNormalizedTitle(norm, out words, out alnum);
+            return words >= 3 && alnum >= 14;
+        }
+
+        private static string NormalizeScoreVariant(string raw)
+        {
+            string s = SynopsisService.NormalizeTitleForMatch(raw);
+            if (s.Length == 0) return "";
+            s = HonorificSuffixRegex.Replace(s, "");
+            s = RomajiWoParticleRegex.Replace(s, "o");
+            s = WhitespaceCollapseRegex.Replace(s, " ").Trim();
+            return s;
+        }
+
+        public static bool IsScoreTitleMatch(string query, string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(query) || string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            double score;
+            if (SynopsisService.IsStrictTitleMatch(query, candidate, out score))
+            {
+                return true;
+            }
+
+            string queryPrefix = ExtractFirstSubtitlePrefix(query);
+            bool queryPrefixSafe = queryPrefix.Length > 0 && HasSafeSubtitlePrefixLength(queryPrefix);
+            if (queryPrefixSafe && SynopsisService.IsStrictTitleMatch(queryPrefix, candidate, out score))
+            {
+                return true;
+            }
+
+            string candidatePrefix = ExtractFirstSubtitlePrefix(candidate);
+            bool candidatePrefixSafe = candidatePrefix.Length > 0 && HasSafeSubtitlePrefixLength(candidatePrefix);
+            if (candidatePrefixSafe && SynopsisService.IsStrictTitleMatch(candidatePrefix, query, out score))
+            {
+                return true;
+            }
+
+            if (HasSafeVariantLength(query) && HasSafeVariantLength(candidate))
+            {
+                string varQuery = NormalizeScoreVariant(query);
+                string varCandidate = NormalizeScoreVariant(candidate);
+                if (varQuery.Length > 0 && string.Equals(varQuery, varCandidate, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                if (queryPrefixSafe && string.Equals(NormalizeScoreVariant(queryPrefix), varCandidate, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                if (candidatePrefixSafe && string.Equals(NormalizeScoreVariant(candidatePrefix), varQuery, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static bool MatchesAnyTitle(List<string> queryTitles, List<string> candidateTitles)
         {
             if (queryTitles == null || candidateTitles == null) return false;
@@ -11633,8 +11910,7 @@ namespace TachiMeowmiLauncher
             {
                 for (int c = 0; c < candidateTitles.Count; c++)
                 {
-                    double score;
-                    if (SynopsisService.IsStrictTitleMatch(queryTitles[q], candidateTitles[c], out score))
+                    if (IsScoreTitleMatch(queryTitles[q], candidateTitles[c]))
                     {
                         return true;
                     }
@@ -11700,10 +11976,13 @@ namespace TachiMeowmiLauncher
                 CachedScoreEntry cached;
                 if (!forceRefresh && cache.TryGetValue(cacheKey, out cached))
                 {
+                    int cachedVersion = cached.Data != null ? GetDictInt(cached.Data, "version", 0) : 0;
                     long ttlMs = cached.Partial
                         ? (long)PartialCacheTtl.TotalMilliseconds
                         : (long)CacheTtl.TotalMilliseconds;
-                    bool fresh = (nowMs - cached.UpdatedAtMs) >= 0 && (nowMs - cached.UpdatedAtMs) < ttlMs;
+                    bool fresh = cachedVersion >= SchemaVersion &&
+                        (nowMs - cached.UpdatedAtMs) >= 0 &&
+                        (nowMs - cached.UpdatedAtMs) < ttlMs;
                     if (fresh && (!includeReview || cached.HasReviewFetched) && cached.Data != null)
                     {
                         Dictionary<string, object> hitPayload = new Dictionary<string, object>();
@@ -11774,6 +12053,112 @@ namespace TachiMeowmiLauncher
             int cleanSuccesses = 0;
             bool hadTransientError = false;
             string lastError = "";
+
+            // Phase C cross-bridge: only when Phase A missed MangaDex AND Phase B's MangaUpdates matched.
+            bool muDiscoveredTitle = muRes.HasMatched &&
+                (!string.IsNullOrEmpty(muRes.DiscoveredPrimaryTitle) ||
+                 (muRes.DiscoveredAltTitles != null && muRes.DiscoveredAltTitles.Count > 0));
+            if (matchedMdUuid.Length == 0 && !mdMetaRes.CircuitOpen && !mdMetaRes.TransientError && muDiscoveredTitle)
+            {
+                List<string> muPrimaryList = !string.IsNullOrEmpty(muRes.DiscoveredPrimaryTitle)
+                    ? new List<string>(new string[] { muRes.DiscoveredPrimaryTitle })
+                    : null;
+                List<string> phaseCTitles = MergeQueryTitles(expandedTitles, muPrimaryList, muRes.DiscoveredAltTitles);
+
+                List<string> phaseCQueries = new List<string>(2);
+                HashSet<string> seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(cleanTitle)) seenQueries.Add(cleanTitle);
+                if (!string.IsNullOrEmpty(muRes.DiscoveredPrimaryTitle) && seenQueries.Add(muRes.DiscoveredPrimaryTitle))
+                {
+                    phaseCQueries.Add(muRes.DiscoveredPrimaryTitle);
+                }
+                if (muRes.DiscoveredAltTitles != null && phaseCQueries.Count < 2)
+                {
+                    for (int i = 0; i < muRes.DiscoveredAltTitles.Count && phaseCQueries.Count < 2; i++)
+                    {
+                        string alt = (muRes.DiscoveredAltTitles[i] ?? "").Trim();
+                        if (alt.Length > 0 && seenQueries.Add(alt))
+                        {
+                            phaseCQueries.Add(alt);
+                        }
+                    }
+                }
+
+                SiteFetchResult phaseCMdMeta = null;
+                for (int i = 0; i < phaseCQueries.Count; i++)
+                {
+                    SiteFetchResult cMeta = FetchMangaDexMetadata(phaseCQueries[i], phaseCTitles, "");
+                    if (cMeta.TransientError || cMeta.CircuitOpen)
+                    {
+                        hadTransientError = true;
+                        if (!string.IsNullOrEmpty(cMeta.Error)) lastError = cMeta.Error;
+                    }
+                    if (!string.IsNullOrEmpty(cMeta.DiscoveredMangaDexUuid))
+                    {
+                        phaseCMdMeta = cMeta;
+                        break;
+                    }
+                    if (cMeta.CircuitOpen) break;
+                }
+
+                if (phaseCMdMeta != null && !string.IsNullOrEmpty(phaseCMdMeta.DiscoveredMangaDexUuid))
+                {
+                    matchedMdUuid = phaseCMdMeta.DiscoveredMangaDexUuid;
+                    phaseCTitles = MergeQueryTitles(phaseCTitles, phaseCMdMeta.DiscoveredTitles, null);
+
+                    List<Task> phaseCTasks = new List<Task>(3);
+                    Task<SiteFetchResult> mdStatsCTask = Task.Run(() => FetchMangaDexStats(matchedMdUuid));
+                    phaseCTasks.Add(mdStatsCTask);
+
+                    Task<SiteFetchResult> aniCTask = null;
+                    if (!aniRes.HasScore && !aniRes.CircuitOpen && phaseCMdMeta.DiscoveredAniListId > 0)
+                    {
+                        int cAniId = phaseCMdMeta.DiscoveredAniListId;
+                        aniCTask = Task.Run(() => FetchAniList(cleanTitle, phaseCTitles, cAniId, 0, includeReview));
+                        phaseCTasks.Add(aniCTask);
+                    }
+
+                    Task<SiteFetchResult> malCTask = null;
+                    if (!malRes.HasScore && !malRes.CircuitOpen && phaseCMdMeta.DiscoveredMalId > 0)
+                    {
+                        int cMalId = phaseCMdMeta.DiscoveredMalId;
+                        malCTask = Task.Run(() => FetchJikan(cleanTitle, phaseCTitles, cMalId));
+                        phaseCTasks.Add(malCTask);
+                    }
+
+                    Task.WaitAll(phaseCTasks.ToArray());
+                    mdStatsRes = mdStatsCTask.Result;
+
+                    if (aniCTask != null)
+                    {
+                        SiteFetchResult aniCRes = aniCTask.Result;
+                        if (aniCRes.Ok && (aniCRes.HasScore || aniCRes.ReviewData != null || !aniRes.Ok))
+                        {
+                            aniRes = aniCRes;
+                        }
+                        else
+                        {
+                            if (aniCRes.TransientError || aniCRes.CircuitOpen) hadTransientError = true;
+                            if (!string.IsNullOrEmpty(aniCRes.Error)) lastError = aniCRes.Error;
+                        }
+                    }
+
+                    if (malCTask != null)
+                    {
+                        SiteFetchResult malCRes = malCTask.Result;
+                        if (malCRes.Ok && (malCRes.HasScore || !malRes.Ok))
+                        {
+                            malRes = malCRes;
+                        }
+                        else
+                        {
+                            if (malCRes.TransientError || malCRes.CircuitOpen) hadTransientError = true;
+                            if (!string.IsNullOrEmpty(malCRes.Error)) lastError = malCRes.Error;
+                        }
+                    }
+                }
+            }
+
             Dictionary<string, object> sites = new Dictionary<string, object>();
             List<double> normalizedScores = new List<double>();
             Dictionary<string, object> reviewObj = null;
@@ -12323,6 +12708,7 @@ namespace TachiMeowmiLauncher
                     }
                     if (root.ContainsKey("results") && root["results"] is System.Collections.IEnumerable)
                     {
+                        List<long> topCandidateIds = new List<long>(2);
                         foreach (object itemObj in (System.Collections.IEnumerable)root["results"])
                         {
                             Dictionary<string, object> item = itemObj as Dictionary<string, object>;
@@ -12335,6 +12721,50 @@ namespace TachiMeowmiLauncher
                                 matched = rec;
                                 break;
                             }
+                            if (topCandidateIds.Count < 2)
+                            {
+                                long sid = GetDictLong(rec, "series_id", 0);
+                                if (sid > 0 && !topCandidateIds.Contains(sid))
+                                {
+                                    topCandidateIds.Add(sid);
+                                }
+                            }
+                        }
+
+                        // Search results omit `associated` titles; inspect the top 2 series details when unmatched.
+                        if (matched == null && topCandidateIds.Count > 0)
+                        {
+                            for (int i = 0; i < topCandidateIds.Count; i++)
+                            {
+                                bool detailTransient;
+                                bool detailCircuitOpen;
+                                string detailErr;
+                                string detailUrl = "https://api.mangaupdates.com/v1/series/" +
+                                    topCandidateIds[i].ToString(CultureInfo.InvariantCulture);
+                                Dictionary<string, object> detail = HttpGetJson(
+                                    detailUrl,
+                                    out detailTransient,
+                                    out detailCircuitOpen,
+                                    out detailErr);
+                                if (detail == null)
+                                {
+                                    if (detailTransient) res.TransientError = true;
+                                    if (detailCircuitOpen)
+                                    {
+                                        res.CircuitOpen = true;
+                                        if (!string.IsNullOrEmpty(detailErr)) res.Error = detailErr;
+                                        break;
+                                    }
+                                    if (!string.IsNullOrEmpty(detailErr)) res.Error = detailErr;
+                                    continue;
+                                }
+                                List<string> detailCandidates = ExtractMangaUpdatesCandidateTitles(detail);
+                                if (MatchesAnyTitle(queryTitles, detailCandidates))
+                                {
+                                    matched = detail;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -12343,6 +12773,13 @@ namespace TachiMeowmiLauncher
                 if (matched == null) return res;
 
                 res.HasMatched = true;
+                string primaryTitle = WebUtility.HtmlDecode(GetDictString(matched, "title")).Trim();
+                if (primaryTitle.Length > 0)
+                {
+                    res.DiscoveredPrimaryTitle = primaryTitle;
+                }
+                res.DiscoveredAltTitles = ExtractMangaUpdatesCandidateTitles(matched);
+
                 double rawScore = GetDictDouble(matched, "bayesian_rating", 0.0);
                 if (rawScore <= 0.0) return res;
 
@@ -12485,6 +12922,7 @@ namespace TachiMeowmiLauncher
                 string raw = File.ReadAllText(cachePath, Encoding.UTF8);
                 if (string.IsNullOrWhiteSpace(raw)) return;
                 Dictionary<string, object> root = CreateSerializer().Deserialize<Dictionary<string, object>>(raw);
+                int rootVersion = GetDictInt(root, "version", 0);
                 Dictionary<string, object> entries = GetDict(root, "entries");
                 if (entries == null) return;
                 long nowMs = NowUnixMs();
@@ -12494,6 +12932,10 @@ namespace TachiMeowmiLauncher
                     if (eDict == null) continue;
                     Dictionary<string, object> data = GetDict(eDict, "data");
                     if (data == null) continue;
+                    int entryVersion = data.ContainsKey("version")
+                        ? GetDictInt(data, "version", 0)
+                        : (eDict.ContainsKey("version") ? GetDictInt(eDict, "version", 0) : rootVersion);
+                    if (entryVersion < SchemaVersion) continue;
                     bool isPartial = eDict.ContainsKey("partial")
                         ? GetDictBool(eDict, "partial")
                         : GetDictBool(data, "partial");

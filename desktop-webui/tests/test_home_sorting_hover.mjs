@@ -15,6 +15,7 @@ import {
 import {
     REVIEW_SCORES_CACHE_KEY,
     REVIEW_SCORES_PARTIAL_TTL_MS,
+    REVIEW_SCORES_SCHEMA_VERSION,
     REVIEW_SCORES_TTL_MS,
     classifyLibraryScoreCoverage,
     extractMangaDexIdFromManga,
@@ -24,6 +25,7 @@ import {
     getReviewScoreValue,
     normalizeReviewScoresData,
     readCachedReviewScores,
+    reviewScoresFromMeta,
     sanitizeReviewSummary,
     writeCachedReviewScores,
 } from '../js/review-scores.js';
@@ -413,7 +415,7 @@ test('getReviewScoreValue returns null for missing/expired scores and never 0', 
     const manga = { id: 10, sourceId: '1', url: '/m/10', title: 'Test', meta: [] };
     storage.map.set(REVIEW_SCORES_CACHE_KEY, JSON.stringify({
         '1|/m/10': {
-            version: 1,
+            version: 2,
             updatedAt: Date.now() - REVIEW_SCORES_TTL_MS - 1000,
             averageScore: 9.0,
             sites: { anilist: { score: 9.0 } },
@@ -425,7 +427,7 @@ test('getReviewScoreValue returns null for missing/expired scores and never 0', 
     manga.meta = [{
         key: REVIEW_SCORES_META_KEY,
         value: JSON.stringify({
-            version: 1,
+            version: 2,
             updatedAt: Date.now(),
             averageScore: 0,
             sites: { anilist: { score: 0 }, mal: { score: 8.8 } },
@@ -482,7 +484,7 @@ test('Smart Shelves & Random retry on click when vault unverified, recover clean
 
 test('sorting supports lastUpdated, review sites, totalChapters, downloaded, asc/desc toggle, and unrated always last', async (t) => {
     const now = Date.now();
-    const metaScores = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const metaScores = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 2, updatedAt: now, ...obj }) }];
     const library = [
         {
             id: 1,
@@ -883,7 +885,7 @@ test('reviewMangadex sort, MD badge, UUID remoteId, partial TTL, and scoreBridge
 
     // Home sorting puts unrated last in BOTH desc and asc for reviewMangadex.
     const now = Date.now();
-    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 2, updatedAt: now, ...obj }) }];
     const library = [
         { id: 1, title: 'LowMD', meta: meta({ sites: { mangadex: { score: 7.2, remoteId: uuidA } } }) },
         { id: 2, title: 'HighMD', meta: meta({ sites: { mangadex: { score: 9.4, remoteId: uuidB } } }) },
@@ -991,7 +993,7 @@ test('hover preview does not re-fetch when reviewFetched is true even with null 
 
 test('missing-only batch fetch skips scored & checked-unrated, Retry unrated sends forceRefresh, and concurrency is 2', async (t) => {
     const now = Date.now();
-    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 2, updatedAt: now, ...obj }) }];
     const library = [
         { id: 1, title: 'Scored', sourceId: '1', url: '/1', meta: meta({ averageScore: 8.5, sites: { anilist: { score: 8.5 } } }) },
         { id: 2, title: 'CheckedUnrated', sourceId: '1', url: '/2', meta: meta({ averageScore: null, reviewFetched: true, sites: {} }) },
@@ -1197,4 +1199,95 @@ test('manga.js Add to Library auto-fetches scores for public series and skips Va
         pickCatIds: [2],
     });
     assert.equal(scoreCalls.length, 1);
+});
+
+test('review-scores schema v2 invalidates stale v1 unrated and pre-MangaDex entries while preserving v2 unrated and v1 MangaDex entries', async (t) => {
+    const storage = createMemoryStorage();
+    const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
+    t.after(() => {
+        if (prev) Object.defineProperty(globalThis, 'localStorage', prev);
+        else delete globalThis.localStorage;
+    });
+
+    assert.equal(REVIEW_SCORES_SCHEMA_VERSION, 2);
+
+    const now = Date.now();
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ updatedAt: now, ...obj }) }];
+
+    // normalizeReviewScoresData preserves incoming version (defaulting invalid/missing to 1).
+    assert.equal(normalizeReviewScoresData({ version: 1, sites: {} }).version, 1);
+    assert.equal(normalizeReviewScoresData({ version: 2, sites: {} }).version, 2);
+    assert.equal(normalizeReviewScoresData({ sites: {} }).version, 1);
+
+    const v1Unrated = {
+        id: 1,
+        title: 'V1 Unrated',
+        sourceId: '1',
+        url: '/v1-unrated',
+        meta: meta({ version: 1, averageScore: null, reviewFetched: true, sites: {} }),
+    };
+    const v1AniListOnly = {
+        id: 2,
+        title: 'V1 AniList Only',
+        sourceId: '1',
+        url: '/v1-anilist',
+        meta: meta({ version: 1, averageScore: 8.1, sites: { anilist: { score: 8.1 } } }),
+    };
+    const v1WithMangaDex = {
+        id: 3,
+        title: 'V1 With MD',
+        sourceId: '1',
+        url: '/v1-md',
+        meta: meta({ version: 1, averageScore: 8.4, sites: { mangadex: { score: 8.4, remoteId: '550e8400-e29b-41d4-a716-446655440000' } } }),
+    };
+    const v2Unrated = {
+        id: 4,
+        title: 'V2 Unrated',
+        sourceId: '1',
+        url: '/v2-unrated',
+        meta: meta({ version: 2, averageScore: null, reviewFetched: true, sites: {} }),
+    };
+
+    // Meta reads invalidate stale v1 unrated and v1 AniList-only entries.
+    assert.equal(reviewScoresFromMeta(v1Unrated.meta), null);
+    assert.equal(reviewScoresFromMeta(v1AniListOnly.meta), null);
+    assert.equal(reviewScoresFromMeta(v1WithMangaDex.meta)?.sites?.mangadex?.score, 8.4);
+    assert.equal(reviewScoresFromMeta(v2Unrated.meta)?.version, 2);
+    assert.equal(reviewScoresFromMeta(v2Unrated.meta)?.averageScore, null);
+
+    // LocalStorage cache reads apply the exact same schema invalidation.
+    storage.map.set(REVIEW_SCORES_CACHE_KEY, JSON.stringify({
+        '1|/v1-unrated': { version: 1, updatedAt: now, averageScore: null, reviewFetched: true, sites: {} },
+        '1|/v1-anilist': { version: 1, updatedAt: now, averageScore: 8.1, sites: { anilist: { score: 8.1 } } },
+        '1|/v1-md': { version: 1, updatedAt: now, averageScore: 8.4, sites: { mangadex: { score: 8.4 } } },
+        '1|/v2-unrated': { version: 2, updatedAt: now, averageScore: null, reviewFetched: true, sites: {} },
+    }));
+    assert.equal(readCachedReviewScores(v1Unrated, now), null);
+    assert.equal(readCachedReviewScores(v1AniListOnly, now), null);
+    assert.equal(readCachedReviewScores(v1WithMangaDex, now)?.sites?.mangadex?.score, 8.4);
+    assert.equal(readCachedReviewScores(v2Unrated, now)?.version, 2);
+
+    // Coverage marks stale v1 entries as unchecked, v1 with MangaDex as scored, and v2 unrated as checked-unrated.
+    const cov = classifyLibraryScoreCoverage([v1Unrated, v1AniListOnly, v1WithMangaDex, v2Unrated], now);
+    assert.deepEqual(cov, {
+        total: 4,
+        scored: 1,
+        checkedUnrated: 1,
+        unchecked: 2,
+        uncheckedIds: [1, 2],
+        unratedIds: [4],
+    });
+
+    // fetchAndCacheMangaScores stamps version: REVIEW_SCORES_SCHEMA_VERSION (2) on stored records.
+    t.mock.method(scoreBridge, 'lookup', async () => ({
+        ok: true,
+        data: { version: 1, updatedAt: now, averageScore: null, reviewFetched: true, sites: {} },
+    }));
+    const fresh = { id: 5, title: 'Fresh Check', sourceId: '1', url: '/fresh', meta: [] };
+    const res = await fetchAndCacheMangaScores(fresh, { includeReview: true, saveMeta: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.version, 2);
+    assert.equal(readCachedReviewScores(fresh, now)?.version, 2);
+    assert.equal(reviewScoresFromMeta(fresh.meta)?.version, 2);
 });

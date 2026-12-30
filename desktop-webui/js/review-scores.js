@@ -3,6 +3,7 @@
 import { REVIEW_SCORES_META_KEY, api, scoreBridge } from './graphql.js';
 
 export const REVIEW_SCORES_CACHE_KEY = 'tachimeowmi.reviewScoresCache.v1';
+export const REVIEW_SCORES_SCHEMA_VERSION = 2;
 export const REVIEW_SCORES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const REVIEW_SCORES_PARTIAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const REVIEW_SCORES_MAX_ENTRIES = 500;
@@ -128,9 +129,11 @@ export function normalizeReviewScoresData(raw) {
         : null;
     const rawUpdated = Number(raw.updatedAt);
     const updatedAt = Number.isFinite(rawUpdated) && rawUpdated > 0 ? Math.trunc(rawUpdated) : Date.now();
+    const rawVersion = Number(raw.version);
+    const version = Number.isFinite(rawVersion) && rawVersion > 0 ? Math.trunc(rawVersion) : 1;
     const review = normalizeReview(raw.review);
     return {
-        version: 1,
+        version,
         updatedAt,
         reviewFetched: Boolean(raw.reviewFetched),
         partial: Boolean(raw.partial),
@@ -140,12 +143,20 @@ export function normalizeReviewScoresData(raw) {
     };
 }
 
+function isStaleSchemaEntry(entry) {
+    if (!entry || typeof entry !== 'object') return true;
+    const version = Number(entry.version) || 1;
+    return version < REVIEW_SCORES_SCHEMA_VERSION && (entry.averageScore === null || !entry.sites?.mangadex);
+}
+
 export function reviewScoresFromMeta(meta) {
     if (!Array.isArray(meta)) return null;
     const entry = meta.find((m) => m?.key === REVIEW_SCORES_META_KEY);
     if (!entry || typeof entry.value !== 'string' || !entry.value.trim()) return null;
     try {
-        return normalizeReviewScoresData(JSON.parse(entry.value));
+        const normalized = normalizeReviewScoresData(JSON.parse(entry.value));
+        if (!normalized || isStaleSchemaEntry(normalized)) return null;
+        return normalized;
     } catch {
         return null;
     }
@@ -196,6 +207,7 @@ export function readCachedReviewScores(manga, now = Date.now()) {
     if (!entry || typeof entry !== 'object') return null;
     const normalized = normalizeReviewScoresData(entry);
     if (!normalized) return null;
+    if (isStaleSchemaEntry(normalized)) return null;
     if (now - normalized.updatedAt > ttlForScoresEntry(normalized)) return null;
     return normalized;
 }
@@ -395,6 +407,7 @@ export async function fetchAndCacheMangaScores(
         if (!normalized) {
             return { ok: false, offline: false, error: 'Invalid score response.', data: null };
         }
+        normalized.version = REVIEW_SCORES_SCHEMA_VERSION;
         const existing = getMangaReviewScores(manga);
         if (!normalized.review && existing?.review) {
             normalized.review = existing.review;
