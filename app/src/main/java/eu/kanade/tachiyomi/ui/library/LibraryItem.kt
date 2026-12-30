@@ -20,5 +20,7 @@ data class LibraryItem(
         val sourceLanguage: String,
         val latestChapterNumber: Double? = null,
         val totalChapters: Long = 0L,
+        val reviewScoreBadge: String? = null,
+        val reviewScoreDescription: String? = null,
     )
 }

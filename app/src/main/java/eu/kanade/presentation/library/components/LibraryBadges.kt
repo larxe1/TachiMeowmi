@@ -24,11 +24,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
+import app.tachimeowmi.data.MangaReviewScores
+import app.tachimeowmi.ui.home.SmartShelfSort
 import eu.kanade.presentation.theme.TachiyomiPreviewTheme
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Folder
 import java.math.BigDecimal
+import java.util.Locale
 
 private val DarkBadgeScrim = Color(0xD1111318)
 private val LightBadgeScrim = Color(0xD9FFFFFF)
@@ -39,7 +42,78 @@ private val InkBadge = Color(0xE6111318)
 private val InkBadgeContent = Color(0xFFF4F2EE)
 private val InkBadgeDot = Color(0xFFF45D58)
 private val InkBadgeGreenDot = Color(0xFF34D399)
+private val InkBadgeScore = Color(0xFFF6C768)
 private val InkBadgeShape = RoundedCornerShape(999.dp)
+
+internal fun formatReviewScoreBadge(
+    scores: MangaReviewScores?,
+    sort: SmartShelfSort? = null,
+): Pair<String, String>? {
+    if (scores == null) return null
+    val prefix: String
+    val rawScore: Double?
+    val sourceLabel: String
+    when (sort) {
+        SmartShelfSort.REVIEW_MANGADEX -> {
+            prefix = "MD"
+            rawScore = scores.mangadex?.score
+            sourceLabel = "MangaDex score"
+        }
+        SmartShelfSort.REVIEW_ANILIST -> {
+            prefix = "AL"
+            rawScore = scores.anilist?.score
+            sourceLabel = "AniList score"
+        }
+        SmartShelfSort.REVIEW_MAL -> {
+            prefix = "MAL"
+            rawScore = scores.mal?.score
+            sourceLabel = "MyAnimeList score"
+        }
+        SmartShelfSort.REVIEW_MANGA_UPDATES -> {
+            prefix = "MU"
+            rawScore = scores.mangaUpdates?.score
+            sourceLabel = "MangaUpdates score"
+        }
+        else -> {
+            prefix = "\u2605"
+            rawScore = scores.averageScore
+            sourceLabel = "Average review score"
+        }
+    }
+    if (rawScore == null || !rawScore.isFinite() || rawScore <= 0.0) return null
+    val formatted = String.format(Locale.US, "%.1f", rawScore)
+    return "$prefix $formatted" to "$sourceLabel: $formatted / 10"
+}
+
+@Composable
+internal fun ReviewScoreBadge(
+    label: String?,
+    contentDescriptionText: String? = null,
+) {
+    if (label.isNullOrBlank()) return
+    Box(
+        modifier = Modifier
+            .semantics(mergeDescendants = true) {
+                if (!contentDescriptionText.isNullOrBlank()) {
+                    contentDescription = contentDescriptionText
+                }
+            }
+            .clip(InkBadgeShape)
+            .background(InkBadge)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = InkBadgeScore,
+            maxLines = 1,
+        )
+    }
+}
 
 internal fun formatLatestChapterLabel(
     latestChapterNumber: Double?,
@@ -211,6 +285,7 @@ private fun BadgePreview() {
             UnreadBadge(count = 10)
             LatestChapterBadge(unreadCount = 5, latestChapterNumber = 142.0, totalChapters = 142)
             LatestChapterBadge(unreadCount = 0, latestChapterNumber = 142.5, totalChapters = 143)
+            ReviewScoreBadge(label = "\u2605 8.4", contentDescriptionText = "Average review score: 8.4 / 10")
             LanguageBadge(isLocal = true, sourceLanguage = "EN")
             LanguageBadge(isLocal = false, sourceLanguage = "EN")
         }

@@ -50,6 +50,12 @@ internal fun LibraryCompactGrid(
                         latestChapterNumber = libraryItem.badges.latestChapterNumber,
                         totalChapters = libraryItem.badges.totalChapters,
                     )
+                    if (showTitle) {
+                        ReviewScoreBadge(
+                            label = libraryItem.badges.reviewScoreBadge,
+                            contentDescriptionText = libraryItem.badges.reviewScoreDescription,
+                        )
+                    }
                 },
                 coverBadgeEnd = {
                     LanguageBadge(
@@ -57,6 +63,16 @@ internal fun LibraryCompactGrid(
                         sourceLanguage = libraryItem.badges.sourceLanguage,
                     )
                     DownloadsBadge(count = libraryItem.badges.downloadCount)
+                },
+                coverBadgeBottomStart = if (!showTitle) {
+                    {
+                        ReviewScoreBadge(
+                            label = libraryItem.badges.reviewScoreBadge,
+                            contentDescriptionText = libraryItem.badges.reviewScoreDescription,
+                        )
+                    }
+                } else {
+                    null
                 },
                 onLongClick = { onLongClick(libraryItem.libraryManga) },
                 onClick = { onClick(libraryItem.libraryManga) },

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { api, driveBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
 import { READING_ANCHOR_KEY, encodeReadingAnchor, parseReadingAnchor } from '../js/reader-tools.js';
-import { flushReaderProgress, renderReaderView } from '../js/views/reader.js';
+import { computePreloadPageIndices, flushReaderProgress, renderReaderView } from '../js/views/reader.js';
 
 const anchor = { chapterUrl: '/ch/7', page: 1, pageCount: 3, offsetPpm: 250000, updatedAt: 1234 };
 const raw = JSON.stringify(anchor);
@@ -306,3 +306,53 @@ for (const minutes of [0, 15, 30, 60]) {
         assert.equal(f.frames.size, 0);
     });
 }
+
+test('computePreloadPageIndices returns next lookahead pages per reading mode', () => {
+    assert.deepEqual(computePreloadPageIndices(0, 5, 'paged-ltr'), [1, 2]);
+    assert.deepEqual(computePreloadPageIndices(1, 5, 'paged-rtl'), [2, 3]);
+    assert.deepEqual(computePreloadPageIndices(3, 5, 'paged-ltr'), [4]);
+    assert.deepEqual(computePreloadPageIndices(4, 5, 'paged-ltr'), []);
+    assert.deepEqual(computePreloadPageIndices(0, 6, 'double'), [2, 3]);
+    assert.deepEqual(computePreloadPageIndices(1, 6, 'double'), [2, 3]);
+    assert.deepEqual(computePreloadPageIndices(2, 5, 'double'), [4]);
+    assert.deepEqual(computePreloadPageIndices(4, 5, 'double'), []);
+    assert.deepEqual(computePreloadPageIndices(0, 10, 'webtoon'), []);
+    assert.deepEqual(computePreloadPageIndices(0, 0, 'paged-ltr'), []);
+    assert.deepEqual(computePreloadPageIndices(NaN, 5, 'paged-ltr'), []);
+    assert.deepEqual(computePreloadPageIndices(0, 5, 'paged-ltr', 0), []);
+});
+
+test('renderReaderView sets decoding="async" and preloads upcoming pages in paged mode only', async t => {
+    const created = [];
+    const prevImage = Object.getOwnPropertyDescriptor(globalThis, 'Image');
+    Object.defineProperty(globalThis, 'Image', {
+        configurable: true,
+        value: class FakeImage {
+            constructor() {
+                this.decoding = '';
+                this.src = '';
+                this.onload = null;
+                this.onerror = null;
+                created.push(this);
+            }
+        },
+    });
+    t.after(() => {
+        if (prevImage) Object.defineProperty(globalThis, 'Image', prevImage);
+        else delete globalThis.Image;
+    });
+
+    const fPaged = await fixture(t, { mode: 'paged-ltr', savedPage: 0 });
+    assert.match(fPaged.stage.innerHTML, /<img [^>]*decoding="async"/);
+    assert.deepEqual(created.map(i => [i.src, i.decoding]), [
+        ['/two', 'async'],
+        ['/three', 'async'],
+    ]);
+    fPaged.cleanup();
+
+    created.length = 0;
+    const fWebtoon = await fixture(t, { mode: 'webtoon', savedPage: 0 });
+    assert.match(fWebtoon.stage.innerHTML, /<img [^>]*decoding="async"/);
+    assert.equal(created.length, 0);
+    fWebtoon.cleanup();
+});

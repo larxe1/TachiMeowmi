@@ -243,7 +243,7 @@ function renderContinueHero(manga) {
     <section class="continue-hero" aria-label="Continue reading">
       <a href="#manga/${encodeURIComponent(manga.id)}" style="display:block;">
         ${cover
-            ? `<img class="continue-cover" src="${store.escapeHtml(cover)}" alt="${escTitle}" loading="eager"/>`
+            ? `<img class="continue-cover" src="${store.escapeHtml(cover)}" alt="${escTitle}" loading="eager" decoding="async"/>`
             : `<div class="continue-cover"></div>`}
       </a>
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
@@ -271,29 +271,31 @@ function renderMangaCard(manga, settings, { selectionMode = false, isSelected = 
     const downloadLabel = downloaded > 0 ? `${downloaded} downloaded` : 'Local';
     const badge = getLatestChapterBadgeInfo(manga, settings);
     const showDownload = settings.showDownloadBadge && isDownloaded(manga);
-    const scoreBadge = !selectionMode && isReviewSortKey(sortBy)
-        ? formatScoreBadge(getMangaReviewScores(manga), sortBy)
+    const scoreBadgeSortKey = isReviewSortKey(sortBy) ? sortBy : 'reviewAvg';
+    const scoreBadge = !selectionMode
+        ? formatScoreBadge(getMangaReviewScores(manga), scoreBadgeSortKey)
         : null;
+    const suppressTitles = settings.homeHoverPreview !== false;
     const classes = ['manga-card'];
     if (selectionMode) classes.push('is-selectable');
     if (isSelected) classes.push('is-selected');
 
     return `
-    <a class="${classes.join(' ')}" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" title="${title}"${selectionMode ? ` aria-selected="${isSelected ? 'true' : 'false'}"` : ''} style="text-decoration:none;color:inherit;min-width:0;">
+    <a class="${classes.join(' ')}" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}"${selectionMode ? ` aria-selected="${isSelected ? 'true' : 'false'}"` : ''} style="text-decoration:none;color:inherit;min-width:0;">
       <div class="manga-cover-wrap">
         ${cover
-            ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy"/>`
+            ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy" decoding="async"/>`
             : `<div class="manga-cover-placeholder">No Cover</div>`}
         ${selectionMode
             ? `<span class="manga-select-check${isSelected ? ' is-checked' : ''}" aria-hidden="true">${isSelected ? DL_CHECK_ICON : ''}</span>`
             : (badge
-                ? `<span class="badge-chapter ${badge.isUnread ? 'is-unread' : 'is-read'} tnum" title="${store.escapeHtml(badge.title)}" aria-label="${store.escapeHtml(badge.title)}">${store.escapeHtml(badge.label)}</span>`
+                ? `<span class="badge-chapter ${badge.isUnread ? 'is-unread' : 'is-read'} tnum"${suppressTitles ? '' : ` title="${store.escapeHtml(badge.title)}"`} aria-label="${store.escapeHtml(badge.title)}">${store.escapeHtml(badge.label)}</span>`
                 : '')}
         ${showDownload && !selectionMode
-            ? `<span class="badge-downloaded" title="${downloadLabel}" aria-label="${downloadLabel}">${DL_CHECK_ICON}</span>`
+            ? `<span class="badge-downloaded"${suppressTitles ? '' : ` title="${downloadLabel}"`} aria-label="${downloadLabel}">${DL_CHECK_ICON}</span>`
             : ''}
         ${scoreBadge
-            ? `<span class="badge-score tnum" title="${store.escapeHtml(scoreBadge.title)}" aria-label="${store.escapeHtml(scoreBadge.title)}">${store.escapeHtml(scoreBadge.text)}</span>`
+            ? `<span class="badge-score tnum"${suppressTitles ? '' : ` title="${store.escapeHtml(scoreBadge.title)}"`} aria-label="${store.escapeHtml(scoreBadge.title)}">${store.escapeHtml(scoreBadge.text)}</span>`
             : ''}
       </div>
       <div class="manga-title">${title}</div>
@@ -1542,6 +1544,46 @@ export async function renderHomeView(container, params = {}) {
         });
     }
 
+    function patchMangaCardScoreBadge(mangaId) {
+        if (destroyed || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+            return false;
+        }
+        const gridEl = container.querySelector('#home-grid-container');
+        if (!gridEl || typeof gridEl.querySelector !== 'function') return false;
+        const card = gridEl.querySelector(`[data-manga-id="${mangaId}"]`);
+        const wrap = card?.querySelector?.('.manga-cover-wrap');
+        if (!wrap || typeof wrap.appendChild !== 'function' || typeof wrap.querySelector !== 'function') {
+            return false;
+        }
+        const manga = mangas.find((m) => Number(m.id) === Number(mangaId));
+        if (!manga) return false;
+        const scoreBadgeSortKey = isReviewSortKey(sortBy) ? sortBy : 'reviewAvg';
+        const scoreBadge = !selectionMode
+            ? formatScoreBadge(getMangaReviewScores(manga), scoreBadgeSortKey)
+            : null;
+        const existing = wrap.querySelector('.badge-score');
+        if (!scoreBadge) {
+            existing?.remove?.();
+            return true;
+        }
+        const suppressTitles = appSettings.homeHoverPreview !== false;
+        const badgeEl = existing || document.createElement('span');
+        if (!existing) {
+            badgeEl.className = 'badge-score tnum';
+        }
+        badgeEl.textContent = scoreBadge.text;
+        badgeEl.setAttribute?.('aria-label', scoreBadge.title);
+        if (suppressTitles) {
+            badgeEl.removeAttribute?.('title');
+        } else {
+            badgeEl.setAttribute?.('title', scoreBadge.title);
+        }
+        if (!existing) {
+            wrap.appendChild(badgeEl);
+        }
+        return true;
+    }
+
     async function runFetchReviewScores(rawIds, { forceRefresh = false } = {}) {
         if (scoresFetchState || destroyed) return;
         if (!vaultAvailable) {
@@ -1562,6 +1604,7 @@ export async function renderHomeView(container, params = {}) {
         updateScoresBar();
 
         let offlineStopped = false;
+        let anyUnpatched = false;
         let nextIdx = 0;
         const CONCURRENCY = 2;
 
@@ -1599,7 +1642,11 @@ export async function renderHomeView(container, params = {}) {
                 }
                 state.done += 1;
                 updateScoresBar();
-                updateGrid();
+                const patched = patchMangaCardScoreBadge(id);
+                if (!patched) {
+                    anyUnpatched = true;
+                    updateGrid();
+                }
             }
         }
 
@@ -1619,7 +1666,9 @@ export async function renderHomeView(container, params = {}) {
             scoresFetchState = null;
             if (!destroyed) {
                 updateScoresBar();
-                updateGrid();
+                if (isReviewSortKey(sortBy) || anyUnpatched) {
+                    updateGrid();
+                }
             }
         }
     }
@@ -1818,7 +1867,10 @@ export async function renderHomeView(container, params = {}) {
                     hoverState.scoresEmpty = true;
                 }
                 renderActiveHover();
-                if (isReviewSortKey(sortBy) && !destroyed && myToken === hoverToken) updateGrid();
+                const patched = patchMangaCardScoreBadge(mangaId);
+                if ((!patched || isReviewSortKey(sortBy)) && !destroyed && myToken === hoverToken) {
+                    updateGrid();
+                }
             }).catch(() => {
                 hoverState.scoresLoading = false;
                 if (!getMangaReviewScores(manga)) {

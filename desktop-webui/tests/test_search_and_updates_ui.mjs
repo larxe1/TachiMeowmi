@@ -11,10 +11,15 @@ import { renderMangaView } from '../js/views/manga.js';
 import { renderReaderView } from '../js/views/reader.js';
 import {
     buildDisambiguatedSourceNames,
+    extractChapterSummaryFromManga,
     formatOtherSourcesSummary,
+    formatSearchChapterBadge,
+    isBotOrRateLimitError,
     partitionSearchResults,
     renderBrowseView,
+    resetBrowseSearchCache,
     resolveOtherDrawerOpen,
+    selectTopMatchPerSource,
 } from '../js/views/browse.js';
 import {
     MAX_VISIBLE_CHAPTERS_PER_CARD,
@@ -52,6 +57,7 @@ function createStage(t) {
     const cleanups = [];
     t.after(() => {
         for (const cleanup of cleanups) cleanup?.();
+        resetBrowseSearchCache();
         for (const [name, desc] of originals) {
             if (desc) Object.defineProperty(globalThis, name, desc);
             else delete globalThis[name];
@@ -679,4 +685,576 @@ test('Updates Hide decimals toggle filters globally, honors per-manga setting, a
     // Hidden on History tab
     historyTabBtn.dispatchEvent(new Event('click'));
     assert.equal(s.el('#updates-hide-decimals-btn').hidden, true);
+});
+
+test('extractChapterSummaryFromManga handles DB fields, -1 unnumbered chapters, and empty entries', () => {
+    assert.equal(extractChapterSummaryFromManga(null), null);
+    assert.equal(extractChapterSummaryFromManga({ id: 1, title: 'Empty', chapters: { totalCount: 0 } }), null);
+
+    const full = extractChapterSummaryFromManga({
+        id: 2,
+        chapters: { totalCount: 214 },
+        highestNumberedChapter: { id: 9, name: 'Ch. 214', chapterNumber: 214.0 },
+        latestUploadedChapter: { id: 10, name: 'Special Extra', chapterNumber: -1, uploadDate: 1700000000 },
+    });
+    assert.deepEqual(full, {
+        totalCount: 214,
+        latestChapterNumber: 214,
+        latestChapterName: 'Special Extra',
+        latestUploadDate: 1700000000000,
+    });
+
+    const unnumbered = extractChapterSummaryFromManga({
+        id: 3,
+        chapters: { totalCount: 5 },
+        highestNumberedChapter: { id: 1, name: 'Oneshot', chapterNumber: -1 },
+        latestUploadedChapter: { id: 2, name: 'Part 5', chapterNumber: -1, uploadDate: '1700000000000' },
+    });
+    assert.deepEqual(unnumbered, {
+        totalCount: 5,
+        latestChapterNumber: null,
+        latestChapterName: 'Part 5',
+        latestUploadDate: 1700000000000,
+    });
+});
+
+test('formatSearchChapterBadge formats pill, meta, ariaLabel, and decimals cleanly', () => {
+    const now = 1700000000000 + (2 * 86400000);
+    assert.equal(formatSearchChapterBadge(null, now), null);
+    assert.equal(formatSearchChapterBadge({ totalCount: 0, latestChapterNumber: null, latestUploadDate: 0 }, now), null);
+
+    assert.deepEqual(
+        formatSearchChapterBadge({ totalCount: 214, latestChapterNumber: 214.0, latestUploadDate: 1700000000000 }, now),
+        {
+            pillText: 'Ch. 214',
+            metaText: '214 ch · 2d ago',
+            ariaLabel: 'Latest Ch. 214, 214 chapters, updated 2d ago',
+        },
+    );
+    assert.deepEqual(
+        formatSearchChapterBadge({ totalCount: 143, latestChapterNumber: 142.5, latestUploadDate: 0 }, now),
+        {
+            pillText: 'Ch. 142.5',
+            metaText: '143 ch',
+            ariaLabel: 'Latest Ch. 142.5, 143 chapters',
+        },
+    );
+    assert.deepEqual(
+        formatSearchChapterBadge({ totalCount: 12, latestChapterNumber: null, latestUploadDate: 0 }, now),
+        {
+            pillText: '12 ch',
+            metaText: '12 ch',
+            ariaLabel: '12 chapters',
+        },
+    );
+    assert.deepEqual(
+        formatSearchChapterBadge({ totalCount: 0, latestChapterNumber: null, latestUploadDate: 1700000000000 }, now),
+        {
+            pillText: '',
+            metaText: 'Updated 2d ago',
+            ariaLabel: 'updated 2d ago',
+        },
+    );
+});
+
+test('selectTopMatchPerSource ranks exact > startsWith > all tokens > overlap > first visible', () => {
+    const picks = selectTopMatchPerSource([
+        {
+            source: { id: '1', name: 'SrcOne' },
+            visibleMangas: [
+                { id: 1, title: 'Solo Leveling: Ragnarok' },
+                { id: 2, title: 'Leveling Solo Side' },
+                { id: 3, title: 'Solo Leveling' },
+            ],
+        },
+        {
+            source: { id: '2', name: 'SrcTwo' },
+            visibleMangas: [
+                { id: 10, title: 'The Great Solo Leveling Story' },
+                { id: 11, title: 'Solo Leveling Reborn' },
+            ],
+        },
+        {
+            source: { id: '3', name: 'SrcThree' },
+            visibleMangas: [
+                { id: 20, title: 'Solo Adventure' },
+                { id: 21, title: 'My Leveling Solo Guide' },
+            ],
+        },
+        {
+            source: { id: '4', name: 'SrcFour' },
+            visibleMangas: [
+                { id: 30, title: 'Solo First' },
+                { id: 31, title: 'Solo Second' },
+            ],
+        },
+    ], 'solo leveling');
+
+    assert.deepEqual(picks.map((p) => [p.sourceId, p.manga.id]), [
+        ['1', 3],  // exact normalized match
+        ['2', 11], // startsWith beats all tokens
+        ['3', 21], // all tokens beats partial overlap
+        ['4', 30], // tie broken by first visible result
+    ]);
+});
+
+test('isBotOrRateLimitError detects rate-limit and bot-protection errors only', () => {
+    assert.equal(isBotOrRateLimitError(new Error('HTTP 429 Too Many Requests')), true);
+    assert.equal(isBotOrRateLimitError(new Error('Request failed with status 403')), true);
+    assert.equal(isBotOrRateLimitError(new Error('Service Unavailable 503')), true);
+    assert.equal(isBotOrRateLimitError('Cloudflare challenge triggered'), true);
+    assert.equal(isBotOrRateLimitError('DDoS-Guard protection'), true);
+    assert.equal(isBotOrRateLimitError('Rate limit exceeded'), true);
+    assert.equal(isBotOrRateLimitError('Please solve CAPTCHA'), true);
+    assert.equal(isBotOrRateLimitError('Access denied'), true);
+    assert.equal(isBotOrRateLimitError(new Error('HTTP 404 Not Found')), false);
+    assert.equal(isBotOrRateLimitError(new Error('HTTP 500 Internal Server Error')), false);
+    assert.equal(isBotOrRateLimitError(new Error('Network timeout')), false);
+});
+
+test('graphql fetchSourceManga requests DB chapter fields and fetchMangaChaptersSummary normalizes fallback chapters', async (t) => {
+    const graphqlSrc = readSource('js/graphql.js');
+    const fetchBlocks = graphqlSrc.match(/highestNumberedChapter \{ id name chapterNumber \}/g) || [];
+    assert.ok(fetchBlocks.length >= 4, 'Expected DB chapter summary fields on all fetchSourceManga queries and fetchMangaChaptersSummary');
+    assert.match(graphqlSrc, /async fetchMangaChaptersSummary\(id\)/);
+
+    const origFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = origFetch; });
+    globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+            data: {
+                fetchMangaAndChapters: {
+                    manga: {
+                        id: 55,
+                        chapters: { totalCount: 0 },
+                        latestUploadedChapter: null,
+                        highestNumberedChapter: { id: 1, name: 'Extra', chapterNumber: -1 },
+                    },
+                    chapters: [
+                        { id: 1, name: 'Oneshot', chapterNumber: -1, uploadDate: 1700000000 },
+                        { id: 2, name: 'Ch. 12.5', chapterNumber: 12.5, uploadDate: '1700086400000' },
+                        { id: 3, name: 'Ch. 8', chapterNumber: 8, uploadDate: 1699900000000 },
+                    ],
+                },
+            },
+        }),
+    });
+
+    const summary = await api.fetchMangaChaptersSummary(55);
+    assert.deepEqual(summary, {
+        totalCount: 3,
+        latestChapterNumber: 12.5,
+        latestChapterName: 'Ch. 12.5',
+        latestUploadDate: 1700086400000,
+    });
+});
+
+test('Global Search caps concurrency at 4 in flight across 6 sources and uses decoding=async', async (t) => {
+    const s = createStage(t);
+    const pending = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const sources = Array.from({ length: 6 }, (_, i) => ({ id: String(i + 1), name: `Source ${i + 1}`, lang: 'en', iconUrl: `/icon/${i + 1}.png` }));
+
+    t.mock.method(api, 'getSources', async () => sources);
+    t.mock.method(api, 'getLibrary', async () => []);
+    t.mock.method(api, 'fetchSourceManga', (sourceId) => new Promise((resolve) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        pending.push({
+            sourceId: String(sourceId),
+            done: () => {
+                inFlight -= 1;
+                resolve({ mangas: [{ id: Number(sourceId) * 10, title: `Hit ${sourceId}`, thumbnailUrl: `/c/${sourceId}.jpg` }] });
+            },
+        });
+    }));
+
+    s.track(await renderBrowseView(s.el('root'), { tab: 'sources' }));
+    await settle();
+    assert.match(s.el('#browse-tab-body').innerHTML, /decoding="async"/);
+
+    s.el('#global-search-input').value = 'hero';
+    s.fire('#global-search-form', 'submit');
+    await settle();
+
+    // Only 4 started while none have resolved
+    assert.equal(pending.length, 4);
+    assert.equal(inFlight, 4);
+    assert.equal(maxInFlight, 4);
+
+    // Resolve first two -> next two should start
+    pending.shift().done();
+    pending.shift().done();
+    await settle();
+    assert.equal(pending.length, 4);
+    assert.equal(maxInFlight, 4);
+
+    // Finish remaining
+    while (pending.length > 0) pending.shift().done();
+    await settle();
+    assert.equal(maxInFlight, 4);
+    assert.match(s.el('#global-search-results').innerHTML, /Hit 6/);
+    assert.match(s.el('#global-search-results').innerHTML, /decoding="async"/);
+});
+
+test('Global Search Back-navigation cache restores without re-fetching and Clear resets it', async (t) => {
+    const s = createStage(t);
+    let searchCalls = 0;
+    t.mock.method(api, 'getSources', async () => [
+        { id: '1', name: 'Alpha', lang: 'en' },
+        { id: '2', name: 'Beta', lang: 'en' },
+    ]);
+    t.mock.method(api, 'getLibrary', async () => []);
+    t.mock.method(api, 'fetchSourceManga', async (id) => {
+        searchCalls += 1;
+        return { mangas: [{ id: Number(id) * 100, title: `Result ${id}` }] };
+    });
+
+    const cleanup1 = await renderBrowseView(s.el('root'), { tab: 'sources', query: 'frieren' });
+    await settle();
+    assert.equal(searchCalls, 2);
+    assert.match(s.el('#global-search-results').innerHTML, /Result 1/);
+    cleanup1();
+
+    // Reopen without query -> restores cached search immediately with zero new fetches
+    const cleanup2 = await renderBrowseView(s.el('root'), { tab: 'sources' });
+    await settle();
+    assert.equal(searchCalls, 2);
+    assert.match(s.el('#browse-tab-body').innerHTML, /id="global-search-input"[^>]*value="frieren"/);
+    assert.match(s.el('#global-search-results').innerHTML, /Result 1/);
+    assert.match(s.el('#global-search-results').innerHTML, /Result 2/);
+    cleanup2();
+
+    // Reopen with same query (case-insensitive) -> still restores without re-fetching
+    const cleanup3 = await renderBrowseView(s.el('root'), { tab: 'sources', query: 'FRIEREN' });
+    await settle();
+    assert.equal(searchCalls, 2);
+    assert.match(s.el('#global-search-results').innerHTML, /Result 1/);
+
+    // Clear resets cache so reopening has empty results
+    s.fire('#global-search-clear', 'click');
+    await settle();
+    assert.match(s.el('#browse-tab-body').innerHTML, /<div id="global-search-results" class="browse-global-results"><\/div>/);
+    cleanup3();
+
+    const cleanup4 = await renderBrowseView(s.el('root'), { tab: 'sources' });
+    await settle();
+    assert.match(s.el('#browse-tab-body').innerHTML, /<div id="global-search-results" class="browse-global-results"><\/div>/);
+    assert.equal(searchCalls, 2);
+    cleanup4();
+});
+
+test('Option A Check latest chapters checks top match per source, skips cached, cools down on 429, cancels, and supports per-card check', async (t) => {
+    const s = createStage(t);
+    const checkedIds = [];
+    const callTimes = [];
+    const now = Date.now();
+    t.mock.method(api, 'getSources', async () => [
+        { id: '1', name: 'SourceA', lang: 'en' },
+        { id: '2', name: 'SourceB', lang: 'en' },
+        { id: '3', name: 'SourceC', lang: 'en' },
+        { id: '4', name: 'CachedSrc', lang: 'en' },
+    ]);
+    t.mock.method(api, 'getLibrary', async () => []);
+    t.mock.method(api, 'fetchSourceManga', async (id) => {
+        if (id === '1') {
+            return {
+                mangas: [
+                    { id: 101, sourceId: '1', url: '/a-side', title: 'Dandadan Side' },
+                    { id: 102, sourceId: '1', url: '/a-main', title: 'Dandadan' },
+                ],
+            };
+        }
+        if (id === '2') {
+            return { mangas: [{ id: 201, sourceId: '2', url: '/b-main', title: 'Dandadan' }] };
+        }
+        if (id === '3') {
+            return { mangas: [{ id: 301, sourceId: '3', url: '/c-main', title: 'Dandadan' }] };
+        }
+        return {
+            mangas: [{
+                id: 401,
+                sourceId: '4',
+                url: '/d-main',
+                title: 'Dandadan',
+                chapters: { totalCount: 99 },
+                highestNumberedChapter: { id: 9, name: 'Ch. 99', chapterNumber: 99 },
+                latestUploadedChapter: { id: 9, name: 'Ch. 99', chapterNumber: 99, uploadDate: now - 86400000 },
+            }],
+        };
+    });
+    t.mock.method(api, 'fetchMangaChaptersSummary', async (id) => {
+        checkedIds.push(Number(id));
+        callTimes.push(Date.now());
+        if (Number(id) === 201) throw new Error('HTTP 429 Cloudflare challenge');
+        return {
+            totalCount: 150,
+            latestChapterNumber: Number(id) === 101 ? 12 : 150,
+            latestChapterName: 'Latest',
+            latestUploadDate: now - 2 * 86400000,
+        };
+    });
+
+    s.track(await renderBrowseView(s.el('root'), { tab: 'sources', query: 'dandadan', chapterCheckDelayMs: 30 }));
+    await settle();
+
+    // DB-cached manga 401 renders badge immediately with zero chapter fetch
+    let html = s.el('#global-search-results').innerHTML;
+    assert.match(html, /Ch\. 99/);
+    assert.match(html, /Checks the top match per source with a 1\.8s gap to avoid bot detection\./);
+    assert.equal(checkedIds.length, 0);
+
+    // Trigger Option A check
+    s.fireDelegated('#global-search-results', '[data-check-chapters]');
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await settle();
+
+    // Only top matches from unchecked sources: 102 (exact title beats 101), 201 (429), 301 (continues cleanly!)
+    assert.deepEqual(checkedIds, [102, 201, 301]);
+    assert.ok(callTimes[1] - callTimes[0] >= 20, 'Expected pacing gap between requests');
+    assert.ok(callTimes[2] - callTimes[1] >= 20, 'Expected pacing gap after 429 error');
+
+    html = s.el('#global-search-results').innerHTML;
+    assert.match(html, /Ch\. 150/);
+    assert.match(html, /Rate limited/);
+    assert.match(html, /Skipped rate-limited: SourceB\./);
+
+    // Re-running Check latest chapters must NOT retry rate-limited SourceB (201)
+    s.fireDelegated('#global-search-results', '[data-check-chapters]');
+    await settle();
+    assert.deepEqual(checkedIds, [102, 201, 301]);
+
+    // Per-card check on non-top card 101 calls preventDefault + stopPropagation and checks ONLY 101
+    let prevented = false;
+    let stopped = false;
+    const evt = new Event('click', { bubbles: true, cancelable: true });
+    evt.preventDefault = () => { prevented = true; };
+    evt.stopPropagation = () => { stopped = true; };
+    Object.defineProperty(evt, 'target', {
+        value: {
+            closest: (sel) => (sel === '[data-check-card-chapters]' ? {
+                dataset: { checkCardChapters: '101', sourceId: '1' },
+                getAttribute: (a) => (a === 'data-check-card-chapters' ? '101' : a === 'data-source-id' ? '1' : null),
+            } : null),
+        },
+    });
+    s.el('#global-search-results').dispatchEvent(evt);
+    await settle();
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.deepEqual(checkedIds, [102, 201, 301, 101]);
+    assert.match(s.el('#global-search-results').innerHTML, /Ch\. 12/);
+
+    // Cancel test with slow queue
+    resetBrowseSearchCache();
+    const cancelChecked = [];
+    t.mock.method(api, 'fetchMangaChaptersSummary', async (id) => {
+        cancelChecked.push(Number(id));
+        return { totalCount: 50, latestChapterNumber: 50, latestChapterName: '50', latestUploadDate: 0 };
+    });
+    const s2 = createStage(t);
+    s2.track(await renderBrowseView(s2.el('root'), { tab: 'sources', query: 'dandadan', chapterCheckDelayMs: 5000 }));
+    await settle();
+    s2.fireDelegated('#global-search-results', '[data-check-chapters]');
+    await settle();
+    assert.equal(cancelChecked.length, 1);
+    assert.match(s2.el('#global-search-results').innerHTML, /Cancel check/);
+    s2.fireDelegated('#global-search-results', '[data-check-chapters]');
+    await settle();
+    assert.equal(cancelChecked.length, 1);
+    assert.match(s2.el('#global-search-results').innerHTML, /Check latest chapters/);
+});
+
+test('Incremental DOM keeps existing source block img identity when later sources resolve and patches chapter badge in place', async (t) => {
+    const s = createStage(t);
+
+    function makeNode(tag) {
+        const listeners = new Map();
+        const node = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            textContent: '',
+            dataset: {},
+            attrs: new Map(),
+            children: [],
+            parentNode: null,
+            _innerHTML: '',
+            _img: null,
+            _titleEl: null,
+            _wrap: null,
+            _footer: null,
+            _card: null,
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(fn);
+            },
+            dispatchEvent(evt) {
+                for (const fn of listeners.get(evt.type) || []) fn(evt);
+            },
+            setAttribute(k, v) {
+                node.attrs.set(k, String(v));
+                if (k.startsWith('data-')) {
+                    const key = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                    node.dataset[key] = String(v);
+                }
+            },
+            getAttribute(k) { return node.attrs.get(k) ?? null; },
+            appendChild(child) {
+                child.parentNode = node;
+                node.children.push(child);
+                return child;
+            },
+            insertBefore(child, ref) {
+                child.parentNode = node;
+                const idx = node.children.indexOf(ref);
+                if (idx >= 0) node.children.splice(idx, 0, child);
+                else node.children.push(child);
+                return child;
+            },
+            removeChild(child) {
+                const idx = node.children.indexOf(child);
+                if (idx >= 0) node.children.splice(idx, 1);
+                child.parentNode = null;
+            },
+            remove() { node.parentNode?.removeChild(node); },
+            get innerHTML() { return node._innerHTML; },
+            set innerHTML(val) {
+                node._innerHTML = String(val);
+                if (node.className === 'browse-result-block') {
+                    const idMatch = node._innerHTML.match(/data-manga-id="([^"]+)"/);
+                    const imgNode = makeNode('img');
+                    imgNode.className = 'cover-img';
+                    const wrap = makeNode('div');
+                    wrap.className = 'manga-cover-wrap';
+                    wrap.appendChild(imgNode);
+                    const footer = makeNode('div');
+                    footer.className = 'manga-search-ch-slot';
+                    const card = makeNode('a');
+                    card.className = 'manga-card';
+                    if (idMatch) card.setAttribute('data-manga-id', idMatch[1]);
+                    card.appendChild(wrap);
+                    card.appendChild(footer);
+                    card._wrap = wrap;
+                    card._footer = footer;
+                    const titleEl = makeNode('div');
+                    titleEl.className = 'browse-result-title';
+                    node._img = imgNode;
+                    node._wrap = wrap;
+                    node._footer = footer;
+                    node._card = card;
+                    node._titleEl = titleEl;
+                }
+            },
+            querySelectorAll(sel) {
+                if (sel === '.browse-result-block') {
+                    return node.children.filter((c) => c.className === 'browse-result-block');
+                }
+                if (sel === '.manga-card') {
+                    const out = [];
+                    for (const c of node.children) {
+                        if (c._card) out.push(c._card);
+                    }
+                    return out;
+                }
+                return [];
+            },
+            querySelector(sel) {
+                if (sel.startsWith('.')) {
+                    const cls = sel.slice(1).split('[')[0];
+                    if (node.className === 'browse-result-block') {
+                        if (cls === 'browse-result-title') return node._titleEl;
+                        if (cls === 'manga-card') return node._card;
+                    }
+                    if (node.className === 'manga-card') {
+                        if (cls === 'manga-cover-wrap') return node._wrap;
+                        if (cls === 'manga-search-ch-slot') return node._footer;
+                    }
+                    if (node.className === 'manga-cover-wrap') {
+                        return node.children.find((c) => c.className === cls) || null;
+                    }
+                    const direct = node.children.find((c) => c.className === cls);
+                    if (direct) return direct;
+                    if (cls === 'img') return node._img;
+                }
+                return null;
+            },
+        };
+        return node;
+    }
+
+    const originalDoc = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: Object.assign(new EventTarget(), {
+            hidden: false,
+            getElementById: () => null,
+            createElement: makeNode,
+        }),
+    });
+    t.after(() => {
+        Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDoc });
+    });
+
+    const resultsBox = makeNode('div');
+    resultsBox.id = 'global-search-results';
+    const root = s.el('root');
+    const origQuery = root.querySelector;
+    root.querySelector = (sel) => (sel === '#global-search-results' ? resultsBox : origQuery(sel));
+    const bodyEl = s.el('#browse-tab-body');
+    const origBodyQuery = bodyEl.querySelector;
+    bodyEl.querySelector = (sel) => (sel === '#global-search-results' ? resultsBox : origBodyQuery(sel));
+
+    const pending = new Map();
+    t.mock.method(api, 'getSources', async () => [
+        { id: '1', name: 'First', lang: 'en' },
+        { id: '2', name: 'Second', lang: 'en' },
+    ]);
+    t.mock.method(api, 'getLibrary', async () => []);
+    t.mock.method(api, 'fetchSourceManga', (id) => new Promise((resolve) => {
+        pending.set(String(id), resolve);
+    }));
+    t.mock.method(api, 'fetchMangaChaptersSummary', async () => ({
+        totalCount: 77,
+        latestChapterNumber: 77,
+        latestChapterName: 'Ch. 77',
+        latestUploadDate: Date.now() - 3600000,
+    }));
+
+    s.track(await renderBrowseView(root, { tab: 'sources', query: 'orb', chapterCheckDelayMs: 0 }));
+    await settle();
+
+    // First source resolves -> block and <img> created
+    pending.get('1')({ mangas: [{ id: 1001, sourceId: '1', url: '/orb-1', title: 'Orb One', thumbnailUrl: '/1.jpg' }] });
+    await settle();
+
+    const block1Before = resultsBox.querySelectorAll('.browse-result-block')[0];
+    const img1Before = block1Before._img;
+    assert.ok(block1Before && img1Before);
+
+    // Second source resolves -> first block & its <img> MUST remain exact same object reference
+    pending.get('2')({ mangas: [{ id: 2001, sourceId: '2', url: '/orb-2', title: 'Orb Two', thumbnailUrl: '/2.jpg' }] });
+    await settle();
+
+    const block1After = resultsBox.querySelectorAll('.browse-result-block')[0];
+    assert.strictEqual(block1After, block1Before);
+    assert.strictEqual(block1After._img, img1Before);
+    assert.equal(resultsBox.querySelectorAll('.browse-result-block').length, 2);
+
+    // Check chapters patches badge + footer in place without touching img1Before
+    const clickEvt = new Event('click', { bubbles: true, cancelable: true });
+    Object.defineProperty(clickEvt, 'target', {
+        value: { closest: (sel) => (sel === '[data-check-chapters]' ? {} : null) },
+    });
+    resultsBox.dispatchEvent(clickEvt);
+    await settle();
+
+    assert.strictEqual(resultsBox.querySelectorAll('.browse-result-block')[0]._img, img1Before);
+    const badgeEl = block1After._wrap.querySelector('.badge-search-chapter');
+    assert.ok(badgeEl);
+    assert.equal(badgeEl.textContent, 'Ch. 77');
+    assert.match(block1After._footer.innerHTML, /77 ch/);
 });

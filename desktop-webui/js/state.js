@@ -45,6 +45,7 @@ const READER_PREFS_STORAGE_KEY = 'tachimeowmi.readerPrefs';
 const APP_SETTINGS_STORAGE_KEY = 'tachimeowmi.appSettings';
 const HIDE_DECIMAL_CHAPTERS_STORAGE_KEY = 'tachimeowmi.hideDecimalChapters.v1';
 const SYNOPSES_CACHE_STORAGE_KEY = 'tachimeowmi.synopsesCache';
+const SEARCH_CHAPTER_CACHE_STORAGE_KEY = 'tachimeowmi.searchChapterCache.v1';
 const SYNOPSES_CACHE_MAX_ENTRIES = 300;
 
 const DEFAULT_READER_PREFS = Object.freeze({
@@ -428,6 +429,36 @@ export const store = {
             }
         }
         return next;
+    },
+
+    getSearchChapterCache() {
+        if (!hasStorage()) return null;
+        try {
+            const raw = localStorage.getItem(SEARCH_CHAPTER_CACHE_STORAGE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch {
+            return null;
+        }
+    },
+
+    setSearchChapterCache(cacheObj) {
+        if (!hasStorage()) return;
+        try {
+            localStorage.setItem(SEARCH_CHAPTER_CACHE_STORAGE_KEY, JSON.stringify(cacheObj ?? {}));
+        } catch {
+            // Ignore storage quota or privacy-mode errors.
+        }
+    },
+
+    clearSearchChapterCache() {
+        if (!hasStorage()) return;
+        try {
+            localStorage.removeItem(SEARCH_CHAPTER_CACHE_STORAGE_KEY);
+        } catch {
+            // Ignore storage quota or privacy-mode errors.
+        }
     },
 
     getCachedSynopsis(mangaKey) {

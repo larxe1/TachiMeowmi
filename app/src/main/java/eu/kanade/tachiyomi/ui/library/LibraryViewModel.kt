@@ -52,6 +52,7 @@ import eu.kanade.domain.chapter.interactor.SetReadStatus
 import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.presentation.library.components.ContinueReadingBanner
 import eu.kanade.presentation.library.components.LibraryToolbarTitle
+import eu.kanade.presentation.library.components.formatReviewScoreBadge
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
@@ -448,6 +449,22 @@ class LibraryViewModel(
             emptyList()
         }
 
+        val scoredFavorites = filteredFavorites.map { item ->
+            val badge = formatReviewScoreBadge(aux.reviewScoresMap[item.id], shelf?.sort)
+            val label = badge?.first
+            val description = badge?.second
+            if (label == item.badges.reviewScoreBadge && description == item.badges.reviewScoreDescription) {
+                item
+            } else {
+                item.copy(
+                    badges = item.badges.copy(
+                        reviewScoreBadge = label,
+                        reviewScoreDescription = description,
+                    ),
+                )
+            }
+        }
+
         val hasSampleManga = favorites.any { MeowmiSampleDataManager.isSampleManga(it.libraryManga.manga) }
 
         LibraryData(
@@ -456,7 +473,7 @@ class LibraryViewModel(
             activeShelf = shelf,
             showSystemCategory = showSystemCategory,
             categories = visibleCategories,
-            favorites = filteredFavorites,
+            favorites = scoredFavorites,
             tracksMap = tracksMap,
             loggedInTrackerIds = trackingFilters.keys,
             shelfMeta = aux.shelfMeta,

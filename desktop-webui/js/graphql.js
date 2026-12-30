@@ -1156,7 +1156,17 @@ export const api = {
                 `mutation FetchSourceMangaFiltered($source: LongString!, $page: Int!, $query: String, $filters: [FilterChangeInput!]) {
                     fetchSourceManga(input: { source: $source, type: SEARCH, page: $page, query: $query, filters: $filters }) {
                         hasNextPage
-                        mangas { id title thumbnailUrl inLibrary sourceId url }
+                        mangas {
+                            id
+                            title
+                            thumbnailUrl
+                            inLibrary
+                            sourceId
+                            url
+                            chapters { totalCount }
+                            latestUploadedChapter { id name chapterNumber uploadDate }
+                            highestNumberedChapter { id name chapterNumber }
+                        }
                     }
                 }`,
                 { source: String(sourceId), page: safePage, query: String(query ?? ''), filters },
@@ -1168,13 +1178,33 @@ export const api = {
             ? `mutation FetchSourceManga($source: LongString!, $page: Int!, $query: String) {
                 fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page, query: $query }) {
                     hasNextPage
-                    mangas { id title thumbnailUrl inLibrary sourceId url }
+                    mangas {
+                        id
+                        title
+                        thumbnailUrl
+                        inLibrary
+                        sourceId
+                        url
+                        chapters { totalCount }
+                        latestUploadedChapter { id name chapterNumber uploadDate }
+                        highestNumberedChapter { id name chapterNumber }
+                    }
                 }
             }`
             : `mutation FetchSourceManga($source: LongString!, $page: Int!) {
                 fetchSourceManga(input: { source: $source, type: ${normalizedType}, page: $page }) {
                     hasNextPage
-                    mangas { id title thumbnailUrl inLibrary sourceId url }
+                    mangas {
+                        id
+                        title
+                        thumbnailUrl
+                        inLibrary
+                        sourceId
+                        url
+                        chapters { totalCount }
+                        latestUploadedChapter { id name chapterNumber uploadDate }
+                        highestNumberedChapter { id name chapterNumber }
+                    }
                 }
             }`;
         const variables = hasQuery
@@ -1182,6 +1212,93 @@ export const api = {
             : { source: String(sourceId), page: safePage };
         const data = await gql(mutation, variables);
         return data?.fetchSourceManga ?? { hasNextPage: false, mangas: [] };
+    },
+
+    async fetchMangaChaptersSummary(id) {
+        const parseEpochMs = (value) => {
+            if (value === null || value === undefined || value === '') return 0;
+            const n = Number(value);
+            if (!Number.isFinite(n) || n <= 0) return 0;
+            return n < 1e12 ? Math.trunc(n * 1000) : Math.trunc(n);
+        };
+        const validChapterNumber = (value) => {
+            if (value === null || value === undefined || value === '') return null;
+            const n = Number(value);
+            return Number.isFinite(n) && n >= 0 ? n : null;
+        };
+
+        const data = await gql(
+            `mutation FetchMangaChaptersSummary($id: Int!) {
+                fetchMangaAndChapters(input: { id: $id, fetchManga: false, fetchChapters: true }) {
+                    manga {
+                        id
+                        chapters { totalCount }
+                        latestUploadedChapter { id name chapterNumber uploadDate }
+                        highestNumberedChapter { id name chapterNumber }
+                    }
+                    chapters { id name chapterNumber uploadDate }
+                }
+            }`,
+            { id: normalizeIntId(id) },
+        );
+
+        const payload = data?.fetchMangaAndChapters ?? {};
+        const manga = payload.manga ?? {};
+        const chapters = Array.isArray(payload.chapters) ? payload.chapters : [];
+
+        const rawTotal = manga?.chapters?.totalCount;
+        const totalNum = rawTotal === null || rawTotal === undefined || rawTotal === '' ? NaN : Number(rawTotal);
+        const totalCount = Number.isFinite(totalNum) && totalNum > 0
+            ? Math.trunc(totalNum)
+            : chapters.length;
+
+        let latestChapterNumber = validChapterNumber(manga?.highestNumberedChapter?.chapterNumber);
+        let fallbackHighestChapter = null;
+        let fallbackLatestChapter = null;
+        let fallbackLatestMs = 0;
+
+        for (const ch of chapters) {
+            if (!ch) continue;
+            const chNum = validChapterNumber(ch.chapterNumber);
+            if (chNum !== null) {
+                if (latestChapterNumber === null || chNum > latestChapterNumber) {
+                    latestChapterNumber = chNum;
+                }
+                if (
+                    !fallbackHighestChapter
+                    || chNum > (validChapterNumber(fallbackHighestChapter.chapterNumber) ?? -1)
+                ) {
+                    fallbackHighestChapter = ch;
+                }
+            }
+            const chMs = parseEpochMs(ch.uploadDate);
+            if (chMs > fallbackLatestMs) {
+                fallbackLatestMs = chMs;
+                fallbackLatestChapter = ch;
+            }
+        }
+
+        if (latestChapterNumber === null) {
+            latestChapterNumber = validChapterNumber(manga?.latestUploadedChapter?.chapterNumber);
+        }
+
+        const mangaHighestNum = validChapterNumber(manga?.highestNumberedChapter?.chapterNumber);
+        const latestUploadDate = parseEpochMs(manga?.latestUploadedChapter?.uploadDate) || fallbackLatestMs;
+        const latestChapterName = String(
+            manga?.latestUploadedChapter?.name
+            || fallbackLatestChapter?.name
+            || (mangaHighestNum !== null ? manga?.highestNumberedChapter?.name : '')
+            || fallbackHighestChapter?.name
+            || manga?.highestNumberedChapter?.name
+            || '',
+        ).trim();
+
+        return {
+            totalCount,
+            latestChapterNumber,
+            latestChapterName,
+            latestUploadDate,
+        };
     },
 
     async getExtensions() {

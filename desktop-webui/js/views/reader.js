@@ -195,6 +195,28 @@ desktopHost?.addEventListener('message', async ({ data }) => {
     desktopHost.postMessage((ok ? 'saved:' : 'failed:') + data.slice(6));
 });
 
+export function computePreloadPageIndices(currentPage, totalPages, mode, lookahead = 2) {
+    if (mode === 'webtoon') return [];
+    if (!Number.isFinite(totalPages) || totalPages <= 0 || !Number.isFinite(currentPage) || !Number.isFinite(lookahead) || lookahead <= 0) {
+        return [];
+    }
+    const total = Math.trunc(totalPages);
+    const cur = Math.max(0, Math.trunc(currentPage));
+    const count = Math.trunc(lookahead);
+    if (total <= 0 || count <= 0) return [];
+    const start = mode === 'double'
+        ? (cur % 2 === 0 ? cur : cur - 1) + 2
+        : cur + 1;
+    const indices = [];
+    for (let i = 0; i < count; i += 1) {
+        const idx = start + i;
+        if (idx >= 0 && idx < total) {
+            indices.push(idx);
+        }
+    }
+    return indices;
+}
+
 export async function renderReaderView(container, params = {}) {
     const driveFileId = String(params?.driveFileId || '').trim();
     const initialDriveFolderId = String(params?.driveFolderId || '').trim();
@@ -258,6 +280,41 @@ export async function renderReaderView(container, params = {}) {
     let edges = null;
     let noteEpoch = 0;
     let adaptive = false;
+    const MAX_PRELOAD_HOLDERS = 8;
+    const preloadedUrls = new Set();
+    const preloadHolders = [];
+
+    function clearPreloadCache() {
+        preloadedUrls.clear();
+        for (const img of preloadHolders) {
+            img.onload = null;
+            img.onerror = null;
+        }
+        preloadHolders.length = 0;
+    }
+
+    function preloadAheadPages() {
+        if (destroyed || typeof Image !== 'function' || pages.length === 0) return;
+        const indices = computePreloadPageIndices(currentPage, pages.length, prefs.mode, 2);
+        for (const idx of indices) {
+            const rawUrl = pages[idx];
+            if (!rawUrl) continue;
+            const resolved = resolveAssetUrl(rawUrl);
+            if (!resolved || preloadedUrls.has(resolved)) continue;
+            preloadedUrls.add(resolved);
+            const img = new Image();
+            img.decoding = 'async';
+            img.src = resolved;
+            preloadHolders.push(img);
+            while (preloadHolders.length > MAX_PRELOAD_HOLDERS) {
+                const evicted = preloadHolders.shift();
+                if (evicted) {
+                    evicted.onload = null;
+                    evicted.onerror = null;
+                }
+            }
+        }
+    }
     const visionTitle = isDriveOnlyMode ? null : workId;
 
     function getBackHash() {
@@ -532,6 +589,7 @@ export async function renderReaderView(container, params = {}) {
                 returnPosition = null;
                 driveBackupMissing = true;
                 pageSource = 'drive';
+                clearPreloadCache();
                 pages = [];
                 lastKnownPage = preservedPage;
                 updateSourcePill();
@@ -543,6 +601,7 @@ export async function renderReaderView(container, params = {}) {
                 throw new Error('No pages returned from the selected source.');
             }
             driveBackupMissing = false;
+            clearPreloadCache();
             pages = res.pages;
             pageSource = res.source;
             returnPosition = null;
@@ -1032,7 +1091,7 @@ export async function renderReaderView(container, params = {}) {
             stage.style.overflowY = 'auto';
             stage.innerHTML = pages.map((url, idx) => `
               <img src="${store.escapeHtml(resolveAssetUrl(url))}" alt="Page ${idx + 1}" data-page-idx="${idx}"
-                   loading="${idx === currentPage ? 'eager' : 'lazy'}"
+                   loading="${idx === currentPage ? 'eager' : 'lazy'}" decoding="async"
                    style="display:block;flex:none;${prefs.fit === 'width' ? 'aspect-ratio:auto 2/3;' : ''}${fitStyle}margin:0 auto;user-select:none;"/>
             `).join('');
             images = stage.querySelectorAll('img[data-page-idx]');
@@ -1055,7 +1114,7 @@ export async function renderReaderView(container, params = {}) {
             stage.style.overflowY = 'auto';
             stage.style.gap = '4px';
             stage.innerHTML = pair.map((i) => `
-              <img src="${store.escapeHtml(resolveAssetUrl(pages[i]))}" alt="Page ${i + 1}" data-page-idx="${i}" style="display:block;max-height:100vh;max-width:${pair.length === 2 ? '49.5%' : '100%'};width:auto;height:auto;object-fit:contain;user-select:none;"/>
+              <img src="${store.escapeHtml(resolveAssetUrl(pages[i]))}" alt="Page ${i + 1}" data-page-idx="${i}" decoding="async" style="display:block;max-height:100vh;max-width:${pair.length === 2 ? '49.5%' : '100%'};width:auto;height:auto;object-fit:contain;user-select:none;"/>
             `).join('');
         } else {
             // paged-ltr or paged-rtl
@@ -1065,7 +1124,7 @@ export async function renderReaderView(container, params = {}) {
             stage.style.justifyContent = 'center';
             stage.style.overflowY = 'auto';
             const imgUrl = resolveAssetUrl(pages[currentPage]);
-            stage.innerHTML = `<img src="${store.escapeHtml(imgUrl)}" alt="Page ${currentPage + 1}" data-page-idx="${currentPage}" style="display:block;${prefs.fit === 'height' ? 'max-height:100vh;width:auto;max-width:100%;' : fitStyle}margin:auto;user-select:none;"/>`;
+            stage.innerHTML = `<img src="${store.escapeHtml(imgUrl)}" alt="Page ${currentPage + 1}" data-page-idx="${currentPage}" decoding="async" style="display:block;${prefs.fit === 'height' ? 'max-height:100vh;width:auto;max-width:100%;' : fitStyle}margin:auto;user-select:none;"/>`;
         }
 
         if (edges) {
@@ -1077,6 +1136,7 @@ export async function renderReaderView(container, params = {}) {
         applyVisualFilters();
         updateHudAndPill();
         activity?.sample();
+        preloadAheadPages();
     }
 
     function goToPage(nextIdx, offsetPpm = 0, intent = 'read') {
@@ -1485,6 +1545,7 @@ export async function renderReaderView(container, params = {}) {
             }
             activeDriveFolderId = initialDriveFolderId || String(dRes.parentFolderId || '').trim();
             pageSource = 'drive';
+            clearPreloadCache();
             pages = dRes.pages;
 
             const libRes = activeDriveFolderId
@@ -1542,6 +1603,7 @@ export async function renderReaderView(container, params = {}) {
             }
             driveBackupMissing = initialRes.driveMissing;
             pageSource = initialRes.source;
+            clearPreloadCache();
             pages = initialRes.pages;
 
             const savedPage = Number(currentChapter?.lastPageRead) || 0;
@@ -1739,6 +1801,7 @@ export async function renderReaderView(container, params = {}) {
         activity?.stop();
         activityPage?.stop();
         destroyed = true;
+        clearPreloadCache();
         vision?.close();
         closeChapterNote();
         window.removeEventListener('tachimeowmi:vault-changed', clearPrivateTools);

@@ -54,6 +54,10 @@ internal fun LibraryList(
                     lastModified = manga.coverLastModified,
                 ),
                 badge = {
+                    ReviewScoreBadge(
+                        label = libraryItem.badges.reviewScoreBadge,
+                        contentDescriptionText = libraryItem.badges.reviewScoreDescription,
+                    )
                     DownloadsBadge(count = libraryItem.badges.downloadCount)
                     LatestChapterBadge(
                         unreadCount = libraryItem.badges.unreadCount,

@@ -246,6 +246,7 @@ async function createHomeStage(t, {
         elements.set(selector, node);
         let html = '';
         Object.defineProperty(node, 'innerHTML', {
+            configurable: true,
             get: () => html,
             set: (value) => {
                 html = String(value);
@@ -1290,4 +1291,183 @@ test('review-scores schema v2 invalidates stale v1 unrated and pre-MangaDex entr
     assert.equal(res.data.version, 2);
     assert.equal(readCachedReviewScores(fresh, now)?.version, 2);
     assert.equal(reviewScoresFromMeta(fresh.meta)?.version, 2);
+});
+
+test('manga cards suppress native title tooltips when hover preview is enabled, decode async, and always show score badges', async (t) => {
+    const now = Date.now();
+    const uuid = '550e8400-e29b-41d4-a716-446655440000';
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 2, updatedAt: now, ...obj }) }];
+    const library = [
+        {
+            id: 1,
+            title: 'Dungeon Meshi',
+            thumbnailUrl: '/api/v1/manga/1/thumbnail',
+            downloadCount: 4,
+            unreadCount: 2,
+            latestUploadedChapter: { id: 101, chapterNumber: 97, uploadDate: now - 5000 },
+            lastReadChapter: { id: 99, chapterNumber: 95, lastReadAt: now - 1000, pageCount: 20, lastPageRead: 5 },
+            meta: meta({
+                sites: {
+                    mangadex: { score: 9.1, remoteId: uuid },
+                    anilist: { score: 8.6 },
+                    mal: { score: 8.8 },
+                    mangaupdates: { score: 8.4 },
+                },
+            }),
+        },
+        {
+            id: 2,
+            title: 'Unrated Series',
+            thumbnailUrl: '/api/v1/manga/2/thumbnail',
+            downloadCount: 0,
+            unreadCount: 0,
+            latestUploadedChapter: { id: 102, chapterNumber: 12, uploadDate: now - 9000 },
+            meta: [],
+        },
+    ];
+
+    const sOn = await createHomeStage(t, { library, settings: { homeHoverPreview: true } });
+    assert.match(sOn.root.innerHTML, /class="continue-cover"[^>]*decoding="async"/);
+
+    const gridOn = sOn.el('#home-grid-container').innerHTML;
+    assert.match(gridOn, /class="manga-cover"[^>]*decoding="async"/);
+    // Card anchor must never have native title="..."
+    const cardTagsOn = [...gridOn.matchAll(/<a class="manga-card[^"]*"[^>]*>/g)].map((m) => m[0]);
+    assert.equal(cardTagsOn.length, 2);
+    for (const tag of cardTagsOn) {
+        assert.doesNotMatch(tag, /\btitle="/);
+    }
+    // Badges suppress title while keeping aria-label when homeHoverPreview is on
+    for (const cls of ['badge-chapter', 'badge-downloaded', 'badge-score']) {
+        const badgeTag = gridOn.match(new RegExp(`<span class="${cls}[^"]*"[^>]*>`))?.[0];
+        assert.ok(badgeTag, `Expected ${cls} badge`);
+        assert.doesNotMatch(badgeTag, /\btitle="/);
+        assert.match(badgeTag, /\baria-label="[^"]+"/);
+    }
+
+    // Score badge renders star average on non-review sorts (lastRead, title, lastUpdated)
+    for (const sortKey of ['lastRead', 'title', 'lastUpdated']) {
+        sOn.el('#home-sort').value = sortKey;
+        sOn.fire('#home-sort', 'change');
+        assert.match(sOn.el('#home-grid-container').innerHTML, />\u2605 8\.7</);
+    }
+    // Switches to site-specific badges on review sorts
+    const siteExpectations = [
+        ['reviewAnilist', /AL 8\.6/],
+        ['reviewMal', /MAL 8\.8/],
+        ['reviewMu', /MU 8\.4/],
+        ['reviewMangadex', /MD 9\.1/],
+    ];
+    for (const [sortKey, pattern] of siteExpectations) {
+        sOn.el('#home-sort').value = sortKey;
+        sOn.fire('#home-sort', 'change');
+        assert.match(sOn.el('#home-grid-container').innerHTML, pattern);
+    }
+    sOn.cleanup();
+
+    // When homeHoverPreview is disabled, card anchor still omits title while badges keep title + aria-label
+    const sOff = await createHomeStage(t, { library, settings: { homeHoverPreview: false } });
+    const gridOff = sOff.el('#home-grid-container').innerHTML;
+    const cardTagsOff = [...gridOff.matchAll(/<a class="manga-card[^"]*"[^>]*>/g)].map((m) => m[0]);
+    assert.equal(cardTagsOff.length, 2);
+    for (const tag of cardTagsOff) {
+        assert.doesNotMatch(tag, /\btitle="/);
+    }
+    for (const cls of ['badge-chapter', 'badge-downloaded', 'badge-score']) {
+        const badgeTag = gridOff.match(new RegExp(`<span class="${cls}[^"]*"[^>]*>`))?.[0];
+        assert.ok(badgeTag, `Expected ${cls} badge`);
+        assert.match(badgeTag, /\btitle="[^"]+"/);
+        assert.match(badgeTag, /\baria-label="[^"]+"/);
+    }
+    sOff.cleanup();
+});
+
+test('runFetchReviewScores and hover score fetch patch badges in place without wiping gridEl.innerHTML', async (t) => {
+    const now = Date.now();
+    const library = [
+        { id: 1, title: 'Series One', sourceId: '1', url: '/1', description: 'Desc 1', meta: [] },
+        { id: 2, title: 'Series Two', sourceId: '1', url: '/2', description: 'Desc 2', meta: [] },
+    ];
+    t.mock.method(scoreBridge, 'lookup', async (payload) => {
+        await new Promise((r) => setTimeout(r, 10));
+        const score = payload.title === 'Series One' ? 8.3 : 9.1;
+        return {
+            ok: true,
+            data: {
+                version: 2,
+                updatedAt: now,
+                reviewFetched: true,
+                partial: false,
+                averageScore: score,
+                sites: { anilist: { score } },
+                review: null,
+            },
+        };
+    });
+
+    const s = await createHomeStage(t, { library, settings: { homeHoverPreview: true } });
+    const gridEl = s.el('#home-grid-container');
+
+    // Attach real-DOM-like card/wrap nodes to gridEl and count innerHTML writes.
+    const cardsById = new Map();
+    for (const item of library) {
+        const wrap = makeFakeElement('div', s.fakeDoc);
+        wrap.className = 'manga-cover-wrap';
+        wrap.querySelector = (sel) => (sel === '.badge-score'
+            ? wrap.children.find((c) => c.className?.includes('badge-score')) ?? null
+            : null);
+        const card = makeFakeElement('a', s.fakeDoc);
+        card.className = 'manga-card';
+        card.dataset = { mangaId: String(item.id) };
+        card.querySelector = (sel) => (sel === '.manga-cover-wrap' ? wrap : null);
+        cardsById.set(String(item.id), { card, wrap });
+    }
+    const origDesc = Object.getOwnPropertyDescriptor(gridEl, 'innerHTML');
+    let innerHtmlWrites = 0;
+    Object.defineProperty(gridEl, 'innerHTML', {
+        configurable: true,
+        get: () => origDesc.get.call(gridEl),
+        set: (v) => {
+            innerHtmlWrites += 1;
+            origDesc.set.call(gridEl, v);
+        },
+    });
+    const origQuerySelector = gridEl.querySelector.bind(gridEl);
+    gridEl.querySelector = (sel) => {
+        const m = sel.match(/^\[data-manga-id="(\d+)"\]$/);
+        if (m && cardsById.has(m[1])) return cardsById.get(m[1]).card;
+        return origQuerySelector(sel);
+    };
+
+    // Hover score fetch on non-review sort patches card #1 in place with ZERO innerHTML wipes.
+    const card1 = cardsById.get('1').card;
+    const ev = new Event('mouseover');
+    Object.defineProperty(ev, 'target', {
+        value: { closest: (sel) => (sel === '.manga-card' ? card1 : null) },
+    });
+    gridEl.dispatchEvent(ev);
+    await new Promise((r) => setTimeout(r, 340));
+    await s.settle();
+    await s.settle();
+
+    assert.equal(innerHtmlWrites, 0, 'Hover score fetch must not wipe gridEl.innerHTML on non-review sort');
+    const patchedBadge1 = cardsById.get('1').wrap.querySelector('.badge-score');
+    assert.ok(patchedBadge1, 'Expected .badge-score appended in place');
+    assert.equal(patchedBadge1.textContent, '\u2605 8.3');
+    assert.equal(patchedBadge1.getAttribute('title'), null);
+    assert.match(patchedBadge1.getAttribute('aria-label') || '', /8\.3/);
+
+    // Switch to reviewAvg sort (1 initial wipe for re-sort), then batch fetch remaining Series Two.
+    s.el('#home-sort').value = 'reviewAvg';
+    s.fire('#home-sort', 'change');
+    const writesBeforeBatch = innerHtmlWrites;
+    s.fire('#home-scores-fetch-btn');
+    await new Promise((r) => setTimeout(r, 120));
+    await s.settle();
+
+    const patchedBadge2 = cardsById.get('2').wrap.querySelector('.badge-score');
+    assert.ok(patchedBadge2, 'Expected Series Two .badge-score appended in place');
+    assert.equal(patchedBadge2.textContent, '\u2605 9.1');
+    // Only the single final re-sort wipe in finally should occur for review sort.
+    assert.equal(innerHtmlWrites - writesBeforeBatch, 1, 'Batch fetch should patch in place and re-sort once in finally');
 });

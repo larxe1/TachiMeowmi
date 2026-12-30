@@ -20,6 +20,333 @@ import { store } from '../state.js';
 import { renderDiscover } from '../discover.js';
 
 const KEIYOUSHI_STORE_URL = 'https://github.com/keiyoushi/extensions/raw/repo/index.pb';
+const GLOBAL_SEARCH_CONCURRENCY = 4;
+const GLOBAL_SEARCH_CACHE_TTL_MS = 15 * 60 * 1000;
+const SEARCH_CHAPTER_CACHE_TTL_MS = 60 * 60 * 1000;
+const SEARCH_CHAPTER_CACHE_MAX_ENTRIES = 300;
+const CHAPTER_CHECK_DEFAULT_DELAY_MS = 1800;
+const CHAPTER_RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
+
+let lastGlobalSearchCache = null;
+const searchChapterMemoryCache = new Map();
+let searchChapterStorageLoaded = false;
+const sourceRateLimitCooldowns = new Map();
+
+function parseEpochMs(value) {
+    if (value === null || value === undefined || value === '') return 0;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n < 1e12 ? Math.trunc(n * 1000) : Math.trunc(n);
+}
+
+function formatChapterNumberShort(num) {
+    const n = Number(num);
+    if (!Number.isFinite(n) || n < 0) return '';
+    if (Number.isInteger(n)) return String(n);
+    return String(Number(n.toFixed(2)));
+}
+
+function formatRelativeShort(epochMs, now = Date.now()) {
+    const ms = parseEpochMs(epochMs);
+    if (!ms) return '';
+    const diffSec = Math.max(0, Math.floor((now - ms) / 1000));
+    if (diffSec < 60) return 'just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDay = Math.floor(diffHr / 24);
+    if (diffDay < 7) return `${diffDay}d ago`;
+    const diffWeek = Math.floor(diffDay / 7);
+    if (diffWeek < 5) return `${diffWeek}w ago`;
+    const diffMonth = Math.floor(diffDay / 30);
+    if (diffMonth < 12) return `${diffMonth}mo ago`;
+    const diffYear = Math.floor(diffDay / 365);
+    return `${diffYear}y ago`;
+}
+
+function getSearchChapterCacheKey(manga, sourceId = '') {
+    const sid = String(sourceId ?? manga?.sourceId ?? '').trim();
+    const url = String(manga?.url ?? '').trim();
+    if (sid && url) return `${sid}|${url}`;
+    if (manga?.id !== undefined && manga?.id !== null && String(manga.id) !== '') {
+        return `id:${manga.id}`;
+    }
+    return '';
+}
+
+function loadChapterCacheFromStorage() {
+    if (searchChapterStorageLoaded) return;
+    searchChapterStorageLoaded = true;
+    try {
+        if (typeof store.getSearchChapterCache !== 'function') return;
+        const parsed = store.getSearchChapterCache();
+        if (!parsed || typeof parsed !== 'object') return;
+        const now = Date.now();
+        for (const [key, entry] of Object.entries(parsed)) {
+            if (!entry || typeof entry !== 'object' || !entry.summary) continue;
+            const savedAt = Number(entry.savedAt);
+            if (!Number.isFinite(savedAt) || now - savedAt > SEARCH_CHAPTER_CACHE_TTL_MS) continue;
+            searchChapterMemoryCache.set(key, { summary: entry.summary, savedAt });
+        }
+    } catch {
+        // Ignore corrupt or unavailable cache data.
+    }
+}
+
+function persistChapterCacheToStorage() {
+    try {
+        if (typeof store.setSearchChapterCache !== 'function') return;
+        const now = Date.now();
+        const entries = [];
+        for (const [key, entry] of searchChapterMemoryCache.entries()) {
+            if (!entry || now - entry.savedAt > SEARCH_CHAPTER_CACHE_TTL_MS) {
+                searchChapterMemoryCache.delete(key);
+                continue;
+            }
+            entries.push([key, entry]);
+        }
+        entries.sort((a, b) => a[1].savedAt - b[1].savedAt);
+        while (entries.length > SEARCH_CHAPTER_CACHE_MAX_ENTRIES) {
+            const [oldestKey] = entries.shift();
+            searchChapterMemoryCache.delete(oldestKey);
+        }
+        const obj = {};
+        for (const [key, entry] of entries) {
+            obj[key] = entry;
+        }
+        store.setSearchChapterCache(obj);
+    } catch {
+        // Ignore quota or unavailable cache errors.
+    }
+}
+
+function getCachedChapterSummary(manga, sourceId = '') {
+    loadChapterCacheFromStorage();
+    const key = getSearchChapterCacheKey(manga, sourceId);
+    if (!key) return null;
+    const entry = searchChapterMemoryCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.savedAt > SEARCH_CHAPTER_CACHE_TTL_MS) {
+        searchChapterMemoryCache.delete(key);
+        return null;
+    }
+    return entry.summary ?? null;
+}
+
+function setCachedChapterSummary(manga, sourceId, summary) {
+    loadChapterCacheFromStorage();
+    const key = getSearchChapterCacheKey(manga, sourceId);
+    if (!key || !summary) return;
+    searchChapterMemoryCache.set(key, { summary, savedAt: Date.now() });
+    if (searchChapterMemoryCache.size > SEARCH_CHAPTER_CACHE_MAX_ENTRIES) {
+        const sorted = Array.from(searchChapterMemoryCache.entries())
+            .sort((a, b) => a[1].savedAt - b[1].savedAt);
+        while (sorted.length > SEARCH_CHAPTER_CACHE_MAX_ENTRIES) {
+            const [oldestKey] = sorted.shift();
+            searchChapterMemoryCache.delete(oldestKey);
+        }
+    }
+    persistChapterCacheToStorage();
+}
+
+function isSourceInCooldown(sourceId) {
+    const key = String(sourceId ?? '');
+    if (!key) return false;
+    const until = sourceRateLimitCooldowns.get(key);
+    if (!until) return false;
+    if (Date.now() >= until) {
+        sourceRateLimitCooldowns.delete(key);
+        return false;
+    }
+    return true;
+}
+
+function markSourceCooldown(sourceId) {
+    const key = String(sourceId ?? '');
+    if (!key) return;
+    sourceRateLimitCooldowns.set(key, Date.now() + CHAPTER_RATE_LIMIT_COOLDOWN_MS);
+}
+
+export function resetBrowseSearchCache() {
+    lastGlobalSearchCache = null;
+    searchChapterMemoryCache.clear();
+    searchChapterStorageLoaded = false;
+    sourceRateLimitCooldowns.clear();
+    try {
+        if (typeof store.clearSearchChapterCache === 'function') {
+            store.clearSearchChapterCache();
+        }
+    } catch {
+        // Ignore unavailable cache errors.
+    }
+}
+
+export function extractChapterSummaryFromManga(manga) {
+    if (!manga || typeof manga !== 'object') return null;
+    const rawTotal = manga.chapters?.totalCount;
+    const totalNum = rawTotal === null || rawTotal === undefined || rawTotal === '' ? NaN : Number(rawTotal);
+    const totalCount = Number.isFinite(totalNum) && totalNum > 0 ? Math.trunc(totalNum) : 0;
+
+    const validNum = (value) => {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+
+    const highestNum = validNum(manga.highestNumberedChapter?.chapterNumber);
+    const latestNum = validNum(manga.latestUploadedChapter?.chapterNumber);
+    const latestChapterNumber = highestNum !== null ? highestNum : latestNum;
+    const latestChapterName = String(
+        manga.latestUploadedChapter?.name || manga.highestNumberedChapter?.name || '',
+    ).trim();
+    const latestUploadDate = parseEpochMs(manga.latestUploadedChapter?.uploadDate);
+
+    const hasLatest = latestChapterNumber !== null || Boolean(latestChapterName) || latestUploadDate > 0;
+    if (totalCount <= 0 && !hasLatest) return null;
+
+    return {
+        totalCount,
+        latestChapterNumber,
+        latestChapterName,
+        latestUploadDate,
+    };
+}
+
+export function formatSearchChapterBadge(summary, now = Date.now()) {
+    if (!summary || typeof summary !== 'object') return null;
+    const rawTotal = summary.totalCount;
+    const totalNum = rawTotal === null || rawTotal === undefined || rawTotal === '' ? NaN : Number(rawTotal);
+    const totalCount = Number.isFinite(totalNum) && totalNum > 0 ? Math.trunc(totalNum) : 0;
+
+    const rawChapterNum = summary.latestChapterNumber;
+    const hasValidChapterNum = rawChapterNum !== null
+        && rawChapterNum !== undefined
+        && rawChapterNum !== ''
+        && Number.isFinite(Number(rawChapterNum))
+        && Number(rawChapterNum) >= 0;
+    const chapterNumText = hasValidChapterNum ? formatChapterNumberShort(rawChapterNum) : '';
+    const rel = formatRelativeShort(summary.latestUploadDate, now);
+
+    const pillText = chapterNumText
+        ? `Ch. ${chapterNumText}`
+        : totalCount > 0
+            ? `${totalCount} ch`
+            : '';
+
+    const metaText = totalCount > 0 && rel
+        ? `${totalCount} ch · ${rel}`
+        : totalCount > 0
+            ? `${totalCount} ch`
+            : rel
+                ? `Updated ${rel}`
+                : '';
+
+    if (!pillText && !metaText) return null;
+
+    const ariaParts = [];
+    if (chapterNumText) ariaParts.push(`Latest Ch. ${chapterNumText}`);
+    if (totalCount > 0) ariaParts.push(`${totalCount} ${totalCount === 1 ? 'chapter' : 'chapters'}`);
+    if (rel) ariaParts.push(`updated ${rel}`);
+
+    return {
+        pillText,
+        metaText,
+        ariaLabel: ariaParts.join(', '),
+    };
+}
+
+function normalizeMatchText(text) {
+    return String(text || '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+}
+
+export function selectTopMatchPerSource(matchedEntries, query) {
+    const list = Array.isArray(matchedEntries) ? matchedEntries : [];
+    const normQuery = normalizeMatchText(query);
+    const queryTokens = normQuery ? normQuery.split(' ').filter(Boolean) : [];
+    const uniqueQueryTokens = Array.from(new Set(queryTokens));
+
+    const scoreCandidate = (title) => {
+        if (!normQuery) return { tier: 0, overlap: 0 };
+        const normTitle = normalizeMatchText(title);
+        if (!normTitle) return { tier: 0, overlap: 0 };
+        if (normTitle === normQuery) return { tier: 4, overlap: 1 };
+        if (normTitle.startsWith(normQuery)) return { tier: 3, overlap: 1 };
+        const titleTokenSet = new Set(normTitle.split(' ').filter(Boolean));
+        let matchedCount = 0;
+        for (const tok of uniqueQueryTokens) {
+            if (titleTokenSet.has(tok)) matchedCount += 1;
+        }
+        const overlap = uniqueQueryTokens.length > 0 ? matchedCount / uniqueQueryTokens.length : 0;
+        if (uniqueQueryTokens.length > 0 && matchedCount === uniqueQueryTokens.length) {
+            return { tier: 2, overlap: 1 };
+        }
+        if (overlap > 0) return { tier: 1, overlap };
+        return { tier: 0, overlap: 0 };
+    };
+
+    const picks = [];
+    for (const entry of list) {
+        if (!entry) continue;
+        const mangas = Array.isArray(entry.visibleMangas)
+            ? entry.visibleMangas
+            : (Array.isArray(entry.mangas) ? entry.mangas : []);
+        if (mangas.length === 0) continue;
+
+        let bestManga = mangas[0];
+        let bestScore = scoreCandidate(bestManga?.title);
+        for (let i = 1; i < mangas.length; i += 1) {
+            const candidate = mangas[i];
+            const score = scoreCandidate(candidate?.title);
+            if (
+                score.tier > bestScore.tier
+                || (score.tier === bestScore.tier && score.overlap > bestScore.overlap)
+            ) {
+                bestManga = candidate;
+                bestScore = score;
+            }
+        }
+
+        const sourceId = String(entry.source?.id ?? entry.sourceId ?? bestManga?.sourceId ?? '');
+        const sourceName = String(
+            entry.displayName || entry.source?.name || entry.source?.displayName || entry.sourceName || 'Source',
+        );
+        picks.push({ sourceId, sourceName, manga: bestManga });
+    }
+    return picks;
+}
+
+export function isBotOrRateLimitError(err) {
+    const text = typeof err === 'string'
+        ? err
+        : `${err?.status ?? ''} ${err?.code ?? ''} ${err?.message ?? ''}`;
+    return /\b(?:429|403|503)\b|cloudflare|ddos-guard|rate\s*limit|too\s+many\s+requests|captcha|challenge|access\s+denied/i.test(text);
+}
+
+function getEffectiveChapterSummary(manga, sourceId = '') {
+    return getCachedChapterSummary(manga, sourceId) || extractChapterSummaryFromManga(manga);
+}
+
+function renderSearchCardChapterFooterHtml(manga, sourceId, { badge, status } = {}) {
+    if (badge?.metaText) {
+        return `<div class="manga-chapter-meta tnum" aria-label="${store.escapeHtml(badge.ariaLabel)}">${store.escapeHtml(badge.metaText)}</div>`;
+    }
+    if (status === 'checking') {
+        return `<div class="manga-chapter-meta is-checking">Checking...</div>`;
+    }
+    const idAttr = store.escapeHtml(String(manga?.id ?? ''));
+    const sidAttr = store.escapeHtml(String(sourceId ?? ''));
+    if (status === 'ratelimited') {
+        return `<button type="button" class="manga-check-ch-btn is-warning" data-check-card-chapters="${idAttr}" data-source-id="${sidAttr}" disabled>Rate limited</button>`;
+    }
+    if (status === 'error') {
+        return `<button type="button" class="manga-check-ch-btn" data-check-card-chapters="${idAttr}" data-source-id="${sidAttr}">Retry ch.</button>`;
+    }
+    return `<button type="button" class="manga-check-ch-btn" data-check-card-chapters="${idAttr}" data-source-id="${sidAttr}">Check ch.</button>`;
+}
 
 const SEARCH_ICON = `
 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
@@ -69,25 +396,35 @@ function languageLabel(code) {
 function renderRowIcon(iconUrl) {
     const icon = resolveAssetUrl(iconUrl);
     return icon
-        ? `<img class="browse-row-icon" src="${store.escapeHtml(icon)}" alt="" loading="lazy"/>`
+        ? `<img class="browse-row-icon" src="${store.escapeHtml(icon)}" alt="" loading="lazy" decoding="async"/>`
         : `<div class="browse-row-icon"></div>`;
 }
 
-function renderSourceMangaCard(manga) {
+function renderSourceMangaCard(manga, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
     const inLib = Boolean(manga.inLibrary);
+    const showChapterUi = Boolean(opts.showChapterUi);
+    const chapterBadge = showChapterUi ? (opts.chapterBadge || null) : null;
+    const chapterStatus = showChapterUi ? (opts.chapterStatus || '') : '';
     return `
-      <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" style="text-decoration:none;color:inherit;min-width:0;">
+      <a class="manga-card" data-manga-id="${store.escapeHtml(String(manga.id))}" href="#manga/${encodeURIComponent(manga.id)}" style="text-decoration:none;color:inherit;min-width:0;">
         <div class="manga-cover-wrap" style="position:relative;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:var(--surface);">
           ${cover
-              ? `<img src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;${inLib ? 'opacity:0.65;' : ''}"/>`
+              ? `<img src="${store.escapeHtml(cover)}" alt="${title}" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover;display:block;${inLib ? 'opacity:0.65;' : ''}"/>`
               : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:var(--ink-muted);font-size:12px;">No Cover</div>`}
           ${inLib
               ? `<span class="badge-unread" style="background:var(--tertiary-container);color:var(--on-tertiary-container);">In Library</span>`
               : ''}
+          ${chapterBadge?.pillText
+              ? `<span class="badge-search-chapter" aria-label="${store.escapeHtml(chapterBadge.ariaLabel)}" title="${store.escapeHtml(chapterBadge.ariaLabel)}">${store.escapeHtml(chapterBadge.pillText)}</span>`
+              : ''}
         </div>
         <div class="manga-title">${title}</div>
+        ${showChapterUi
+            ? `<div class="manga-search-ch-slot">${renderSearchCardChapterFooterHtml(manga, opts.sourceId, { badge: chapterBadge, status: chapterStatus })}</div>`
+            : ''}
       </a>`;
 }
 
@@ -405,7 +742,98 @@ export async function renderBrowseView(container, params = {}) {
     let globalOtherDrawerOpen = null;
     // Counts searches, so an answer that arrives late is dropped once a newer search has started.
     let globalSearchSeq = 0;
+    // Option A chapter check queue state
+    let chapterCheckSeq = 0;
+    let chapterChecking = false;
+    let chapterCheckDone = 0;
+    let chapterCheckTotal = 0;
+    let chapterCheckTimer = null;
+    let chapterCheckCancelSleep = null;
+    const chapterCheckStatusById = new Map();
+    const chapterCheckRateLimitedSources = new Set();
     const boundSearchContainers = new WeakSet();
+
+    function getValidGlobalSearchCache(expectedLang) {
+        if (!lastGlobalSearchCache) return null;
+        if (Date.now() - lastGlobalSearchCache.savedAt > GLOBAL_SEARCH_CACHE_TTL_MS) {
+            lastGlobalSearchCache = null;
+            return null;
+        }
+        if (lastGlobalSearchCache.sourceLanguage !== expectedLang) return null;
+        if (!Array.isArray(lastGlobalSearchCache.results) || lastGlobalSearchCache.results.length === 0) {
+            return null;
+        }
+        return lastGlobalSearchCache;
+    }
+
+    function persistGlobalSearchCache() {
+        if (!globalSearchQuery || globalResults.length === 0) return;
+        lastGlobalSearchCache = {
+            query: globalSearchQuery,
+            sourceLanguage,
+            results: globalResults.slice(),
+            otherDrawerOpen: globalOtherDrawerOpen,
+            savedAt: Date.now(),
+        };
+    }
+
+    function canUseIncrementalDom(box) {
+        return Boolean(
+            box
+            && typeof document !== 'undefined'
+            && typeof document.createElement === 'function'
+            && typeof box.appendChild === 'function'
+            && typeof box.querySelector === 'function',
+        );
+    }
+
+    function sleepWithAbort(ms, isCancelled) {
+        return new Promise((resolve) => {
+            if (isCancelled() || ms <= 0) {
+                resolve();
+                return;
+            }
+            const finish = () => {
+                if (chapterCheckTimer !== null) {
+                    clearTimeout(chapterCheckTimer);
+                    chapterCheckTimer = null;
+                }
+                if (chapterCheckCancelSleep === finish) {
+                    chapterCheckCancelSleep = null;
+                }
+                resolve();
+            };
+            chapterCheckCancelSleep = finish;
+            chapterCheckTimer = setTimeout(finish, ms);
+        });
+    }
+
+    function cancelChapterChecks({ repaint = true } = {}) {
+        chapterCheckSeq += 1;
+        chapterChecking = false;
+        chapterCheckDone = 0;
+        chapterCheckTotal = 0;
+        if (chapterCheckTimer !== null) {
+            clearTimeout(chapterCheckTimer);
+            chapterCheckTimer = null;
+        }
+        if (typeof chapterCheckCancelSleep === 'function') {
+            const wake = chapterCheckCancelSleep;
+            chapterCheckCancelSleep = null;
+            wake();
+        }
+        for (const [mid, status] of chapterCheckStatusById.entries()) {
+            if (status === 'checking') {
+                chapterCheckStatusById.delete(mid);
+                if (repaint) patchSearchCardChapterUi(mid);
+            }
+        }
+        if (repaint && !destroyed && !selectedSource && activeTab === 'sources') {
+            const box = container.querySelector('#global-search-results');
+            if (canUseIncrementalDom(box)) paintChapterToolbarOnly();
+            else paintGlobalSearch();
+        }
+    }
 
     // Extensions tab state
     const initialSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
@@ -458,6 +886,10 @@ export async function renderBrowseView(container, params = {}) {
             void renderExtensionsTab(false);
         } else if (languageChanged && activeTab === 'sources' && !selectedSource) {
             // Results of a search belong to the sources that were listed when it ran.
+            cancelChapterChecks({ repaint: false });
+            chapterCheckStatusById.clear();
+            chapterCheckRateLimitedSources.clear();
+            lastGlobalSearchCache = null;
             globalSearchSeq += 1;
             globalSearching = false;
             globalSearchQuery = '';
@@ -479,6 +911,7 @@ export async function renderBrowseView(container, params = {}) {
     function openSourceById(id) {
         const found = sources.find((s) => String(s.id) === String(id));
         if (!found) return;
+        cancelChapterChecks({ repaint: false });
         selectedSource = found;
         sourceMode = 'POPULAR';
         sourceQuery = '';
@@ -492,12 +925,35 @@ export async function renderBrowseView(container, params = {}) {
         void loadSourcePage(true);
     }
 
-    function bindSearchResultsDelegation(el, { getIsOpen, setOpen, repaint }) {
+    function bindSearchResultsDelegation(el, { getIsOpen, setOpen, repaint, allowChapterActions = false }) {
         if (!el || boundSearchContainers.has(el)) return;
         boundSearchContainers.add(el);
         el.addEventListener('click', (e) => {
             const target = e.target;
             if (!target || typeof target.closest !== 'function') return;
+            if (allowChapterActions) {
+                const checkCardBtn = target.closest('[data-check-card-chapters]');
+                if (checkCardBtn) {
+                    if (typeof e.preventDefault === 'function') e.preventDefault();
+                    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+                    const id = checkCardBtn.dataset?.checkCardChapters ?? checkCardBtn.getAttribute?.('data-check-card-chapters');
+                    const sid = checkCardBtn.dataset?.sourceId ?? checkCardBtn.getAttribute?.('data-source-id') ?? '';
+                    if (id !== undefined && id !== null && id !== '') {
+                        void checkSingleCardChapters(id, sid);
+                    }
+                    return;
+                }
+                const checkAllBtn = target.closest('[data-check-chapters]');
+                if (checkAllBtn) {
+                    if (typeof e.preventDefault === 'function') e.preventDefault();
+                    if (chapterChecking) {
+                        cancelChapterChecks();
+                    } else {
+                        void startTopMatchesChapterCheck();
+                    }
+                    return;
+                }
+            }
             const toggleBtn = target.closest('[data-toggle-other-drawer]');
             if (toggleBtn) {
                 setOpen(!getIsOpen());
@@ -671,6 +1127,10 @@ export async function renderBrowseView(container, params = {}) {
         });
 
         body.querySelector('#global-search-clear')?.addEventListener('click', () => {
+            cancelChapterChecks({ repaint: false });
+            chapterCheckStatusById.clear();
+            chapterCheckRateLimitedSources.clear();
+            lastGlobalSearchCache = null;
             globalSearchSeq += 1;
             globalSearching = false;
             globalSearchQuery = '';
@@ -693,8 +1153,12 @@ export async function renderBrowseView(container, params = {}) {
                     otherCount: part.errors.length + part.empty.length,
                 });
             },
-            setOpen: (next) => { globalOtherDrawerOpen = Boolean(next); },
+            setOpen: (next) => {
+                globalOtherDrawerOpen = Boolean(next);
+                persistGlobalSearchCache();
+            },
             repaint: paintGlobalSearch,
+            allowChapterActions: true,
         });
 
         body.querySelectorAll('[data-open-source]').forEach((row) => {
@@ -704,10 +1168,303 @@ export async function renderBrowseView(container, params = {}) {
         });
     }
 
+    function findGlobalMangaById(mangaId, sourceId = '') {
+        const targetId = String(mangaId ?? '');
+        const targetSourceId = String(sourceId ?? '');
+        for (const entry of globalResults) {
+            if (!entry || !Array.isArray(entry.mangas)) continue;
+            const entrySourceId = String(entry.source?.id ?? '');
+            if (targetSourceId && entrySourceId && entrySourceId !== targetSourceId) continue;
+            const hit = entry.mangas.find((m) => m && String(m.id) === targetId);
+            if (hit) {
+                return {
+                    manga: hit,
+                    sourceId: entrySourceId || String(hit.sourceId ?? ''),
+                    sourceName: String(entry.source?.name || entry.source?.displayName || 'Source'),
+                };
+            }
+        }
+        return null;
+    }
+
+    function renderChapterToolbarHtml(matchedEntries) {
+        if (!Array.isArray(matchedEntries) || matchedEntries.length === 0) return '';
+        const nameMap = buildDisambiguatedSourceNames(globalResults, { preferDisplayName: false });
+        const namedMatched = matchedEntries.map((entry) => {
+            const sid = String(entry.source?.id ?? '');
+            return {
+                ...entry,
+                displayName: nameMap.get(sid) || entry.source?.name || entry.source?.displayName || 'Source',
+            };
+        });
+        const topTargets = selectTopMatchPerSource(namedMatched, globalSearchQuery);
+        let uncheckedCount = 0;
+        let cooldownSkippedCount = 0;
+        for (const target of topTargets) {
+            if (getEffectiveChapterSummary(target.manga, target.sourceId)) continue;
+            if (isSourceInCooldown(target.sourceId)) {
+                cooldownSkippedCount += 1;
+                continue;
+            }
+            uncheckedCount += 1;
+        }
+
+        const btnLabel = chapterChecking
+            ? `Cancel check (${chapterCheckDone}/${chapterCheckTotal})`
+            : uncheckedCount === 0 && topTargets.length > 0 && cooldownSkippedCount === 0
+                ? 'All top matches checked'
+                : 'Check latest chapters';
+        const btnDisabled = !chapterChecking && uncheckedCount === 0 && cooldownSkippedCount === 0;
+
+        let noteText = chapterChecking
+            ? `Checking top match per source (${chapterCheckDone}/${chapterCheckTotal}) with a 1.8s gap to avoid bot detection.`
+            : 'Checks the top match per source with a 1.8s gap to avoid bot detection.';
+        const warned = Array.from(chapterCheckRateLimitedSources);
+        if (warned.length > 0) {
+            noteText += ` Skipped rate-limited: ${warned.join(', ')}.`;
+        } else if (cooldownSkippedCount > 0) {
+            noteText += ` ${cooldownSkippedCount} ${cooldownSkippedCount === 1 ? 'source is' : 'sources are'} cooling down after rate limiting.`;
+        }
+        const isWarning = warned.length > 0 || cooldownSkippedCount > 0;
+
+        return `
+          <div class="browse-chapter-toolbar">
+            <button type="button" class="btn-secondary" data-check-chapters${btnDisabled ? ' disabled' : ''}>${store.escapeHtml(btnLabel)}</button>
+            <span class="browse-chapter-toolbar-note${isWarning ? ' is-warning' : ''}">${store.escapeHtml(noteText)}</span>
+          </div>`;
+    }
+
+    function renderGlobalProgressInnerHtml(loadingCount, totalCount) {
+        if (loadingCount <= 0) return '';
+        const done = totalCount - loadingCount;
+        const pct = totalCount > 0 ? Math.round((done / totalCount) * 100) : 0;
+        const barPct = totalCount > 0 ? Math.max(4, pct) : 0;
+        return `
+          <div class="browse-search-progress" role="status" aria-live="polite">
+            <div class="browse-search-progress-line">
+              <span>Searching ${done} of ${totalCount} ${totalCount === 1 ? 'source' : 'sources'}…</span>
+            </div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+              <div class="progress-bar-fill" style="width:${barPct}%;"></div>
+            </div>
+          </div>`;
+    }
+
+    function renderGlobalOtherDrawerInnerHtml({ errors, empty, matchedCount, nameMap }) {
+        const otherCount = errors.length + empty.length;
+        if (otherCount <= 0) return '';
+        const isOpen = resolveOtherDrawerOpen(globalOtherDrawerOpen, {
+            isSearching: globalSearching,
+            matchedCount,
+            otherCount,
+        });
+        const summaryText = formatOtherSourcesSummary(errors.length, empty.length);
+        const renderDrawerRow = (entry, isError) => {
+            const sid = String(entry.source?.id ?? '');
+            const fallbackName = entry.source?.name || entry.source?.displayName || 'Source';
+            const label = store.escapeHtml(nameMap.get(sid) || fallbackName);
+            const detail = isError
+                ? `<span class="browse-other-source-detail">${store.escapeHtml(entry.error || 'Failed to load from source.')}</span>`
+                : '';
+            return `
+              <button type="button" class="browse-other-source-row${isError ? ' is-error' : ''}" data-open-source="${store.escapeHtml(sid)}">
+                <span class="browse-other-source-name">${label}</span>
+                ${detail}
+                <span class="browse-row-chevron">${CHEVRON_ICON}</span>
+              </button>`;
+        };
+        const errorRows = errors.map((entry) => renderDrawerRow(entry, true)).join('');
+        const emptyRows = empty.map((entry) => renderDrawerRow(entry, false)).join('');
+        return `
+          <div class="browse-other-sources-drawer${isOpen ? ' is-open' : ''}">
+            <button type="button" class="browse-other-sources-toggle" data-toggle-other-drawer aria-expanded="${isOpen ? 'true' : 'false'}">
+              <span class="browse-other-sources-summary tnum">${store.escapeHtml(summaryText)}</span>
+              <span class="browse-other-sources-chevron">${CHEVRON_ICON}</span>
+            </button>
+            <div class="browse-other-sources-panel"${isOpen ? '' : ' hidden'}>
+              ${errors.length > 0 ? `
+                <div class="browse-other-sources-group">
+                  <div class="browse-other-sources-group-label is-error">Errors</div>
+                  ${errorRows}
+                </div>` : ''}
+              ${empty.length > 0 ? `
+                <div class="browse-other-sources-group">
+                  <div class="browse-other-sources-group-label">No matches</div>
+                  ${emptyRows}
+                </div>` : ''}
+            </div>
+          </div>`;
+    }
+
+    function renderGlobalMatchBlockInnerHtml(entry, displayName) {
+        const sid = String(entry.source?.id ?? '');
+        const cardsHtml = entry.visibleMangas.map((m) => {
+            const summary = getEffectiveChapterSummary(m, sid);
+            const badge = formatSearchChapterBadge(summary);
+            const status = chapterCheckStatusById.get(String(m.id)) || '';
+            return renderSourceMangaCard(m, {
+                showChapterUi: true,
+                sourceId: sid,
+                chapterBadge: badge,
+                chapterStatus: status,
+            });
+        }).join('');
+        return `
+          <div class="browse-result-title">${store.escapeHtml(displayName)} <span class="tnum">${entry.visibleMangas.length}</span></div>
+          <div class="manga-grid">${cardsHtml}</div>`;
+    }
+
+    function paintChapterToolbarOnly() {
+        if (destroyed || selectedSource || activeTab !== 'sources') return;
+        const box = container.querySelector('#global-search-results');
+        if (!canUseIncrementalDom(box)) {
+            paintGlobalSearch();
+            return;
+        }
+        const toolbarSlot = box.querySelector('.browse-chapter-toolbar-slot');
+        if (!toolbarSlot) return;
+        const { matched } = partitionSearchResults(globalResults, filterVisibleSourceMangas);
+        toolbarSlot.innerHTML = renderChapterToolbarHtml(matched);
+    }
+
+    function patchSearchCardChapterUi(mangaId) {
+        if (destroyed || selectedSource || activeTab !== 'sources') return false;
+        const box = container.querySelector('#global-search-results');
+        if (!canUseIncrementalDom(box)) return false;
+        const targetId = String(mangaId ?? '');
+        const cards = typeof box.querySelectorAll === 'function' ? box.querySelectorAll('.manga-card') : [];
+        let card = null;
+        for (const el of cards) {
+            const elId = String(el?.dataset?.mangaId ?? el?.getAttribute?.('data-manga-id') ?? '');
+            if (elId === targetId) {
+                card = el;
+                break;
+            }
+        }
+        if (!card) {
+            card = box.querySelector(`.manga-card[data-manga-id="${targetId}"]`);
+        }
+        if (!card) return false;
+
+        const found = findGlobalMangaById(targetId);
+        if (!found) return false;
+        const summary = getEffectiveChapterSummary(found.manga, found.sourceId);
+        const badge = formatSearchChapterBadge(summary);
+        const status = chapterCheckStatusById.get(targetId) || '';
+
+        const wrap = card.querySelector?.('.manga-cover-wrap');
+        if (wrap && typeof wrap.appendChild === 'function') {
+            let badgeEl = wrap.querySelector?.('.badge-search-chapter');
+            if (badge?.pillText) {
+                if (!badgeEl) {
+                    badgeEl = document.createElement('span');
+                    badgeEl.className = 'badge-search-chapter';
+                    wrap.appendChild(badgeEl);
+                }
+                badgeEl.textContent = badge.pillText;
+                if (typeof badgeEl.setAttribute === 'function') {
+                    badgeEl.setAttribute('aria-label', badge.ariaLabel);
+                    badgeEl.setAttribute('title', badge.ariaLabel);
+                }
+            } else if (badgeEl) {
+                if (typeof badgeEl.remove === 'function') badgeEl.remove();
+                else if (typeof wrap.removeChild === 'function') wrap.removeChild(badgeEl);
+            }
+        }
+
+        const footer = card.querySelector?.('.manga-search-ch-slot');
+        if (footer) {
+            footer.innerHTML = renderSearchCardChapterFooterHtml(found.manga, found.sourceId, { badge, status });
+        }
+        return true;
+    }
+
     function paintGlobalSearch() {
         if (destroyed || selectedSource || activeTab !== 'sources') return;
         const box = container.querySelector('#global-search-results');
-        if (box) box.innerHTML = renderGlobalResultsHtml();
+        if (box) {
+            if (!canUseIncrementalDom(box)) {
+                box.innerHTML = renderGlobalResultsHtml();
+            } else if (!Array.isArray(globalResults) || globalResults.length === 0) {
+                box.innerHTML = '';
+            } else {
+                const { matched, loading, errors, empty } = partitionSearchResults(
+                    globalResults,
+                    filterVisibleSourceMangas,
+                );
+                const nameMap = buildDisambiguatedSourceNames(globalResults, { preferDisplayName: false });
+
+                let toolbarSlot = box.querySelector('.browse-chapter-toolbar-slot');
+                let progressSlot = box.querySelector('.browse-search-progress-slot');
+                let otherSlot = box.querySelector('.browse-other-sources-slot');
+                if (!toolbarSlot || !progressSlot || !otherSlot) {
+                    box.innerHTML = '';
+                    toolbarSlot = document.createElement('div');
+                    toolbarSlot.className = 'browse-chapter-toolbar-slot';
+                    progressSlot = document.createElement('div');
+                    progressSlot.className = 'browse-search-progress-slot';
+                    otherSlot = document.createElement('div');
+                    otherSlot.className = 'browse-other-sources-slot';
+                    box.appendChild(toolbarSlot);
+                    box.appendChild(progressSlot);
+                    box.appendChild(otherSlot);
+                }
+
+                toolbarSlot.innerHTML = renderChapterToolbarHtml(matched);
+
+                const existingBlocks = new Map();
+                if (typeof box.querySelectorAll === 'function') {
+                    for (const el of box.querySelectorAll('.browse-result-block')) {
+                        const key = String(el?.dataset?.sourceId ?? el?.getAttribute?.('data-source-id') ?? '');
+                        if (key) existingBlocks.set(key, el);
+                    }
+                }
+                const matchedIds = new Set();
+                for (const entry of matched) {
+                    const sid = String(entry.source?.id ?? '');
+                    matchedIds.add(sid);
+                    const fallbackName = entry.source?.name || entry.source?.displayName || 'Source';
+                    const displayName = nameMap.get(sid) || fallbackName;
+                    const existing = existingBlocks.get(sid);
+                    if (existing) {
+                        const titleEl = existing.querySelector?.('.browse-result-title');
+                        if (titleEl) {
+                            const nextTitleHtml = `${store.escapeHtml(displayName)} <span class="tnum">${entry.visibleMangas.length}</span>`;
+                            if (titleEl.innerHTML !== nextTitleHtml) {
+                                titleEl.innerHTML = nextTitleHtml;
+                            }
+                        }
+                        continue;
+                    }
+                    const block = document.createElement('div');
+                    block.className = 'browse-result-block';
+                    if (block.dataset) block.dataset.sourceId = sid;
+                    if (typeof block.setAttribute === 'function') {
+                        block.setAttribute('data-source-id', sid);
+                    }
+                    block.innerHTML = renderGlobalMatchBlockInnerHtml(entry, displayName);
+                    if (typeof box.insertBefore === 'function') {
+                        box.insertBefore(block, progressSlot);
+                    } else {
+                        box.appendChild(block);
+                    }
+                }
+                for (const [sid, el] of existingBlocks.entries()) {
+                    if (!matchedIds.has(sid)) {
+                        if (typeof el.remove === 'function') el.remove();
+                        else if (typeof box.removeChild === 'function') box.removeChild(el);
+                    }
+                }
+
+                progressSlot.innerHTML = renderGlobalProgressInnerHtml(loading.length, globalResults.length);
+                otherSlot.innerHTML = renderGlobalOtherDrawerInnerHtml({
+                    errors,
+                    empty,
+                    matchedCount: matched.length,
+                    nameMap,
+                });
+            }
+        }
         const submitBtn = container.querySelector('#global-search-form button[type="submit"]');
         if (submitBtn) {
             submitBtn.disabled = globalSearching;
@@ -717,11 +1474,151 @@ export async function renderBrowseView(container, params = {}) {
         if (clearBtn) clearBtn.hidden = globalResults.length === 0;
     }
 
+    async function runChapterCheckQueue(items) {
+        if (!Array.isArray(items) || items.length === 0) return;
+        const parsedDelay = Number(params?.chapterCheckDelayMs);
+        const delayMs = params?.chapterCheckDelayMs !== undefined
+            && params?.chapterCheckDelayMs !== null
+            && Number.isFinite(parsedDelay)
+            && parsedDelay >= 0
+            ? parsedDelay
+            : CHAPTER_CHECK_DEFAULT_DELAY_MS;
+        const seq = ++chapterCheckSeq;
+        chapterChecking = true;
+        chapterCheckDone = 0;
+        chapterCheckTotal = items.length;
+        let madeNetworkRequest = false;
+
+        const box = container.querySelector('#global-search-results');
+        if (canUseIncrementalDom(box)) paintChapterToolbarOnly();
+        else paintGlobalSearch();
+
+        for (const item of items) {
+            if (destroyed || seq !== chapterCheckSeq) return;
+            const mid = String(item.manga?.id ?? '');
+            if (!mid) {
+                chapterCheckDone += 1;
+                continue;
+            }
+            if (getEffectiveChapterSummary(item.manga, item.sourceId)) {
+                chapterCheckDone += 1;
+                continue;
+            }
+            if (isSourceInCooldown(item.sourceId)) {
+                chapterCheckStatusById.set(mid, 'ratelimited');
+                chapterCheckRateLimitedSources.add(item.sourceName || item.sourceId);
+                chapterCheckDone += 1;
+                if (!patchSearchCardChapterUi(mid)) paintGlobalSearch();
+                else paintChapterToolbarOnly();
+                continue;
+            }
+
+            if (madeNetworkRequest && delayMs > 0) {
+                await sleepWithAbort(delayMs, () => destroyed || seq !== chapterCheckSeq);
+                if (destroyed || seq !== chapterCheckSeq) return;
+            }
+
+            chapterCheckStatusById.set(mid, 'checking');
+            if (!patchSearchCardChapterUi(mid)) paintGlobalSearch();
+            else paintChapterToolbarOnly();
+
+            madeNetworkRequest = true;
+            try {
+                const summary = await api.fetchMangaChaptersSummary(item.manga.id);
+                if (destroyed || seq !== chapterCheckSeq) return;
+                setCachedChapterSummary(item.manga, item.sourceId, summary);
+                chapterCheckStatusById.delete(mid);
+            } catch (err) {
+                if (destroyed || seq !== chapterCheckSeq) return;
+                if (isBotOrRateLimitError(err)) {
+                    markSourceCooldown(item.sourceId);
+                    chapterCheckStatusById.set(mid, 'ratelimited');
+                    chapterCheckRateLimitedSources.add(item.sourceName || item.sourceId);
+                } else {
+                    chapterCheckStatusById.set(mid, 'error');
+                }
+            }
+            chapterCheckDone += 1;
+            persistGlobalSearchCache();
+            if (!patchSearchCardChapterUi(mid)) paintGlobalSearch();
+            else paintChapterToolbarOnly();
+        }
+
+        if (seq === chapterCheckSeq) {
+            chapterChecking = false;
+            if (!destroyed && !selectedSource && activeTab === 'sources') {
+                const curBox = container.querySelector('#global-search-results');
+                if (canUseIncrementalDom(curBox)) paintChapterToolbarOnly();
+                else paintGlobalSearch();
+            }
+        }
+    }
+
+    async function startTopMatchesChapterCheck() {
+        if (chapterChecking || globalResults.length === 0) return;
+        const { matched } = partitionSearchResults(globalResults, filterVisibleSourceMangas);
+        const nameMap = buildDisambiguatedSourceNames(globalResults, { preferDisplayName: false });
+        const namedMatched = matched.map((entry) => {
+            const sid = String(entry.source?.id ?? '');
+            return {
+                ...entry,
+                displayName: nameMap.get(sid) || entry.source?.name || entry.source?.displayName || 'Source',
+            };
+        });
+        const topTargets = selectTopMatchPerSource(namedMatched, globalSearchQuery);
+        const queue = [];
+        for (const target of topTargets) {
+            if (getEffectiveChapterSummary(target.manga, target.sourceId)) continue;
+            if (isSourceInCooldown(target.sourceId)) {
+                const mid = String(target.manga?.id ?? '');
+                if (mid) {
+                    chapterCheckStatusById.set(mid, 'ratelimited');
+                    chapterCheckRateLimitedSources.add(target.sourceName || target.sourceId);
+                    patchSearchCardChapterUi(mid);
+                }
+                continue;
+            }
+            queue.push(target);
+        }
+        if (queue.length === 0) {
+            const box = container.querySelector('#global-search-results');
+            if (canUseIncrementalDom(box)) paintChapterToolbarOnly();
+            else paintGlobalSearch();
+            return;
+        }
+        await runChapterCheckQueue(queue);
+    }
+
+    async function checkSingleCardChapters(mangaId, sourceId = '') {
+        if (chapterChecking) {
+            store.showToast('Wait for the current chapter check to finish, or cancel it first.', 'info');
+            return;
+        }
+        const found = findGlobalMangaById(mangaId, sourceId);
+        if (!found) return;
+        const mid = String(found.manga.id);
+        if (getEffectiveChapterSummary(found.manga, found.sourceId)) {
+            if (!patchSearchCardChapterUi(mid)) paintGlobalSearch();
+            return;
+        }
+        if (isSourceInCooldown(found.sourceId)) {
+            chapterCheckStatusById.set(mid, 'ratelimited');
+            chapterCheckRateLimitedSources.add(found.sourceName || found.sourceId);
+            if (!patchSearchCardChapterUi(mid)) paintGlobalSearch();
+            else paintChapterToolbarOnly();
+            return;
+        }
+        await runChapterCheckQueue([found]);
+    }
+
     /** Searches every listed source for a title. Home sends its search box here too. */
     async function runGlobalSearch(rawQuery) {
         const qVal = String(rawQuery || '').trim();
         const targets = getListedSources().shown;
         if (!qVal || targets.length === 0) return;
+        cancelChapterChecks({ repaint: false });
+        chapterCheckStatusById.clear();
+        chapterCheckRateLimitedSources.clear();
         const seq = ++globalSearchSeq;
         globalSearchQuery = qVal;
         globalSearching = true;
@@ -729,37 +1626,53 @@ export async function renderBrowseView(container, params = {}) {
         globalResults = targets.map((s) => ({ source: s, status: 'loading', mangas: [], error: null }));
         paintGlobalSearch();
 
-        await Promise.allSettled(targets.map(async (s, i) => {
-            let entry;
-            try {
-                const data = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, qVal);
-                entry = { source: s, status: 'done', mangas: (data?.mangas || []).slice(0, 8), error: null };
-            } catch (err) {
-                entry = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
+        let nextIndex = 0;
+        const workerCount = Math.min(GLOBAL_SEARCH_CONCURRENCY, targets.length);
+        const workers = Array.from({ length: workerCount }, async () => {
+            while (nextIndex < targets.length) {
+                if (destroyed || seq !== globalSearchSeq) return;
+                const i = nextIndex++;
+                const s = targets[i];
+                let entry;
+                try {
+                    const data = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, qVal);
+                    entry = { source: s, status: 'done', mangas: (data?.mangas || []).slice(0, 8), error: null };
+                } catch (err) {
+                    entry = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
+                }
+                // A newer search, or a cleared one, owns the results now.
+                if (destroyed || seq !== globalSearchSeq) return;
+                globalResults[i] = entry;
+                persistGlobalSearchCache();
+                paintGlobalSearch();
             }
-            // A newer search, or a cleared one, owns the results now.
-            if (destroyed || seq !== globalSearchSeq) return;
-            globalResults[i] = entry;
-            paintGlobalSearch();
-        }));
+        });
+        await Promise.allSettled(workers);
         if (destroyed || seq !== globalSearchSeq) return;
         globalSearching = false;
+        persistGlobalSearchCache();
         paintGlobalSearch();
     }
 
     function renderGlobalResultsHtml() {
-        return renderSearchResultsMarkup({
-            results: globalResults,
-            isSearching: globalSearching,
-            otherDrawerOpen: globalOtherDrawerOpen,
-            getVisibleMangas: filterVisibleSourceMangas,
-            preferDisplayName: false,
-            renderMatchBlock: (entry, displayName) => `
-              <div class="browse-result-block">
-                <div class="browse-result-title">${store.escapeHtml(displayName)} <span class="tnum">${entry.visibleMangas.length}</span></div>
-                <div class="manga-grid">${entry.visibleMangas.map(renderSourceMangaCard).join('')}</div>
-              </div>`,
+        if (!Array.isArray(globalResults) || globalResults.length === 0) return '';
+        const { matched, loading, errors, empty } = partitionSearchResults(globalResults, filterVisibleSourceMangas);
+        const nameMap = buildDisambiguatedSourceNames(globalResults, { preferDisplayName: false });
+        const toolbarHtml = renderChapterToolbarHtml(matched);
+        const blocksHtml = matched.map((entry) => {
+            const sid = String(entry.source?.id ?? '');
+            const fallbackName = entry.source?.name || entry.source?.displayName || 'Source';
+            const displayName = nameMap.get(sid) || fallbackName;
+            return `<div class="browse-result-block" data-source-id="${store.escapeHtml(sid)}">${renderGlobalMatchBlockInnerHtml(entry, displayName)}</div>`;
+        }).join('');
+        const progressHtml = renderGlobalProgressInnerHtml(loading.length, globalResults.length);
+        const otherHtml = renderGlobalOtherDrawerInnerHtml({
+            errors,
+            empty,
+            matchedCount: matched.length,
+            nameMap,
         });
+        return `<div class="browse-chapter-toolbar-slot">${toolbarHtml}</div>${blocksHtml}<div class="browse-search-progress-slot">${progressHtml}</div><div class="browse-other-sources-slot">${otherHtml}</div>`;
     }
 
     async function loadSourcePage(reset) {
@@ -1310,6 +2223,7 @@ export async function renderBrowseView(container, params = {}) {
         const btn = e.target.closest('.pill-tab');
         if (!btn) return;
         discoverController?.abort();
+        cancelChapterChecks({ repaint: false });
         activeTab = btn.dataset.tab || 'sources';
         selectedSource = null;
         setActiveTabUI();
@@ -1344,8 +2258,23 @@ export async function renderBrowseView(container, params = {}) {
         await renderMigrateTab();
     } else {
         const openingQuery = params?.sourceId ? '' : String(params?.query || '').trim();
-        // Set first, so the search box is drawn already holding what Home sent.
-        if (openingQuery) globalSearchQuery = openingQuery;
+        const cachedSearch = params?.sourceId ? null : getValidGlobalSearchCache(sourceLanguage);
+        const canRestoreCached = Boolean(
+            cachedSearch
+            && cachedSearch.results.every((entry) => entry && entry.status !== 'loading')
+            && (!openingQuery || cachedSearch.query.trim().toLowerCase() === openingQuery.toLowerCase()),
+        );
+        let shouldRunOpeningSearch = false;
+        if (canRestoreCached) {
+            globalSearchQuery = cachedSearch.query;
+            globalResults = cachedSearch.results.slice();
+            globalOtherDrawerOpen = cachedSearch.otherDrawerOpen;
+            globalSearching = false;
+        } else if (openingQuery) {
+            // Set first, so the search box is drawn already holding what Home sent.
+            globalSearchQuery = openingQuery;
+            shouldRunOpeningSearch = true;
+        }
         await renderSourcesTab();
         if (params?.sourceId && sources.length > 0) {
             const match = sources.find((s) => String(s.id) === String(params.sourceId));
@@ -1358,7 +2287,7 @@ export async function renderBrowseView(container, params = {}) {
                 sourceHasNext = false;
                 await loadSourcePage(true);
             }
-        } else if (openingQuery) {
+        } else if (shouldRunOpeningSearch) {
             // Home sends what was typed in its search box here. Not awaited: results fill in as they arrive.
             void runGlobalSearch(openingQuery);
         }
@@ -1370,6 +2299,7 @@ export async function renderBrowseView(container, params = {}) {
 
     return () => {
         destroyed = true;
+        cancelChapterChecks({ repaint: false });
         discoverController?.abort();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
