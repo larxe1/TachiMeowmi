@@ -199,6 +199,7 @@ class MeowmiSmartShelvesTest {
                 anilist = ReviewSiteScore(score = 7.0, rawScore = 70.0, scale = 100),
                 mal = ReviewSiteScore(score = 8.0, rawScore = 8.0, scale = 10),
                 mangaUpdates = null,
+                mangadex = ReviewSiteScore(score = 8.9, rawScore = 8.9, scale = 10, remoteKey = "uuid-1"),
             ),
             2L to MangaReviewScores(
                 updatedAt = 1L,
@@ -206,11 +207,13 @@ class MeowmiSmartShelvesTest {
                 anilist = ReviewSiteScore(score = 9.2, rawScore = 92.0, scale = 100),
                 mal = ReviewSiteScore(score = 8.5, rawScore = 8.5, scale = 10),
                 mangaUpdates = ReviewSiteScore(score = 9.3, rawScore = 9.3, scale = 10),
+                mangadex = ReviewSiteScore(score = 7.8, rawScore = 7.8, scale = 10, remoteKey = "uuid-2"),
             ),
             4L to MangaReviewScores(
                 updatedAt = 1L,
                 averageScore = 0.0,
                 anilist = ReviewSiteScore(score = 0.0, rawScore = 0.0, scale = 100),
+                mangadex = ReviewSiteScore(score = 0.0, rawScore = 0.0, scale = 10),
             ),
         )
         val items = listOf(unratedA, zeroRated, low, high)
@@ -226,6 +229,10 @@ class MeowmiSmartShelvesTest {
             .map { it.id } shouldBe listOf(1L, 2L, 3L, 4L)
         sortSmartShelfItems(items, SmartShelfSort.REVIEW_MANGA_UPDATES, ascending = false, scores)
             .map { it.id } shouldBe listOf(2L, 3L, 1L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_MANGADEX, ascending = false, scores)
+            .map { it.id } shouldBe listOf(1L, 2L, 3L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_MANGADEX, ascending = true, scores)
+            .map { it.id } shouldBe listOf(2L, 1L, 3L, 4L)
     }
 
     @Test

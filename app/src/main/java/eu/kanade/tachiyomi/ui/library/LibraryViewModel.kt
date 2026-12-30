@@ -529,6 +529,16 @@ class LibraryViewModel(
             (tagFilter, tagProgress, dismissedKey),
             extras,
         ->
+        val reviewScoreCounts = computeReviewScoreCounts(
+            targets = library?.data?.visibleTagFetchTargets.orEmpty(),
+            scoresMap = library?.data?.reviewScoresMap.orEmpty(),
+            nowMs = System.currentTimeMillis(),
+        )
+        val mergedReviewScoreProgress = extras.reviewScoreProgress.copy(
+            scoredCount = reviewScoreCounts.scored,
+            uncheckedCount = reviewScoreCounts.unchecked,
+            unratedCount = reviewScoreCounts.unrated,
+        )
         State(
             isLoading = library == null,
             searchQuery = searchQuery,
@@ -545,7 +555,10 @@ class LibraryViewModel(
             tagEnrichmentProgress = tagProgress,
             dismissedBannerKey = dismissedKey,
             isCloudSyncing = extras.isCloudSyncing,
-            reviewScoreProgress = extras.reviewScoreProgress,
+            reviewScoreProgress = mergedReviewScoreProgress,
+            scoredReviewScoreCount = reviewScoreCounts.scored,
+            uncheckedReviewScoreCount = reviewScoreCounts.unchecked,
+            unratedReviewScoreCount = reviewScoreCounts.unrated,
             homeHoverPreview = extras.homeHoverPreview,
             quickPreview = extras.quickPreview,
         )
@@ -1068,7 +1081,34 @@ class LibraryViewModel(
         }
     }
 
-    fun fetchReviewScoresForVisibleLibrary(onlyMissing: Boolean = true) {
+    private data class ReviewScoreCounts(
+        val scored: Int = 0,
+        val unchecked: Int = 0,
+        val unrated: Int = 0,
+    )
+
+    private fun computeReviewScoreCounts(
+        targets: List<TagFetchTarget>,
+        scoresMap: Map<Long, MangaReviewScores>,
+        nowMs: Long,
+    ): ReviewScoreCounts {
+        var scored = 0
+        var unchecked = 0
+        var unrated = 0
+        val seen = HashSet<Long>(targets.size)
+        for (target in targets) {
+            if (target.title.isBlank() || !seen.add(target.mangaId)) continue
+            val cached = scoresMap[target.mangaId]?.takeIf { MeowmiReviewScoreFetcher.isCacheValid(it, nowMs) }
+            when {
+                cached == null -> unchecked++
+                cached.averageScore != null -> scored++
+                else -> unrated++
+            }
+        }
+        return ReviewScoreCounts(scored = scored, unchecked = unchecked, unrated = unrated)
+    }
+
+    fun fetchReviewScoresForVisibleLibrary(retryUnrated: Boolean = false) {
         if (reviewScoreFetchJob?.isActive == true) return
         val vaultUnlocked = meowmiVaultController.isUnlocked.value
         reviewScoreFetchJob = appScope.launch(Dispatchers.IO) {
@@ -1077,19 +1117,29 @@ class LibraryViewModel(
                 state.value.libraryData.visibleTagFetchTargets,
                 hiddenCategoryIds,
             ) { it.categories }.map { it.mangaId to it.title }
-            if (targets.isEmpty()) {
+            val uniqueTargets = targets.distinctBy { it.first }.filter { it.second.isNotBlank() }
+            val queueSize = uniqueTargets.count { (id, _) ->
+                val cached = reviewScoreFetcher.getCachedScores(id)
+                if (retryUnrated) {
+                    cached != null && cached.averageScore == null
+                } else {
+                    cached == null
+                }
+            }
+            if (queueSize == 0) {
                 reviewScoreFetchProgress.value = ReviewScoreFetchProgress(lastUpdatedCount = 0)
                 return@launch
             }
             reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
                 isRunning = true,
                 completed = 0,
-                total = targets.size,
+                total = queueSize,
             )
             try {
                 val updated = reviewScoreFetcher.fetchScoresForLibrary(
                     targets = targets,
-                    onlyMissing = onlyMissing,
+                    onlyMissing = !retryUnrated,
+                    retryUnrated = retryUnrated,
                     isVaultUnlocked = vaultUnlocked,
                     onProgress = { completed, total ->
                         reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
@@ -1101,8 +1151,8 @@ class LibraryViewModel(
                 )
                 reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
                     isRunning = false,
-                    completed = targets.size,
-                    total = targets.size,
+                    completed = queueSize,
+                    total = queueSize,
                     lastUpdatedCount = updated,
                 )
             } catch (e: CancellationException) {
@@ -1550,6 +1600,9 @@ class LibraryViewModel(
         val dismissedBannerKey: String? = null,
         val isCloudSyncing: Boolean = false,
         val reviewScoreProgress: ReviewScoreFetchProgress = ReviewScoreFetchProgress(),
+        val scoredReviewScoreCount: Int = 0,
+        val uncheckedReviewScoreCount: Int = 0,
+        val unratedReviewScoreCount: Int = 0,
         val homeHoverPreview: Boolean = true,
         val quickPreview: QuickPreviewData? = null,
     ) {

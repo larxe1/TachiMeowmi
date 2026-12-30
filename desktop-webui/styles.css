@@ -5605,6 +5605,11 @@ a.browse-row-title:hover {
     font-style: italic;
 }
 
+.hover-preview-scores-empty {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+}
+
 .hover-preview-review {
     padding: 8px 10px;
     border-radius: 10px;

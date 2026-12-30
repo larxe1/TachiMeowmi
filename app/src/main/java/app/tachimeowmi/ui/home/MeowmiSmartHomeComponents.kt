@@ -1181,6 +1181,7 @@ fun MeowmiQuickPreviewDialog(
                 when {
                     scores != null && (
                         scores.averageScore != null ||
+                            scores.mangadex != null ||
                             scores.anilist != null ||
                             scores.mal != null ||
                             scores.mangaUpdates != null
@@ -1196,6 +1197,14 @@ fun MeowmiQuickPreviewDialog(
                                         MeowmiReviewScoreFetcher.formatScore(avg),
                                     ),
                                     highlighted = true,
+                                )
+                            }
+                            scores.mangadex?.let { site ->
+                                ScoreBadge(
+                                    label = mokoStringResource(
+                                        MR.strings.meowmi_quick_preview_mangadex,
+                                        MeowmiReviewScoreFetcher.formatScore(site.score),
+                                    ),
                                 )
                             }
                             scores.anilist?.let { site ->

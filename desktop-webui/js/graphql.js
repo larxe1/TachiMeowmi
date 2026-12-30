@@ -942,7 +942,7 @@ export const api = {
     },
 
     /**
-     * Stores normalized AniList / MyAnimeList / MangaUpdates review scores in Suwayomi manga metadata.
+     * Stores normalized MangaDex / AniList / MyAnimeList / MangaUpdates review scores in Suwayomi manga metadata.
      */
     async saveMangaReviewScores(mangaId, scoresPayload = {}) {
         const value = JSON.stringify(scoresPayload && typeof scoresPayload === 'object' ? scoresPayload : {});
@@ -2309,8 +2309,17 @@ export const scoreBridge = {
         if (malId > 0) body.malId = malId;
         if (anilistId > 0) body.anilistId = anilistId;
         if (mangaUpdatesId > 0) body.mangaUpdatesId = mangaUpdatesId;
+        if (typeof src.mangadexId === 'string' && src.mangadexId.trim()) {
+            body.mangadexId = src.mangadexId.trim();
+        }
+        if (typeof src.sourceUrl === 'string' && src.sourceUrl.trim()) {
+            body.sourceUrl = src.sourceUrl.trim();
+        }
         if (src.includeReview !== undefined) {
             body.includeReview = Boolean(src.includeReview);
+        }
+        if (src.forceRefresh === true) {
+            body.forceRefresh = true;
         }
         return syncRequest('/scores/lookup', {
             method: 'POST',

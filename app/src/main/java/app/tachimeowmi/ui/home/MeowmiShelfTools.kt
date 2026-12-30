@@ -56,6 +56,7 @@ internal fun smartShelfSortLabel(sort: SmartShelfSort): String = when (sort) {
     SmartShelfSort.REVIEW_ANILIST -> stringResource(MR.strings.meowmi_shelf_sort_review_anilist)
     SmartShelfSort.REVIEW_MAL -> stringResource(MR.strings.meowmi_shelf_sort_review_mal)
     SmartShelfSort.REVIEW_MANGA_UPDATES -> stringResource(MR.strings.meowmi_shelf_sort_review_mu)
+    SmartShelfSort.REVIEW_MANGADEX -> stringResource(MR.strings.meowmi_shelf_sort_review_mangadex)
     SmartShelfSort.LAST_READ -> stringResource(MR.strings.meowmi_shelf_sort_last_read)
     SmartShelfSort.ALPHABETICAL -> stringResource(MR.strings.meowmi_shelf_sort_alphabetical)
     SmartShelfSort.UNREAD_COUNT -> stringResource(MR.strings.meowmi_shelf_sort_unread)
@@ -97,7 +98,10 @@ internal fun MeowmiShelfTools(
     activeShelf: SmartShelf?,
     reviewScoreProgress: ReviewScoreFetchProgress = ReviewScoreFetchProgress(),
     hasCachedReviewScores: Boolean = false,
+    uncheckedReviewScoreCount: Int = reviewScoreProgress.uncheckedCount,
+    unratedReviewScoreCount: Int = reviewScoreProgress.unratedCount,
     onFetchReviewScores: () -> Unit = {},
+    onRetryUnratedScores: () -> Unit = onFetchReviewScores,
     onCancelReviewScoreFetch: () -> Unit = {},
     onChange: (SmartShelfSettings) -> Unit,
     onApply: (SmartShelf?) -> Unit,
@@ -216,7 +220,10 @@ internal fun MeowmiShelfTools(
             ReviewScoreFetchRow(
                 progress = reviewScoreProgress,
                 hasCachedScores = hasCachedReviewScores,
+                uncheckedCount = uncheckedReviewScoreCount,
+                unratedCount = unratedReviewScoreCount,
                 onFetch = onFetchReviewScores,
+                onRetryUnrated = onRetryUnratedScores,
                 onCancel = onCancelReviewScoreFetch,
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -311,9 +318,19 @@ private fun ShelfSortSelector(
 private fun ReviewScoreFetchRow(
     progress: ReviewScoreFetchProgress,
     hasCachedScores: Boolean,
+    uncheckedCount: Int,
+    unratedCount: Int,
     onFetch: () -> Unit,
+    onRetryUnrated: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val showRetryUnrated = uncheckedCount == 0 && unratedCount > 0
+    val buttonLabel = when {
+        uncheckedCount > 0 -> MR.strings.meowmi_review_scores_fetch_missing
+        showRetryUnrated -> MR.strings.meowmi_review_scores_retry_unrated
+        else -> MR.strings.meowmi_review_scores_fetch
+    }
+    val buttonAction = if (showRetryUnrated) onRetryUnrated else onFetch
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -340,7 +357,7 @@ private fun ReviewScoreFetchRow(
                 }
             } else {
                 OutlinedButton(
-                    onClick = onFetch,
+                    onClick = buttonAction,
                     modifier = Modifier.heightIn(min = 42.dp),
                 ) {
                     Icon(
@@ -349,29 +366,46 @@ private fun ReviewScoreFetchRow(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = stringResource(MR.strings.meowmi_review_scores_fetch),
+                        text = stringResource(buttonLabel),
                         modifier = Modifier.padding(start = 6.dp),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 val lastCount = progress.lastUpdatedCount
-                if (lastCount != null) {
-                    Text(
-                        text = stringResource(MR.strings.meowmi_review_scores_done, lastCount),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else if (!hasCachedScores) {
-                    Text(
-                        text = stringResource(MR.strings.meowmi_review_scores_missing_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                val scoredCount = progress.scoredCount
+                when {
+                    lastCount != null -> {
+                        Text(
+                            text = stringResource(MR.strings.meowmi_review_scores_done, lastCount),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    scoredCount > 0 || unratedCount > 0 -> {
+                        Text(
+                            text = stringResource(
+                                MR.strings.meowmi_review_scores_status_summary,
+                                scoredCount,
+                                unratedCount,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    !hasCachedScores -> {
+                        Text(
+                            text = stringResource(MR.strings.meowmi_review_scores_missing_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

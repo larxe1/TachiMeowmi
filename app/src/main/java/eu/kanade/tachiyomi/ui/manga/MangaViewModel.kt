@@ -20,6 +20,7 @@ import app.tachimeowmi.data.ChapterVariant
 import app.tachimeowmi.data.DownloadMode
 import app.tachimeowmi.data.MeowmiDownloadOrchestrator
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
+import app.tachimeowmi.data.MeowmiReviewScoreFetcher
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiSimilarWorksFetcher
 import app.tachimeowmi.data.MeowmiSourceHealthTracker
@@ -207,6 +208,7 @@ class MangaViewModel(
     private val meowmiSourceHealthTracker: MeowmiSourceHealthTracker,
     private val meowmiDownloadOrchestrator: MeowmiDownloadOrchestrator,
     private val meowmiSynopsisFetcher: MeowmiSynopsisFetcher,
+    private val meowmiReviewScoreFetcher: MeowmiReviewScoreFetcher,
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
     private val meowmiSimilarWorksFetcher: MeowmiSimilarWorksFetcher,
@@ -816,7 +818,8 @@ class MangaViewModel(
                     defaultCategory != null -> {
                         val result = updateManga.awaitUpdateFavorite(manga.id, true)
                         if (!result) return@launch
-                        moveMangaToCategory(defaultCategory)
+                        setMangaCategories.await(manga.id, listOf(defaultCategory.id))
+                        triggerAutoReviewScoreFetch(manga, targetCategoryIds = listOf(defaultCategory.id))
                         // Finally match with enhanced tracking when available
                         appScope.launch { addTracks.bindEnhancedTrackers(manga, state.source) }
                     }
@@ -905,8 +908,27 @@ class MangaViewModel(
             if (manga.favorite) return@launch
             val added = updateManga.awaitUpdateFavorite(manga.id, true)
             if (added) {
+                triggerAutoReviewScoreFetch(manga, targetCategoryIds = validCategoryIds)
                 val currentSource = successState?.source ?: sourceManager.getOrStub(manga.source)
                 appScope.launch { addTracks.bindEnhancedTrackers(manga, currentSource) }
+            }
+        }
+    }
+
+    private fun triggerAutoReviewScoreFetch(manga: Manga, targetCategoryIds: List<Long>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val hiddenCategoryIds = meowmiShelfRepository.hiddenCategoryIds()
+                if (hiddenCategoryIds.isNotEmpty()) {
+                    val inHiddenTarget = targetCategoryIds.any { it in hiddenCategoryIds }
+                    val inHiddenSaved = getCategories.await(manga.id).any { it.id in hiddenCategoryIds }
+                    if (inHiddenTarget || inHiddenSaved) return@launch
+                }
+                meowmiReviewScoreFetcher.fetchScores(manga, includeReview = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep Add to Library non-blocking and silent on score fetch errors.
             }
         }
     }

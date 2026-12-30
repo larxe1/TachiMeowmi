@@ -46,6 +46,7 @@
     <string name="meowmi_shelf_sort_review_anilist">AniList score</string>
     <string name="meowmi_shelf_sort_review_mal">MAL score</string>
     <string name="meowmi_shelf_sort_review_mu">MangaUpdates score</string>
+    <string name="meowmi_shelf_sort_review_mangadex">MangaDex score</string>
     <string name="meowmi_shelf_sort_last_read">Last read</string>
     <string name="meowmi_shelf_sort_alphabetical">Title</string>
     <string name="meowmi_shelf_sort_unread">Unread</string>
@@ -54,6 +55,9 @@
     <string name="meowmi_shelf_sort_asc">Ascending</string>
     <string name="meowmi_shelf_sort_desc">Descending</string>
     <string name="meowmi_review_scores_fetch">Fetch review scores</string>
+    <string name="meowmi_review_scores_fetch_missing">Fetch missing scores</string>
+    <string name="meowmi_review_scores_retry_unrated">Retry unrated</string>
+    <string name="meowmi_review_scores_status_summary">%1$d scored · %2$d unrated</string>
     <string name="meowmi_review_scores_fetching">Fetching scores (%1$d/%2$d)…</string>
     <string name="meowmi_review_scores_cancel">Cancel</string>
     <string name="meowmi_review_scores_done">Updated %1$d titles</string>
@@ -72,6 +76,7 @@
     <string name="meowmi_quick_preview_anilist">AniList %1$s</string>
     <string name="meowmi_quick_preview_mal">MAL %1$s</string>
     <string name="meowmi_quick_preview_mu">MU %1$s</string>
+    <string name="meowmi_quick_preview_mangadex">MD %1$s</string>
 
     <string name="meowmi_library_action_select">Select</string>
     <string name="meowmi_library_action_tags">Tags</string>

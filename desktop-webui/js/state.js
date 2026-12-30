@@ -7,6 +7,7 @@ export const SORT_OPTIONS = Object.freeze([
     { value: 'reviewAnilist', label: 'AniList Score', defaultDir: 'desc' },
     { value: 'reviewMal', label: 'MyAnimeList Score', defaultDir: 'desc' },
     { value: 'reviewMu', label: 'MangaUpdates Score', defaultDir: 'desc' },
+    { value: 'reviewMangadex', label: 'MangaDex Score', defaultDir: 'desc' },
     { value: 'title', label: 'Title', defaultDir: 'asc' },
     { value: 'unread', label: 'Unread Count', defaultDir: 'desc' },
     { value: 'added', label: 'Recently Added', defaultDir: 'desc' },

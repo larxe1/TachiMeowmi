@@ -13,6 +13,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -877,13 +878,14 @@ namespace TachiMeowmiLauncher
                     errors.Add("ReviewScoreService.SanitizeReviewText failed to clamp length <= 260: len=" + clampedReview.Length);
 
                 // (3) Full lookup with AniList + idMal fallback to Jikan + MangaUpdates + review + disk cache
+                ReviewScoreService.ResetCircuitBreakers();
                 int scoreCalls = 0;
                 string sawJikanUrl = "";
                 ReviewScoreService mockScores = new ReviewScoreService(
                     scoreCachePath,
                     delegate(string method, string url, string body)
                     {
-                        scoreCalls++;
+                        Interlocked.Increment(ref scoreCalls);
                         if (url.Contains("graphql.anilist.co"))
                         {
                             return "{\"data\":{\"Page\":{\"media\":[" +
@@ -895,7 +897,7 @@ namespace TachiMeowmiLauncher
                         }
                         if (url.Contains("api.jikan.moe"))
                         {
-                            sawJikanUrl = url;
+                            Interlocked.Exchange(ref sawJikanUrl, url);
                             return "{\"data\":{\"mal_id\":2,\"score\":8.72,\"scored_by\":54000,\"url\":\"https://myanimelist.net/manga/2\"}}";
                         }
                         if (url.Contains("api.mangaupdates.com"))
@@ -926,6 +928,10 @@ namespace TachiMeowmiLauncher
                         errors.Add("ReviewScoreService lookup missing one or more site entries");
                     if (sData.ContainsKey("review") && sData["review"] != null)
                         errors.Add("ReviewScoreService review should be null when includeReview=false");
+                    if (!sData.ContainsKey("reviewFetched") || !(sData["reviewFetched"] is bool) || (bool)sData["reviewFetched"])
+                        errors.Add("ReviewScoreService reviewFetched should be false when includeReview=false");
+                    if (!sData.ContainsKey("partial") || !(sData["partial"] is bool) || (bool)sData["partial"])
+                        errors.Add("ReviewScoreService partial should be false when all hosts succeed");
                 }
 
                 // Cache hit without review should NOT hit transport again
@@ -942,23 +948,34 @@ namespace TachiMeowmiLauncher
                 Dictionary<string, object> revObj = srData != null && srData.ContainsKey("review") ? srData["review"] as Dictionary<string, object> : null;
                 if (revObj == null || Convert.ToString(revObj["summary"]).IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0)
                     errors.Add("ReviewScoreService review missing or spoiler not stripped");
+                if (srData == null || !srData.ContainsKey("reviewFetched") || !(srData["reviewFetched"] is bool) || !(bool)srData["reviewFetched"])
+                    errors.Add("ReviewScoreService reviewFetched should be true when includeReview=true");
 
                 // Verify disk cache persistence with a fresh instance
                 int diskTestCalls = 0;
                 ReviewScoreService reloadedScores = new ReviewScoreService(
                     scoreCachePath,
-                    delegate(string method, string url, string body) { diskTestCalls++; return "{}"; },
+                    delegate(string method, string url, string body) { Interlocked.Increment(ref diskTestCalls); return "{}"; },
                     true,
                     null);
                 Dictionary<string, object> sFromDisk = reloadedScores.Lookup("Berserk", null, 0, 0, 0, true);
                 if (diskTestCalls != 0 || !(sFromDisk["ok"] is bool) || !(bool)sFromDisk["ok"])
                     errors.Add("ReviewScoreService should load 7-day cache from disk");
 
-                // (4) Partial failure (Jikan fails) still returns AniList + MU cleanly
+                // forceRefresh=true MUST bypass cache even when reviewFetched=true
+                int callsBeforeForce = scoreCalls;
+                Dictionary<string, object> sForced = mockScores.Lookup("Berserk", null, 0, 0, 0, true, null, null, true);
+                if (scoreCalls <= callsBeforeForce || !(sForced["ok"] is bool) || !(bool)sForced["ok"])
+                    errors.Add("ReviewScoreService forceRefresh=true should bypass fresh cache");
+
+                // (4) Partial failure (Jikan fails) still returns AniList + MU cleanly and caches partial entry
+                ReviewScoreService.ResetCircuitBreakers();
+                int partialCalls = 0;
                 ReviewScoreService partialScores = new ReviewScoreService(
                     Path.Combine(scoreTempDir, "partial-cache.json"),
                     delegate(string method, string url, string body)
                     {
+                        Interlocked.Increment(ref partialCalls);
                         if (url.Contains("graphql.anilist.co"))
                         {
                             return "{\"data\":{\"Media\":{\"id\":1,\"averageScore\":80,\"popularity\":500,\"siteUrl\":\"https://anilist.co/manga/1\"}}}";
@@ -988,13 +1005,18 @@ namespace TachiMeowmiLauncher
                     double pAvg = Convert.ToDouble(pData["averageScore"], CultureInfo.InvariantCulture);
                     if (Math.Abs(pAvg - 8.5) > 0.001)
                         errors.Add("ReviewScoreService partial average expected 8.5, got " + pAvg.ToString(CultureInfo.InvariantCulture));
+                    if (!pData.ContainsKey("partial") || !(pData["partial"] is bool) || !(bool)pData["partial"])
+                        errors.Add("ReviewScoreService partial should be true when Jikan fails");
                 }
 
-                // (5) Unrelated title rejection & zero/unrated -> null averageScore
+                // (5) Unrelated title rejection & zero/unrated -> null averageScore (and cached!)
+                ReviewScoreService.ResetCircuitBreakers();
+                int rejectCalls = 0;
                 ReviewScoreService rejectScores = new ReviewScoreService(
                     Path.Combine(scoreTempDir, "reject-cache.json"),
                     delegate(string method, string url, string body)
                     {
+                        Interlocked.Increment(ref rejectCalls);
                         if (url.Contains("graphql.anilist.co"))
                         {
                             return "{\"data\":{\"Page\":{\"media\":[{\"id\":1,\"averageScore\":0,\"meanScore\":0,\"title\":{\"english\":\"Berserk of Gluttony\"}}]}}}";
@@ -1007,11 +1029,15 @@ namespace TachiMeowmiLauncher
                         {
                             return "{\"results\":[{\"record\":{\"series_id\":8,\"title\":\"Berserk\",\"bayesian_rating\":0,\"rating_votes\":0}}]}";
                         }
+                        if (url.Contains("api.mangadex.org/manga?"))
+                        {
+                            return "{\"data\":[{\"id\":\"22222222-2222-4222-8222-222222222222\",\"attributes\":{\"title\":{\"en\":\"Berserk of Gluttony\"},\"altTitles\":[],\"links\":{}}}]}";
+                        }
                         return "{}";
                     },
                     true,
                     null);
-                Dictionary<string, object> rRes = rejectScores.Lookup("Berserk", null, 0, 0, 0, false);
+                Dictionary<string, object> rRes = rejectScores.Lookup("Berserk", null, 0, 0, 0, true);
                 Dictionary<string, object> rData = rRes.ContainsKey("data") ? rRes["data"] as Dictionary<string, object> : null;
                 Dictionary<string, object> rSites = rData != null ? rData["sites"] as Dictionary<string, object> : null;
                 if (!(rRes["ok"] is bool) || !(bool)rRes["ok"] || rData == null ||
@@ -1019,9 +1045,171 @@ namespace TachiMeowmiLauncher
                 {
                     errors.Add("ReviewScoreService should reject unrelated titles and return null averageScore for unrated works");
                 }
+                int rejectCallsAfterFirst = rejectCalls;
+                rejectScores.Lookup("Berserk", null, 0, 0, 0, true);
+                if (rejectCalls != rejectCallsAfterFirst)
+                    errors.Add("ReviewScoreService should cache checked-unrated titles with reviewFetched=true");
+                rejectScores.Lookup("Berserk", null, 0, 0, 0, true, null, null, true);
+                if (rejectCalls <= rejectCallsAfterFirst)
+                    errors.Add("ReviewScoreService forceRefresh=true should re-fetch unrated cached titles");
+
+                // (6) MangaDex UUID extraction, base-36 MU link decoding, strict match, cross-site linking & 4-site average
+                string sampleMdUuid = "32d76d19-8a05-4db0-9fc2-e0b0648fe9d0";
+                if (ReviewScoreService.ExtractMangaDexUuid(sampleMdUuid.ToUpperInvariant(), null) != sampleMdUuid)
+                    errors.Add("ExtractMangaDexUuid failed on raw uppercase UUID");
+                if (ReviewScoreService.ExtractMangaDexUuid(null, "https://mangadex.org/title/" + sampleMdUuid + "/solo-leveling") != sampleMdUuid)
+                    errors.Add("ExtractMangaDexUuid failed on /title/<uuid> URL");
+                if (ReviewScoreService.ExtractMangaDexUuid(null, "https://mangadex.org/manga/" + sampleMdUuid + "?tab=art") != sampleMdUuid)
+                    errors.Add("ExtractMangaDexUuid failed on /manga/<uuid> URL");
+                if (ReviewScoreService.ExtractMangaDexUuid("not-a-uuid", "https://example.com/123") != null)
+                    errors.Add("ExtractMangaDexUuid should return null for invalid input");
+
+                long parsedMuDec;
+                long parsedMuB36;
+                long parsedMuBad;
+                if (!ReviewScoreService.TryParseMangaUpdatesLinkId("123456", out parsedMuDec) || parsedMuDec != 123456L)
+                    errors.Add("TryParseMangaUpdatesLinkId failed on decimal ID");
+                if (!ReviewScoreService.TryParseMangaUpdatesLinkId("6852zo6", out parsedMuB36) || parsedMuB36 != 13552961046L)
+                    errors.Add("TryParseMangaUpdatesLinkId failed on base-36 slug 6852zo6, got " + parsedMuB36);
+                if (ReviewScoreService.TryParseMangaUpdatesLinkId("bad-slug!", out parsedMuBad))
+                    errors.Add("TryParseMangaUpdatesLinkId should reject non-alphanumeric slug");
+
+                ReviewScoreService.ResetCircuitBreakers();
+                int mdAniCalls = 0;
+                bool sawAniIdRetry = false;
+                bool sawMdDiscoveredMal = false;
+                bool sawMdDiscoveredMu = false;
+                ReviewScoreService mdCrossScores = new ReviewScoreService(
+                    Path.Combine(scoreTempDir, "md-cross-cache.json"),
+                    delegate(string method, string url, string body)
+                    {
+                        if (url.Contains("api.mangadex.org/manga?"))
+                        {
+                            return "{\"data\":[" +
+                                "{\"id\":\"99999999-9999-4999-8999-999999999999\",\"attributes\":{\"title\":{\"en\":\"Solo Leveling: Ragnarok\"},\"altTitles\":[],\"links\":{}}}," +
+                                "{\"id\":\"" + sampleMdUuid + "\",\"attributes\":{\"title\":{\"en\":\"Solo Leveling\"},\"altTitles\":[{\"ja-ro\":\"Na Honjaman Level Up\"}],\"links\":{\"al\":\"105398\",\"mal\":\"121496\",\"mu\":\"6852zo6\"}}}" +
+                                "]}";
+                        }
+                        if (url.Contains("api.mangadex.org/statistics/manga/" + sampleMdUuid))
+                        {
+                            return "{\"statistics\":{\"" + sampleMdUuid + "\":{\"rating\":{\"average\":8.75,\"bayesian\":8.81},\"follows\":4356}}}";
+                        }
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            Interlocked.Increment(ref mdAniCalls);
+                            if (body != null && body.Contains("105398"))
+                            {
+                                sawAniIdRetry = true;
+                                return "{\"data\":{\"Media\":{\"id\":105398,\"idMal\":121496,\"averageScore\":85,\"meanScore\":84,\"popularity\":90000,\"siteUrl\":\"https://anilist.co/manga/105398\",\"title\":{\"english\":\"Solo Leveling\",\"romaji\":\"Na Honjaman Level Up\"},\"synonyms\":[]}}}";
+                            }
+                            return "{\"data\":{\"Page\":{\"media\":[]}}}";
+                        }
+                        if (url.Contains("api.jikan.moe/v4/manga/121496"))
+                        {
+                            sawMdDiscoveredMal = true;
+                            return "{\"data\":{\"mal_id\":121496,\"score\":8.67,\"scored_by\":300000,\"url\":\"https://myanimelist.net/manga/121496\"}}";
+                        }
+                        if (url.Contains("api.mangaupdates.com/v1/series/13552961046"))
+                        {
+                            sawMdDiscoveredMu = true;
+                            return "{\"series_id\":13552961046,\"title\":\"Solo Leveling\",\"bayesian_rating\":8.44,\"rating_votes\":5000,\"url\":\"https://www.mangaupdates.com/series/6852zo6\"}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    null);
+                Dictionary<string, object> mdRes = mdCrossScores.Lookup("Solo Leveling", null, 0, 0, 0, true);
+                Dictionary<string, object> mdData = mdRes.ContainsKey("data") ? mdRes["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> mdSites = mdData != null ? mdData["sites"] as Dictionary<string, object> : null;
+                if (!(mdRes["ok"] is bool) || !(bool)mdRes["ok"] || mdSites == null || mdSites.Count != 4)
+                {
+                    errors.Add("ReviewScoreService MangaDex cross-linking expected 4 sites");
+                }
+                else
+                {
+                    Dictionary<string, object> mdSite = mdSites["mangadex"] as Dictionary<string, object>;
+                    if (mdSite == null || !(mdSite["remoteId"] is string) || (string)mdSite["remoteId"] != sampleMdUuid)
+                        errors.Add("ReviewScoreService mangadex.remoteId must remain a UUID string");
+                    if (mdSite == null || Math.Abs(Convert.ToDouble(mdSite["score"], CultureInfo.InvariantCulture) - 8.81) > 0.001)
+                        errors.Add("ReviewScoreService mangadex should prefer rating.bayesian=8.81");
+                    double avg4 = Convert.ToDouble(mdData["averageScore"], CultureInfo.InvariantCulture);
+                    double expectedAvg4 = ReviewScoreService.ComputeAverageScore(new double[] { 8.81, 8.5, 8.67, 8.44 }).Value;
+                    if (Math.Abs(avg4 - expectedAvg4) > 0.001)
+                        errors.Add("ReviewScoreService 4-site average mismatch: got " + avg4 + " expected " + expectedAvg4);
+                    if (!sawAniIdRetry || !sawMdDiscoveredMal || !sawMdDiscoveredMu || mdAniCalls != 2)
+                        errors.Add("ReviewScoreService MangaDex cross-linking did not trigger AniList retry/MAL/MU ID lookups");
+                }
+
+                // (7) Circuit breaker: 2 consecutive timeouts open Jikan circuit for 5m while caching partial success
+                ReviewScoreService.ResetCircuitBreakers();
+                DateTime fakeNow = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc);
+                int cbJikanCalls = 0;
+                int cbMdCalls = 0;
+                ReviewScoreService cbScores = new ReviewScoreService(
+                    Path.Combine(scoreTempDir, "cb-cache.json"),
+                    delegate(string method, string url, string body)
+                    {
+                        if (url.Contains("api.jikan.moe"))
+                        {
+                            int n = Interlocked.Increment(ref cbJikanCalls);
+                            if (n <= 2) throw new WebException("Simulated timeout");
+                            return "{\"data\":{\"mal_id\":77,\"score\":8.1,\"scored_by\":1000,\"url\":\"https://myanimelist.net/manga/77\"}}";
+                        }
+                        if (url.Contains("api.mangadex.org/manga/"))
+                        {
+                            Interlocked.Increment(ref cbMdCalls);
+                            return "{\"data\":{\"id\":\"" + sampleMdUuid + "\",\"attributes\":{\"title\":{\"en\":\"Circuit Test\"},\"altTitles\":[],\"links\":{}}}}";
+                        }
+                        if (url.Contains("api.mangadex.org/statistics/manga/"))
+                        {
+                            return "{\"statistics\":{\"" + sampleMdUuid + "\":{\"rating\":{\"bayesian\":8.2},\"follows\":500}}}";
+                        }
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            return "{\"data\":{\"Media\":{\"id\":501,\"averageScore\":80,\"popularity\":900,\"siteUrl\":\"https://anilist.co/manga/501\"}}}";
+                        }
+                        if (url.Contains("api.mangaupdates.com"))
+                        {
+                            return "{\"series_id\":601,\"bayesian_rating\":8.4,\"rating_votes\":200,\"url\":\"https://www.mangaupdates.com/series/601\"}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    delegate { return fakeNow; });
+
+                Dictionary<string, object> cb1 = cbScores.Lookup("CB One", null, 71, 501, 601, true, sampleMdUuid, null, false);
+                Dictionary<string, object> cb2 = cbScores.Lookup("CB Two", null, 72, 501, 601, true, sampleMdUuid, null, false);
+                int jikanAfterOpen = cbJikanCalls;
+                Dictionary<string, object> cb3 = cbScores.Lookup("CB Three", null, 73, 501, 601, true, sampleMdUuid, null, false);
+                Dictionary<string, object> cb3Data = cb3.ContainsKey("data") ? cb3["data"] as Dictionary<string, object> : null;
+                if (jikanAfterOpen != 2 || cbJikanCalls != 2)
+                    errors.Add("Circuit breaker should skip Jikan immediately on 3rd lookup after 2 timeouts, calls=" + cbJikanCalls);
+                if (cb3Data == null || !(cb3Data["partial"] is bool) || !(bool)cb3Data["partial"])
+                    errors.Add("Circuit breaker partial lookup should mark partial=true");
+                Dictionary<string, object> cb3Sites = cb3Data != null ? cb3Data["sites"] as Dictionary<string, object> : null;
+                if (cb3Sites == null || !cb3Sites.ContainsKey("mangadex") || !cb3Sites.ContainsKey("anilist") || cb3Sites.ContainsKey("mal"))
+                    errors.Add("Circuit breaker should keep MangaDex+AniList when Jikan circuit is open");
+
+                // Partial entry MUST be cached and served with 0 extra calls before 24h
+                int mdCallsBeforeCbCache = cbMdCalls;
+                cbScores.Lookup("CB Three", null, 73, 501, 601, true, sampleMdUuid, null, false);
+                if (cbMdCalls != mdCallsBeforeCbCache)
+                    errors.Add("Partial-success lookup should be cached for 24h");
+
+                // After 25h, partial cache expires and circuit cooldown (5m) has elapsed so Jikan recovers
+                fakeNow = fakeNow.AddHours(25);
+                Dictionary<string, object> cb4 = cbScores.Lookup("CB Three", null, 73, 501, 601, true, sampleMdUuid, null, false);
+                Dictionary<string, object> cb4Data = cb4.ContainsKey("data") ? cb4["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> cb4Sites = cb4Data != null ? cb4Data["sites"] as Dictionary<string, object> : null;
+                if (cbJikanCalls != 3 || cb4Data == null || (bool)cb4Data["partial"] || cb4Sites == null || !cb4Sites.ContainsKey("mal"))
+                    errors.Add("Circuit breaker should recover after cooldown and refresh expired 24h partial cache");
+                if (!(cb1["ok"] is bool) || !(bool)cb1["ok"] || !(cb2["ok"] is bool) || !(bool)cb2["ok"])
+                    errors.Add("Circuit breaker initial partial lookups should still return ok=true");
+                ReviewScoreService.ResetCircuitBreakers();
             }
             catch (Exception ex)
             {
+                ReviewScoreService.ResetCircuitBreakers();
                 errors.Add("ReviewScoreService self-test threw: " + ex.Message);
             }
             finally
@@ -11090,16 +11278,21 @@ namespace TachiMeowmiLauncher
     class ReviewScoreService
     {
         private const string UserAgent = "TachiMeowmi-Desktop/1.0";
-        private const int HttpTimeoutMs = 15000;
+        private const int HttpTimeoutMs = 5000;
         private const int AniListRateGapMs = 700;
         private const int MangaUpdatesRateGapMs = 800;
         private const int JikanRateGapMs = 1200;
+        private const int MangaDexRateGapMs = 250;
         private const int MaxRetryAfterSeconds = 2;
 
         public const string AniListEndpoint = "https://graphql.anilist.co";
+        public const string MangaDexApiBase = "https://api.mangadex.org";
         public const int MaxReviewChars = 260;
         public const int MaxCacheEntries = 500;
         public const int SchemaVersion = 1;
+        public const int CircuitBreakerThreshold = 2;
+        public static readonly TimeSpan CircuitBreakerCooldown = TimeSpan.FromMinutes(5);
+        public static readonly TimeSpan PartialCacheTtl = TimeSpan.FromHours(24);
         public static readonly TimeSpan CacheTtl = TimeSpan.FromDays(7);
 
         private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -11109,6 +11302,10 @@ namespace TachiMeowmiLauncher
         private const string AniListReviewField =
             "reviews(sort: RATING_DESC, perPage: 1) { nodes { id summary body(asHtml: false) score rating user { name } siteUrl } }";
 
+        private static readonly Regex RawUuidRegex =
+            new Regex(@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", RegexOptions.Compiled);
+        private static readonly Regex MangaDexUrlUuidRegex =
+            new Regex(@"/(?:title|manga)/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$|\?|#)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex AniListSpoilerRegex =
             new Regex(@"~![\s\S]*?!~", RegexOptions.Compiled);
         private static readonly Regex HtmlLineBreakRegex =
@@ -11130,10 +11327,156 @@ namespace TachiMeowmiLauncher
         private static readonly Dictionary<string, DateTime> NextAllowedUtcByHost =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
+        private class HostCircuitState
+        {
+            public int ConsecutiveFailures;
+            public DateTime OpenUntilUtc;
+        }
+
+        private static readonly object CircuitBreakerLock = new object();
+        private static readonly Dictionary<string, HostCircuitState> CircuitByHost =
+            new Dictionary<string, HostCircuitState>(StringComparer.OrdinalIgnoreCase);
+
+        public static void ResetCircuitBreakers()
+        {
+            lock (CircuitBreakerLock)
+            {
+                CircuitByHost.Clear();
+            }
+        }
+
+        private static bool IsHostCircuitOpen(string host, DateTime nowUtc)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            lock (CircuitBreakerLock)
+            {
+                HostCircuitState state;
+                if (!CircuitByHost.TryGetValue(host, out state)) return false;
+                if (state.OpenUntilUtc > nowUtc) return true;
+                if (state.OpenUntilUtc != DateTime.MinValue)
+                {
+                    state.OpenUntilUtc = DateTime.MinValue;
+                    state.ConsecutiveFailures = 0;
+                }
+                return false;
+            }
+        }
+
+        private static void RecordHostSuccess(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return;
+            lock (CircuitBreakerLock)
+            {
+                HostCircuitState state;
+                if (CircuitByHost.TryGetValue(host, out state))
+                {
+                    state.ConsecutiveFailures = 0;
+                    state.OpenUntilUtc = DateTime.MinValue;
+                }
+            }
+        }
+
+        private static void RecordHostFailure(string host, DateTime nowUtc)
+        {
+            if (string.IsNullOrEmpty(host)) return;
+            lock (CircuitBreakerLock)
+            {
+                HostCircuitState state;
+                if (!CircuitByHost.TryGetValue(host, out state))
+                {
+                    state = new HostCircuitState();
+                    CircuitByHost[host] = state;
+                }
+                state.ConsecutiveFailures++;
+                if (state.ConsecutiveFailures >= CircuitBreakerThreshold)
+                {
+                    state.OpenUntilUtc = nowUtc.Add(CircuitBreakerCooldown);
+                }
+            }
+        }
+
+        private static string GetUrlHost(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return "";
+            Uri parsed;
+            return Uri.TryCreate(url, UriKind.Absolute, out parsed) ? parsed.Host : "";
+        }
+
+        public static string ExtractMangaDexUuid(string mangadexId, string sourceUrl)
+        {
+            if (!string.IsNullOrWhiteSpace(mangadexId))
+            {
+                string trimmedId = mangadexId.Trim();
+                if (RawUuidRegex.IsMatch(trimmedId))
+                {
+                    return trimmedId.ToLowerInvariant();
+                }
+                Match idUrlMatch = MangaDexUrlUuidRegex.Match(trimmedId);
+                if (idUrlMatch.Success)
+                {
+                    return idUrlMatch.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(sourceUrl))
+            {
+                Match urlMatch = MangaDexUrlUuidRegex.Match(sourceUrl.Trim());
+                if (urlMatch.Success)
+                {
+                    return urlMatch.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+            return null;
+        }
+
+        public static bool TryParseMangaUpdatesLinkId(string raw, out long id)
+        {
+            id = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            bool allDigits = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch < '0' || ch > '9')
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits)
+            {
+                long decVal;
+                if (long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out decVal) && decVal > 0)
+                {
+                    id = decVal;
+                    return true;
+                }
+                return false;
+            }
+
+            long acc = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                int digit;
+                if (ch >= '0' && ch <= '9') digit = ch - '0';
+                else if (ch >= 'a' && ch <= 'z') digit = 10 + (ch - 'a');
+                else if (ch >= 'A' && ch <= 'Z') digit = 10 + (ch - 'A');
+                else return false;
+
+                if (acc > (long.MaxValue - digit) / 36L) return false;
+                acc = acc * 36L + digit;
+            }
+            if (acc <= 0) return false;
+            id = acc;
+            return true;
+        }
+
         private class CachedScoreEntry
         {
             public long UpdatedAtMs;
             public bool HasReviewFetched;
+            public bool Partial;
             public Dictionary<string, object> Data;
         }
 
@@ -11141,10 +11484,16 @@ namespace TachiMeowmiLauncher
         {
             public bool Ok;
             public bool TransientError;
+            public bool CircuitOpen;
+            public bool HasMatched;
             public string Error;
             public Dictionary<string, object> SiteData;
             public Dictionary<string, object> ReviewData;
             public int DiscoveredMalId;
+            public int DiscoveredAniListId;
+            public long DiscoveredMangaUpdatesId;
+            public string DiscoveredMangaDexUuid;
+            public List<string> DiscoveredTitles;
             public double NormalizedScore;
             public bool HasScore;
         }
@@ -11154,7 +11503,6 @@ namespace TachiMeowmiLauncher
         private readonly ReviewScoreHttpTransport transport;
         private readonly bool skipRateLimit;
         private readonly ReviewScoreClock clock;
-        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private bool cacheLoaded;
         private readonly Dictionary<string, CachedScoreEntry> cache =
             new Dictionary<string, CachedScoreEntry>(StringComparer.Ordinal);
@@ -11174,7 +11522,13 @@ namespace TachiMeowmiLauncher
             this.transport = transport;
             this.skipRateLimit = skipRateLimit;
             this.clock = clock;
-            this.serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        private static JavaScriptSerializer CreateSerializer()
+        {
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 8 * 1024 * 1024;
+            return ser;
         }
 
         private DateTime NowUtc()
@@ -11250,6 +11604,28 @@ namespace TachiMeowmiLauncher
             return list;
         }
 
+        private static List<string> MergeQueryTitles(List<string> baseTitles, List<string> extraA, List<string> extraB)
+        {
+            List<string> merged = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AppendUniqueTitles(merged, seen, baseTitles);
+            AppendUniqueTitles(merged, seen, extraA);
+            AppendUniqueTitles(merged, seen, extraB);
+            return merged;
+        }
+
+        private static void AppendUniqueTitles(List<string> target, HashSet<string> seen, List<string> source)
+        {
+            if (source == null) return;
+            for (int i = 0; i < source.Count; i++)
+            {
+                string s = source[i];
+                if (string.IsNullOrWhiteSpace(s)) continue;
+                string trimmed = s.Trim();
+                if (seen.Add(trimmed)) target.Add(trimmed);
+            }
+        }
+
         private static bool MatchesAnyTitle(List<string> queryTitles, List<string> candidateTitles)
         {
             if (queryTitles == null || candidateTitles == null) return false;
@@ -11267,12 +11643,13 @@ namespace TachiMeowmiLauncher
             return false;
         }
 
-        private static string BuildCacheKey(string cleanTitle, int anilistId, int malId, long mangaUpdatesId)
+        private static string BuildCacheKey(string cleanTitle, int anilistId, int malId, long mangaUpdatesId, string mangadexUuid)
         {
             string normTitle = SynopsisService.NormalizeTitleForMatch(cleanTitle);
             return "al:" + anilistId.ToString(CultureInfo.InvariantCulture) +
                 "|mal:" + malId.ToString(CultureInfo.InvariantCulture) +
                 "|mu:" + mangaUpdatesId.ToString(CultureInfo.InvariantCulture) +
+                "|md:" + (mangadexUuid ?? "") +
                 "|t:" + normTitle;
         }
 
@@ -11284,12 +11661,27 @@ namespace TachiMeowmiLauncher
             long mangaUpdatesId,
             bool includeReview)
         {
+            return Lookup(title, alternativeTitles, malId, anilistId, mangaUpdatesId, includeReview, null, null, false);
+        }
+
+        public Dictionary<string, object> Lookup(
+            string title,
+            IEnumerable<string> alternativeTitles,
+            int malId,
+            int anilistId,
+            long mangaUpdatesId,
+            bool includeReview,
+            string mangadexId,
+            string sourceUrl,
+            bool forceRefresh)
+        {
             string cleanTitle = (title ?? "").Trim();
             int safeMalId = malId > 0 ? malId : 0;
             int safeAnilistId = anilistId > 0 ? anilistId : 0;
             long safeMuId = mangaUpdatesId > 0 ? mangaUpdatesId : 0;
+            string safeMdUuid = ExtractMangaDexUuid(mangadexId, sourceUrl) ?? "";
 
-            if (safeAnilistId <= 0 && safeMalId <= 0 && safeMuId <= 0 && cleanTitle.Length == 0)
+            if (safeAnilistId <= 0 && safeMalId <= 0 && safeMuId <= 0 && safeMdUuid.Length == 0 && cleanTitle.Length == 0)
             {
                 Dictionary<string, object> bad = new Dictionary<string, object>();
                 bad["ok"] = false;
@@ -11299,16 +11691,18 @@ namespace TachiMeowmiLauncher
             }
 
             List<string> queryTitles = BuildQueryTitles(cleanTitle, alternativeTitles);
-            string cacheKey = BuildCacheKey(cleanTitle, safeAnilistId, safeMalId, safeMuId);
+            string cacheKey = BuildCacheKey(cleanTitle, safeAnilistId, safeMalId, safeMuId, safeMdUuid);
             long nowMs = NowUnixMs();
-            long ttlMs = (long)CacheTtl.TotalMilliseconds;
 
             lock (cacheLock)
             {
                 EnsureCacheLoadedLocked();
                 CachedScoreEntry cached;
-                if (cache.TryGetValue(cacheKey, out cached))
+                if (!forceRefresh && cache.TryGetValue(cacheKey, out cached))
                 {
+                    long ttlMs = cached.Partial
+                        ? (long)PartialCacheTtl.TotalMilliseconds
+                        : (long)CacheTtl.TotalMilliseconds;
                     bool fresh = (nowMs - cached.UpdatedAtMs) >= 0 && (nowMs - cached.UpdatedAtMs) < ttlMs;
                     if (fresh && (!includeReview || cached.HasReviewFetched) && cached.Data != null)
                     {
@@ -11324,6 +11718,59 @@ namespace TachiMeowmiLauncher
                 }
             }
 
+            // Phase A (parallel): MangaDex metadata + AniList lookup concurrently.
+            Task<SiteFetchResult> mdMetaTask = Task.Run(() => FetchMangaDexMetadata(cleanTitle, queryTitles, safeMdUuid));
+            Task<SiteFetchResult> aniTask = Task.Run(() => FetchAniList(cleanTitle, queryTitles, safeAnilistId, safeMalId, includeReview));
+            Task.WaitAll(mdMetaTask, aniTask);
+
+            SiteFetchResult mdMetaRes = mdMetaTask.Result;
+            SiteFetchResult aniRes = aniTask.Result;
+
+            // Merge discovered IDs and expanded query titles (original + MangaDex + AniList).
+            string matchedMdUuid = mdMetaRes.DiscoveredMangaDexUuid ?? "";
+            int effectiveAniListId = safeAnilistId > 0 ? safeAnilistId : mdMetaRes.DiscoveredAniListId;
+            int effectiveMalId = safeMalId > 0
+                ? safeMalId
+                : (aniRes.DiscoveredMalId > 0 ? aniRes.DiscoveredMalId : mdMetaRes.DiscoveredMalId);
+            long effectiveMuId = safeMuId > 0 ? safeMuId : mdMetaRes.DiscoveredMangaUpdatesId;
+            List<string> expandedTitles = MergeQueryTitles(queryTitles, mdMetaRes.DiscoveredTitles, aniRes.DiscoveredTitles);
+
+            bool shouldRetryAniList = !aniRes.HasMatched &&
+                !aniRes.CircuitOpen &&
+                mdMetaRes.DiscoveredAniListId > 0 &&
+                mdMetaRes.DiscoveredAniListId != safeAnilistId;
+
+            // Phase B (parallel): MangaDex stats + MangaUpdates + Jikan + optional AniList-by-ID retry.
+            List<Task> phaseBTasks = new List<Task>(4);
+            Task<SiteFetchResult> mdStatsTask = null;
+            if (matchedMdUuid.Length > 0)
+            {
+                mdStatsTask = Task.Run(() => FetchMangaDexStats(matchedMdUuid));
+                phaseBTasks.Add(mdStatsTask);
+            }
+            Task<SiteFetchResult> muTask = Task.Run(() => FetchMangaUpdates(cleanTitle, expandedTitles, effectiveMuId));
+            phaseBTasks.Add(muTask);
+            Task<SiteFetchResult> malTask = Task.Run(() => FetchJikan(cleanTitle, expandedTitles, effectiveMalId));
+            phaseBTasks.Add(malTask);
+            Task<SiteFetchResult> aniRetryTask = null;
+            if (shouldRetryAniList)
+            {
+                int retryId = mdMetaRes.DiscoveredAniListId;
+                aniRetryTask = Task.Run(() => FetchAniList(cleanTitle, expandedTitles, retryId, 0, includeReview));
+                phaseBTasks.Add(aniRetryTask);
+            }
+            Task.WaitAll(phaseBTasks.ToArray());
+
+            SiteFetchResult mdStatsRes = mdStatsTask != null ? mdStatsTask.Result : null;
+            SiteFetchResult muRes = muTask.Result;
+            SiteFetchResult malRes = malTask.Result;
+            SiteFetchResult aniRetryRes = aniRetryTask != null ? aniRetryTask.Result : null;
+
+            if (aniRetryRes != null && aniRetryRes.Ok)
+            {
+                aniRes = aniRetryRes;
+            }
+
             int cleanSuccesses = 0;
             bool hadTransientError = false;
             string lastError = "";
@@ -11331,11 +11778,27 @@ namespace TachiMeowmiLauncher
             List<double> normalizedScores = new List<double>();
             Dictionary<string, object> reviewObj = null;
 
-            // (a) AniList (run first so idMal can aid Jikan when caller omitted malId)
-            SiteFetchResult aniRes = FetchAniList(cleanTitle, queryTitles, safeAnilistId, safeMalId, includeReview);
+            // Collect MangaDex metadata + stats
+            if (mdMetaRes.Ok) cleanSuccesses++;
+            else if (!string.IsNullOrEmpty(mdMetaRes.Error)) lastError = mdMetaRes.Error;
+            if (mdMetaRes.TransientError || mdMetaRes.CircuitOpen) hadTransientError = true;
+
+            if (mdStatsRes != null)
+            {
+                if (mdStatsRes.Ok) cleanSuccesses++;
+                else if (!string.IsNullOrEmpty(mdStatsRes.Error)) lastError = mdStatsRes.Error;
+                if (mdStatsRes.TransientError || mdStatsRes.CircuitOpen) hadTransientError = true;
+                if (mdStatsRes.HasScore && mdStatsRes.SiteData != null)
+                {
+                    sites["mangadex"] = mdStatsRes.SiteData;
+                    normalizedScores.Add(mdStatsRes.NormalizedScore);
+                }
+            }
+
+            // Collect AniList
             if (aniRes.Ok) cleanSuccesses++;
             else if (!string.IsNullOrEmpty(aniRes.Error)) lastError = aniRes.Error;
-            if (aniRes.TransientError) hadTransientError = true;
+            if (aniRes.TransientError || aniRes.CircuitOpen) hadTransientError = true;
             if (aniRes.HasScore && aniRes.SiteData != null)
             {
                 sites["anilist"] = aniRes.SiteData;
@@ -11346,23 +11809,20 @@ namespace TachiMeowmiLauncher
                 reviewObj = aniRes.ReviewData;
             }
 
-            // (b) MyAnimeList via Jikan v4
-            int effectiveMalId = safeMalId > 0 ? safeMalId : aniRes.DiscoveredMalId;
-            SiteFetchResult malRes = FetchJikan(cleanTitle, queryTitles, effectiveMalId);
+            // Collect MyAnimeList via Jikan v4
             if (malRes.Ok) cleanSuccesses++;
             else if (!string.IsNullOrEmpty(malRes.Error)) lastError = malRes.Error;
-            if (malRes.TransientError) hadTransientError = true;
+            if (malRes.TransientError || malRes.CircuitOpen) hadTransientError = true;
             if (malRes.HasScore && malRes.SiteData != null)
             {
                 sites["mal"] = malRes.SiteData;
                 normalizedScores.Add(malRes.NormalizedScore);
             }
 
-            // (c) MangaUpdates v1
-            SiteFetchResult muRes = FetchMangaUpdates(cleanTitle, queryTitles, safeMuId);
+            // Collect MangaUpdates v1
             if (muRes.Ok) cleanSuccesses++;
             else if (!string.IsNullOrEmpty(muRes.Error)) lastError = muRes.Error;
-            if (muRes.TransientError) hadTransientError = true;
+            if (muRes.TransientError || muRes.CircuitOpen) hadTransientError = true;
             if (muRes.HasScore && muRes.SiteData != null)
             {
                 sites["mangaupdates"] = muRes.SiteData;
@@ -11384,15 +11844,18 @@ namespace TachiMeowmiLauncher
             Dictionary<string, object> data = new Dictionary<string, object>();
             data["version"] = SchemaVersion;
             data["updatedAt"] = updatedAtMs;
+            data["reviewFetched"] = includeReview;
+            data["partial"] = hadTransientError;
             data["averageScore"] = avgScore.HasValue ? (object)avgScore.Value : null;
             data["sites"] = sites;
             data["review"] = includeReview ? (object)reviewObj : null;
 
-            if (!hadTransientError)
+            // Always cache whenever at least one host succeeded cleanly (even partial or unrated).
+            if (cleanSuccesses > 0)
             {
                 lock (cacheLock)
                 {
-                    StoreCacheEntryLocked(cacheKey, updatedAtMs, includeReview, data);
+                    StoreCacheEntryLocked(cacheKey, updatedAtMs, includeReview, hadTransientError, data);
                 }
             }
 
@@ -11400,6 +11863,167 @@ namespace TachiMeowmiLauncher
             okPayload["ok"] = true;
             okPayload["data"] = CloneData(data, includeReview);
             return okPayload;
+        }
+
+        private SiteFetchResult FetchMangaDexMetadata(string cleanTitle, List<string> queryTitles, string mangadexUuid)
+        {
+            SiteFetchResult res = new SiteFetchResult();
+            bool hasUuid = !string.IsNullOrEmpty(mangadexUuid);
+            if (!hasUuid && cleanTitle.Length == 0)
+            {
+                res.Ok = true;
+                return res;
+            }
+
+            try
+            {
+                string url = hasUuid
+                    ? (MangaDexApiBase + "/manga/" + Uri.EscapeDataString(mangadexUuid))
+                    : (MangaDexApiBase + "/manga?title=" + Uri.EscapeDataString(cleanTitle) +
+                        "&limit=5&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic");
+
+                bool transientErr;
+                bool circuitOpen;
+                string httpErr;
+                Dictionary<string, object> root = HttpGetJson(url, out transientErr, out circuitOpen, out httpErr);
+                if (root == null)
+                {
+                    res.TransientError = transientErr;
+                    res.CircuitOpen = circuitOpen;
+                    res.Error = httpErr;
+                    if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                    return res;
+                }
+
+                Dictionary<string, object> matched = null;
+                if (hasUuid)
+                {
+                    matched = GetDict(root, "data");
+                }
+                else if (root.ContainsKey("data") && root["data"] is System.Collections.IEnumerable)
+                {
+                    foreach (object itemObj in (System.Collections.IEnumerable)root["data"])
+                    {
+                        Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                        if (item == null) continue;
+                        List<string> candidates = ExtractMangaDexCandidateTitles(item, false);
+                        if (MatchesAnyTitle(queryTitles, candidates))
+                        {
+                            matched = item;
+                            break;
+                        }
+                    }
+                }
+
+                res.Ok = true;
+                if (matched == null) return res;
+
+                string rawId = GetDictString(matched, "id").Trim();
+                string normalizedUuid = ExtractMangaDexUuid(rawId, null) ?? (hasUuid ? mangadexUuid : null);
+                if (string.IsNullOrEmpty(normalizedUuid)) return res;
+
+                res.HasMatched = true;
+                res.DiscoveredMangaDexUuid = normalizedUuid;
+                res.DiscoveredTitles = ExtractMangaDexCandidateTitles(matched, true);
+
+                Dictionary<string, object> attrs = GetDict(matched, "attributes");
+                Dictionary<string, object> links = attrs != null ? GetDict(attrs, "links") : null;
+                if (links != null)
+                {
+                    int alId;
+                    if (int.TryParse(GetDictString(links, "al").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out alId) && alId > 0)
+                    {
+                        res.DiscoveredAniListId = alId;
+                    }
+                    int malId;
+                    if (int.TryParse(GetDictString(links, "mal").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out malId) && malId > 0)
+                    {
+                        res.DiscoveredMalId = malId;
+                    }
+                    long muId;
+                    if (TryParseMangaUpdatesLinkId(GetDictString(links, "mu"), out muId) && muId > 0)
+                    {
+                        res.DiscoveredMangaUpdatesId = muId;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                res.TransientError = true;
+                res.Error = "MangaDex metadata lookup failed: " + ex.Message;
+            }
+            return res;
+        }
+
+        private SiteFetchResult FetchMangaDexStats(string uuid)
+        {
+            SiteFetchResult res = new SiteFetchResult();
+            if (string.IsNullOrEmpty(uuid))
+            {
+                res.Ok = true;
+                return res;
+            }
+
+            try
+            {
+                string url = MangaDexApiBase + "/statistics/manga/" + Uri.EscapeDataString(uuid);
+                bool transientErr;
+                bool circuitOpen;
+                string httpErr;
+                Dictionary<string, object> root = HttpGetJson(url, out transientErr, out circuitOpen, out httpErr);
+                if (root == null)
+                {
+                    res.TransientError = transientErr;
+                    res.CircuitOpen = circuitOpen;
+                    res.Error = httpErr;
+                    if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                    return res;
+                }
+
+                res.Ok = true;
+                Dictionary<string, object> statsMap = GetDict(root, "statistics");
+                if (statsMap == null) return res;
+
+                Dictionary<string, object> entry = GetDict(statsMap, uuid);
+                if (entry == null)
+                {
+                    foreach (KeyValuePair<string, object> kv in statsMap)
+                    {
+                        if (string.Equals(kv.Key, uuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            entry = kv.Value as Dictionary<string, object>;
+                            break;
+                        }
+                    }
+                }
+                if (entry == null) return res;
+
+                Dictionary<string, object> rating = GetDict(entry, "rating");
+                if (rating == null) return res;
+
+                double rawScore = GetDictDouble(rating, "bayesian", 0.0);
+                if (rawScore <= 0.0) rawScore = GetDictDouble(rating, "average", 0.0);
+                if (rawScore <= 0.0) return res;
+
+                long votes = GetDictLong(entry, "follows", 0);
+                double normalized = Math.Round(rawScore, 2, MidpointRounding.AwayFromZero);
+                Dictionary<string, object> site = new Dictionary<string, object>();
+                site["score"] = normalized;
+                site["rawScore"] = rawScore;
+                site["scale"] = 10;
+                site["votes"] = votes > 0 ? votes : 0;
+                site["remoteId"] = uuid;
+                site["url"] = "https://mangadex.org/title/" + uuid;
+                res.SiteData = site;
+                res.NormalizedScore = normalized;
+                res.HasScore = true;
+            }
+            catch (Exception ex)
+            {
+                res.TransientError = true;
+                res.Error = "MangaDex statistics lookup failed: " + ex.Message;
+            }
+            return res;
         }
 
         private SiteFetchResult FetchAniList(
@@ -11443,11 +12067,13 @@ namespace TachiMeowmiLauncher
                 reqBody["variables"] = vars;
 
                 bool transientErr;
+                bool circuitOpen;
                 string httpErr;
-                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody, out transientErr, out httpErr);
+                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody, out transientErr, out circuitOpen, out httpErr);
                 if (root == null)
                 {
                     res.TransientError = transientErr;
+                    res.CircuitOpen = circuitOpen;
                     res.Error = httpErr;
                     if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
                     return res;
@@ -11481,9 +12107,18 @@ namespace TachiMeowmiLauncher
                 res.Ok = true;
                 if (matched == null) return res;
 
+                res.HasMatched = true;
                 long id = GetDictLong(matched, "id", 0);
                 int idMal = GetDictInt(matched, "idMal", 0);
                 if (idMal > 0) res.DiscoveredMalId = idMal;
+                Dictionary<string, object> aniTitleObj = GetDict(matched, "title");
+                if (aniTitleObj != null)
+                {
+                    List<string> discTitles = new List<string>();
+                    AddIfNonEmpty(discTitles, GetDictString(aniTitleObj, "english"));
+                    AddIfNonEmpty(discTitles, GetDictString(aniTitleObj, "romaji"));
+                    res.DiscoveredTitles = discTitles;
+                }
 
                 double rawScore = GetDictDouble(matched, "averageScore", 0.0);
                 if (rawScore <= 0.0) rawScore = GetDictDouble(matched, "meanScore", 0.0);
@@ -11571,11 +12206,13 @@ namespace TachiMeowmiLauncher
                     : ("https://api.jikan.moe/v4/manga?q=" + Uri.EscapeDataString(cleanTitle) + "&limit=5");
 
                 bool transientErr;
+                bool circuitOpen;
                 string httpErr;
-                Dictionary<string, object> root = HttpGetJson(url, out transientErr, out httpErr);
+                Dictionary<string, object> root = HttpGetJson(url, out transientErr, out circuitOpen, out httpErr);
                 if (root == null)
                 {
                     res.TransientError = transientErr;
+                    res.CircuitOpen = circuitOpen;
                     res.Error = httpErr;
                     if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
                     return res;
@@ -11604,6 +12241,7 @@ namespace TachiMeowmiLauncher
                 res.Ok = true;
                 if (matched == null) return res;
 
+                res.HasMatched = true;
                 double rawScore = GetDictDouble(matched, "score", 0.0);
                 if (rawScore <= 0.0) return res;
 
@@ -11647,16 +12285,18 @@ namespace TachiMeowmiLauncher
             try
             {
                 bool transientErr;
+                bool circuitOpen;
                 string httpErr;
                 Dictionary<string, object> matched = null;
 
                 if (mangaUpdatesId > 0)
                 {
                     string url = "https://api.mangaupdates.com/v1/series/" + mangaUpdatesId.ToString(CultureInfo.InvariantCulture);
-                    matched = HttpGetJson(url, out transientErr, out httpErr);
+                    matched = HttpGetJson(url, out transientErr, out circuitOpen, out httpErr);
                     if (matched == null)
                     {
                         res.TransientError = transientErr;
+                        res.CircuitOpen = circuitOpen;
                         res.Error = httpErr;
                         if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
                         return res;
@@ -11671,10 +12311,12 @@ namespace TachiMeowmiLauncher
                         "https://api.mangaupdates.com/v1/series/search",
                         reqBody,
                         out transientErr,
+                        out circuitOpen,
                         out httpErr);
                     if (root == null)
                     {
                         res.TransientError = transientErr;
+                        res.CircuitOpen = circuitOpen;
                         res.Error = httpErr;
                         if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
                         return res;
@@ -11700,6 +12342,7 @@ namespace TachiMeowmiLauncher
                 res.Ok = true;
                 if (matched == null) return res;
 
+                res.HasMatched = true;
                 double rawScore = GetDictDouble(matched, "bayesian_rating", 0.0);
                 if (rawScore <= 0.0) return res;
 
@@ -11729,6 +12372,49 @@ namespace TachiMeowmiLauncher
                 res.Error = "MangaUpdates score lookup failed: " + ex.Message;
             }
             return res;
+        }
+
+        private static List<string> ExtractMangaDexCandidateTitles(Dictionary<string, object> manga, bool englishRomajiOnly)
+        {
+            List<string> titles = new List<string>();
+            if (manga == null) return titles;
+            Dictionary<string, object> attrs = GetDict(manga, "attributes");
+            if (attrs == null) return titles;
+
+            Dictionary<string, object> primaryTitle = GetDict(attrs, "title");
+            if (primaryTitle != null)
+            {
+                foreach (KeyValuePair<string, object> kv in primaryTitle)
+                {
+                    if (kv.Value == null) continue;
+                    if (englishRomajiOnly && !IsEnglishOrRomajiLang(kv.Key)) continue;
+                    AddIfNonEmpty(titles, Convert.ToString(kv.Value));
+                }
+            }
+
+            if (attrs.ContainsKey("altTitles") && attrs["altTitles"] is System.Collections.IEnumerable &&
+                !(attrs["altTitles"] is string) && !(attrs["altTitles"] is Dictionary<string, object>))
+            {
+                foreach (object altObj in (System.Collections.IEnumerable)attrs["altTitles"])
+                {
+                    Dictionary<string, object> altDict = altObj as Dictionary<string, object>;
+                    if (altDict == null) continue;
+                    foreach (KeyValuePair<string, object> kv in altDict)
+                    {
+                        if (kv.Value == null) continue;
+                        if (englishRomajiOnly && !IsEnglishOrRomajiLang(kv.Key)) continue;
+                        AddIfNonEmpty(titles, Convert.ToString(kv.Value));
+                    }
+                }
+            }
+            return titles;
+        }
+
+        private static bool IsEnglishOrRomajiLang(string lang)
+        {
+            if (string.IsNullOrEmpty(lang)) return false;
+            string l = lang.Trim().ToLowerInvariant();
+            return l == "en" || l == "ja-ro" || l == "ko-ro" || l == "zh-ro" || l.StartsWith("en-");
         }
 
         private static List<string> ExtractAniListCandidateTitles(Dictionary<string, object> media)
@@ -11798,22 +12484,28 @@ namespace TachiMeowmiLauncher
             {
                 string raw = File.ReadAllText(cachePath, Encoding.UTF8);
                 if (string.IsNullOrWhiteSpace(raw)) return;
-                Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                Dictionary<string, object> root = CreateSerializer().Deserialize<Dictionary<string, object>>(raw);
                 Dictionary<string, object> entries = GetDict(root, "entries");
                 if (entries == null) return;
                 long nowMs = NowUnixMs();
-                long ttlMs = (long)CacheTtl.TotalMilliseconds;
                 foreach (KeyValuePair<string, object> kv in entries)
                 {
                     Dictionary<string, object> eDict = kv.Value as Dictionary<string, object>;
                     if (eDict == null) continue;
                     Dictionary<string, object> data = GetDict(eDict, "data");
                     if (data == null) continue;
+                    bool isPartial = eDict.ContainsKey("partial")
+                        ? GetDictBool(eDict, "partial")
+                        : GetDictBool(data, "partial");
+                    long ttlMs = isPartial
+                        ? (long)PartialCacheTtl.TotalMilliseconds
+                        : (long)CacheTtl.TotalMilliseconds;
                     long updatedAtMs = GetDictLong(eDict, "updatedAtMs", GetDictLong(data, "updatedAt", 0));
                     if (updatedAtMs <= 0 || (nowMs - updatedAtMs) >= ttlMs) continue;
                     CachedScoreEntry entry = new CachedScoreEntry();
                     entry.UpdatedAtMs = updatedAtMs;
                     entry.HasReviewFetched = GetDictBool(eDict, "hasReviewFetched");
+                    entry.Partial = isPartial;
                     entry.Data = data;
                     cache[kv.Key] = entry;
                 }
@@ -11824,10 +12516,14 @@ namespace TachiMeowmiLauncher
             }
         }
 
-        private void StoreCacheEntryLocked(string key, long updatedAtMs, bool hasReviewFetched, Dictionary<string, object> data)
+        private void StoreCacheEntryLocked(
+            string key,
+            long updatedAtMs,
+            bool hasReviewFetched,
+            bool partial,
+            Dictionary<string, object> data)
         {
             EnsureCacheLoadedLocked();
-            long ttlMs = (long)CacheTtl.TotalMilliseconds;
             if (cache.Count >= MaxCacheEntries && !cache.ContainsKey(key))
             {
                 List<string> expired = new List<string>();
@@ -11835,7 +12531,10 @@ namespace TachiMeowmiLauncher
                 long oldestMs = long.MaxValue;
                 foreach (KeyValuePair<string, CachedScoreEntry> kv in cache)
                 {
-                    if ((updatedAtMs - kv.Value.UpdatedAtMs) >= ttlMs)
+                    long entryTtlMs = kv.Value.Partial
+                        ? (long)PartialCacheTtl.TotalMilliseconds
+                        : (long)CacheTtl.TotalMilliseconds;
+                    if ((updatedAtMs - kv.Value.UpdatedAtMs) >= entryTtlMs)
                     {
                         expired.Add(kv.Key);
                     }
@@ -11865,6 +12564,7 @@ namespace TachiMeowmiLauncher
             CachedScoreEntry entry = new CachedScoreEntry();
             entry.UpdatedAtMs = updatedAtMs;
             entry.HasReviewFetched = hasReviewFetched;
+            entry.Partial = partial;
             entry.Data = CloneData(data, true);
             cache[key] = entry;
 
@@ -11876,13 +12576,14 @@ namespace TachiMeowmiLauncher
                     Dictionary<string, object> item = new Dictionary<string, object>();
                     item["updatedAtMs"] = kv.Value.UpdatedAtMs;
                     item["hasReviewFetched"] = kv.Value.HasReviewFetched;
+                    item["partial"] = kv.Value.Partial;
                     item["data"] = kv.Value.Data;
                     serializedEntries[kv.Key] = item;
                 }
                 Dictionary<string, object> root = new Dictionary<string, object>();
                 root["version"] = SchemaVersion;
                 root["entries"] = serializedEntries;
-                BridgeHelper.AtomicWriteText(cachePath, serializer.Serialize(root));
+                BridgeHelper.AtomicWriteText(cachePath, CreateSerializer().Serialize(root));
             }
             catch
             {
@@ -11896,6 +12597,8 @@ namespace TachiMeowmiLauncher
             if (src == null) return copy;
             copy["version"] = GetDictInt(src, "version", SchemaVersion);
             copy["updatedAt"] = GetDictLong(src, "updatedAt", 0);
+            copy["reviewFetched"] = GetDictBool(src, "reviewFetched");
+            copy["partial"] = GetDictBool(src, "partial");
             copy["averageScore"] = src.ContainsKey("averageScore") ? src["averageScore"] : null;
 
             Dictionary<string, object> sitesCopy = new Dictionary<string, object>();
@@ -11927,13 +12630,13 @@ namespace TachiMeowmiLauncher
         private void WaitForHostRateLimit(string url)
         {
             if (skipRateLimit || string.IsNullOrEmpty(url)) return;
-            Uri parsed;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed)) return;
-            string host = parsed.Host;
+            string host = GetUrlHost(url);
+            if (string.IsNullOrEmpty(host)) return;
             int gapMs = 800;
             if (string.Equals(host, "graphql.anilist.co", StringComparison.OrdinalIgnoreCase)) gapMs = AniListRateGapMs;
             else if (string.Equals(host, "api.mangaupdates.com", StringComparison.OrdinalIgnoreCase)) gapMs = MangaUpdatesRateGapMs;
             else if (string.Equals(host, "api.jikan.moe", StringComparison.OrdinalIgnoreCase)) gapMs = JikanRateGapMs;
+            else if (string.Equals(host, "api.mangadex.org", StringComparison.OrdinalIgnoreCase)) gapMs = MangaDexRateGapMs;
 
             int waitMs = 0;
             lock (HostRateLock)
@@ -11953,21 +12656,37 @@ namespace TachiMeowmiLauncher
             if (waitMs > 0) Thread.Sleep(waitMs);
         }
 
-        private Dictionary<string, object> HttpGetJson(string url, out bool transientError, out string error)
+        private Dictionary<string, object> HttpGetJson(string url, out bool transientError, out bool circuitOpen, out string error)
         {
-            return SendJsonRequest("GET", url, null, out transientError, out error);
+            return SendJsonRequest("GET", url, null, out transientError, out circuitOpen, out error);
         }
 
-        private Dictionary<string, object> HttpPostJson(string url, object bodyObj, out bool transientError, out string error)
+        private Dictionary<string, object> HttpPostJson(string url, object bodyObj, out bool transientError, out bool circuitOpen, out string error)
         {
-            string jsonBody = serializer.Serialize(bodyObj);
-            return SendJsonRequest("POST", url, jsonBody, out transientError, out error);
+            string jsonBody = CreateSerializer().Serialize(bodyObj);
+            return SendJsonRequest("POST", url, jsonBody, out transientError, out circuitOpen, out error);
         }
 
-        private Dictionary<string, object> SendJsonRequest(string method, string url, string jsonBody, out bool transientError, out string error)
+        private Dictionary<string, object> SendJsonRequest(
+            string method,
+            string url,
+            string jsonBody,
+            out bool transientError,
+            out bool circuitOpen,
+            out string error)
         {
             transientError = false;
+            circuitOpen = false;
             error = null;
+            string host = GetUrlHost(url);
+
+            if (IsHostCircuitOpen(host, NowUtc()))
+            {
+                transientError = true;
+                circuitOpen = true;
+                error = "Upstream host circuit open during cooldown.";
+                return null;
+            }
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
@@ -12004,8 +12723,9 @@ namespace TachiMeowmiLauncher
                             raw = sr.ReadToEnd();
                         }
                     }
+                    RecordHostSuccess(host);
                     if (string.IsNullOrWhiteSpace(raw)) return null;
-                    return serializer.Deserialize<Dictionary<string, object>>(raw);
+                    return CreateSerializer().Deserialize<Dictionary<string, object>>(raw);
                 }
                 catch (WebException ex)
                 {
@@ -12015,6 +12735,7 @@ namespace TachiMeowmiLauncher
                         int status = (int)hresp.StatusCode;
                         if (status == 404)
                         {
+                            RecordHostSuccess(host);
                             return null;
                         }
                         if (status == 429)
@@ -12028,10 +12749,22 @@ namespace TachiMeowmiLauncher
                                 Thread.Sleep(retrySec * 1000);
                                 continue;
                             }
+                            RecordHostFailure(host, NowUtc());
                             transientError = true;
                             error = "HTTP 429 rate limited.";
                             return null;
                         }
+                        if (status >= 500)
+                        {
+                            RecordHostFailure(host, NowUtc());
+                            transientError = true;
+                            error = "HTTP " + status.ToString(CultureInfo.InvariantCulture) + " upstream error.";
+                            return null;
+                        }
+                    }
+                    else
+                    {
+                        RecordHostFailure(host, NowUtc());
                     }
                     transientError = true;
                     error = ex.Message;
@@ -12039,6 +12772,7 @@ namespace TachiMeowmiLauncher
                 }
                 catch (Exception ex)
                 {
+                    RecordHostFailure(host, NowUtc());
                     transientError = true;
                     error = ex.Message;
                     return null;
@@ -12986,14 +13720,25 @@ namespace TachiMeowmiLauncher
                 int malId = ParsePositiveInt(body, "malId");
                 int anilistId = ParsePositiveInt(body, "anilistId");
                 long mangaUpdatesId = ParsePositiveLong(body, "mangaUpdatesId");
+                string mangadexId = body.ContainsKey("mangadexId") && body["mangadexId"] != null
+                    ? Convert.ToString(body["mangadexId"]).Trim() : "";
+                string sourceUrl = body.ContainsKey("sourceUrl") && body["sourceUrl"] != null
+                    ? Convert.ToString(body["sourceUrl"]).Trim() : "";
                 bool includeReview = false;
                 if (body.ContainsKey("includeReview") && body["includeReview"] != null)
                 {
                     if (body["includeReview"] is bool) includeReview = (bool)body["includeReview"];
                     else bool.TryParse(Convert.ToString(body["includeReview"], CultureInfo.InvariantCulture), out includeReview);
                 }
+                bool forceRefresh = false;
+                if (body.ContainsKey("forceRefresh") && body["forceRefresh"] != null)
+                {
+                    if (body["forceRefresh"] is bool) forceRefresh = (bool)body["forceRefresh"];
+                    else bool.TryParse(Convert.ToString(body["forceRefresh"], CultureInfo.InvariantCulture), out forceRefresh);
+                }
 
-                if (anilistId <= 0 && malId <= 0 && mangaUpdatesId <= 0 && string.IsNullOrWhiteSpace(title))
+                string mangadexUuid = ReviewScoreService.ExtractMangaDexUuid(mangadexId, sourceUrl) ?? "";
+                if (anilistId <= 0 && malId <= 0 && mangaUpdatesId <= 0 && mangadexUuid.Length == 0 && string.IsNullOrWhiteSpace(title))
                 {
                     WriteError(resp, 400, "INVALID_REQUEST", "Expected 'title' or at least one tracker ID.");
                     return;
@@ -13005,7 +13750,10 @@ namespace TachiMeowmiLauncher
                     malId,
                     anilistId,
                     mangaUpdatesId,
-                    includeReview);
+                    includeReview,
+                    mangadexId,
+                    sourceUrl,
+                    forceRefresh);
                 bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
                 int statusCode = ok ? 200 : 502;
                 WriteJson(resp, statusCode, lookupRes);

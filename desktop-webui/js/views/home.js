@@ -31,6 +31,7 @@ import {
     writeSmartShelves,
 } from '../smart-shelves.js';
 import {
+    classifyLibraryScoreCoverage,
     fetchAndCacheMangaScores,
     formatScoreBadge,
     getMangaReviewScores,
@@ -819,6 +820,7 @@ export async function renderHomeView(container, params = {}) {
                     return res !== 0 ? res : cmpTitle(a, b);
                 }
                 case 'reviewAvg':
+                case 'reviewMangadex':
                 case 'reviewAnilist':
                 case 'reviewMal':
                 case 'reviewMu': {
@@ -1491,45 +1493,56 @@ export async function renderHomeView(container, params = {}) {
             bar.innerHTML = '';
             return;
         }
-        const siteKey = reviewSortSiteKey(sortBy);
         const visibleList = getFilteredAndSorted();
-        const total = visibleList.length;
-        const scored = visibleList.filter((m) => getReviewScoreValue(m, siteKey) !== null).length;
-        const missing = visibleList.filter((m) => getMangaReviewScores(m) === null).length;
-        if (!scoresFetchState && (total === 0 || missing === 0)) {
+        const coverage = classifyLibraryScoreCoverage(visibleList);
+        if (!scoresFetchState && (coverage.total === 0 || (coverage.unchecked === 0 && coverage.checkedUnrated === 0))) {
             bar.hidden = true;
             bar.innerHTML = '';
             return;
         }
         bar.hidden = false;
-        const statusText = scoresFetchState
-            ? `Fetching review scores ${scoresFetchState.done} / ${scoresFetchState.total} (${scoresFetchState.updated} updated)...`
-            : `${scored} / ${total} scored · ${missing} missing`;
+        let statusText = '';
+        let actionHtml = '';
+        if (scoresFetchState) {
+            const label = scoresFetchState.forceRefresh ? 'Retrying unrated scores' : 'Fetching review scores';
+            statusText = `${label} ${scoresFetchState.done} / ${scoresFetchState.total} (${scoresFetchState.updated} updated)...`;
+            actionHtml = '<button type="button" class="btn-ghost" id="home-scores-cancel-btn">Cancel</button>';
+        } else if (coverage.unchecked > 0) {
+            statusText = `${coverage.scored} / ${coverage.total} scored · ${coverage.unchecked} unchecked`;
+            actionHtml = '<button type="button" class="btn-secondary" id="home-scores-fetch-btn">Fetch missing scores</button>';
+        } else {
+            statusText = `${coverage.scored} / ${coverage.total} scored · ${coverage.checkedUnrated} unrated`;
+            actionHtml = '<button type="button" class="btn-ghost" id="home-scores-retry-btn">Retry unrated</button>';
+        }
         bar.innerHTML = `
           <div class="home-scores-bar-info tnum">
             <span>${store.escapeHtml(statusText)}</span>
           </div>
           <div class="home-scores-bar-actions">
-            ${scoresFetchState
-                ? '<button type="button" class="btn-ghost" id="home-scores-cancel-btn">Cancel</button>'
-                : `<button type="button" class="btn-secondary" id="home-scores-fetch-btn">Fetch review scores</button>`}
+            ${actionHtml}
           </div>`;
         bar.querySelector('#home-scores-fetch-btn')?.addEventListener('click', async () => {
             if (!vaultAvailable) {
                 const ok = await ensureVaultAvailable();
                 if (!ok || destroyed) return;
             }
-            const ids = getFilteredAndSorted()
-                .filter((m) => getMangaReviewScores(m) === null)
-                .map((m) => Number(m.id));
-            void runFetchReviewScores(ids);
+            const { uncheckedIds } = classifyLibraryScoreCoverage(getFilteredAndSorted());
+            void runFetchReviewScores(uncheckedIds, { forceRefresh: false });
+        });
+        bar.querySelector('#home-scores-retry-btn')?.addEventListener('click', async () => {
+            if (!vaultAvailable) {
+                const ok = await ensureVaultAvailable();
+                if (!ok || destroyed) return;
+            }
+            const { unratedIds } = classifyLibraryScoreCoverage(getFilteredAndSorted());
+            void runFetchReviewScores(unratedIds, { forceRefresh: true });
         });
         bar.querySelector('#home-scores-cancel-btn')?.addEventListener('click', () => {
             cancelScoresFetch();
         });
     }
 
-    async function runFetchReviewScores(rawIds) {
+    async function runFetchReviewScores(rawIds, { forceRefresh = false } = {}) {
         if (scoresFetchState || destroyed) return;
         if (!vaultAvailable) {
             const ok = await ensureVaultAvailable();
@@ -1538,43 +1551,68 @@ export async function renderHomeView(container, params = {}) {
         const ids = sanitizeTargetIds(rawIds);
         if (ids.length === 0) return;
 
-        scoresFetchState = { done: 0, total: ids.length, updated: 0, cancelled: false };
+        const state = {
+            done: 0,
+            total: ids.length,
+            updated: 0,
+            cancelled: false,
+            forceRefresh: Boolean(forceRefresh),
+        };
+        scoresFetchState = state;
         updateScoresBar();
 
         let offlineStopped = false;
-        try {
-            for (const id of ids) {
-                if (destroyed || scoresFetchState?.cancelled) break;
+        let nextIdx = 0;
+        const CONCURRENCY = 2;
+
+        async function worker() {
+            while (!destroyed && !state.cancelled && !offlineStopped) {
+                const idx = nextIdx;
+                if (idx >= ids.length) break;
+                nextIdx += 1;
+                const id = ids[idx];
+
                 // Re-check Vault availability and visibility before every external score lookup.
                 if (!vaultAvailable || !getVisibleIdSet().has(id)) {
-                    scoresFetchState.done += 1;
+                    state.done += 1;
+                    updateScoresBar();
                     continue;
                 }
                 const target = mangas.find((m) => Number(m.id) === id);
                 if (!target) {
-                    scoresFetchState.done += 1;
+                    state.done += 1;
+                    updateScoresBar();
                     continue;
                 }
-                const res = await fetchAndCacheMangaScores(target, { includeReview: false, saveMeta: true });
-                if (destroyed || scoresFetchState?.cancelled) break;
+                const res = await fetchAndCacheMangaScores(target, {
+                    includeReview: false,
+                    saveMeta: true,
+                    forceRefresh: state.forceRefresh,
+                });
+                if (destroyed || state.cancelled) break;
                 if (res?.offline) {
                     offlineStopped = true;
                     break;
                 }
                 if (res?.ok && res?.data) {
-                    scoresFetchState.updated += 1;
+                    state.updated += 1;
                 }
-                scoresFetchState.done += 1;
+                state.done += 1;
                 updateScoresBar();
                 updateGrid();
             }
+        }
+
+        try {
+            const workerCount = Math.min(CONCURRENCY, ids.length);
+            await Promise.all(Array.from({ length: workerCount }, () => worker()));
             if (!destroyed) {
                 if (offlineStopped) {
                     store.showToast('Review score lookup needs TachiMeowmi.exe running.', 'warning');
-                } else if (scoresFetchState.cancelled) {
-                    store.showToast(`Score fetch cancelled (${scoresFetchState.done} / ${scoresFetchState.total}, ${scoresFetchState.updated} updated).`, 'info');
+                } else if (state.cancelled) {
+                    store.showToast(`Score fetch cancelled (${state.done} / ${state.total}, ${state.updated} updated).`, 'info');
                 } else {
-                    store.showToast(`Fetched review scores for ${scoresFetchState.updated} of ${scoresFetchState.total} series.`, scoresFetchState.updated > 0 ? 'success' : 'info');
+                    store.showToast(`Fetched review scores for ${state.updated} of ${state.total} series.`, state.updated > 0 ? 'success' : 'info');
                 }
             }
         } finally {
@@ -1596,7 +1634,7 @@ export async function renderHomeView(container, params = {}) {
         btn.textContent = enabled ? 'Preview: On' : 'Preview: Off';
     }
 
-    function buildHoverPreviewHtml(manga, { scoresLoading = false, synopsisLoading = false } = {}) {
+    function buildHoverPreviewHtml(manga, { scoresLoading = false, scoresEmpty = false, synopsisLoading = false } = {}) {
         const cover = resolveAssetUrl(manga.thumbnailUrl);
         const title = store.escapeHtml(manga.title || 'Untitled');
         const author = store.escapeHtml(manga.author || manga.artist || '');
@@ -1617,6 +1655,9 @@ export async function renderHomeView(container, params = {}) {
         }
         if (scores?.sites?.mangaupdates?.score) {
             scorePills.push(`<span class="hover-preview-pill tnum">MU ${scores.sites.mangaupdates.score.toFixed(1)}</span>`);
+        }
+        if (scores?.sites?.mangadex?.score) {
+            scorePills.push(`<span class="hover-preview-pill tnum">MD ${scores.sites.mangadex.score.toFixed(1)}</span>`);
         }
 
         const review = scores?.review;
@@ -1670,7 +1711,11 @@ export async function renderHomeView(container, params = {}) {
           </div>
           ${scorePills.length > 0
               ? `<div class="hover-preview-scores">${scorePills.join('')}</div>`
-              : (scoresLoading ? '<div class="hover-preview-scores-loading">Loading review scores...</div>' : '')}
+              : (scoresLoading
+                  ? '<div class="hover-preview-scores-loading">Loading review scores...</div>'
+                  : (scores !== null || scoresEmpty
+                      ? '<div class="hover-preview-scores-empty">No review scores found</div>'
+                      : ''))}
           ${reviewHtml}
           <div class="hover-preview-chapter tnum">
             <span>${store.escapeHtml(chapterLine)}</span>
@@ -1719,20 +1764,32 @@ export async function renderHomeView(container, params = {}) {
         hoverAnchorEl = cardEl;
 
         const existingScores = getMangaReviewScores(manga);
-        const needsScoreFetch = vaultAvailable && (!existingScores || !existingScores.review);
+        const needsScoreFetch = vaultAvailable && (!existingScores || !existingScores.reviewFetched);
         const synopsisKey = manga.sourceId && manga.url ? `${manga.sourceId}|${manga.url}` : String(manga.id);
         const cachedSyn = typeof store.getCachedSynopsis === 'function' ? store.getCachedSynopsis(synopsisKey) : null;
         const needsSynopsisFetch = vaultAvailable && !String(manga.description || cachedSyn?.synopsis || '').trim();
+        const hoverState = {
+            scoresLoading: needsScoreFetch,
+            scoresEmpty: false,
+            synopsisLoading: needsSynopsisFetch,
+        };
+
+        const renderActiveHover = () => {
+            if (destroyed || myToken !== hoverToken || hoverMangaId !== mangaId || !hoverPreviewEl) return;
+            if (!vaultAvailable || !getVisibleIdSet().has(mangaId)) {
+                closeHoverPreview();
+                return;
+            }
+            hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, hoverState);
+            positionHoverPreview(hoverPreviewEl, hoverAnchorEl);
+        };
 
         const pop = document.createElement('div');
         pop.className = 'home-hover-preview';
         pop.id = 'home-hover-preview';
         pop.setAttribute('role', 'dialog');
         pop.setAttribute('aria-label', `${manga.title || 'Series'} preview`);
-        pop.innerHTML = buildHoverPreviewHtml(manga, {
-            scoresLoading: needsScoreFetch,
-            synopsisLoading: needsSynopsisFetch,
-        });
+        pop.innerHTML = buildHoverPreviewHtml(manga, hoverState);
 
         pop.addEventListener?.('mouseenter', () => {
             if (hoverCloseTimer !== null) {
@@ -1755,45 +1812,35 @@ export async function renderHomeView(container, params = {}) {
         positionHoverPreview(pop, cardEl);
 
         if (vaultAvailable && needsScoreFetch && getVisibleIdSet().has(mangaId)) {
-            void fetchAndCacheMangaScores(manga, { includeReview: true, saveMeta: true }).then(() => {
-                if (destroyed || myToken !== hoverToken || hoverMangaId !== mangaId || !hoverPreviewEl) return;
-                if (!vaultAvailable || !getVisibleIdSet().has(mangaId)) {
-                    closeHoverPreview();
-                    return;
+            void fetchAndCacheMangaScores(manga, { includeReview: true, saveMeta: true, timeoutMs: 12000 }).then((res) => {
+                hoverState.scoresLoading = false;
+                if (!res?.ok && !res?.offline && !getMangaReviewScores(manga)) {
+                    hoverState.scoresEmpty = true;
                 }
-                const hasSyn = Boolean(String(manga.description || (store.getCachedSynopsis?.(synopsisKey)?.synopsis) || '').trim());
-                hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
-                    scoresLoading: false,
-                    synopsisLoading: needsSynopsisFetch && !hasSyn,
-                });
-                positionHoverPreview(hoverPreviewEl, hoverAnchorEl);
-                if (isReviewSortKey(sortBy)) updateGrid();
-            }).catch(() => {});
+                renderActiveHover();
+                if (isReviewSortKey(sortBy) && !destroyed && myToken === hoverToken) updateGrid();
+            }).catch(() => {
+                hoverState.scoresLoading = false;
+                if (!getMangaReviewScores(manga)) {
+                    hoverState.scoresEmpty = true;
+                }
+                renderActiveHover();
+            });
         }
 
         if (vaultAvailable && needsSynopsisFetch && getVisibleIdSet().has(mangaId) && typeof synopsisBridge?.lookup === 'function') {
             const { malId, muId } = extractTrackerIdsFromRecords(manga);
             void synopsisBridge.lookup(manga.title || '', { malId, muId }).then((res) => {
-                if (destroyed || myToken !== hoverToken || hoverMangaId !== mangaId || !hoverPreviewEl) return;
-                if (!vaultAvailable || !getVisibleIdSet().has(mangaId)) {
-                    closeHoverPreview();
-                    return;
-                }
+                hoverState.synopsisLoading = false;
                 const text = String(res?.synopsis || '').trim();
-                if (res?.ok && text) {
+                if (res?.ok && text && vaultAvailable && getVisibleIdSet().has(mangaId)) {
                     store.setCachedSynopsis?.(synopsisKey, { synopsis: text, source: res.source || '' });
-                    hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
-                        scoresLoading: false,
-                        synopsisLoading: false,
-                    });
-                    positionHoverPreview(hoverPreviewEl, hoverAnchorEl);
-                } else {
-                    hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
-                        scoresLoading: false,
-                        synopsisLoading: false,
-                    });
                 }
-            }).catch(() => {});
+                renderActiveHover();
+            }).catch(() => {
+                hoverState.synopsisLoading = false;
+                renderActiveHover();
+            });
         }
     }
 

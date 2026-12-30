@@ -456,6 +456,7 @@ data object LibraryTab : Tab {
                 reviewScoreProgress = state.reviewScoreProgress,
                 hasCachedReviewScores = state.libraryData.reviewScoresMap.isNotEmpty(),
                 onFetchReviewScores = { viewModel.fetchReviewScoresForVisibleLibrary() },
+                onRetryUnratedScores = { viewModel.fetchReviewScoresForVisibleLibrary(retryUnrated = true) },
                 onCancelReviewScoreFetch = viewModel::cancelReviewScoreFetch,
                 onChange = viewModel::changeSmartShelves,
                 onApply = viewModel::applySmartShelf,

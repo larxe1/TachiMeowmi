@@ -47,6 +47,7 @@ import {
     workFromMeta,
 } from '../linked-sources.js';
 import { filterSourcesByLanguage, normalizeLanguageChoice } from '../source-languages.js';
+import { fetchAndCacheMangaScores, getMangaReviewScores } from '../review-scores.js';
 
 const PLAY_ICON = `
 <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
@@ -1952,6 +1953,7 @@ export async function renderMangaView(container, params = {}) {
                             manga.inLibrary = true;
                             store.closeModal();
                             store.showToast('Added to library.', 'success');
+                            triggerBackgroundScoreFetchOnAdd(manga, ids);
                             render();
                         } else {
                             store.closeModal();
@@ -2131,6 +2133,37 @@ export async function renderMangaView(container, params = {}) {
         return !isMangaHiddenByVault({ ...target, categories: manga.categories }, locked);
     }
 
+    function triggerBackgroundScoreFetchOnAdd(addedManga, selectedCategoryIds = []) {
+        if (!addedManga || typeof addedManga !== 'object') return;
+        if (getMangaReviewScores(addedManga)?.reviewFetched) return;
+        void (async () => {
+            const vRes = await vaultBridge.getStatus().catch(() => null);
+            if (
+                !vRes
+                || vRes.ok === false
+                || vRes.offline
+                || vRes.visibilityVerified === false
+                || vRes.vault?.visibilityVerified === false
+                || !vRes.vault
+            ) {
+                return;
+            }
+            const latestVault = vRes.vault;
+            const catIds = Array.isArray(selectedCategoryIds) ? selectedCategoryIds : [];
+            const selectedCats = catIds
+                .map((cid) => categories.find((c) => Number(c?.id) === Number(cid)))
+                .filter(Boolean);
+            const candidate = selectedCats.length > 0
+                ? { ...addedManga, categories: selectedCats }
+                : addedManga;
+            const lockedVault = { ...latestVault, isUnlocked: false };
+            if (isMangaHiddenByVault(candidate, lockedVault)) {
+                return;
+            }
+            await fetchAndCacheMangaScores(addedManga, { includeReview: true, saveMeta: true });
+        })().catch(() => {});
+    }
+
     // Makes `target` the title's library entry: it joins the library with this entry's shelves and
     // tracking. Shelves and tracking are a convenience; the move goes on without them.
     async function carryLibraryEntry(target) {
@@ -2141,6 +2174,7 @@ export async function renderMangaView(container, params = {}) {
         if (shelfIds.length > 0) {
             await api.setMangaCategories(target.id, shelfIds).catch(() => null);
         }
+        triggerBackgroundScoreFetchOnAdd(target, shelfIds);
         const tracked = new Set(getTrackRecords(target).map((rec) => Number(rec.trackerId)));
         for (const rec of getTrackRecords(manga)) {
             if (tracked.has(Number(rec.trackerId)) || !rec.remoteId) continue;

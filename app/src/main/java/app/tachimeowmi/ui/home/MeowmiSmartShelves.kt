@@ -42,6 +42,7 @@ enum class SmartShelfSort {
     REVIEW_ANILIST,
     REVIEW_MAL,
     REVIEW_MANGA_UPDATES,
+    REVIEW_MANGADEX,
     LAST_READ,
     ALPHABETICAL,
     UNREAD_COUNT,
@@ -56,7 +57,8 @@ enum class SmartShelfSort {
         get() = this == REVIEW_AVG ||
             this == REVIEW_ANILIST ||
             this == REVIEW_MAL ||
-            this == REVIEW_MANGA_UPDATES
+            this == REVIEW_MANGA_UPDATES ||
+            this == REVIEW_MANGADEX
 }
 
 @Serializable
@@ -177,6 +179,7 @@ internal fun sortSmartShelfItems(
             SmartShelfSort.REVIEW_ANILIST,
             SmartShelfSort.REVIEW_MAL,
             SmartShelfSort.REVIEW_MANGA_UPDATES,
+            SmartShelfSort.REVIEW_MANGADEX,
             -> compareNullableDouble(
                 MeowmiReviewScoreFetcher.sortScoreFor(scoresByMangaId[a.id], sort),
                 MeowmiReviewScoreFetcher.sortScoreFor(scoresByMangaId[b.id], sort),

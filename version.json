@@ -1,7 +1,7 @@
 {
-  "version": "1.0.29",
-  "build": 34,
+  "version": "1.0.30",
+  "build": 35,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.29: Fixes Smart Shelves and Random selection across Android and PC. Adds Last Updated sorting and review-site score sorting (average, AniList, MyAnimeList, and MangaUpdates) with unrated titles placed last, on-demand Vault-safe score lookups, and an optional Home hover preview. Adds Previous and Next Chapter buttons and a Chapters pill to the Android reader controls, fixes the PC Back history stack loop, and makes Reader Back return to the manga chapter list when opened from Home or other tabs on both Android and PC."
+  "releaseNotes": "TachiMeowmi v1.0.30: Adds MangaDex review scores (MD) with cross-site link matching and 4-site averages across Android and PC. Switches score lookups to parallel requests with a 5-second per-host timeout and circuit breaker, caches partial results for 24 hours and unrated results so hover previews stop looping, fetches only missing scores by default with a Retry unrated option (concurrency 2), and auto-fetches scores in the background when adding non-Vault titles to the library."
 }

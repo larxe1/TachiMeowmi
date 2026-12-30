@@ -192,4 +192,183 @@ class MeowmiReviewScoreFetcherTest {
             nowMs = now,
         ).shouldBeNull()
     }
+
+    @Test
+    fun `partial entries use 24h ttl while full entries use 7d ttl`() {
+        val now = 2_000_000_000L
+        val partialEntry = MangaReviewScores(
+            updatedAt = now,
+            averageScore = 8.4,
+            mangadex = ReviewSiteScore(
+                score = 8.4,
+                rawScore = 8.4,
+                scale = 10,
+                remoteKey = "11111111-2222-3333-4444-555555555555",
+            ),
+            partial = true,
+        )
+        val encodedPartial = MeowmiReviewScoreFetcher.encodeEntry(partialEntry)
+        MeowmiReviewScoreFetcher.decodeEntry(
+            encodedPartial,
+            nowMs = now + MeowmiReviewScoreFetcher.PARTIAL_CACHE_TTL_MS - 1L,
+        ) shouldBe partialEntry
+        MeowmiReviewScoreFetcher.decodeEntry(
+            encodedPartial,
+            nowMs = now + MeowmiReviewScoreFetcher.PARTIAL_CACHE_TTL_MS,
+        ).shouldBeNull()
+
+        val fullEntry = partialEntry.copy(partial = false)
+        val encodedFull = MeowmiReviewScoreFetcher.encodeEntry(fullEntry)
+        MeowmiReviewScoreFetcher.decodeEntry(
+            encodedFull,
+            nowMs = now + MeowmiReviewScoreFetcher.PARTIAL_CACHE_TTL_MS,
+        ) shouldBe fullEntry
+        MeowmiReviewScoreFetcher.decodeEntry(
+            encodedFull,
+            nowMs = now + MeowmiReviewScoreFetcher.CACHE_TTL_MS,
+        ).shouldBeNull()
+    }
+
+    @Test
+    fun `legacy cached json without mangadex or partial deserializes cleanly`() {
+        val legacyJson = """
+            {
+              "version": 1,
+              "updatedAt": 1000,
+              "averageScore": 8.2,
+              "anilist": { "score": 8.2, "rawScore": 82.0, "scale": 100, "remoteId": 42 }
+            }
+        """.trimIndent()
+        val decoded = MeowmiReviewScoreFetcher.decodeEntry(legacyJson)
+        requireNotNull(decoded)
+        decoded.mangadex.shouldBeNull()
+        decoded.partial shouldBe false
+        decoded.anilist?.remoteKey.shouldBeNull()
+    }
+
+    @Test
+    fun `mangadex uuid extraction and base36 mangaupdates link parsing work`() {
+        val uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        MeowmiReviewScoreFetcher.extractMangaDexUuid("https://mangadex.org/title/$uuid/sample-slug") shouldBe uuid
+        MeowmiReviewScoreFetcher.extractMangaDexUuid("/manga/$uuid") shouldBe uuid
+        MeowmiReviewScoreFetcher.extractMangaDexUuid(uuid.uppercase()) shouldBe uuid
+        MeowmiReviewScoreFetcher.extractMangaDexUuid("https://example.com/other/123").shouldBeNull()
+
+        MeowmiReviewScoreFetcher.parseMangaUpdatesLinkId("99999") shouldBe 99999L
+        MeowmiReviewScoreFetcher.parseMangaUpdatesLinkId("6852zo6") shouldBe "6852zo6".toLong(36)
+        MeowmiReviewScoreFetcher.parseMangaUpdatesLinkId("0").shouldBeNull()
+        MeowmiReviewScoreFetcher.parseMangaUpdatesLinkId("bad-id!").shouldBeNull()
+    }
+
+    @Test
+    fun `mangadex metadata stats and 4-site average work cleanly`() {
+        val uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        val searchJson = """
+            {
+              "data": [
+                {
+                  "id": "00000000-0000-0000-0000-000000000000",
+                  "attributes": {
+                    "title": { "en": "Blue Sky: Side Story" },
+                    "altTitles": [],
+                    "links": { "al": "1" }
+                  }
+                },
+                {
+                  "id": "$uuid",
+                  "attributes": {
+                    "title": { "en": "Blue Sky" },
+                    "altTitles": [
+                      { "ko-ro": "Pureun Haneul" },
+                      { "ja": "青い空" }
+                    ],
+                    "links": { "al": "12345", "mal": "678", "mu": "6852zo6" }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val meta = MeowmiReviewScoreFetcher.parseMangaDexMetadataResponse(searchJson, queryTitle = "Blue Sky")
+        requireNotNull(meta)
+        meta.uuid shouldBe uuid
+        meta.anilistId shouldBe 12345L
+        meta.malId shouldBe 678L
+        meta.mangaUpdatesId shouldBe "6852zo6".toLong(36)
+        meta.altTitles shouldBe listOf("Blue Sky", "Pureun Haneul")
+
+        val statsJson = """
+            {
+              "statistics": {
+                "$uuid": {
+                  "rating": { "average": 8.5, "bayesian": 8.81 },
+                  "follows": 4356
+                }
+              }
+            }
+        """.trimIndent()
+        val md = MeowmiReviewScoreFetcher.parseMangaDexStatsResponse(statsJson, uuid)
+        requireNotNull(md)
+        md.score shouldBe 8.81
+        md.votes shouldBe 4356
+        md.remoteKey shouldBe uuid
+        md.remoteId.shouldBeNull()
+        md.url shouldBe "https://mangadex.org/title/$uuid"
+
+        val fallbackStats = """
+            {
+              "statistics": {
+                "$uuid": {
+                  "rating": { "average": 8.15, "bayesian": 0 },
+                  "follows": 120
+                }
+              }
+            }
+        """.trimIndent()
+        MeowmiReviewScoreFetcher.parseMangaDexStatsResponse(fallbackStats, uuid)?.score shouldBe 8.15
+
+        val aniList = ReviewSiteScore(score = 8.0, rawScore = 80.0, scale = 100)
+        val mal = ReviewSiteScore(score = 8.2, rawScore = 8.2, scale = 10)
+        val mu = ReviewSiteScore(score = 8.4, rawScore = 8.4, scale = 10)
+        MeowmiReviewScoreFetcher.normalizeAndAverageScores(aniList, mal, mu, md) shouldBe 8.35
+
+        val scores = MangaReviewScores(
+            updatedAt = 100L,
+            averageScore = 8.35,
+            anilist = aniList,
+            mal = mal,
+            mangaUpdates = mu,
+            mangadex = md,
+        )
+        MeowmiReviewScoreFetcher.sortScoreFor(scores, SmartShelfSort.REVIEW_MANGADEX) shouldBe 8.81
+    }
+
+    @Test
+    fun `circuit breaker opens after two failures resets on success and closes after duration`() {
+        var now = 1_000L
+        val breaker = HostCircuitBreaker(
+            failureThreshold = 2,
+            openDurationMs = 300_000L,
+            nowMs = { now },
+        )
+        val host = "api.jikan.moe"
+
+        breaker.isOpen(host) shouldBe false
+        breaker.recordFailure(host)
+        breaker.isOpen(host) shouldBe false
+
+        // Success resets consecutive count.
+        breaker.recordSuccess(host)
+        breaker.recordFailure(host)
+        breaker.isOpen(host) shouldBe false
+
+        // Second consecutive failure opens circuit for 5 minutes.
+        breaker.recordFailure(host)
+        breaker.isOpen(host) shouldBe true
+
+        now += 299_999L
+        breaker.isOpen(host) shouldBe true
+
+        now += 1L
+        breaker.isOpen(host) shouldBe false
+    }
 }

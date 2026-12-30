@@ -14,13 +14,18 @@ import {
 } from '../js/graphql.js';
 import {
     REVIEW_SCORES_CACHE_KEY,
+    REVIEW_SCORES_PARTIAL_TTL_MS,
     REVIEW_SCORES_TTL_MS,
+    classifyLibraryScoreCoverage,
+    extractMangaDexIdFromManga,
     fetchAndCacheMangaScores,
     formatScoreBadge,
     getMangaReviewScores,
     getReviewScoreValue,
     normalizeReviewScoresData,
+    readCachedReviewScores,
     sanitizeReviewSummary,
+    writeCachedReviewScores,
 } from '../js/review-scores.js';
 import {
     createNavigationHistory,
@@ -32,6 +37,7 @@ import {
 } from '../js/state.js';
 import { readSmartShelves } from '../js/smart-shelves.js';
 import { renderHomeView } from '../js/views/home.js';
+import { renderMangaView } from '../js/views/manga.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webuiRoot = path.resolve(__dirname, '..');
@@ -507,10 +513,10 @@ test('sorting supports lastUpdated, review sites, totalChapters, downloaded, asc
     const s = await createHomeStage(t, { library });
 
     // Confirm shared sort keys include all required values.
-    for (const key of ['lastUpdated', 'lastRead', 'reviewAvg', 'reviewAnilist', 'reviewMal', 'reviewMu', 'title', 'unread', 'added', 'totalChapters', 'downloaded']) {
+    for (const key of ['lastUpdated', 'lastRead', 'reviewAvg', 'reviewMangadex', 'reviewAnilist', 'reviewMal', 'reviewMu', 'title', 'unread', 'added', 'totalChapters', 'downloaded']) {
         assert.ok(VALID_SORT_KEYS.has(key), key);
     }
-    assert.equal(SORT_OPTIONS.length, 11);
+    assert.equal(SORT_OPTIONS.length, 12);
     assert.equal(defaultSortDirection('title'), 'asc');
     assert.equal(defaultSortDirection('lastUpdated'), 'desc');
     assert.equal(normalizeSortDir('invalid', 'title'), 'asc');
@@ -813,10 +819,382 @@ test('review-scores.js, state.js, app.js, reader.js, more.js, and styles.css con
         'js/views/reader.js',
         'js/views/more.js',
         'js/views/home.js',
+        'js/views/manga.js',
         'styles.css',
     ];
     for (const rel of files) {
         const src = fs.readFileSync(path.join(webuiRoot, rel), 'utf8');
         assert.equal(emojiRe.test(src), false, `${rel} must not contain emojis`);
     }
+});
+
+test('reviewMangadex sort, MD badge, UUID remoteId, partial TTL, and scoreBridge forwarding', async (t) => {
+    const storage = createMemoryStorage();
+    const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
+    t.after(() => {
+        if (prev) Object.defineProperty(globalThis, 'localStorage', prev);
+        else delete globalThis.localStorage;
+    });
+
+    const uuidA = '550e8400-e29b-41d4-a716-446655440000';
+    const uuidB = 'a1b2c3d4-e5f6-4a7b-8c9d-0123456789ab';
+
+    assert.equal(extractMangaDexIdFromManga({ url: `/title/${uuidA}/frieren` }), uuidA);
+    assert.equal(extractMangaDexIdFromManga({ realUrl: `https://mangadex.org/manga/${uuidB.toUpperCase()}` }), uuidB);
+    assert.equal(extractMangaDexIdFromManga({ url: '/series/not-a-uuid' }), '');
+
+    const normalized = normalizeReviewScoresData({
+        reviewFetched: true,
+        partial: true,
+        sites: {
+            mangadex: {
+                score: 8.81,
+                rawScore: 8.81,
+                scale: 10,
+                votes: 4356,
+                remoteId: uuidA,
+                url: `https://mangadex.org/title/${uuidA}`,
+            },
+            anilist: { score: 7.6, remoteId: 12345 },
+        },
+    });
+    assert.equal(normalized.sites.mangadex.remoteId, uuidA);
+    assert.equal(normalized.sites.anilist.remoteId, 12345);
+    assert.equal(normalized.reviewFetched, true);
+    assert.equal(normalized.partial, true);
+    assert.deepEqual(formatScoreBadge(normalized, 'reviewMangadex'), {
+        text: 'MD 8.8',
+        title: 'MangaDex score: 8.81 / 10',
+        site: 'mangadex',
+        value: 8.81,
+    });
+
+    // Partial entries expire after 24h; full entries live 7d.
+    const baseTime = 1_700_000_000_000;
+    const partialManga = { id: 91, sourceId: 'md', url: `/title/${uuidA}` };
+    const fullManga = { id: 92, sourceId: 'md', url: `/title/${uuidB}` };
+    writeCachedReviewScores(partialManga, { updatedAt: baseTime, partial: true, sites: { mangadex: { score: 8.5, remoteId: uuidA } } }, baseTime);
+    writeCachedReviewScores(fullManga, { updatedAt: baseTime, partial: false, sites: { mangadex: { score: 9.1, remoteId: uuidB } } }, baseTime);
+    assert.ok(readCachedReviewScores(partialManga, baseTime + REVIEW_SCORES_PARTIAL_TTL_MS - 1));
+    assert.equal(readCachedReviewScores(partialManga, baseTime + REVIEW_SCORES_PARTIAL_TTL_MS + 1), null);
+    assert.ok(readCachedReviewScores(fullManga, baseTime + REVIEW_SCORES_PARTIAL_TTL_MS + 1));
+    assert.equal(readCachedReviewScores(fullManga, baseTime + REVIEW_SCORES_TTL_MS + 1), null);
+
+    // Home sorting puts unrated last in BOTH desc and asc for reviewMangadex.
+    const now = Date.now();
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const library = [
+        { id: 1, title: 'LowMD', meta: meta({ sites: { mangadex: { score: 7.2, remoteId: uuidA } } }) },
+        { id: 2, title: 'HighMD', meta: meta({ sites: { mangadex: { score: 9.4, remoteId: uuidB } } }) },
+        { id: 3, title: 'NoMD', meta: meta({ sites: { anilist: { score: 8.0 } } }) },
+    ];
+    const s = await createHomeStage(t, { library });
+    s.el('#home-sort').value = 'reviewMangadex';
+    s.fire('#home-sort', 'change');
+    assert.deepEqual(s.ids(), ['2', '1', '3']);
+    assert.match(s.el('#home-grid-container').innerHTML, /MD 9\.4/);
+    s.fire('#home-sort-dir');
+    assert.deepEqual(s.ids(), ['1', '2', '3']);
+
+    // scoreBridge.lookup forwards mangadexId, sourceUrl, and forceRefresh.
+    const calls = [];
+    await withMockFetch(async (url, init) => {
+        calls.push({ url, init });
+        if (url.startsWith('/sync-config.json')) {
+            return new Response(JSON.stringify({ apiBase: 'http://127.0.0.1:4568', token: 'tok-md' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, data: { updatedAt: now, reviewFetched: true, sites: {} } }), { status: 200 });
+    }, async () => {
+        await syncBridge.loadConfig(true);
+        calls.length = 0;
+        await scoreBridge.lookup({
+            title: 'Test',
+            mangadexId: uuidA,
+            sourceUrl: `https://mangadex.org/title/${uuidA}`,
+            includeReview: true,
+            forceRefresh: true,
+        });
+        assert.deepEqual(JSON.parse(calls[0].init.body), {
+            title: 'Test',
+            mangadexId: uuidA,
+            sourceUrl: `https://mangadex.org/title/${uuidA}`,
+            includeReview: true,
+            forceRefresh: true,
+        });
+    });
+});
+
+test('hover preview does not re-fetch when reviewFetched is true even with null review and 0 sites', async (t) => {
+    let lookupCalls = 0;
+    t.mock.method(scoreBridge, 'lookup', async () => {
+        lookupCalls += 1;
+        return {
+            ok: true,
+            data: {
+                version: 1,
+                updatedAt: Date.now(),
+                reviewFetched: true,
+                partial: false,
+                averageScore: null,
+                sites: {},
+                review: null,
+            },
+        };
+    });
+    t.mock.method(synopsisBridge, 'lookup', async () => ({ ok: false }));
+
+    const library = [{
+        id: 55,
+        title: 'Obscure Indie',
+        sourceId: '1',
+        url: '/m/55',
+        description: 'Already has a description.',
+        meta: [],
+    }];
+    const s = await createHomeStage(t, { library });
+    const fakeCard = {
+        dataset: { mangaId: '55' },
+        contains: () => false,
+        getBoundingClientRect: () => ({ left: 100, right: 260, top: 100, bottom: 320 }),
+    };
+    const makeHover = () => {
+        const ev = new Event('mouseover');
+        Object.defineProperty(ev, 'target', {
+            value: { closest: (sel) => (sel === '.manga-card' ? fakeCard : null) },
+        });
+        return ev;
+    };
+
+    // First hover fetches once and settles cleanly on "No review scores found".
+    s.el('#home-grid-container').dispatchEvent(makeHover());
+    await new Promise((r) => setTimeout(r, 340));
+    await s.settle();
+    await s.settle();
+    assert.equal(lookupCalls, 1);
+    const pop1 = s.fakeDoc.getElementById('home-hover-preview');
+    assert.ok(pop1);
+    assert.doesNotMatch(pop1.innerHTML, /Loading review scores/);
+    assert.match(pop1.innerHTML, /No review scores found/);
+
+    // Close and hover again -> MUST NOT re-fetch and MUST NOT show loading!
+    s.fakeWin.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+    s.el('#home-grid-container').dispatchEvent(makeHover());
+    await new Promise((r) => setTimeout(r, 340));
+    await s.settle();
+    assert.equal(lookupCalls, 1);
+    const pop2 = s.fakeDoc.getElementById('home-hover-preview');
+    assert.ok(pop2);
+    assert.doesNotMatch(pop2.innerHTML, /Loading review scores/);
+    assert.match(pop2.innerHTML, /No review scores found/);
+});
+
+test('missing-only batch fetch skips scored & checked-unrated, Retry unrated sends forceRefresh, and concurrency is 2', async (t) => {
+    const now = Date.now();
+    const meta = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const library = [
+        { id: 1, title: 'Scored', sourceId: '1', url: '/1', meta: meta({ averageScore: 8.5, sites: { anilist: { score: 8.5 } } }) },
+        { id: 2, title: 'CheckedUnrated', sourceId: '1', url: '/2', meta: meta({ averageScore: null, reviewFetched: true, sites: {} }) },
+        { id: 3, title: 'UncheckedA', sourceId: '1', url: '/3', meta: [] },
+        { id: 4, title: 'UncheckedB', sourceId: '1', url: '/4', meta: [] },
+        { id: 5, title: 'UncheckedC', sourceId: '1', url: '/5', meta: [] },
+    ];
+
+    const cov = classifyLibraryScoreCoverage(library, now);
+    assert.deepEqual(cov, {
+        total: 5,
+        scored: 1,
+        checkedUnrated: 1,
+        unchecked: 3,
+        uncheckedIds: [3, 4, 5],
+        unratedIds: [2],
+    });
+
+    let active = 0;
+    let maxActive = 0;
+    const calls = [];
+    t.mock.method(scoreBridge, 'lookup', async (payload) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        calls.push({ title: payload.title, forceRefresh: Boolean(payload.forceRefresh) });
+        await new Promise((r) => setTimeout(r, 15));
+        active -= 1;
+        return {
+            ok: true,
+            data: {
+                version: 1,
+                updatedAt: Date.now(),
+                reviewFetched: false,
+                partial: false,
+                averageScore: payload.title === 'UncheckedA' ? 8.2 : null,
+                sites: payload.title === 'UncheckedA' ? { anilist: { score: 8.2 } } : {},
+            },
+        };
+    });
+
+    const s = await createHomeStage(t, { library });
+    s.el('#home-sort').value = 'reviewAvg';
+    s.fire('#home-sort', 'change');
+    assert.match(s.el('#home-scores-bar').innerHTML, /1 \/ 5 scored · 3 unchecked/);
+    assert.match(s.el('#home-scores-bar').innerHTML, /Fetch missing scores/);
+
+    s.fire('#home-scores-fetch-btn');
+    await new Promise((r) => setTimeout(r, 120));
+    await s.settle();
+
+    // Only UncheckedA, UncheckedB, UncheckedC were fetched (skipped Scored & CheckedUnrated), with concurrency 2.
+    assert.equal(maxActive, 2);
+    assert.deepEqual(calls.map((c) => c.title).sort(), ['UncheckedA', 'UncheckedB', 'UncheckedC']);
+    assert.ok(calls.every((c) => c.forceRefresh === false));
+
+    // Now unchecked === 0 and checkedUnrated === 3 -> bar shows Retry unrated.
+    assert.equal(s.el('#home-scores-bar').hidden, false);
+    assert.match(s.el('#home-scores-bar').innerHTML, /2 \/ 5 scored · 3 unrated/);
+    assert.match(s.el('#home-scores-bar').innerHTML, /Retry unrated/);
+
+    calls.length = 0;
+    s.fire('#home-scores-retry-btn');
+    await new Promise((r) => setTimeout(r, 120));
+    await s.settle();
+
+    assert.deepEqual(calls.map((c) => c.title).sort(), ['CheckedUnrated', 'UncheckedB', 'UncheckedC']);
+    assert.ok(calls.every((c) => c.forceRefresh === true));
+});
+
+test('fetchAndCacheMangaScores honors safety timeout without hanging forever', async (t) => {
+    const storage = createMemoryStorage();
+    const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
+    t.after(() => {
+        if (prev) Object.defineProperty(globalThis, 'localStorage', prev);
+        else delete globalThis.localStorage;
+    });
+
+    t.mock.method(scoreBridge, 'lookup', () => new Promise(() => {}));
+    const res = await fetchAndCacheMangaScores(
+        { id: 88, sourceId: '1', url: '/hang', title: 'Slow Series', meta: [] },
+        { includeReview: true, saveMeta: false, timeoutMs: 25 },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.data, null);
+});
+
+test('manga.js Add to Library auto-fetches scores for public series and skips Vault-hidden series', async (t) => {
+    const storage = createMemoryStorage();
+    const prev = {
+        window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
+        document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+        localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
+    };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+    Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: Object.assign(new EventTarget(), { getElementById: () => null, createElement: () => makeFakeElement('div', { _byId: new Map() }) }),
+    });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
+    t.after(() => {
+        for (const [k, desc] of Object.entries(prev)) {
+            if (desc) Object.defineProperty(globalThis, k, desc);
+            else delete globalThis[k];
+        }
+    });
+
+    const scoreCalls = [];
+    t.mock.method(scoreBridge, 'lookup', async (payload) => {
+        scoreCalls.push(payload);
+        return { ok: true, data: { version: 1, updatedAt: Date.now(), reviewFetched: true, sites: { anilist: { score: 8.4 } } } };
+    });
+    t.mock.method(api, 'getTrackers', async () => []);
+    t.mock.method(api, 'getCategories', async () => [
+        { id: 1, name: 'Public Shelf' },
+        { id: 2, name: 'Vault Shelf' },
+    ]);
+    t.mock.method(api, 'setMangaCategories', async () => ({ categories: { nodes: [] } }));
+    t.mock.method(api, 'updateManga', async () => ({}));
+    t.mock.method(api, 'saveMangaReviewScores', async () => ({}));
+    t.mock.method(syncBridge, 'getStatus', async () => ({ available: false }));
+    t.mock.method(store, 'getAppSettings', () => ({ incognitoMode: false, downloadedOnly: false }));
+    t.mock.method(store, 'showToast', () => {});
+    t.mock.method(store, 'closeModal', () => {});
+
+    let modalEl = null;
+    let checkedIds = [];
+    t.mock.method(store, 'openModal', (_html, onBind) => {
+        const nodes = new Map();
+        const get = (sel) => {
+            if (!nodes.has(sel)) {
+                nodes.set(sel, Object.assign(new EventTarget(), {
+                    disabled: false,
+                    hidden: false,
+                    value: '',
+                    focus() {},
+                }));
+            }
+            return nodes.get(sel);
+        };
+        modalEl = {
+            querySelector: get,
+            querySelectorAll: (sel) => (sel === 'input[name="catIds"]:checked' ? checkedIds.map((v) => ({ value: String(v) })) : []),
+        };
+        onBind?.(modalEl, () => {});
+    });
+
+    const runAdd = async ({ manga, vault, pickCatIds }) => {
+        t.mock.method(api, 'getManga', async () => manga);
+        t.mock.method(vaultBridge, 'getStatus', async () => ({ ok: true, vault }));
+        const elements = new Map();
+        const get = (sel) => {
+            if (!elements.has(sel)) {
+                elements.set(sel, Object.assign(new EventTarget(), {
+                    dataset: {},
+                    innerHTML: '',
+                    hidden: false,
+                    disabled: false,
+                    querySelector: get,
+                    querySelectorAll: () => [],
+                    classList: { toggle() {}, add() {}, remove() {} },
+                }));
+            }
+            return elements.get(sel);
+        };
+        const root = get('root');
+        const cleanup = await renderMangaView(root, { id: manga.id });
+        const settle = () => new Promise((r) => setImmediate(r));
+        await settle();
+        await settle();
+        checkedIds = pickCatIds;
+        get('#manga-library-btn').dispatchEvent(new Event('click'));
+        modalEl.querySelector('#cat-assign-form').dispatchEvent(new Event('submit'));
+        await settle();
+        await settle();
+        await settle();
+        cleanup();
+    };
+
+    // Public series added to Public Shelf -> triggers background score lookup.
+    await runAdd({
+        manga: { id: 101, title: 'Public Add', sourceId: '1', url: '/pub-101', initialized: true, inLibrary: false, meta: [], categories: { nodes: [] }, chapters: { nodes: [] } },
+        vault: { enabled: true, hasPin: true, isUnlocked: false, hiddenCategoryNames: ['Vault Shelf'], hiddenMangaKeys: [] },
+        pickCatIds: [1],
+    });
+    assert.equal(scoreCalls.length, 1);
+    assert.equal(scoreCalls[0].title, 'Public Add');
+    assert.equal(scoreCalls[0].includeReview, true);
+
+    // Vault-hidden manga key even when Vault is unlocked -> MUST skip background score lookup!
+    await runAdd({
+        manga: { id: 102, title: 'Secret Add', sourceId: '9', url: '/secret-102', initialized: true, inLibrary: false, meta: [], categories: { nodes: [] }, chapters: { nodes: [] } },
+        vault: { enabled: true, hasPin: true, isUnlocked: true, hiddenCategoryNames: ['Vault Shelf'], hiddenMangaKeys: ['9|/secret-102'] },
+        pickCatIds: [1],
+    });
+    assert.equal(scoreCalls.length, 1);
+
+    // Public manga added to Vault Shelf while unlocked -> MUST skip background score lookup!
+    await runAdd({
+        manga: { id: 103, title: 'Into Vault Shelf', sourceId: '1', url: '/pub-103', initialized: true, inLibrary: false, meta: [], categories: { nodes: [] }, chapters: { nodes: [] } },
+        vault: { enabled: true, hasPin: true, isUnlocked: true, hiddenCategoryNames: ['Vault Shelf'], hiddenMangaKeys: [] },
+        pickCatIds: [2],
+    });
+    assert.equal(scoreCalls.length, 1);
 });

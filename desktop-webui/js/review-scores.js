@@ -1,18 +1,21 @@
-// TachiMeowmi Desktop v2 — Review Site Scores & Local Cache (AniList, MAL, MangaUpdates)
+// TachiMeowmi Desktop v2 — Review Site Scores & Local Cache (MangaDex, AniList, MAL, MangaUpdates)
 
 import { REVIEW_SCORES_META_KEY, api, scoreBridge } from './graphql.js';
 
 export const REVIEW_SCORES_CACHE_KEY = 'tachimeowmi.reviewScoresCache.v1';
 export const REVIEW_SCORES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const REVIEW_SCORES_PARTIAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const REVIEW_SCORES_MAX_ENTRIES = 500;
 
-const VALID_SITES = ['anilist', 'mal', 'mangaupdates'];
+const VALID_SITES = ['mangadex', 'anilist', 'mal', 'mangaupdates'];
 const REVIEW_SORT_SITE_MAP = Object.freeze({
     reviewAvg: 'average',
+    reviewMangadex: 'mangadex',
     reviewAnilist: 'anilist',
     reviewMal: 'mal',
     reviewMu: 'mangaupdates',
 });
+const MANGADEX_UUID_RE = /\/(?:title|manga)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
 
 const inFlightLookups = new Map();
 
@@ -45,12 +48,24 @@ function normalizeSiteEntry(entry) {
     const rawScore = Number(entry.rawScore);
     const scale = Number(entry.scale);
     const votes = Number(entry.votes);
-    const remoteId = Number(entry.remoteId);
     const out = { score };
     if (Number.isFinite(rawScore) && rawScore > 0) out.rawScore = round2(rawScore);
     if (Number.isFinite(scale) && scale > 0) out.scale = Math.trunc(scale);
     if (Number.isFinite(votes) && votes > 0) out.votes = Math.trunc(votes);
-    if (Number.isFinite(remoteId) && remoteId > 0) out.remoteId = Math.trunc(remoteId);
+    if (typeof entry.remoteId === 'string') {
+        const trimmedId = entry.remoteId.trim();
+        if (trimmedId && trimmedId !== '0') {
+            if (/^\d+$/.test(trimmedId)) {
+                const numId = Number(trimmedId);
+                if (Number.isFinite(numId) && numId > 0) out.remoteId = Math.trunc(numId);
+            } else {
+                out.remoteId = trimmedId;
+            }
+        }
+    } else {
+        const remoteId = Number(entry.remoteId);
+        if (Number.isFinite(remoteId) && remoteId > 0) out.remoteId = Math.trunc(remoteId);
+    }
     if (typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url.trim())) {
         out.url = entry.url.trim();
     }
@@ -117,6 +132,8 @@ export function normalizeReviewScoresData(raw) {
     return {
         version: 1,
         updatedAt,
+        reviewFetched: Boolean(raw.reviewFetched),
+        partial: Boolean(raw.partial),
         averageScore,
         sites,
         review,
@@ -167,6 +184,10 @@ function writeCacheMap(map) {
     }
 }
 
+function ttlForScoresEntry(entry) {
+    return entry?.partial ? REVIEW_SCORES_PARTIAL_TTL_MS : REVIEW_SCORES_TTL_MS;
+}
+
 export function readCachedReviewScores(manga, now = Date.now()) {
     const key = getReviewScoresCacheKey(manga);
     if (!key) return null;
@@ -175,7 +196,7 @@ export function readCachedReviewScores(manga, now = Date.now()) {
     if (!entry || typeof entry !== 'object') return null;
     const normalized = normalizeReviewScoresData(entry);
     if (!normalized) return null;
-    if (now - normalized.updatedAt > REVIEW_SCORES_TTL_MS) return null;
+    if (now - normalized.updatedAt > ttlForScoresEntry(normalized)) return null;
     return normalized;
 }
 
@@ -188,7 +209,7 @@ export function writeCachedReviewScores(manga, data, now = Date.now()) {
     const keys = Object.keys(cache);
     for (const k of keys) {
         const ts = Number(cache[k]?.updatedAt) || 0;
-        if (ts > 0 && now - ts > REVIEW_SCORES_TTL_MS) {
+        if (ts > 0 && now - ts > ttlForScoresEntry(cache[k])) {
             delete cache[k];
         }
     }
@@ -210,8 +231,12 @@ export function getMangaReviewScores(manga, now = Date.now()) {
     if (fromMeta && fromCache) {
         const preferred = fromCache.updatedAt > fromMeta.updatedAt ? fromCache : fromMeta;
         const fallback = preferred === fromCache ? fromMeta : fromCache;
+        const reviewFetched = Boolean(preferred.reviewFetched || fallback.reviewFetched);
         if (!preferred.review && fallback.review) {
-            return { ...preferred, review: fallback.review };
+            return { ...preferred, review: fallback.review, reviewFetched };
+        }
+        if (preferred.reviewFetched !== reviewFetched) {
+            return { ...preferred, reviewFetched };
         }
         return preferred;
     }
@@ -253,18 +278,60 @@ export function extractTrackerIdsForScores(manga) {
     return { malId, anilistId, mangaUpdatesId };
 }
 
-export async function fetchAndCacheMangaScores(manga, { includeReview = false, saveMeta = true } = {}) {
+export function extractMangaDexIdFromManga(manga) {
+    if (!manga || typeof manga !== 'object') return '';
+    for (const candidate of [manga.realUrl, manga.url]) {
+        if (typeof candidate !== 'string' || !candidate.trim()) continue;
+        const match = MANGADEX_UUID_RE.exec(candidate.trim());
+        if (match?.[1]) return match[1].toLowerCase();
+    }
+    return '';
+}
+
+export function classifyLibraryScoreCoverage(list, now = Date.now()) {
+    const items = Array.isArray(list) ? list : [];
+    let total = 0;
+    let scored = 0;
+    let checkedUnrated = 0;
+    let unchecked = 0;
+    const uncheckedIds = [];
+    const unratedIds = [];
+    for (const manga of items) {
+        if (!manga || typeof manga !== 'object') continue;
+        total += 1;
+        const record = getMangaReviewScores(manga, now);
+        const id = Number(manga.id);
+        const validId = Number.isFinite(id) && id > 0 ? Math.trunc(id) : 0;
+        if (!record) {
+            unchecked += 1;
+            if (validId) uncheckedIds.push(validId);
+        } else if (normalizePositiveScore(record.averageScore) !== null) {
+            scored += 1;
+        } else {
+            checkedUnrated += 1;
+            if (validId) unratedIds.push(validId);
+        }
+    }
+    return { total, scored, checkedUnrated, unchecked, uncheckedIds, unratedIds };
+}
+
+export async function fetchAndCacheMangaScores(
+    manga,
+    { includeReview = false, saveMeta = true, forceRefresh = false, timeoutMs = 12000 } = {},
+) {
     if (!manga || typeof manga !== 'object') {
         return { ok: false, offline: false, error: 'Missing series data.', data: null };
     }
     const baseKey = getReviewScoresCacheKey(manga);
-    const flightKey = `${baseKey}|r:${includeReview ? 1 : 0}`;
+    const flightKey = `${baseKey}|r:${includeReview ? 1 : 0}|f:${forceRefresh ? 1 : 0}`;
     if (inFlightLookups.has(flightKey)) {
         return inFlightLookups.get(flightKey);
     }
 
     const promise = (async () => {
         const { malId, anilistId, mangaUpdatesId } = extractTrackerIdsForScores(manga);
+        const mangadexId = extractMangaDexIdFromManga(manga);
+        const sourceUrl = String(manga.realUrl || manga.url || '').trim();
         const payload = {
             title: String(manga.title ?? '').trim(),
             includeReview: Boolean(includeReview),
@@ -272,16 +339,41 @@ export async function fetchAndCacheMangaScores(manga, { includeReview = false, s
         if (malId > 0) payload.malId = malId;
         if (anilistId > 0) payload.anilistId = anilistId;
         if (mangaUpdatesId > 0) payload.mangaUpdatesId = mangaUpdatesId;
+        if (mangadexId) payload.mangadexId = mangadexId;
+        if (sourceUrl) payload.sourceUrl = sourceUrl;
+        if (forceRefresh) payload.forceRefresh = true;
 
-        if (!payload.title && !payload.malId && !payload.anilistId && !payload.mangaUpdatesId) {
+        if (!payload.title && !payload.malId && !payload.anilistId && !payload.mangaUpdatesId && !payload.mangadexId) {
             return { ok: false, offline: false, error: 'No title or tracker ID to look up.', data: null };
         }
 
-        const res = await scoreBridge.lookup(payload).catch((err) => ({
-            ok: false,
-            offline: false,
-            error: err?.message || 'Score lookup failed.',
-        }));
+        const safeTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+            ? Math.trunc(Number(timeoutMs))
+            : 12000;
+        let timer = null;
+        let res;
+        try {
+            res = await Promise.race([
+                scoreBridge.lookup(payload).catch((err) => ({
+                    ok: false,
+                    offline: false,
+                    error: err?.message || 'Score lookup failed.',
+                })),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => {
+                        resolve({
+                            ok: false,
+                            offline: false,
+                            timedOut: true,
+                            error: 'Score lookup timed out.',
+                        });
+                    }, safeTimeoutMs);
+                    if (timer && typeof timer.unref === 'function') timer.unref();
+                }),
+            ]);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+        }
         if (!res || res.offline) {
             return {
                 ok: false,
@@ -294,6 +386,7 @@ export async function fetchAndCacheMangaScores(manga, { includeReview = false, s
             return {
                 ok: false,
                 offline: false,
+                timedOut: Boolean(res.timedOut),
                 error: res.error || 'No scores found.',
                 data: null,
             };
@@ -306,14 +399,16 @@ export async function fetchAndCacheMangaScores(manga, { includeReview = false, s
         if (!normalized.review && existing?.review) {
             normalized.review = existing.review;
         }
+        if (includeReview || existing?.reviewFetched) {
+            normalized.reviewFetched = true;
+        }
         writeCachedReviewScores(manga, normalized);
 
-        if (Array.isArray(manga.meta)) {
-            manga.meta = [
-                ...manga.meta.filter((m) => m?.key !== REVIEW_SCORES_META_KEY),
-                { key: REVIEW_SCORES_META_KEY, value: JSON.stringify(normalized) },
-            ];
-        }
+        const existingMeta = Array.isArray(manga.meta) ? manga.meta : [];
+        manga.meta = [
+            ...existingMeta.filter((m) => m?.key !== REVIEW_SCORES_META_KEY),
+            { key: REVIEW_SCORES_META_KEY, value: JSON.stringify(normalized) },
+        ];
 
         if (saveMeta && Number(manga.id) > 0 && typeof api.saveMangaReviewScores === 'function') {
             await api.saveMangaReviewScores(manga.id, normalized).catch(() => null);
@@ -334,7 +429,11 @@ export function formatScoreBadge(scores, sortBy = 'reviewAvg') {
     let value = null;
     let prefix = 'Avg';
     let label = 'Average score';
-    if (siteKey === 'anilist') {
+    if (siteKey === 'mangadex') {
+        value = normalizePositiveScore(scores.sites?.mangadex?.score);
+        prefix = 'MD';
+        label = 'MangaDex score';
+    } else if (siteKey === 'anilist') {
         value = normalizePositiveScore(scores.sites?.anilist?.score);
         prefix = 'AL';
         label = 'AniList score';
