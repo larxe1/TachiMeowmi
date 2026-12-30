@@ -45,7 +45,11 @@ internal fun LibraryCompactGrid(
                     lastModified = manga.coverLastModified,
                 ),
                 coverBadgeStart = {
-                    UnreadBadge(count = libraryItem.badges.unreadCount)
+                    LatestChapterBadge(
+                        unreadCount = libraryItem.badges.unreadCount,
+                        latestChapterNumber = libraryItem.badges.latestChapterNumber,
+                        totalChapters = libraryItem.badges.totalChapters,
+                    )
                 },
                 coverBadgeEnd = {
                     LanguageBadge(

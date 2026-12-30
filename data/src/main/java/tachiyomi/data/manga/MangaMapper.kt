@@ -83,6 +83,7 @@ object MangaMapper {
         lastRead: Instant?,
         bookmarkCount: Double,
         categories: String,
+        latestChapterNumber: Double?,
     ): LibraryManga = LibraryManga(
         manga = mapManga(
             id = id,
@@ -114,6 +115,7 @@ object MangaMapper {
         latestUpload = latestUpload,
         chapterFetchedAt = chapterFetchedAt,
         lastRead = lastRead,
+        latestChapterNumber = latestChapterNumber,
     )
 
     fun mapMangaWithChapterCount(

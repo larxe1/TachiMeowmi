@@ -23,7 +23,8 @@ SELECT
     ELSE (SELECT max(history.read_at) FROM history WHERE history.manga_id = M.id)
     END AS lastRead,
     coalesce(C.bookmarkCount, 0) - coalesce(F.extraBookmark, 0) AS bookmarkCount,
-    coalesce(MC.categories, '0') AS categories
+    coalesce(MC.categories, '0') AS categories,
+    C.latestChapterNumber AS latestChapterNumber
 FROM manga M
 LEFT JOIN (
     SELECT
@@ -32,7 +33,10 @@ LEFT JOIN (
         sum(user_read) AS readCount,
         max(chapter.remote_date_upload) AS latestUpload,
         max(chapter.state_date_fetch) AS fetchedAt,
-        sum(chapter.user_bookmark) AS bookmarkCount
+        sum(chapter.user_bookmark) AS bookmarkCount,
+        max(
+            CASE WHEN chapter.remote_chapter_number >= 0 THEN chapter.remote_chapter_number ELSE NULL END
+        ) AS latestChapterNumber
     FROM chapter
     LEFT JOIN excluded_scanlator
     ON chapter.manga_id = excluded_scanlator.manga_id
@@ -100,5 +104,5 @@ SELECT
     user_favorite_at, user_notes, user_reader_flags, user_chapter_flags,
     state_chapter_last_update, state_chapter_next_update, state_chapter_fetch_interval,
     state_cover_last_modified, state_initialized, totalCount, readCount, latestUpload,
-    chapterFetchedAt, lastRead, bookmarkCount, categories
+    chapterFetchedAt, lastRead, bookmarkCount, categories, latestChapterNumber
 FROM libraryView;

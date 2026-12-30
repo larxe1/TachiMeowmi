@@ -360,6 +360,22 @@ test('failure codes become plain words and never echo what they were given', () 
     assert.equal(new Set(texts).size, codes.length);
     assert.match(mangaDexProblemText('SERVER_ERROR', 503), /503/);
     assert.doesNotMatch(mangaDexProblemText('SERVER_ERROR', '<b>503</b>'), /</);
+    assert.equal(
+        mangaDexProblemText('SERVER_ERROR', 400, 'Invalid request payload'),
+        'MangaDex returned an error (400): Invalid request payload',
+    );
+    const tokenSubMsg = mangaDexProblemText('SERVER_ERROR', 400, 'Invalid token sub format');
+    assert.match(tokenSubMsg, /^MangaDex returned an error \(400\): Invalid token sub format/);
+    assert.match(tokenSubMsg, /known MangaDex issue with newly created personal clients/);
+    assert.match(tokenSubMsg, /signing out and back in/);
+    assert.equal(
+        mangaDexProblemText('SERVER_ERROR', 400, '  Bad\n\tinput  '),
+        'MangaDex returned an error (400): Bad input',
+    );
+    assert.equal(
+        mangaDexProblemText('SERVER_ERROR', null, 'should not appear'),
+        'MangaDex returned an error.',
+    );
     const unknown = mangaDexProblemText('<script>alert(1)</script>');
     assert.equal(unknown, mangaDexProblemText(undefined));
     assert.doesNotMatch(unknown, /script/);

@@ -19,6 +19,7 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.SearchToolbar
 import eu.kanade.tachiyomi.R
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.automirroredrounded.Label
 import mihon.icons.materialsymbols.rounded.FilterList
 import mihon.icons.materialsymbols.rounded.FlipToBack
 import mihon.icons.materialsymbols.rounded.Security
@@ -49,6 +50,9 @@ fun LibraryToolbar(
     isVaultUnlocked: Boolean = false,
     onClickVault: (() -> Unit)? = null,
     onClickFixCovers: (() -> Unit)? = null,
+    onClickSelect: (() -> Unit)? = null,
+    hasActiveTagFilters: Boolean = false,
+    onClickTags: (() -> Unit)? = null,
 ) = when {
     selectedCount > 0 -> LibrarySelectionToolbar(
         selectedCount = selectedCount,
@@ -71,6 +75,9 @@ fun LibraryToolbar(
         isVaultUnlocked = isVaultUnlocked,
         onClickVault = onClickVault,
         onClickFixCovers = onClickFixCovers,
+        onClickSelect = onClickSelect,
+        hasActiveTagFilters = hasActiveTagFilters,
+        onClickTags = onClickTags,
     )
 }
 
@@ -90,6 +97,9 @@ private fun LibraryRegularToolbar(
     isVaultUnlocked: Boolean,
     onClickVault: (() -> Unit)?,
     onClickFixCovers: (() -> Unit)?,
+    onClickSelect: (() -> Unit)?,
+    hasActiveTagFilters: Boolean,
+    onClickTags: (() -> Unit)?,
 ) {
     val pillAlpha = if (isSystemInDarkTheme()) 0.12f else 0.08f
     SearchToolbar(
@@ -119,6 +129,7 @@ private fun LibraryRegularToolbar(
         onChangeSearchQuery = onSearchQueryChange,
         actions = {
             val filterTint = if (hasFilters) MaterialTheme.colorScheme.active else LocalContentColor.current
+            val tagsTint = if (hasActiveTagFilters) MaterialTheme.colorScheme.active else LocalContentColor.current
             val vaultTint = if (isVaultUnlocked) MaterialTheme.colorScheme.primary else LocalContentColor.current
             val vaultTitle = androidStringResource(
                 if (isVaultUnlocked) {
@@ -139,6 +150,16 @@ private fun LibraryRegularToolbar(
                             ),
                         )
                     }
+                    if (onClickTags != null) {
+                        add(
+                            AppBar.Action(
+                                title = stringResource(MR.strings.meowmi_library_action_tags),
+                                icon = MaterialSymbols.AutoMirroredRounded.Label,
+                                iconTint = tagsTint,
+                                onClick = onClickTags,
+                            ),
+                        )
+                    }
                     add(
                         AppBar.Action(
                             title = stringResource(MR.strings.action_filter),
@@ -147,6 +168,14 @@ private fun LibraryRegularToolbar(
                             onClick = onClickFilter,
                         ),
                     )
+                    if (onClickSelect != null) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(MR.strings.meowmi_library_action_select),
+                                onClick = onClickSelect,
+                            ),
+                        )
+                    }
                     if (!isVaultUnlocked) {
                         add(
                             AppBar.OverflowAction(

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, vaultBridge } from '../js/graphql.js';
+import { TRACKER_TAGS_META_KEY, api, vaultBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
 import { compileShelfQuery, readingProgress, readSmartShelves } from '../js/smart-shelves.js';
 import { renderHomeView } from '../js/views/home.js';
@@ -57,6 +57,30 @@ test('Android aliases, single quotes, genre boundaries and local sources', () =>
     assert.ok(matches('downloaded:true', { source: { id: 0 } }));
     assert.equal(matches('downloaded:true', {}), false);
     assert.equal(compileShelfQuery("King's game").structured, false);
+});
+
+test('tag: and genre: match both manga.genre and fetched tracker tags', () => {
+    const tagged = {
+        ...blue,
+        genre: ['Action'],
+        meta: [{
+            key: TRACKER_TAGS_META_KEY,
+            value: JSON.stringify({
+                tags: ['Isekai', 'Reincarnation'],
+                sources: ['AniList', 'MangaUpdates'],
+                updatedAt: 1735536000000,
+            }),
+        }],
+    };
+    assert.ok(matches('tag:isekai', tagged));
+    assert.ok(matches('genre:reincarnation', tagged));
+    assert.ok(matches('tag:action && tag:isekai', tagged));
+    assert.ok(matches('-tag:horror && tag:isekai', tagged));
+    assert.equal(matches('tag:sci-fi', tagged), false);
+    // Corrupt tracker tag metadata degrades cleanly and still matches manga.genre.
+    const corrupt = { ...blue, genre: ['Mystery'], meta: [{ key: TRACKER_TAGS_META_KEY, value: '{bad json' }] };
+    assert.ok(matches('tag:mystery', corrupt));
+    assert.equal(matches('tag:isekai', corrupt), false);
 });
 
 test('AND binds more tightly than OR, groups support negation, invalid or oversized queries stay local', () => {

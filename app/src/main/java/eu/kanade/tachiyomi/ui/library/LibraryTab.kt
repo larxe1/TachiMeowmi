@@ -31,6 +31,7 @@ import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
 import app.tachimeowmi.ui.home.MeowmiShelfBar
 import app.tachimeowmi.ui.home.MeowmiShelfTools
 import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
+import app.tachimeowmi.ui.home.MeowmiTagFilterSheet
 import app.tachimeowmi.ui.home.MeowmiVaultNavigator
 import app.tachimeowmi.ui.home.MeowmiVaultSheet
 import app.tachimeowmi.ui.home.globalLibraryQuery
@@ -102,6 +103,7 @@ data object LibraryTab : Tab {
         val snackbarHostState = remember { SnackbarHostState() }
         var showVaultSheet by rememberSaveable { mutableStateOf(false) }
         var showShelfTools by remember { mutableStateOf(false) }
+        var showTagFilterSheet by remember { mutableStateOf(false) }
         val shelfSettings by viewModel.shelfSettings.collectAsStateWithLifecycle()
         val shelf = state.libraryData.activeShelf
         val globalQuery = remember(state.searchQuery) { globalLibraryQuery(state.searchQuery) }
@@ -145,6 +147,7 @@ data object LibraryTab : Tab {
                     defaultCategoryTitle = defaultCategoryTitle,
                     page = state.coercedActiveCategoryIndex,
                 )
+                val hasVisibleItemsInActiveCategory = state.getItemsForCategoryId(state.activeCategory?.id).isNotEmpty()
                 LibraryToolbar(
                     hasActiveFilters = state.hasActiveFilters,
                     selectedCount = state.selection.size,
@@ -183,6 +186,9 @@ data object LibraryTab : Tab {
                             snackbarHostState.showSnackbar(context.getString(R.string.meowmi_covers_fix_started))
                         }
                     },
+                    onClickSelect = if (hasVisibleItemsInActiveCategory) viewModel::selectFirstVisible else null,
+                    hasActiveTagFilters = state.tagFilter.isActive,
+                    onClickTags = { showTagFilterSheet = true },
                 )
             },
             bottomBar = {
@@ -208,7 +214,7 @@ data object LibraryTab : Tab {
                     LoadingScreen(Modifier.padding(contentPadding))
                 }
                 shelf == null && state.searchQuery.isNullOrEmpty() && !state.hasActiveFilters &&
-                    state.isLibraryEmpty -> {
+                    !state.tagFilter.isActive && state.isLibraryEmpty -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -256,7 +262,8 @@ data object LibraryTab : Tab {
                         selection = state.selection,
                         contentPadding = contentPadding,
                         currentPage = if (shelf == null) state.coercedActiveCategoryIndex else 0,
-                        hasActiveFilters = state.hasActiveFilters || shelf != null || localSearch,
+                        hasActiveFilters = state.hasActiveFilters || state.tagFilter.isActive ||
+                            shelf != null || localSearch,
                         showPageTabs = shelf == null &&
                             ((state.showCategoryTabs && !showSmartHeader) || !state.searchQuery.isNullOrEmpty()),
                         onChangeCurrentPage = { if (shelf == null) viewModel.updateActiveCategoryIndex(it) },
@@ -391,8 +398,25 @@ data object LibraryTab : Tab {
             }
         }
 
+        if (showTagFilterSheet) {
+            MeowmiTagFilterSheet(
+                availableTags = state.libraryData.availableTags,
+                filterState = state.tagFilter,
+                enrichmentProgress = state.tagEnrichmentProgress,
+                onToggleTag = viewModel::toggleTagFilter,
+                onModeChange = viewModel::setTagFilterMode,
+                onClearFilters = viewModel::clearTagFilters,
+                onFetchTags = { viewModel.fetchTagsForVisibleLibrary() },
+                onDismiss = { showTagFilterSheet = false },
+            )
+        }
+
         LaunchedEffect(state.isVaultUnlocked) {
-            if (state.isVaultUnlocked) showShelfTools = false
+            if (state.isVaultUnlocked) {
+                showShelfTools = false
+            } else {
+                showTagFilterSheet = false
+            }
         }
 
         BackHandler(enabled = state.selectionMode || state.searchQuery != null || shelf != null) {

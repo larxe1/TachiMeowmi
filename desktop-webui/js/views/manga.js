@@ -1,4 +1,5 @@
 import {
+    TRACKER_TAGS_META_KEY,
     api,
     driveBridge,
     filterCategoriesByVault,
@@ -6,6 +7,8 @@ import {
     resolveAssetUrl,
     synopsisBridge,
     syncBridge,
+    tagsBridge,
+    trackerTagsFromMeta,
     vaultBridge,
 } from '../graphql.js';
 import { store } from '../state.js';
@@ -174,6 +177,7 @@ function getTrackStatusLabel(trackerId, statusVal) {
 function extractTrackerIds(manga, trackersList = []) {
     const records = manga?.trackRecords?.nodes || [];
     let malId = 0;
+    let anilistId = 0;
     let muId = 0;
     for (const rec of records) {
         const tid = Number(rec?.trackerId);
@@ -182,11 +186,13 @@ function extractTrackerIds(manga, trackersList = []) {
         const name = getTrackerLabel(tid, trackersList);
         if (tid === 1 || /myanimelist|\bmal\b/i.test(name)) {
             if (!malId) malId = Math.trunc(rid);
+        } else if (tid === 2 || /anilist/i.test(name)) {
+            if (!anilistId) anilistId = Math.trunc(rid);
         } else if (tid === 7 || /mangaupdates|\bmu\b/i.test(name)) {
             if (!muId) muId = Math.trunc(rid);
         }
     }
-    return { malId, muId };
+    return { malId, anilistId, muId };
 }
 
 function toEpochMs(value) {
@@ -354,6 +360,7 @@ export async function renderMangaView(container, params = {}) {
     let synopsisSource = '';
     let synopsisSourceUrl = '';
     let isFetchingSynopsis = false;
+    let isFetchingTags = false;
 
     function getMangaKey() {
         return `${manga?.sourceId || ''}|${manga?.url || ''}`;
@@ -512,6 +519,88 @@ export async function renderMangaView(container, params = {}) {
         slot.querySelector('#desc-toggle-btn')?.addEventListener('click', () => {
             descExpanded = !descExpanded;
             renderSynopsisArea();
+        });
+    }
+
+    async function runManualTagsFetch() {
+        if (!manga || isFetchingTags || destroyed) return;
+        isFetchingTags = true;
+        renderTagsSection();
+        try {
+            const { anilistId, malId, muId } = extractTrackerIds(manga, trackers);
+            const res = await tagsBridge.lookup({
+                title: manga.title || '',
+                anilistId,
+                malId,
+                muId,
+            });
+            if (destroyed) return;
+            if (!res?.ok) {
+                throw new Error(res?.error || 'Could not reach tag lookup bridge.');
+            }
+            const tags = Array.isArray(res.tags) ? res.tags : [];
+            const sources = Array.isArray(res.sources) ? res.sources : [];
+            if (tags.length === 0) {
+                store.showToast('No matching tags found on AniList, MangaUpdates, or MyAnimeList.', 'info');
+                return;
+            }
+            const saved = await api.setMangaTrackerTags(mangaId, {
+                tags,
+                sources,
+                updatedAt: Date.now(),
+            });
+            const existingMeta = Array.isArray(manga.meta)
+                ? manga.meta.filter((m) => m?.key !== TRACKER_TAGS_META_KEY)
+                : [];
+            manga.meta = [
+                ...existingMeta,
+                { key: TRACKER_TAGS_META_KEY, value: JSON.stringify(saved) },
+            ];
+            const srcText = saved.sources.length > 0 ? ` from ${saved.sources.join(', ')}` : '';
+            store.showToast(`Updated ${saved.tags.length} tag${saved.tags.length === 1 ? '' : 's'}${srcText}.`, 'success');
+        } catch (err) {
+            if (!destroyed) {
+                store.showToast(err?.message || 'Tag lookup failed.', 'error');
+            }
+        } finally {
+            isFetchingTags = false;
+            if (!destroyed) renderTagsSection();
+        }
+    }
+
+    function renderTagsSection() {
+        const slot = container.querySelector('#manga-tags-slot');
+        if (!slot || !manga) return;
+        const genres = Array.isArray(manga.genre) ? manga.genre : [];
+        const trackerMeta = trackerTagsFromMeta(manga.meta);
+        const genreKeys = new Set(genres.map((g) => String(g || '').trim().toLowerCase()));
+        const extraTags = trackerMeta.tags.filter((t) => !genreKeys.has(t.toLowerCase()));
+        const sourceNote = trackerMeta.sources.length > 0
+            ? `<span class="tracker-tags-source">${store.escapeHtml(trackerMeta.sources.join(' · '))}</span>`
+            : '';
+
+        const genrePills = genres.slice(0, 12).map((g) => {
+            const label = store.escapeHtml(g);
+            return `<a class="chip detail-genre is-clickable" href="#home?tag=${encodeURIComponent(g)}" title="Filter library by ${label}">${label}</a>`;
+        }).join('');
+
+        const trackerPills = extraTags.slice(0, 24).map((t) => {
+            const label = store.escapeHtml(t);
+            return `<a class="chip detail-genre is-tracker-tag is-clickable" href="#home?tag=${encodeURIComponent(t)}" title="Filter library by ${label}">${label}</a>`;
+        }).join('');
+
+        slot.innerHTML = `
+          ${(genrePills || trackerPills) ? `<div class="chip-row detail-genres">${genrePills}${trackerPills}</div>` : ''}
+          <div class="tracker-tags-meta">
+            <button type="button" class="btn-ghost browse-head-action tags-fetch-btn" id="tags-fetch-btn"${isFetchingTags ? ' disabled' : ''}>
+              ${isFetchingTags ? 'Fetching tags...' : 'Fetch Tags'}
+            </button>
+            ${sourceNote}
+          </div>
+        `;
+
+        slot.querySelector('#tags-fetch-btn')?.addEventListener('click', () => {
+            void runManualTagsFetch();
         });
     }
 
@@ -2084,7 +2173,6 @@ export async function renderMangaView(container, params = {}) {
         const sourceName = sourceNameOf(manga);
         const statusRaw = manga.status ? String(manga.status).replace(/_/g, ' ').toLowerCase() : '';
         const status = statusRaw && statusRaw !== 'unknown' ? statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1) : '';
-        const genres = Array.isArray(manga.genre) ? manga.genre : [];
         const settings = store.getAppSettings();
         const showRelated = !settings.incognitoMode && !settings.downloadedOnly && manga.title &&
             !isMangaHiddenByVault(manga, { ...vaultState, isUnlocked: false });
@@ -2127,10 +2215,7 @@ export async function renderMangaView(container, params = {}) {
 
               <div id="manga-synopsis-slot" class="detail-synopsis"></div>
 
-              ${genres.length > 0 ? `
-                <div class="chip-row detail-genres">
-                  ${genres.slice(0, 12).map((g) => `<span class="chip detail-genre">${store.escapeHtml(g)}</span>`).join('')}
-                </div>` : ''}
+              <div id="manga-tags-slot" class="detail-tags-wrap"></div>
             </div>
           </div>
 
@@ -2272,6 +2357,7 @@ export async function renderMangaView(container, params = {}) {
         });
 
         renderSynopsisArea();
+        renderTagsSection();
         renderTrackingSection();
         renderSourcesSection();
         renderChapterList();

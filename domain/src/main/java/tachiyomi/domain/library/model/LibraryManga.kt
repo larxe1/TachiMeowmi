@@ -12,6 +12,7 @@ data class LibraryManga(
     val latestUpload: Instant?,
     val chapterFetchedAt: Instant?,
     val lastRead: Instant?,
+    val latestChapterNumber: Double? = null,
 ) {
     val id: Long = manga.id
 

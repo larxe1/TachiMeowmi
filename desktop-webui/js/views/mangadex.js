@@ -327,7 +327,7 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
     function failureText(result) {
         if (result?.offline) return 'The TachiMeowmi desktop app is not running.';
         if (result?.code === 'NOT_FOUND') return 'This desktop app is too old for MangaDex Follows. Update it, then try again.';
-        return mangaDexProblemText(result?.code, Number(result?.upstreamStatus));
+        return mangaDexProblemText(result?.code, Number(result?.upstreamStatus), result?.upstreamDetail);
     }
 
     async function signIn(details) {

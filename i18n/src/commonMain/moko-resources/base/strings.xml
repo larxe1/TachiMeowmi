@@ -40,6 +40,25 @@
     <string name="meowmi_shelf_tools_save">Save and apply</string>
     <string name="meowmi_shelf_tools_clear">Clear shelf</string>
 
+    <string name="meowmi_library_action_select">Select</string>
+    <string name="meowmi_library_action_tags">Tags</string>
+    <string name="meowmi_tags_sheet_title">Filter by tags</string>
+    <string name="meowmi_tags_search_placeholder">Search tags</string>
+    <string name="meowmi_tags_clear_search">Clear search</string>
+    <string name="meowmi_tags_match_all">Match all (AND)</string>
+    <string name="meowmi_tags_match_any">Match any (OR)</string>
+    <string name="meowmi_tags_clear_filters">Clear filters</string>
+    <string name="meowmi_tags_fetch_action">Fetch tags</string>
+    <string name="meowmi_tags_fetch_progress">Fetching tags (%1$d/%2$d)…</string>
+    <string name="meowmi_tags_fetch_done">Updated %1$d titles</string>
+    <string name="meowmi_tags_empty">No tags yet. Tap Fetch tags to load tags from AniList, MangaUpdates, and MyAnimeList.</string>
+    <string name="meowmi_tags_no_matches">No tags match your search.</string>
+    <string name="meowmi_tags_hint">Tap to include, tap again to exclude, third tap to clear.</string>
+    <string name="meowmi_tags_chip_include">Include %1$s (%2$d)</string>
+    <string name="meowmi_tags_chip_exclude">Exclude %1$s (%2$d)</string>
+    <string name="meowmi_tags_chip_clear">%1$s (%2$d)</string>
+    <string name="meowmi_tags_active_summary">%1$d included · %2$d excluded</string>
+
     <string name="meowmi_activity_title">Library reading activity</string>
     <string name="meowmi_activity_empty">No recorded reading time yet</string>
     <string name="meowmi_activity_today">Today</string>

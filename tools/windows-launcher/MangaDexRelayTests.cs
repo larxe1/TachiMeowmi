@@ -70,14 +70,28 @@ namespace TachiMeowmiLauncher
             }
         }
 
-        /// <summary>A failure may carry a short code and two numbers, and nothing else.</summary>
+        /// <summary>A failure may carry a short code, two numbers, and optional sanitized detail/step.</summary>
         static void CheckFailureShape(Dictionary<string, object> result, string what)
         {
             foreach (string key in result.Keys)
             {
-                Check(key == "ok" || key == "code" || key == "upstreamStatus" || key == "retryAt", what + ": unexpected field " + key);
+                Check(key == "ok" || key == "code" || key == "upstreamStatus" || key == "retryAt" ||
+                      key == "upstreamDetail" || key == "upstreamStep", what + ": unexpected field " + key);
             }
             Check(Regex.IsMatch(S(result, "code"), "^[A-Z_]{3,24}$"), what + ": code is a short fixed word");
+            if (result.ContainsKey("upstreamStep"))
+            {
+                string step = S(result, "upstreamStep");
+                Check(step == "follows" || step == "statuses" || step == "details", what + ": invalid upstreamStep " + step);
+            }
+            if (result.ContainsKey("upstreamDetail"))
+            {
+                string detail = S(result, "upstreamDetail");
+                Check(detail.Length > 0 && detail.Length <= 160, what + ": upstreamDetail length out of bounds");
+                Check(detail.IndexOf("http://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                      detail.IndexOf("https://", StringComparison.OrdinalIgnoreCase) < 0, what + ": upstreamDetail leaked URL");
+                Check(detail.IndexOf("Bearer ", StringComparison.OrdinalIgnoreCase) < 0, what + ": upstreamDetail leaked Bearer");
+            }
         }
 
         static MangaDexHttpResult Reply(int status, string body)
@@ -143,6 +157,9 @@ namespace TachiMeowmiLauncher
                 EmptyAccount(dir);
                 SignOutForgetsEverything(dir);
                 DamagedStoreIsSignedOut(dir);
+                FollowsLimitClampedAtCollectionWindow(dir);
+                UpstreamDetailSanitizationAndStep(dir);
+                FetchDetailsSplitsAndSkipsBadBatches(dir);
             }
             catch (Exception ex)
             {
@@ -512,6 +529,184 @@ namespace TachiMeowmiLauncher
             MangaDexService fresh = new MangaDexService(store, fake.Execute, 0);
             Check(S(fresh.SignIn("someone", FakePassword, "personal-client-abc", FakeSecret), "ok") == "True", "sign-in works over a damaged store");
             Check(S(new MangaDexService(store, fake.Execute, 0).GetStatus(), "signedIn") == "True", "the replaced store is readable");
+        }
+
+        static void FollowsLimitClampedAtCollectionWindow(string dir)
+        {
+            FakeMangaDex fake = new FakeMangaDex();
+            MangaDexService service = SignedIn(fake, NewStore(dir));
+            fake.Calls.Clear();
+
+            int nextOffset = 0;
+            fake.Handler = delegate(Call call)
+            {
+                if (call.Url.StartsWith(MangaDexService.ApiBase + "/user/follows/manga?", StringComparison.Ordinal))
+                {
+                    Match mOff = Regex.Match(call.Url, @"offset=(\d+)");
+                    Match mLim = Regex.Match(call.Url, @"limit=(\d+)");
+                    int offset = mOff.Success ? int.Parse(mOff.Groups[1].Value, CultureInfo.InvariantCulture) : -1;
+                    int limit = mLim.Success ? int.Parse(mLim.Groups[1].Value, CultureInfo.InvariantCulture) : -1;
+                    Check(offset + limit <= 10000, "follows request must stay within 10000 window: offset=" + offset + " limit=" + limit);
+
+                    if (offset == 0)
+                    {
+                        // Simulate jumping straight to offset 9950 by returning 9950 items total (100 then jump? No, return 9950 stub entries would be slow; use exact count check via 100 pages of 100, last page 50).
+                        nextOffset = 100;
+                    }
+                    StringBuilder data = new StringBuilder();
+                    int emit = Math.Min(limit, 100);
+                    for (int i = 0; i < emit; i++)
+                    {
+                        if (data.Length > 0) data.Append(',');
+                        data.Append(Title(FakeId(offset + i), "T" + (offset + i), "c.jpg"));
+                    }
+                    // Report total=12000 so paging walks all the way to offset=9950? Wait: 100 pages of 100 hits 9900->10000.
+                    // Emit 70 on page 99 (offset=9800 -> 9870 -> 9970) so final page has limit=30!
+                    if (offset == 9800)
+                    {
+                        data.Length = 0;
+                        for (int i = 0; i < 70; i++)
+                        {
+                            if (data.Length > 0) data.Append(',');
+                            data.Append(Title(FakeId(offset + i), "T" + (offset + i), "c.jpg"));
+                        }
+                    }
+                    else if (offset == 9870)
+                    {
+                        data.Length = 0;
+                        for (int i = 0; i < 100; i++)
+                        {
+                            if (data.Length > 0) data.Append(',');
+                            data.Append(Title(FakeId(offset + i), "T" + (offset + i), "c.jpg"));
+                        }
+                    }
+                    nextOffset = offset;
+                    return Reply(200, "{\"result\":\"ok\",\"data\":[" + data + "],\"total\":12000}");
+                }
+                if (call.Url == MangaDexService.ApiBase + "/manga/status")
+                {
+                    return Reply(200, "{\"statuses\":[]}");
+                }
+                return Reply(404, "{}");
+            };
+
+            Dictionary<string, object> result = service.FetchLibrary();
+            Check(S(result, "ok") == "True", "large follows collection succeeds");
+            List<Call> followCalls = fake.Calls.FindAll(delegate(Call c) { return c.Url.IndexOf("/user/follows/manga", StringComparison.Ordinal) >= 0; });
+            Call lastCall = followCalls[followCalls.Count - 1];
+            Check(lastCall.Url.IndexOf("offset=9970", StringComparison.Ordinal) >= 0 && lastCall.Url.IndexOf("limit=30&", StringComparison.Ordinal) >= 0,
+                "final follows page clamps limit to 30 at offset 9970: " + lastCall.Url);
+            Check(nextOffset == 9970, "stopped cleanly at MaxCollectionWindow");
+        }
+
+        static void UpstreamDetailSanitizationAndStep(string dir)
+        {
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"Invalid query limit\"}]}") == "Invalid query limit",
+                "extracts errors[0].detail");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"title\":\"Bad Request Title\"}]}") == "Bad Request Title",
+                "falls back to errors[0].title");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"   \",\"title\":\"Fallback Title\"}]}") == "Fallback Title",
+                "falls back to title when detail blank");
+            Check(MangaDexService.ExtractUpstreamDetail("plain text error") == null, "ignores non-JSON");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"error_description\":\"SECRET-CANARY\"}") == null, "ignores OAuth error_description");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[]}") == null, "ignores empty errors array");
+
+            string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signaturePart";
+            string dirty = "Failed\r\n\t\x00with Bearer secretTok123 and " + jwt + " at https://evil.example/tok?a=1 ok";
+            string sanitized = MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"" + dirty.Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\x00", "\\u0000") + "\"}]}");
+            Check(sanitized != null &&
+                  sanitized.IndexOf("Bearer", StringComparison.OrdinalIgnoreCase) < 0 &&
+                  sanitized.IndexOf("secretTok123", StringComparison.Ordinal) < 0 &&
+                  sanitized.IndexOf("eyJ", StringComparison.Ordinal) < 0 &&
+                  sanitized.IndexOf("https://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                  sanitized.IndexOf('\n') < 0 && sanitized.IndexOf('\r') < 0 && sanitized.IndexOf('\0') < 0,
+                "strips Bearer, JWT, URL, and control chars: " + sanitized);
+
+            string tooLong = new string('x', 240);
+            string capped = MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"" + tooLong + "\"}]}");
+            Check(capped != null && capped.Length == 160, "caps upstreamDetail at 160 chars");
+
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"Bad client_secret=abc\"}]}") == null, "drops client_secret leak");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"Bad password: xyz\"}]}") == null, "drops password leak");
+            Check(MangaDexService.ExtractUpstreamDetail("{\"errors\":[{\"detail\":\"Bad refresh_token=tok\"}]}") == null, "drops refresh_token leak");
+
+            FakeMangaDex fake = new FakeMangaDex();
+            MangaDexService service = SignedIn(fake, NewStore(dir));
+            fake.Calls.Clear();
+            fake.Scripted.Enqueue(Reply(400, "{\"errors\":[{\"detail\":\"offset + limit cannot exceed 10000\"}]}"));
+            Dictionary<string, object> followFail = service.FetchLibrary();
+            CheckFailureShape(followFail, "follows 400");
+            Check(S(followFail, "upstreamStatus") == "400" &&
+                  S(followFail, "upstreamStep") == "follows" &&
+                  S(followFail, "upstreamDetail") == "offset + limit cannot exceed 10000",
+                "reports safe upstreamDetail and upstreamStep=follows");
+
+            fake.Calls.Clear();
+            fake.Scripted.Enqueue(Reply(200, "{\"data\":[],\"total\":0}"));
+            fake.Scripted.Enqueue(Reply(400, "{\"errors\":[{\"title\":\"Statuses Rejected\"}]}"));
+            Dictionary<string, object> statusFail = service.FetchLibrary();
+            CheckFailureShape(statusFail, "statuses 400");
+            Check(S(statusFail, "upstreamStep") == "statuses" && S(statusFail, "upstreamDetail") == "Statuses Rejected",
+                "reports upstreamStep=statuses");
+        }
+
+        static void FetchDetailsSplitsAndSkipsBadBatches(string dir)
+        {
+            FakeMangaDex fake = new FakeMangaDex();
+            MangaDexService service = SignedIn(fake, NewStore(dir));
+            fake.Calls.Clear();
+
+            string badId = FakeId(10); // sits in first quarter [0..24]
+            StringBuilder statusMap = new StringBuilder();
+            for (int i = 0; i < 100; i++)
+            {
+                if (statusMap.Length > 0) statusMap.Append(',');
+                statusMap.Append('"').Append(FakeId(i)).Append("\":\"reading\"");
+            }
+
+            List<int> detailBatchSizes = new List<int>();
+            fake.Handler = delegate(Call call)
+            {
+                if (call.Url.IndexOf("/user/follows/manga", StringComparison.Ordinal) >= 0)
+                {
+                    return Reply(200, "{\"data\":[" + Title(IdA, "Followed", "f.jpg") + "],\"total\":1}");
+                }
+                if (call.Url == MangaDexService.ApiBase + "/manga/status")
+                {
+                    return Reply(200, "{\"statuses\":{" + statusMap + "}}");
+                }
+                if (call.Url.StartsWith(MangaDexService.ApiBase + "/manga?", StringComparison.Ordinal))
+                {
+                    MatchCollection idMatches = Regex.Matches(call.Url, @"ids%5B%5D=([0-9a-f-]+)");
+                    detailBatchSizes.Add(idMatches.Count);
+                    if (call.Url.IndexOf("ids%5B%5D=" + badId, StringComparison.Ordinal) >= 0)
+                    {
+                        return Reply(400, "{\"errors\":[{\"detail\":\"Bad id in batch\"}]}");
+                    }
+                    StringBuilder data = new StringBuilder();
+                    for (int i = 0; i < idMatches.Count; i++)
+                    {
+                        if (data.Length > 0) data.Append(',');
+                        data.Append(Title(idMatches[i].Groups[1].Value, "Detail" + i, "d.jpg"));
+                    }
+                    return Reply(200, "{\"data\":[" + data + "]}");
+                }
+                return Reply(404, "{}");
+            };
+
+            Dictionary<string, object> result = service.FetchLibrary();
+            Check(S(result, "ok") == "True", "library still succeeds when one details quarter returns 400");
+            List<object> follows = (List<object>)result["follows"];
+            List<object> details = (List<object>)result["details"];
+            Check(follows.Count == 1, "follows preserved");
+            Check(details.Count == 75, "75 healthy detail items recovered, 25 bad batch skipped: " + details.Count);
+            Check(detailBatchSizes.Count == 5 &&
+                  detailBatchSizes[0] == 100 &&
+                  detailBatchSizes[1] == 50 &&
+                  detailBatchSizes[2] == 25 &&
+                  detailBatchSizes[3] == 25 &&
+                  detailBatchSizes[4] == 50,
+                "batch split sequence was 100 -> 50 -> 25 (skip), 25 (ok), 50 (ok)");
         }
     }
 }

@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
@@ -26,6 +28,7 @@ import eu.kanade.presentation.theme.TachiyomiPreviewTheme
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Folder
+import java.math.BigDecimal
 
 private val DarkBadgeScrim = Color(0xD1111318)
 private val LightBadgeScrim = Color(0xD9FFFFFF)
@@ -35,7 +38,61 @@ private val PillBadgeShape = RoundedCornerShape(6.dp)
 private val InkBadge = Color(0xE6111318)
 private val InkBadgeContent = Color(0xFFF4F2EE)
 private val InkBadgeDot = Color(0xFFF45D58)
+private val InkBadgeGreenDot = Color(0xFF34D399)
 private val InkBadgeShape = RoundedCornerShape(999.dp)
+
+internal fun formatLatestChapterLabel(
+    latestChapterNumber: Double?,
+    totalChapters: Long,
+): String? {
+    if (latestChapterNumber != null && latestChapterNumber.isFinite() && latestChapterNumber >= 0.0) {
+        val numberText = BigDecimal.valueOf(latestChapterNumber).stripTrailingZeros().toPlainString()
+        return "Ch. $numberText"
+    }
+    if (totalChapters > 0L) {
+        return "$totalChapters ch"
+    }
+    return null
+}
+
+@Composable
+internal fun LatestChapterBadge(
+    unreadCount: Long,
+    latestChapterNumber: Double?,
+    totalChapters: Long,
+) {
+    val label = formatLatestChapterLabel(latestChapterNumber, totalChapters) ?: return
+    val hasUnread = unreadCount > 0L
+    val dotColor = if (hasUnread) InkBadgeDot else InkBadgeGreenDot
+    val statusDescription = if (hasUnread) "$unreadCount unread" else "all read"
+    val description = "Latest: $label ($statusDescription)"
+    Row(
+        modifier = Modifier
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
+            .clip(InkBadgeShape)
+            .background(InkBadge)
+            .padding(start = 6.dp, top = 2.dp, end = 7.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(dotColor, CircleShape),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = InkBadgeContent,
+            maxLines = 1,
+        )
+    }
+}
 
 @Composable
 private fun floatingScrimColor(): Color {
@@ -152,6 +209,8 @@ private fun BadgePreview() {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             DownloadsBadge(count = 10)
             UnreadBadge(count = 10)
+            LatestChapterBadge(unreadCount = 5, latestChapterNumber = 142.0, totalChapters = 142)
+            LatestChapterBadge(unreadCount = 0, latestChapterNumber = 142.5, totalChapters = 143)
             LanguageBadge(isLocal = true, sourceLanguage = "EN")
             LanguageBadge(isLocal = false, sourceLanguage = "EN")
         }

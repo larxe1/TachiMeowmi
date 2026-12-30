@@ -736,6 +736,112 @@ namespace TachiMeowmiLauncher
             }
             // </mangadex-selfcheck>
 
+            // TagLookupService offline parser, normalizer, and orchestration checks
+            try
+            {
+                // AniList: genres + tags filtered by !isMediaSpoiler && !isGeneralSpoiler && rank >= 55, rank desc
+                Dictionary<string, object> aniMedia = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    "{\"genres\":[\"Action\",\"Adventure\"],\"tags\":[" +
+                    "{\"name\":\"Time Travel\",\"rank\":80,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                    "{\"name\":\"Spoiler Plot\",\"rank\":99,\"isMediaSpoiler\":true,\"isGeneralSpoiler\":false}," +
+                    "{\"name\":\"General Spoiler\",\"rank\":95,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":true}," +
+                    "{\"name\":\"Low Rank\",\"rank\":54,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                    "{\"name\":\"Threshold Tag\",\"rank\":55,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                    "{\"name\":\"Magic\",\"rank\":90,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}," +
+                    "{\"name\":\"adventure\",\"rank\":70,\"isMediaSpoiler\":false,\"isGeneralSpoiler\":false}" +
+                    "]}");
+                List<string> aniTags = TagLookupService.ExtractAniListTags(aniMedia);
+                string[] expectedAni = new string[] { "Action", "Adventure", "Magic", "Time Travel", "Threshold Tag" };
+                if (aniTags.Count != expectedAni.Length)
+                {
+                    errors.Add("TagLookupService AniList count mismatch: " + string.Join(",", aniTags.ToArray()));
+                }
+                else
+                {
+                    for (int i = 0; i < expectedAni.Length; i++)
+                    {
+                        if (!string.Equals(aniTags[i], expectedAni[i], StringComparison.Ordinal))
+                        {
+                            errors.Add("TagLookupService AniList tag[" + i + "] mismatch: " + aniTags[i]);
+                            break;
+                        }
+                    }
+                }
+
+                // MangaUpdates: genres[].genre + top 12 categories with votes >= 3 sorted desc
+                StringBuilder muCats = new StringBuilder();
+                for (int c = 1; c <= 14; c++)
+                {
+                    if (muCats.Length > 0) muCats.Append(',');
+                    muCats.Append("{\"category\":\"Cat ").Append(c).Append("\",\"votes\":").Append(c + 2).Append('}');
+                }
+                muCats.Append(",{\"category\":\"Low Vote\",\"votes\":2}");
+                Dictionary<string, object> muRec = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    "{\"genres\":[{\"genre\":\"Fantasy\"},{\"genre\":\"Drama &amp; Action\"}],\"categories\":[" + muCats + "]}");
+                List<string> muTags = TagLookupService.ExtractMangaUpdatesTags(muRec);
+                if (muTags.Count != 14 || muTags[0] != "Fantasy" || muTags[1] != "Drama & Action" ||
+                    muTags[2] != "Cat 14" || muTags[13] != "Cat 3" || muTags.Contains("Cat 2") || muTags.Contains("Low Vote"))
+                {
+                    errors.Add("TagLookupService MangaUpdates extraction mismatch: " + string.Join(",", muTags.ToArray()));
+                }
+
+                // Jikan: genres, themes, demographics
+                Dictionary<string, object> jikanData = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    "{\"genres\":[{\"name\":\"Horror\"},{\"name\":\"Mystery\"}]," +
+                    "\"themes\":[{\"name\":\"Psychological\"}]," +
+                    "\"demographics\":[{\"name\":\"Seinen\"}]}");
+                List<string> jikanTags = TagLookupService.ExtractJikanTags(jikanData);
+                if (jikanTags.Count != 4 || jikanTags[0] != "Horror" || jikanTags[1] != "Mystery" ||
+                    jikanTags[2] != "Psychological" || jikanTags[3] != "Seinen")
+                {
+                    errors.Add("TagLookupService Jikan extraction mismatch: " + string.Join(",", jikanTags.ToArray()));
+                }
+
+                // Case-insensitive dedup, trimming, dropping empty, cap at 24
+                List<string> rawTagList = new List<string>();
+                rawTagList.Add("  Action  ");
+                rawTagList.Add("");
+                rawTagList.Add("   ");
+                rawTagList.Add(null);
+                rawTagList.Add("action");
+                for (int t = 1; t <= 30; t++) rawTagList.Add("Tag " + t);
+                List<string> normTags = TagLookupService.NormalizeTags(rawTagList, TagLookupService.MaxTags);
+                if (normTags.Count != 24 || normTags[0] != "Action" || normTags[1] != "Tag 1" || normTags[23] != "Tag 23")
+                {
+                    errors.Add("TagLookupService NormalizeTags dedup/cap mismatch: count=" + normTags.Count);
+                }
+
+                // Strategy test: direct IDs merge; title fallback stops once >= 5 rich tags found
+                int jikanSearchCalls = 0;
+                TagLookupService mockTags = new TagLookupService(delegate(string method, string url, string body)
+                {
+                    if (url == "https://graphql.anilist.co" && body != null && body.Contains("\"search\""))
+                    {
+                        return "{\"data\":{\"Page\":{\"media\":[{\"title\":{\"english\":\"Test Manga\"},\"synonyms\":[]," +
+                               "\"genres\":[\"Action\",\"Sci-Fi\",\"Thriller\",\"Mystery\",\"Drama\"],\"tags\":[]}]}}}";
+                    }
+                    if (url.StartsWith("https://api.jikan.moe/", StringComparison.Ordinal))
+                    {
+                        jikanSearchCalls++;
+                    }
+                    return "{}";
+                }, true);
+                Dictionary<string, object> tagRes = mockTags.Lookup("Test Manga", 0, 0, 0);
+                List<object> resTags = tagRes.ContainsKey("tags") ? tagRes["tags"] as List<object> : null;
+                List<object> resSources = tagRes.ContainsKey("sources") ? tagRes["sources"] as List<object> : null;
+                if (!(tagRes["ok"] is bool) || !(bool)tagRes["ok"] || !(bool)tagRes["found"] ||
+                    resTags == null || resTags.Count != 5 ||
+                    resSources == null || resSources.Count != 1 || Convert.ToString(resSources[0]) != "AniList" ||
+                    jikanSearchCalls != 0)
+                {
+                    errors.Add("TagLookupService fallback should stop once >= 5 rich tags found");
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add("TagLookupService self-test threw: " + ex.Message);
+            }
+
             // SYNC-001 Phase 1A/1B/1C offline self-tests
             string syncTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sync-" + Guid.NewGuid().ToString("N"));
             try
@@ -7696,6 +7802,812 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    delegate string TagHttpTransport(string method, string url, string jsonBody);
+
+    class TagLookupService
+    {
+        private const string UserAgent = "TachiMeowmi-Desktop/1.0";
+        private const int HttpTimeoutMs = 15000;
+
+        public const int MaxTags = 24;
+        public const int RichTagThreshold = 5;
+        public const int AniListMinTagRank = 55;
+        public const int MangaUpdatesMinVotes = 3;
+        public const int MangaUpdatesMaxCategories = 12;
+
+        private const string AniListEndpoint = "https://graphql.anilist.co";
+        private const string AniListByIdQuery =
+            "query ($id: Int) { Media(id: $id, type: MANGA) { id title { romaji english native } synonyms genres tags { name rank isMediaSpoiler isGeneralSpoiler } } }";
+        private const string AniListSearchQuery =
+            "query ($search: String) { Page(page: 1, perPage: 5) { media(search: $search, type: MANGA) { id title { romaji english native } synonyms genres tags { name rank isMediaSpoiler isGeneralSpoiler } } } }";
+
+        private static readonly object HostRateLock = new object();
+        private static readonly Dictionary<string, DateTime> NextAllowedUtcByHost =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly TagHttpTransport transport;
+        private readonly bool skipRateLimit;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+        public TagLookupService()
+            : this(null, false)
+        {
+        }
+
+        public TagLookupService(TagHttpTransport transport, bool skipRateLimit)
+        {
+            this.transport = transport;
+            this.skipRateLimit = skipRateLimit;
+            this.serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        private class TagHit
+        {
+            public List<string> Tags = new List<string>();
+            public string Source = "";
+            public string MatchedTitle = "";
+        }
+
+        private class RankedTag
+        {
+            public string Name;
+            public int Score;
+            public int Index;
+        }
+
+        public static List<string> NormalizeTags(IEnumerable<string> rawTags, int maxCount)
+        {
+            List<string> result = new List<string>();
+            if (rawTags == null || maxCount <= 0) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in rawTags)
+            {
+                if (raw == null) continue;
+                string cleaned = raw.Trim();
+                if (cleaned.Length == 0) continue;
+                if (cleaned.IndexOf('\r') >= 0 || cleaned.IndexOf('\n') >= 0 || cleaned.IndexOf('\t') >= 0)
+                {
+                    cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
+                }
+                if (cleaned.Length == 0) continue;
+                if (seen.Add(cleaned))
+                {
+                    result.Add(cleaned);
+                    if (result.Count >= maxCount) break;
+                }
+            }
+            return result;
+        }
+
+        public static List<string> ExtractAniListTags(Dictionary<string, object> media)
+        {
+            List<string> combined = new List<string>();
+            if (media == null) return combined;
+
+            object genresObj;
+            if (media.TryGetValue("genres", out genresObj) && genresObj is System.Collections.IEnumerable &&
+                !(genresObj is string) && !(genresObj is Dictionary<string, object>))
+            {
+                foreach (object g in (System.Collections.IEnumerable)genresObj)
+                {
+                    string gs = g as string;
+                    if (!string.IsNullOrWhiteSpace(gs)) combined.Add(gs.Trim());
+                }
+            }
+
+            List<RankedTag> ranked = new List<RankedTag>();
+            object tagsObj;
+            if (media.TryGetValue("tags", out tagsObj) && tagsObj is System.Collections.IEnumerable &&
+                !(tagsObj is string) && !(tagsObj is Dictionary<string, object>))
+            {
+                int idx = 0;
+                foreach (object tObj in (System.Collections.IEnumerable)tagsObj)
+                {
+                    Dictionary<string, object> tag = tObj as Dictionary<string, object>;
+                    if (tag == null) continue;
+                    if (GetDictBool(tag, "isMediaSpoiler") || GetDictBool(tag, "isGeneralSpoiler")) continue;
+                    int rank = GetDictInt(tag, "rank", 0);
+                    if (rank < AniListMinTagRank) continue;
+                    string name = GetDictString(tag, "name").Trim();
+                    if (name.Length == 0) continue;
+                    RankedTag rt = new RankedTag();
+                    rt.Name = name;
+                    rt.Score = rank;
+                    rt.Index = idx++;
+                    ranked.Add(rt);
+                }
+            }
+
+            ranked.Sort(delegate(RankedTag a, RankedTag b)
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                combined.Add(ranked[i].Name);
+            }
+
+            return NormalizeTags(combined, int.MaxValue);
+        }
+
+        public static List<string> ExtractMangaUpdatesTags(Dictionary<string, object> record)
+        {
+            List<string> combined = new List<string>();
+            if (record == null) return combined;
+
+            object genresObj;
+            if (record.TryGetValue("genres", out genresObj) && genresObj is System.Collections.IEnumerable &&
+                !(genresObj is string) && !(genresObj is Dictionary<string, object>))
+            {
+                foreach (object gObj in (System.Collections.IEnumerable)genresObj)
+                {
+                    Dictionary<string, object> gDict = gObj as Dictionary<string, object>;
+                    if (gDict == null) continue;
+                    string name = WebUtility.HtmlDecode(GetDictString(gDict, "genre")).Trim();
+                    if (name.Length > 0) combined.Add(name);
+                }
+            }
+
+            List<RankedTag> ranked = new List<RankedTag>();
+            object catsObj;
+            if (record.TryGetValue("categories", out catsObj) && catsObj is System.Collections.IEnumerable &&
+                !(catsObj is string) && !(catsObj is Dictionary<string, object>))
+            {
+                int idx = 0;
+                foreach (object cObj in (System.Collections.IEnumerable)catsObj)
+                {
+                    Dictionary<string, object> cDict = cObj as Dictionary<string, object>;
+                    if (cDict == null) continue;
+                    int votes = GetDictInt(cDict, "votes", 0);
+                    if (votes < MangaUpdatesMinVotes) continue;
+                    string name = WebUtility.HtmlDecode(GetDictString(cDict, "category")).Trim();
+                    if (name.Length == 0) continue;
+                    RankedTag rt = new RankedTag();
+                    rt.Name = name;
+                    rt.Score = votes;
+                    rt.Index = idx++;
+                    ranked.Add(rt);
+                }
+            }
+
+            ranked.Sort(delegate(RankedTag a, RankedTag b)
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+            int take = Math.Min(MangaUpdatesMaxCategories, ranked.Count);
+            for (int i = 0; i < take; i++)
+            {
+                combined.Add(ranked[i].Name);
+            }
+
+            return NormalizeTags(combined, int.MaxValue);
+        }
+
+        public static List<string> ExtractJikanTags(Dictionary<string, object> data)
+        {
+            List<string> combined = new List<string>();
+            if (data == null) return combined;
+            string[] fields = new string[] { "genres", "themes", "demographics" };
+            for (int f = 0; f < fields.Length; f++)
+            {
+                object listObj;
+                if (!data.TryGetValue(fields[f], out listObj) || !(listObj is System.Collections.IEnumerable) ||
+                    listObj is string || listObj is Dictionary<string, object>)
+                {
+                    continue;
+                }
+                foreach (object itemObj in (System.Collections.IEnumerable)listObj)
+                {
+                    Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                    if (item == null) continue;
+                    string name = GetDictString(item, "name").Trim();
+                    if (name.Length > 0) combined.Add(name);
+                }
+            }
+            return NormalizeTags(combined, int.MaxValue);
+        }
+
+        private static string ExtractAniListMatchedTitle(Dictionary<string, object> media)
+        {
+            if (media == null || !media.ContainsKey("title")) return "";
+            Dictionary<string, object> t = media["title"] as Dictionary<string, object>;
+            if (t == null) return "";
+            string en = GetDictString(t, "english").Trim();
+            if (en.Length > 0) return en;
+            string ro = GetDictString(t, "romaji").Trim();
+            if (ro.Length > 0) return ro;
+            return GetDictString(t, "native").Trim();
+        }
+
+        private static List<string> GetAniListCandidateTitles(Dictionary<string, object> media)
+        {
+            List<string> titles = new List<string>();
+            if (media == null) return titles;
+            object titleObj;
+            if (media.TryGetValue("title", out titleObj) && titleObj is Dictionary<string, object>)
+            {
+                Dictionary<string, object> t = (Dictionary<string, object>)titleObj;
+                AddIfNonEmpty(titles, GetDictString(t, "english"));
+                AddIfNonEmpty(titles, GetDictString(t, "romaji"));
+                AddIfNonEmpty(titles, GetDictString(t, "native"));
+            }
+            object synObj;
+            if (media.TryGetValue("synonyms", out synObj) && synObj is System.Collections.IEnumerable &&
+                !(synObj is string) && !(synObj is Dictionary<string, object>))
+            {
+                foreach (object s in (System.Collections.IEnumerable)synObj)
+                {
+                    AddIfNonEmpty(titles, s != null ? Convert.ToString(s) : "");
+                }
+            }
+            return titles;
+        }
+
+        public Dictionary<string, object> Lookup(string title, int anilistId, int malId, long muId)
+        {
+            string cleanTitle = (title ?? "").Trim();
+            if (anilistId <= 0 && malId <= 0 && muId <= 0 && cleanTitle.Length == 0)
+            {
+                Dictionary<string, object> bad = new Dictionary<string, object>();
+                bad["ok"] = false;
+                bad["error"] = "Expected 'title', 'anilistId', 'malId', or 'muId'.";
+                return bad;
+            }
+
+            int cleanSuccesses = 0;
+            string lastError = "";
+            List<string> rawMerged = new List<string>();
+            List<string> sources = new List<string>();
+            string matchedTitle = "";
+
+            // Phase 1: directly-linked IDs first (AniList -> MangaUpdates -> MyAnimeList)
+            if (anilistId > 0)
+            {
+                string stepErr;
+                TagHit hit = FetchAniListById(anilistId, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                MergeHit(hit, rawMerged, sources, ref matchedTitle);
+            }
+            if (muId > 0)
+            {
+                string stepErr;
+                TagHit hit = FetchMangaUpdatesById(muId, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                MergeHit(hit, rawMerged, sources, ref matchedTitle);
+            }
+            if (malId > 0)
+            {
+                string stepErr;
+                TagHit hit = FetchJikanById(malId, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                MergeHit(hit, rawMerged, sources, ref matchedTitle);
+            }
+
+            List<string> mergedTags = NormalizeTags(rawMerged, MaxTags);
+
+            // Phase 2: fallback title search in order AniList -> MangaUpdates -> Jikan
+            if (mergedTags.Count == 0 && cleanTitle.Length > 0)
+            {
+                string stepErr;
+                TagHit hit = SearchAniList(cleanTitle, out stepErr);
+                if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                else lastError = stepErr;
+                MergeHit(hit, rawMerged, sources, ref matchedTitle);
+                mergedTags = NormalizeTags(rawMerged, MaxTags);
+
+                if (mergedTags.Count < RichTagThreshold)
+                {
+                    hit = SearchMangaUpdates(cleanTitle, out stepErr);
+                    if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                    else lastError = stepErr;
+                    MergeHit(hit, rawMerged, sources, ref matchedTitle);
+                    mergedTags = NormalizeTags(rawMerged, MaxTags);
+                }
+
+                if (mergedTags.Count < RichTagThreshold)
+                {
+                    hit = SearchJikan(cleanTitle, out stepErr);
+                    if (string.IsNullOrEmpty(stepErr)) cleanSuccesses++;
+                    else lastError = stepErr;
+                    MergeHit(hit, rawMerged, sources, ref matchedTitle);
+                    mergedTags = NormalizeTags(rawMerged, MaxTags);
+                }
+            }
+
+            if (mergedTags.Count == 0 && cleanSuccesses == 0 && !string.IsNullOrEmpty(lastError))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = lastError;
+                return err;
+            }
+
+            List<object> tagList = new List<object>(mergedTags.Count);
+            for (int i = 0; i < mergedTags.Count; i++) tagList.Add(mergedTags[i]);
+            List<object> sourceList = new List<object>(sources.Count);
+            for (int i = 0; i < sources.Count; i++) sourceList.Add(sources[i]);
+
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["ok"] = true;
+            result["found"] = mergedTags.Count > 0;
+            result["tags"] = tagList;
+            result["sources"] = sourceList;
+            result["matchedTitle"] = mergedTags.Count > 0 ? matchedTitle : "";
+            return result;
+        }
+
+        private static void MergeHit(TagHit hit, List<string> rawMerged, List<string> sources, ref string matchedTitle)
+        {
+            if (hit == null || hit.Tags == null || hit.Tags.Count == 0) return;
+            for (int i = 0; i < hit.Tags.Count; i++) rawMerged.Add(hit.Tags[i]);
+            if (!string.IsNullOrEmpty(hit.Source) && !sources.Contains(hit.Source))
+            {
+                sources.Add(hit.Source);
+            }
+            if (matchedTitle.Length == 0 && !string.IsNullOrWhiteSpace(hit.MatchedTitle))
+            {
+                matchedTitle = hit.MatchedTitle.Trim();
+            }
+        }
+
+        private TagHit FetchAniListById(int anilistId, out string error)
+        {
+            error = null;
+            try
+            {
+                Dictionary<string, object> vars = new Dictionary<string, object>();
+                vars["id"] = anilistId;
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                reqBody["query"] = AniListByIdQuery;
+                reqBody["variables"] = vars;
+
+                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody);
+                Dictionary<string, object> data = root != null && root.ContainsKey("data")
+                    ? root["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> media = data != null && data.ContainsKey("Media")
+                    ? data["Media"] as Dictionary<string, object> : null;
+                if (media == null) return null;
+
+                List<string> tags = ExtractAniListTags(media);
+                if (tags.Count == 0) return null;
+
+                TagHit hit = new TagHit();
+                hit.Tags = tags;
+                hit.Source = "AniList";
+                hit.MatchedTitle = ExtractAniListMatchedTitle(media);
+                return hit;
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound) return null;
+                error = "AniList tag lookup failed: " + ex.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = "AniList tag lookup failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private TagHit SearchAniList(string title, out string error)
+        {
+            error = null;
+            try
+            {
+                Dictionary<string, object> vars = new Dictionary<string, object>();
+                vars["search"] = title;
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                reqBody["query"] = AniListSearchQuery;
+                reqBody["variables"] = vars;
+
+                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody);
+                Dictionary<string, object> data = root != null && root.ContainsKey("data")
+                    ? root["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> page = data != null && data.ContainsKey("Page")
+                    ? data["Page"] as Dictionary<string, object> : null;
+                if (page == null || !page.ContainsKey("media") || !(page["media"] is System.Collections.IEnumerable))
+                {
+                    return null;
+                }
+
+                double bestScore = -1.0;
+                TagHit bestHit = null;
+
+                foreach (object itemObj in (System.Collections.IEnumerable)page["media"])
+                {
+                    Dictionary<string, object> media = itemObj as Dictionary<string, object>;
+                    if (media == null) continue;
+                    List<string> tags = ExtractAniListTags(media);
+                    if (tags.Count == 0) continue;
+
+                    List<string> candidates = GetAniListCandidateTitles(media);
+                    double itemBest = -1.0;
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        double score;
+                        if (SynopsisService.IsStrictTitleMatch(title, candidates[i], out score) && score > itemBest)
+                        {
+                            itemBest = score;
+                        }
+                    }
+
+                    if (itemBest > bestScore)
+                    {
+                        bestScore = itemBest;
+                        bestHit = new TagHit();
+                        bestHit.Tags = tags;
+                        bestHit.Source = "AniList";
+                        bestHit.MatchedTitle = ExtractAniListMatchedTitle(media);
+                    }
+                }
+
+                return bestHit;
+            }
+            catch (Exception ex)
+            {
+                error = "AniList tag search failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private TagHit FetchMangaUpdatesById(long muId, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.mangaupdates.com/v1/series/" + muId.ToString(CultureInfo.InvariantCulture);
+                Dictionary<string, object> data = HttpGetJson(url);
+                if (data == null) return null;
+
+                List<string> tags = ExtractMangaUpdatesTags(data);
+                if (tags.Count == 0) return null;
+
+                TagHit hit = new TagHit();
+                hit.Tags = tags;
+                hit.Source = "MangaUpdates";
+                hit.MatchedTitle = WebUtility.HtmlDecode(GetDictString(data, "title"));
+                return hit;
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound) return null;
+                error = "MangaUpdates tag lookup failed: " + ex.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = "MangaUpdates tag lookup failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private TagHit SearchMangaUpdates(string title, out string error)
+        {
+            error = null;
+            try
+            {
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                reqBody["search"] = title;
+                reqBody["perpage"] = 5;
+                Dictionary<string, object> root = HttpPostJson("https://api.mangaupdates.com/v1/series/search", reqBody);
+                if (root == null || !root.ContainsKey("results") || !(root["results"] is System.Collections.IEnumerable))
+                {
+                    return null;
+                }
+
+                double bestScore = -1.0;
+                Dictionary<string, object> bestRecord = null;
+                string bestMatchedTitle = "";
+
+                foreach (object itemObj in (System.Collections.IEnumerable)root["results"])
+                {
+                    Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                    if (item == null) continue;
+                    Dictionary<string, object> rec = item.ContainsKey("record")
+                        ? item["record"] as Dictionary<string, object> : null;
+                    if (rec == null) continue;
+
+                    List<string> candidateTitles = new List<string>();
+                    string recTitle = WebUtility.HtmlDecode(GetDictString(rec, "title"));
+                    string hitTitle = WebUtility.HtmlDecode(GetDictString(item, "hit_title"));
+                    if (!string.IsNullOrWhiteSpace(recTitle)) candidateTitles.Add(recTitle);
+                    if (!string.IsNullOrWhiteSpace(hitTitle)) candidateTitles.Add(hitTitle);
+
+                    for (int i = 0; i < candidateTitles.Count; i++)
+                    {
+                        double score;
+                        if (SynopsisService.IsStrictTitleMatch(title, candidateTitles[i], out score) && score > bestScore)
+                        {
+                            bestScore = score;
+                            bestRecord = rec;
+                            bestMatchedTitle = !string.IsNullOrWhiteSpace(recTitle) ? recTitle : candidateTitles[i];
+                        }
+                    }
+                }
+
+                if (bestRecord == null) return null;
+
+                long seriesId = GetDictLong(bestRecord, "series_id", 0);
+                if (seriesId > 0)
+                {
+                    string detailErr;
+                    TagHit full = FetchMangaUpdatesById(seriesId, out detailErr);
+                    if (full != null && full.Tags.Count > 0)
+                    {
+                        return full;
+                    }
+                }
+
+                List<string> tags = ExtractMangaUpdatesTags(bestRecord);
+                if (tags.Count == 0) return null;
+
+                TagHit hit = new TagHit();
+                hit.Tags = tags;
+                hit.Source = "MangaUpdates";
+                hit.MatchedTitle = bestMatchedTitle;
+                return hit;
+            }
+            catch (Exception ex)
+            {
+                error = "MangaUpdates tag search failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private TagHit FetchJikanById(int malId, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.jikan.moe/v4/manga/" + malId.ToString(CultureInfo.InvariantCulture);
+                Dictionary<string, object> root = HttpGetJson(url);
+                Dictionary<string, object> data = root != null && root.ContainsKey("data")
+                    ? root["data"] as Dictionary<string, object> : null;
+                if (data == null) return null;
+
+                List<string> tags = ExtractJikanTags(data);
+                if (tags.Count == 0) return null;
+
+                TagHit hit = new TagHit();
+                hit.Tags = tags;
+                hit.Source = "MyAnimeList";
+                hit.MatchedTitle = GetDictString(data, "title");
+                return hit;
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                if (hresp != null && hresp.StatusCode == HttpStatusCode.NotFound) return null;
+                error = "MyAnimeList tag lookup failed: " + ex.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                error = "MyAnimeList tag lookup failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private TagHit SearchJikan(string title, out string error)
+        {
+            error = null;
+            try
+            {
+                string url = "https://api.jikan.moe/v4/manga?q=" + Uri.EscapeDataString(title) + "&limit=5";
+                Dictionary<string, object> root = HttpGetJson(url);
+                if (root == null || !root.ContainsKey("data") || !(root["data"] is System.Collections.IEnumerable))
+                {
+                    return null;
+                }
+
+                double bestScore = -1.0;
+                TagHit bestHit = null;
+
+                foreach (object itemObj in (System.Collections.IEnumerable)root["data"])
+                {
+                    Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                    if (item == null) continue;
+                    List<string> tags = ExtractJikanTags(item);
+                    if (tags.Count == 0) continue;
+
+                    List<string> titles = new List<string>();
+                    AddIfNonEmpty(titles, GetDictString(item, "title"));
+                    AddIfNonEmpty(titles, GetDictString(item, "title_english"));
+                    AddIfNonEmpty(titles, GetDictString(item, "title_japanese"));
+                    if (item.ContainsKey("title_synonyms") && item["title_synonyms"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object syn in (System.Collections.IEnumerable)item["title_synonyms"])
+                        {
+                            AddIfNonEmpty(titles, syn != null ? Convert.ToString(syn) : "");
+                        }
+                    }
+                    if (item.ContainsKey("titles") && item["titles"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object tObj in (System.Collections.IEnumerable)item["titles"])
+                        {
+                            Dictionary<string, object> tDict = tObj as Dictionary<string, object>;
+                            if (tDict != null)
+                            {
+                                AddIfNonEmpty(titles, GetDictString(tDict, "title"));
+                            }
+                        }
+                    }
+
+                    double itemBest = -1.0;
+                    for (int i = 0; i < titles.Count; i++)
+                    {
+                        double score;
+                        if (SynopsisService.IsStrictTitleMatch(title, titles[i], out score) && score > itemBest)
+                        {
+                            itemBest = score;
+                        }
+                    }
+
+                    if (itemBest > bestScore)
+                    {
+                        bestScore = itemBest;
+                        bestHit = new TagHit();
+                        bestHit.Tags = tags;
+                        bestHit.Source = "MyAnimeList";
+                        bestHit.MatchedTitle = GetDictString(item, "title");
+                    }
+                }
+
+                return bestHit;
+            }
+            catch (Exception ex)
+            {
+                error = "MyAnimeList tag search failed: " + ex.Message;
+                return null;
+            }
+        }
+
+        private void WaitForHostRateLimit(string url)
+        {
+            if (skipRateLimit || string.IsNullOrEmpty(url)) return;
+            Uri parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed)) return;
+            string host = parsed.Host;
+            int gapMs = 400;
+            if (string.Equals(host, "graphql.anilist.co", StringComparison.OrdinalIgnoreCase)) gapMs = 700;
+            else if (string.Equals(host, "api.mangaupdates.com", StringComparison.OrdinalIgnoreCase)) gapMs = 450;
+            else if (string.Equals(host, "api.jikan.moe", StringComparison.OrdinalIgnoreCase)) gapMs = 500;
+
+            int waitMs = 0;
+            lock (HostRateLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                DateTime nextAllowed;
+                if (!NextAllowedUtcByHost.TryGetValue(host, out nextAllowed) || nextAllowed <= now)
+                {
+                    NextAllowedUtcByHost[host] = now.AddMilliseconds(gapMs);
+                }
+                else
+                {
+                    waitMs = (int)Math.Ceiling((nextAllowed - now).TotalMilliseconds);
+                    NextAllowedUtcByHost[host] = nextAllowed.AddMilliseconds(gapMs);
+                }
+            }
+            if (waitMs > 0) Thread.Sleep(waitMs);
+        }
+
+        private Dictionary<string, object> HttpGetJson(string url)
+        {
+            string raw;
+            if (transport != null)
+            {
+                raw = transport("GET", url, null);
+            }
+            else
+            {
+                WaitForHostRateLimit(url);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = UserAgent;
+                req.Accept = "application/json";
+                req.Timeout = HttpTimeoutMs;
+                req.ReadWriteTimeout = HttpTimeoutMs;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    raw = sr.ReadToEnd();
+                }
+            }
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            return serializer.Deserialize<Dictionary<string, object>>(raw);
+        }
+
+        private Dictionary<string, object> HttpPostJson(string url, object bodyObj)
+        {
+            string jsonBody = serializer.Serialize(bodyObj);
+            string raw;
+            if (transport != null)
+            {
+                raw = transport("POST", url, jsonBody);
+            }
+            else
+            {
+                WaitForHostRateLimit(url);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.UserAgent = UserAgent;
+                req.Accept = "application/json";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = HttpTimeoutMs;
+                req.ReadWriteTimeout = HttpTimeoutMs;
+                byte[] payload = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = payload.Length;
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(payload, 0, payload.Length);
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    raw = sr.ReadToEnd();
+                }
+            }
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            return serializer.Deserialize<Dictionary<string, object>>(raw);
+        }
+
+        private static void AddIfNonEmpty(List<string> list, string val)
+        {
+            if (!string.IsNullOrWhiteSpace(val)) list.Add(val.Trim());
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]) ?? "";
+        }
+
+        private static bool GetDictBool(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return false;
+            object val = dict[key];
+            if (val is bool) return (bool)val;
+            bool parsed;
+            return bool.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), out parsed) && parsed;
+        }
+
+        private static int GetDictInt(Dictionary<string, object> dict, string key, int defaultValue)
+        {
+            long v = GetDictLong(dict, key, defaultValue);
+            if (v > int.MaxValue) return int.MaxValue;
+            if (v < int.MinValue) return int.MinValue;
+            return (int)v;
+        }
+
+        private static long GetDictLong(Dictionary<string, object> dict, string key, long defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            object val = dict[key];
+            try
+            {
+                if (val is long) return (long)val;
+                if (val is int) return (int)val;
+                if (val is decimal) return (long)Math.Round((decimal)val);
+                if (val is double) return (long)Math.Round((double)val);
+                long parsed;
+                if (long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+    }
+
     class PanelBookmarkStore
     {
         private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -8049,13 +8961,22 @@ namespace TachiMeowmiLauncher
         public readonly string Code;
         public readonly int UpstreamStatus;
         public readonly long RetryAtEpochSeconds;
+        public readonly string UpstreamDetail;
+        public readonly string UpstreamStep;
 
         public MangaDexRelayException(string code, int upstreamStatus, long retryAtEpochSeconds)
+            : this(code, upstreamStatus, retryAtEpochSeconds, null, null)
+        {
+        }
+
+        public MangaDexRelayException(string code, int upstreamStatus, long retryAtEpochSeconds, string upstreamDetail, string upstreamStep)
             : base(code)
         {
             Code = code;
             UpstreamStatus = upstreamStatus;
             RetryAtEpochSeconds = retryAtEpochSeconds;
+            UpstreamDetail = upstreamDetail;
+            UpstreamStep = upstreamStep;
         }
     }
 
@@ -8073,6 +8994,12 @@ namespace TachiMeowmiLauncher
         public const string CodeNetwork = "NETWORK";
         public const string CodeStoreFailed = "STORE_FAILED";
 
+        public const string StepFollows = "follows";
+        public const string StepStatuses = "statuses";
+        public const string StepDetails = "details";
+        public const int MaxUpstreamDetailLength = 160;
+        private const int MinDetailChunkSize = 25;
+
         private const int PageSize = 100;
         private const int MaxCollectionWindow = 10000;
         private const int DefaultTokenLifetimeSeconds = 900;
@@ -8082,6 +9009,21 @@ namespace TachiMeowmiLauncher
         private static readonly string[] ContentRatings = new string[] { "safe", "suggestive", "erotica", "pornographic" };
         private static readonly Regex IdPattern = new Regex(
             "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            RegexOptions.CultureInvariant);
+        private static readonly Regex BearerTokenPattern = new Regex(
+            @"\bBearer\s+\S+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex JwtPattern = new Regex(
+            @"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?",
+            RegexOptions.CultureInvariant);
+        private static readonly Regex UrlPattern = new Regex(
+            @"(?:https?|ftp)://\S+|\bwww\.\S+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex SensitiveFieldPattern = new Regex(
+            @"\b(?:password|client_secret|refresh_token|access_token|id_token|api_key|authorization|secret)\s*[:=]",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex WhitespaceRunPattern = new Regex(
+            @"\s+",
             RegexOptions.CultureInvariant);
 
         private readonly object gate = new object();
@@ -8281,6 +9223,76 @@ namespace TachiMeowmiLauncher
                    string.Equals(parsed.Host, "auth.mangadex.org", StringComparison.Ordinal);
         }
 
+        public static string NormalizeUpstreamStep(string step)
+        {
+            if (step == StepFollows || step == StepStatuses || step == StepDetails) return step;
+            return null;
+        }
+
+        /// <summary>
+        /// Extracts a safe, sanitized message from valid MangaDex error JSON errors[0].detail
+        /// (falling back to errors[0].title). Returns null if absent, invalid JSON, or unsafe.
+        /// </summary>
+        public static string ExtractUpstreamDetail(string responseBody)
+        {
+            if (string.IsNullOrWhiteSpace(responseBody)) return null;
+            Dictionary<string, object> parsed;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                parsed = js.DeserializeObject(responseBody) as Dictionary<string, object>;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            if (parsed == null) return null;
+            List<object> errors = List(parsed, "errors");
+            if (errors.Count == 0) return null;
+            Dictionary<string, object> first = errors[0] as Dictionary<string, object>;
+            if (first == null) return null;
+            string raw = Str(first, "detail");
+            if (string.IsNullOrWhiteSpace(raw)) raw = Str(first, "title");
+            return SanitizeUpstreamDetail(raw);
+        }
+
+        /// <summary>
+        /// Strips Bearer/JWT tokens, URLs, and control characters, refuses credential key/value
+        /// patterns, collapses whitespace, trims, and caps at 160 chars.
+        /// </summary>
+        public static string SanitizeUpstreamDetail(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (SensitiveFieldPattern.IsMatch(raw)) return null;
+
+            StringBuilder cleanedChars = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsControl(c))
+                {
+                    cleanedChars.Append(' ');
+                }
+                else
+                {
+                    cleanedChars.Append(c);
+                }
+            }
+
+            string text = cleanedChars.ToString();
+            text = BearerTokenPattern.Replace(text, " ");
+            text = JwtPattern.Replace(text, " ");
+            text = UrlPattern.Replace(text, " ");
+            if (SensitiveFieldPattern.IsMatch(text)) return null;
+            text = WhitespaceRunPattern.Replace(text, " ").Trim();
+            if (text.Length == 0) return null;
+            if (text.Length > MaxUpstreamDetailLength)
+            {
+                text = text.Substring(0, MaxUpstreamDetailLength).Trim();
+            }
+            return text.Length == 0 ? null : text;
+        }
+
         // ---- Requests ------------------------------------------------------------------------
 
         private List<object> FetchFollows()
@@ -8289,9 +9301,11 @@ namespace TachiMeowmiLauncher
             int offset = 0;
             while (offset < MaxCollectionWindow)
             {
-                string url = ApiBase + "/user/follows/manga?limit=" + PageSize + "&offset=" + offset +
+                int limit = Math.Min(PageSize, MaxCollectionWindow - offset);
+                if (limit <= 0) break;
+                string url = ApiBase + "/user/follows/manga?limit=" + limit + "&offset=" + offset +
                              "&" + Param("includes[]", CoverArt);
-                Dictionary<string, object> reply = ParseObject(AuthorizedGet(url));
+                Dictionary<string, object> reply = ParseObject(AuthorizedGet(url, StepFollows), StepFollows);
                 List<object> page = List(reply, "data");
                 if (page.Count == 0) break;
                 foreach (object element in page)
@@ -8310,7 +9324,7 @@ namespace TachiMeowmiLauncher
         private Dictionary<string, object> FetchStatuses()
         {
             Dictionary<string, object> result = new Dictionary<string, object>();
-            Dictionary<string, object> reply = ParseObject(AuthorizedGet(ApiBase + "/manga/status"));
+            Dictionary<string, object> reply = ParseObject(AuthorizedGet(ApiBase + "/manga/status", StepStatuses), StepStatuses);
             object raw;
             // MangaDex sends an empty list instead of an empty object when the account has no statuses.
             if (!reply.TryGetValue("statuses", out raw)) return result;
@@ -8330,43 +9344,83 @@ namespace TachiMeowmiLauncher
             List<object> titles = new List<object>();
             for (int start = 0; start < ids.Count; start += PageSize)
             {
-                StringBuilder query = new StringBuilder();
-                query.Append("limit=").Append(PageSize);
-                query.Append('&').Append(Param("includes[]", CoverArt));
-                // The API leaves adult titles out unless every rating is asked for by name.
-                foreach (string rating in ContentRatings)
-                {
-                    query.Append('&').Append(Param("contentRating[]", rating));
-                }
-                int end = Math.Min(ids.Count, start + PageSize);
-                for (int i = start; i < end; i++)
-                {
-                    query.Append('&').Append(Param("ids[]", ids[i]));
-                }
-                Dictionary<string, object> reply = ParseObject(AuthorizedGet(ApiBase + "/manga?" + query));
-                foreach (object element in List(reply, "data"))
-                {
-                    Dictionary<string, object> title = ParseTitle(element);
-                    if (title != null) titles.Add(title);
-                }
+                int count = Math.Min(PageSize, ids.Count - start);
+                List<string> chunk = ids.GetRange(start, count);
+                FetchDetailsBatch(chunk, titles);
             }
             return titles;
         }
 
-        private string AuthorizedGet(string url)
+        private void FetchDetailsBatch(List<string> batch, List<object> output)
         {
-            MangaDexHttpResult response = Send("GET", url, CurrentAccessToken(false), null);
-            if (response.Status == 401)
+            if (batch == null || batch.Count == 0) return;
+            StringBuilder query = new StringBuilder();
+            query.Append("limit=").Append(Math.Min(PageSize, batch.Count));
+            query.Append('&').Append(Param("includes[]", CoverArt));
+            // The API leaves adult titles out unless every rating is asked for by name.
+            foreach (string rating in ContentRatings)
             {
-                // The token ran out early: get one new token and try exactly once more.
-                response = Send("GET", url, CurrentAccessToken(true), null);
+                query.Append('&').Append(Param("contentRating[]", rating));
+            }
+            for (int i = 0; i < batch.Count; i++)
+            {
+                query.Append('&').Append(Param("ids[]", batch[i]));
+            }
+            string body;
+            try
+            {
+                body = AuthorizedGet(ApiBase + "/manga?" + query, StepDetails);
+            }
+            catch (MangaDexRelayException ex)
+            {
+                if (ex.UpstreamStatus == 400)
+                {
+                    if (batch.Count > MinDetailChunkSize)
+                    {
+                        int mid = batch.Count / 2;
+                        FetchDetailsBatch(batch.GetRange(0, mid), output);
+                        FetchDetailsBatch(batch.GetRange(mid, batch.Count - mid), output);
+                    }
+                    // Skip unresolvable <= 25 batches so follows/statuses still load cleanly.
+                    return;
+                }
+                throw;
+            }
+            Dictionary<string, object> reply = ParseObject(body, StepDetails);
+            foreach (object element in List(reply, "data"))
+            {
+                Dictionary<string, object> title = ParseTitle(element);
+                if (title != null) output.Add(title);
+            }
+        }
+
+        private string AuthorizedGet(string url, string step)
+        {
+            string normalizedStep = NormalizeUpstreamStep(step);
+            MangaDexHttpResult response;
+            try
+            {
+                response = Send("GET", url, CurrentAccessToken(false), null);
                 if (response.Status == 401)
                 {
-                    ForgetSession();
-                    throw new MangaDexRelayException(CodeSignInRequired, 401, 0);
+                    // The token ran out early: get one new token and try exactly once more.
+                    response = Send("GET", url, CurrentAccessToken(true), null);
+                    if (response.Status == 401)
+                    {
+                        ForgetSession();
+                        throw new MangaDexRelayException(CodeSignInRequired, 401, 0, null, normalizedStep);
+                    }
                 }
             }
-            if (response.Status < 200 || response.Status > 299) throw ErrorFor(response);
+            catch (MangaDexRelayException ex)
+            {
+                if (normalizedStep != null && string.IsNullOrEmpty(ex.UpstreamStep))
+                {
+                    throw new MangaDexRelayException(ex.Code, ex.UpstreamStatus, ex.RetryAtEpochSeconds, ex.UpstreamDetail, normalizedStep);
+                }
+                throw;
+            }
+            if (response.Status < 200 || response.Status > 299) throw ErrorFor(response, normalizedStep);
             return response.Body;
         }
 
@@ -8443,13 +9497,23 @@ namespace TachiMeowmiLauncher
         /// <summary>A 429 is reported, never retried here: MangaDex blocks apps that keep asking.</summary>
         private static MangaDexRelayException ErrorFor(MangaDexHttpResult response)
         {
-            if (response.Status != 429) return new MangaDexRelayException(CodeServerError, response.Status, 0);
+            return ErrorFor(response, null);
+        }
+
+        private static MangaDexRelayException ErrorFor(MangaDexHttpResult response, string step)
+        {
+            string normalizedStep = NormalizeUpstreamStep(step);
+            if (response.Status != 429)
+            {
+                string detail = normalizedStep != null ? ExtractUpstreamDetail(response.Body) : null;
+                return new MangaDexRelayException(CodeServerError, response.Status, 0, detail, normalizedStep);
+            }
             long retryAt;
             if (!long.TryParse((response.RetryAfter ?? "").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out retryAt))
             {
                 retryAt = 0;
             }
-            return new MangaDexRelayException(CodeRateLimited, 429, retryAt);
+            return new MangaDexRelayException(CodeRateLimited, 429, retryAt, null, normalizedStep);
         }
 
         private void RememberAccessToken(string token, int expiresInSeconds)
@@ -8527,6 +9591,11 @@ namespace TachiMeowmiLauncher
 
         private Dictionary<string, object> ParseObject(string body)
         {
+            return ParseObject(body, null);
+        }
+
+        private Dictionary<string, object> ParseObject(string body, string step)
+        {
             Dictionary<string, object> parsed = null;
             try
             {
@@ -8536,7 +9605,7 @@ namespace TachiMeowmiLauncher
             {
                 parsed = null;
             }
-            if (parsed == null) throw new MangaDexRelayException(CodeBadResponse, 0, 0);
+            if (parsed == null) throw new MangaDexRelayException(CodeBadResponse, 0, 0, null, NormalizeUpstreamStep(step));
             return parsed;
         }
 
@@ -8623,6 +9692,13 @@ namespace TachiMeowmiLauncher
             result["code"] = known != null ? known.Code : CodeBadResponse;
             if (known != null && known.UpstreamStatus > 0) result["upstreamStatus"] = known.UpstreamStatus;
             if (known != null && known.RetryAtEpochSeconds > 0) result["retryAt"] = known.RetryAtEpochSeconds;
+            if (known != null)
+            {
+                string safeDetail = SanitizeUpstreamDetail(known.UpstreamDetail);
+                if (!string.IsNullOrEmpty(safeDetail)) result["upstreamDetail"] = safeDetail;
+                string safeStep = NormalizeUpstreamStep(known.UpstreamStep);
+                if (!string.IsNullOrEmpty(safeStep)) result["upstreamStep"] = safeStep;
+            }
             return result;
         }
 
@@ -8854,6 +9930,7 @@ namespace TachiMeowmiLauncher
         private readonly DriveLibraryService driveService;
         private readonly VaultService vaultService;
         private readonly SynopsisService synopsisService;
+        private readonly TagLookupService tagLookupService;
         private readonly PanelBookmarkStore bookmarkStore;
         private readonly MangaDexService mangaDexService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
@@ -8875,6 +9952,7 @@ namespace TachiMeowmiLauncher
             this.driveService = driveService;
             this.vaultService = (syncService != null && syncService.Vault != null) ? syncService.Vault : new VaultService();
             this.synopsisService = new SynopsisService();
+            this.tagLookupService = new TagLookupService();
             this.bookmarkStore = new PanelBookmarkStore();
             // MangaDex asks apps to name themselves honestly, so this is not a browser-like identity.
             this.mangaDexService = new MangaDexService(
@@ -9622,6 +10700,27 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
+            if (method == "POST" && path == "/tags/lookup")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string title = body.ContainsKey("title") && body["title"] != null
+                    ? Convert.ToString(body["title"]).Trim() : "";
+                int anilistId = ParsePositiveInt(body, "anilistId");
+                int malId = ParsePositiveInt(body, "malId");
+                long muId = ParsePositiveLong(body, "muId");
+
+                Dictionary<string, object> lookupRes = tagLookupService.Lookup(title, anilistId, malId, muId);
+                bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
+                int statusCode = ok ? 200 : ((anilistId <= 0 && malId <= 0 && muId <= 0 && string.IsNullOrWhiteSpace(title)) ? 400 : 502);
+                WriteJson(resp, statusCode, lookupRes);
+                return;
+            }
+
             if (method == "GET" && path == "/synopsis/get")
             {
                 string mangaKey = GetQueryValue(query, "mangaKey");
@@ -9946,6 +11045,41 @@ namespace TachiMeowmiLauncher
             }
             catch { }
             return false;
+        }
+
+        private static int ParsePositiveInt(Dictionary<string, object> dict, string key)
+        {
+            long v = ParsePositiveLong(dict, key);
+            if (v <= 0 || v > int.MaxValue) return 0;
+            return (int)v;
+        }
+
+        private static long ParsePositiveLong(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return 0;
+            object raw = dict[key];
+            try
+            {
+                if (raw is long) return (long)raw > 0 ? (long)raw : 0;
+                if (raw is int) return (int)raw > 0 ? (long)(int)raw : 0;
+                if (raw is decimal)
+                {
+                    long v = (long)Math.Round((decimal)raw);
+                    return v > 0 ? v : 0;
+                }
+                if (raw is double)
+                {
+                    long v = (long)Math.Round((double)raw);
+                    return v > 0 ? v : 0;
+                }
+                long parsed;
+                if (long.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed > 0)
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return 0;
         }
 
         private Dictionary<string, object> ReadJsonBody(HttpListenerRequest req)

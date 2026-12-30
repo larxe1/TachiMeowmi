@@ -286,14 +286,24 @@ export function isAdultRating(rating) {
 }
 
 /** Plain words for a failure code from the launcher. Unknown codes get the general message. */
-export function mangaDexProblemText(code, upstreamStatus) {
+export function mangaDexProblemText(code, upstreamStatus, upstreamDetail = '') {
     switch (code) {
         case 'INVALID_CREDENTIALS':
             return 'MangaDex did not accept these details. Check every field. A new API client may still be waiting for approval.';
         case 'RATE_LIMITED':
             return 'MangaDex asked the app to slow down. Wait a minute, then try again.';
-        case 'SERVER_ERROR':
-            return Number.isInteger(upstreamStatus) ? `MangaDex returned an error (${upstreamStatus}).` : 'MangaDex returned an error.';
+        case 'SERVER_ERROR': {
+            if (!Number.isInteger(upstreamStatus)) return 'MangaDex returned an error.';
+            const detail = typeof upstreamDetail === 'string'
+                ? upstreamDetail.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim()
+                : '';
+            if (!detail) return `MangaDex returned an error (${upstreamStatus}).`;
+            const base = `MangaDex returned an error (${upstreamStatus}): ${detail}`;
+            if (/invalid token sub format|token sub/i.test(detail)) {
+                return `${base} This is a known MangaDex issue with newly created personal clients. Try signing out and back in, waiting a few minutes, or creating a fresh personal client on MangaDex.`;
+            }
+            return base;
+        }
         case 'BAD_RESPONSE':
             return 'MangaDex sent a reply the app could not read.';
         case 'NETWORK':

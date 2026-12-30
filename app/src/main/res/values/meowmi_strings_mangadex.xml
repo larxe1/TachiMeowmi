@@ -23,6 +23,8 @@
     <string name="meowmi_mangadex_follows_problem_invalid">MangaDex did not accept these details. Check every field. A new API client may still be waiting for approval.</string>
     <string name="meowmi_mangadex_follows_problem_rate_limited">MangaDex asked the app to slow down. Wait a minute, then try again.</string>
     <string name="meowmi_mangadex_follows_problem_server">MangaDex returned an error (%1$d).</string>
+    <string name="meowmi_mangadex_follows_problem_server_detail">MangaDex returned an error (%1$d): %2$s</string>
+    <string name="meowmi_mangadex_follows_problem_token_sub_hint">This usually means your personal API client or sign-in token is misconfigured or stale. Check that your client is approved on MangaDex (Settings, API Clients), then sign out and sign in again.</string>
     <string name="meowmi_mangadex_follows_problem_bad_response">MangaDex sent a reply the app could not read.</string>
     <string name="meowmi_mangadex_follows_problem_network">Could not reach MangaDex. Check your connection.</string>
     <string name="meowmi_mangadex_follows_problem_secure_storage">This device could not keep the sign-in safely, so it was not saved.</string>

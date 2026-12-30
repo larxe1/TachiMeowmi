@@ -9,6 +9,8 @@ import app.tachimeowmi.accounts.MeowmiMangaDexApi.Transport
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import java.util.concurrent.TimeUnit
 
 /**
  * Every reply here is canned and every name, password, secret, token and ID is made up. Nothing in
@@ -503,6 +505,109 @@ class MeowmiMangaDexApiTest {
         h.api.isSignedIn() shouldBe false
         expectFailure<MangaDexException.SignInRequired> { h.api.fetchStatuses() }
         h.transport.requests.size shouldBe 1
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `ServerError extracts sanitized detail from valid MangaDex error JSON and rejects unsafe text`() = runTest {
+        val bodyWithSecrets = """{"errors":[{"title":"Bad Request","detail":""" +
+            """"Invalid token sub format Bearer $ACCESS """ +
+            """eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig https://evil.example/cb\n\tline"}]}"""
+        val detail = MeowmiMangaDexApi.extractSafeErrorDetail(bodyWithSecrets)
+        detail shouldBe "Invalid token sub format line"
+
+        val titleFallback = """{"errors":[{"title":"Validation Failed","detail":"   "}]}"""
+        MeowmiMangaDexApi.extractSafeErrorDetail(titleFallback) shouldBe "Validation Failed"
+
+        val longDetail = """{"errors":[{"detail":"${"a".repeat(220)}"}]}"""
+        MeowmiMangaDexApi.extractSafeErrorDetail(longDetail)?.length shouldBe 160
+
+        val passwordLeak = """{"errors":[{"detail":"bad password=$PASSWORD"}]}"""
+        MeowmiMangaDexApi.extractSafeErrorDetail(passwordLeak) shouldBe null
+
+        MeowmiMangaDexApi.extractSafeErrorDetail("<html>raw body $SECRET</html>") shouldBe null
+        MeowmiMangaDexApi.extractSafeErrorDetail("""{"errors":[]}""") shouldBe null
+
+        val h = Harness(signedInStore()) { request ->
+            if (isTokenCall(request)) {
+                tokenReply()
+            } else {
+                Response(400, """{"errors":[{"detail":"Invalid token sub format"}]}""")
+            }
+        }
+        val error = expectFailure<MangaDexException.ServerError> { h.api.fetchFollows() }
+        error.code shouldBe 400
+        error.detail shouldBe "Invalid token sub format"
+        error.message shouldBe "MangaDex returned an error (400): Invalid token sub format"
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchFollows clamps limit at MAX_COLLECTION_WINDOW`() = runTest {
+        val maxWindow = MeowmiMangaDexApi.MAX_COLLECTION_WINDOW
+        val h = Harness(signedInStore()) { request ->
+            if (isTokenCall(request)) {
+                tokenReply()
+            } else {
+                val offset = offsetOf(request.url)
+                val limit = Regex("[?&]limit=(\\d+)").find(request.url)!!.groupValues[1].toInt()
+                val remaining = (maxWindow - offset).coerceAtLeast(0)
+                // Short page at offset 9900 puts the next request at 9950 so limit must clamp to 50.
+                val count = if (offset == maxWindow - MeowmiMangaDexApi.PAGE_SIZE) 50 else minOf(limit, remaining)
+                val ids = (offset until offset + count).map(::fakeId)
+                pageReply(ids, total = maxWindow + 250)
+            }
+        }
+
+        val follows = h.api.fetchFollows()
+
+        follows.size shouldBe maxWindow
+        h.gets.size shouldBe (maxWindow / MeowmiMangaDexApi.PAGE_SIZE) + 1
+        val lastLimit = Regex("[?&]limit=(\\d+)").find(h.gets.last().url)!!.groupValues[1].toInt()
+        lastLimit shouldBe 50
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchDetails splits 400 batches down to 25 and skips unresolvable chunks`() = runTest {
+        val ids = (0 until 100).map(::fakeId)
+        val badId = fakeId(12)
+        val h = Harness(signedInStore()) { request ->
+            if (isTokenCall(request)) {
+                tokenReply()
+            } else {
+                val asked = Regex("ids%5B%5D=([0-9a-f-]+)").findAll(request.url).map { it.groupValues[1] }.toList()
+                if (badId in asked) {
+                    Response(400, """{"errors":[{"detail":"Invalid ID"}]}""")
+                } else {
+                    pageReply(asked, total = asked.size)
+                }
+            }
+        }
+
+        val details = h.api.fetchDetails(ids)
+
+        // 100 (400) -> 50 (400) + 50 (ok) -> 25 (400, skipped) + 25 (ok)
+        details.size shouldBe 75
+        details.none { it.id == badId } shouldBe true
+        h.gets.map { Regex("ids%5B%5D=").findAll(it.url).count() } shouldBe listOf(100, 50, 25, 25, 50)
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchDetails rethrows non-400 errors instead of splitting`() = runTest {
+        val ids = (0 until 100).map(::fakeId)
+        val h = Harness(signedInStore()) { request ->
+            if (isTokenCall(request)) {
+                tokenReply()
+            } else {
+                Response(500, """{"errors":[{"detail":"Upstream failure"}]}""")
+            }
+        }
+
+        val error = expectFailure<MangaDexException.ServerError> { h.api.fetchDetails(ids) }
+        error.code shouldBe 500
+        h.gets.size shouldBe 1
     }
 
     private companion object {

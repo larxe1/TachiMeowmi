@@ -285,7 +285,19 @@ private fun problemText(problem: Problem): String {
     return when (problem) {
         Problem.InvalidCredentials -> stringResource(R.string.meowmi_mangadex_follows_problem_invalid)
         is Problem.RateLimited -> stringResource(R.string.meowmi_mangadex_follows_problem_rate_limited)
-        is Problem.Server -> stringResource(R.string.meowmi_mangadex_follows_problem_server, problem.code)
+        is Problem.Server -> {
+            val base = if (problem.detail.isNullOrBlank()) {
+                stringResource(R.string.meowmi_mangadex_follows_problem_server, problem.code)
+            } else {
+                stringResource(R.string.meowmi_mangadex_follows_problem_server_detail, problem.code, problem.detail)
+            }
+            val hasTokenSubError = problem.detail?.let { TOKEN_SUB_ERROR_REGEX.containsMatchIn(it) } == true
+            if (hasTokenSubError) {
+                "$base\n\n${stringResource(R.string.meowmi_mangadex_follows_problem_token_sub_hint)}"
+            } else {
+                base
+            }
+        }
         Problem.BadResponse -> stringResource(R.string.meowmi_mangadex_follows_problem_bad_response)
         Problem.Network -> stringResource(R.string.meowmi_mangadex_follows_problem_network)
         Problem.SecureStorage -> stringResource(R.string.meowmi_mangadex_follows_problem_secure_storage)
@@ -826,3 +838,5 @@ private fun ChooseShelfDialog(
 
 /** MangaDex content ratings that mark a title as adult-only. */
 private val ADULT_RATINGS = setOf("erotica", "pornographic")
+
+private val TOKEN_SUB_ERROR_REGEX = Regex("invalid token sub format|token sub", RegexOption.IGNORE_CASE)

@@ -18,5 +18,7 @@ data class LibraryItem(
         val unreadCount: Long,
         val isLocal: Boolean,
         val sourceLanguage: String,
+        val latestChapterNumber: Double? = null,
+        val totalChapters: Long = 0L,
     )
 }

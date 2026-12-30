@@ -1,3 +1,5 @@
+import { trackerTagsFromMeta } from './graphql.js';
+
 // Rules, not title lists: never send these to Suwayomi, source search or sync.
 const STORAGE_KEY = 'tachimeowmi.smartShelves.v1';
 export const PROGRESS_SHELVES = [
@@ -42,8 +44,14 @@ const lower = (value) => String(value ?? '').toLowerCase();
 const sourceId = (m) => String(m.sourceId ?? m.source?.id ?? '');
 const sourceMatches = (m, value) => lower(m.source?.displayName ?? m.source?.name).includes(value)
     || (value === 'local' && sourceId(m) === '0');
-const genreMatches = (m, value) => Array.isArray(m.genre)
-    ? m.genre.some((genre) => lower(genre).includes(value)) : lower(m.genre).includes(value);
+const genreMatches = (m, value) => {
+    const genres = Array.isArray(m?.genre)
+        ? m.genre
+        : (typeof m?.genre === 'string' && m.genre.trim() ? [m.genre] : []);
+    const trackerTags = trackerTagsFromMeta(m?.meta).tags;
+    return genres.some((genre) => lower(genre).includes(value))
+        || trackerTags.some((tag) => lower(tag).includes(value));
+};
 
 export function isDownloaded(manga) {
     return manga.downloadCount > 0 || sourceId(manga) === '0';

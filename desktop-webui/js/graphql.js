@@ -17,6 +17,62 @@ const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
 const SYNC_CONFIG_ENDPOINT = '/sync-config.json';
 const DEFAULT_BRIDGE_API_BASE = 'http://127.0.0.1:4568';
 
+export const TRACKER_TAGS_META_KEY = 'meowmi_tracker_tags_v1';
+
+function dedupeTagStrings(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of list) {
+        if (typeof raw !== 'string') continue;
+        const clean = raw.replace(/\s+/g, ' ').trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+    }
+    return out;
+}
+
+/**
+ * Safely reads tracker tags saved in Suwayomi manga metadata under TRACKER_TAGS_META_KEY.
+ */
+export function trackerTagsFromMeta(meta) {
+    if (!Array.isArray(meta)) return { tags: [], sources: [], updatedAt: 0 };
+    const entry = meta.find((m) => m?.key === TRACKER_TAGS_META_KEY);
+    if (!entry || typeof entry.value !== 'string' || !entry.value.trim()) {
+        return { tags: [], sources: [], updatedAt: 0 };
+    }
+    try {
+        const parsed = JSON.parse(entry.value);
+        if (!parsed || typeof parsed !== 'object') {
+            return { tags: [], sources: [], updatedAt: 0 };
+        }
+        const rawUpdated = Number(parsed.updatedAt);
+        const updatedAt = Number.isFinite(rawUpdated) && rawUpdated > 0 ? Math.trunc(rawUpdated) : 0;
+        return {
+            tags: dedupeTagStrings(parsed.tags),
+            sources: dedupeTagStrings(parsed.sources),
+            updatedAt,
+        };
+    } catch {
+        return { tags: [], sources: [], updatedAt: 0 };
+    }
+}
+
+/**
+ * Returns a case-insensitively deduplicated array combining manga.genre and fetched tracker tags,
+ * preserving display casing.
+ */
+export function getAllMangaTags(manga) {
+    const rawGenres = Array.isArray(manga?.genre)
+        ? manga.genre
+        : (typeof manga?.genre === 'string' && manga.genre.trim() ? [manga.genre] : []);
+    const tracker = trackerTagsFromMeta(manga?.meta);
+    return dedupeTagStrings([...rawGenres, ...tracker.tags]);
+}
+
 const ALLOWED_SOURCE_MANGA_TYPES = new Set(['POPULAR', 'LATEST', 'SEARCH']);
 const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob):/i;
 
@@ -348,6 +404,18 @@ query LibraryMangas {
                 name
                 chapterNumber
                 uploadDate
+            }
+            highestNumberedChapter {
+                id
+                name
+                chapterNumber
+            }
+            trackRecords {
+                nodes {
+                    id
+                    trackerId
+                    remoteId
+                }
             }
             categories {
                 nodes {
@@ -775,6 +843,92 @@ export const api = {
             { input: { meta: { mangaId: normalizeIntId(mangaId), key: LINKED_SOURCES_META_KEY, value: String(note ?? '') } } },
         );
         return true;
+    },
+
+    /**
+     * Stores normalized AniList / MangaUpdates / MyAnimeList tags in Suwayomi manga metadata.
+     */
+    async setMangaTrackerTags(mangaId, payload = {}) {
+        const rawUpdated = Number(payload?.updatedAt);
+        const normalized = {
+            tags: dedupeTagStrings(payload?.tags),
+            sources: dedupeTagStrings(payload?.sources),
+            updatedAt: Number.isFinite(rawUpdated) && rawUpdated > 0 ? Math.trunc(rawUpdated) : Date.now(),
+        };
+        const value = JSON.stringify(normalized);
+        await gql(
+            `mutation SetMangaTrackerTags($input: SetMangaMetaInput!) {
+                setMangaMeta(input: $input) {
+                    meta { key value }
+                }
+            }`,
+            { input: { meta: { mangaId: normalizeIntId(mangaId), key: TRACKER_TAGS_META_KEY, value } } },
+        );
+        return normalized;
+    },
+
+    /**
+     * Marks chapters read or unread across multiple manga IDs in chunked GraphQL batches.
+     */
+    async markMangasRead(mangaIds, isRead = true, onProgress = null) {
+        const targetRead = Boolean(isRead);
+        const uniqueIds = [...new Set((Array.isArray(mangaIds) ? mangaIds : [])
+            .map((id) => Number.parseInt(String(id), 10))
+            .filter((id) => Number.isFinite(id) && id > 0))];
+        if (uniqueIds.length === 0) {
+            return { updatedChapters: 0, updatedMangas: 0 };
+        }
+
+        const CHAPTER_FETCH_CHUNK = 50;
+        const CHAPTER_UPDATE_CHUNK = 400;
+        const toUpdate = [];
+        const affectedMangas = new Set();
+        const fetchTotal = uniqueIds.length;
+        let fetchedCount = 0;
+
+        for (let i = 0; i < uniqueIds.length; i += CHAPTER_FETCH_CHUNK) {
+            const batch = uniqueIds.slice(i, i + CHAPTER_FETCH_CHUNK);
+            const data = await gql(
+                `query ChaptersForMarkRead($ids: [Int!]!) {
+                    chapters(filter: { mangaId: { in: $ids } }) {
+                        nodes {
+                            id
+                            mangaId
+                            isRead
+                        }
+                    }
+                }`,
+                { ids: batch },
+            );
+            for (const ch of data?.chapters?.nodes ?? []) {
+                const chId = Number(ch?.id);
+                if (!Number.isFinite(chId) || chId <= 0) continue;
+                if (Boolean(ch.isRead) !== targetRead) {
+                    toUpdate.push(Math.trunc(chId));
+                    const mId = Number(ch?.mangaId);
+                    if (Number.isFinite(mId) && mId > 0) affectedMangas.add(Math.trunc(mId));
+                }
+            }
+            fetchedCount += batch.length;
+            if (typeof onProgress === 'function') {
+                onProgress({ phase: 'fetch', done: fetchedCount, total: fetchTotal });
+            }
+        }
+
+        let updatedCount = 0;
+        for (let i = 0; i < toUpdate.length; i += CHAPTER_UPDATE_CHUNK) {
+            const chunk = toUpdate.slice(i, i + CHAPTER_UPDATE_CHUNK);
+            await this.updateChapters(chunk, { isRead: targetRead });
+            updatedCount += chunk.length;
+            if (typeof onProgress === 'function') {
+                onProgress({ phase: 'update', done: updatedCount, total: toUpdate.length });
+            }
+        }
+
+        return {
+            updatedChapters: toUpdate.length,
+            updatedMangas: affectedMangas.size,
+        };
     },
 
     /**
@@ -1985,6 +2139,24 @@ export const synopsisBridge = {
                 synopsis: String(synopsis ?? ''),
                 source: String(source ?? ''),
             },
+        });
+    },
+};
+
+export const tagsBridge = {
+    lookup({ title, anilistId, malId, muId } = {}) {
+        const body = {
+            title: String(title ?? '').trim(),
+        };
+        const cleanAnilist = Math.trunc(Number(anilistId) || 0);
+        const cleanMal = Math.trunc(Number(malId) || 0);
+        const cleanMu = Math.trunc(Number(muId) || 0);
+        if (cleanAnilist > 0) body.anilistId = cleanAnilist;
+        if (cleanMal > 0) body.malId = cleanMal;
+        if (cleanMu > 0) body.muId = cleanMu;
+        return syncRequest('/tags/lookup', {
+            method: 'POST',
+            body,
         });
     },
 };

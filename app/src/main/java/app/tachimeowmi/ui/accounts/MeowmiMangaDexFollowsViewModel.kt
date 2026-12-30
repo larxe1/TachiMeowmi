@@ -395,12 +395,15 @@ class MeowmiMangaDexFollowsViewModel(
         return listOf(Shelf(categoryId = DEFAULT_CATEGORY_ID, name = "", isDefault = true)) + named
     }
 
-    /** What went wrong, without the server's own text, so nothing private can reach the screen. */
+    /** What went wrong; only the sanitized detail from [MangaDexException.ServerError] reaches the screen. */
     private fun problemOf(error: Exception): Problem {
         return when (error) {
             is MangaDexException.InvalidCredentials -> Problem.InvalidCredentials
             is MangaDexException.RateLimited -> Problem.RateLimited(error.retryAtEpochSeconds)
-            is MangaDexException.ServerError -> Problem.Server(error.code)
+            is MangaDexException.ServerError -> Problem.Server(
+                code = error.code,
+                detail = error.detail?.takeIf { it.isNotBlank() },
+            )
             is MangaDexException.BadResponse -> Problem.BadResponse
             is MangaDexException.SignInRequired -> Problem.InvalidCredentials
             is CredentialStoreException -> Problem.SecureStorage
@@ -420,7 +423,7 @@ class MeowmiMangaDexFollowsViewModel(
     sealed interface Problem {
         data object InvalidCredentials : Problem
         data class RateLimited(val retryAtEpochSeconds: Long?) : Problem
-        data class Server(val code: Int) : Problem
+        data class Server(val code: Int, val detail: String? = null) : Problem
         data object BadResponse : Problem
         data object Network : Problem
         data object SecureStorage : Problem

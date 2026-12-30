@@ -1,8 +1,12 @@
 import {
+    TRACKER_TAGS_META_KEY,
     api,
     filterCategoriesByVault,
     filterMangasByVault,
+    getAllMangaTags,
     resolveAssetUrl,
+    tagsBridge,
+    trackerTagsFromMeta,
     vaultBridge,
 } from '../graphql.js';
 import { store } from '../state.js';
@@ -36,6 +40,69 @@ const SEARCH_ICON = `
 
 const VALID_DENSITIES = new Set(['compact', 'comfortable', 'spacious']);
 const VALID_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
+
+export function getLatestChapterBadgeInfo(manga, settings = { showUnreadBadge: true }) {
+    if (settings?.showUnreadBadge === false) return null;
+    const rawHi = manga?.highestNumberedChapter?.chapterNumber;
+    const rawLatest = manga?.latestUploadedChapter?.chapterNumber;
+    const hiNum = rawHi !== null && rawHi !== undefined ? Number(rawHi) : Number.NaN;
+    const latestNum = rawLatest !== null && rawLatest !== undefined ? Number(rawLatest) : Number.NaN;
+    const latestChapterNum = Number.isFinite(hiNum) && hiNum >= 0
+        ? hiNum
+        : (Number.isFinite(latestNum) && latestNum >= 0 ? latestNum : null);
+    const totalChapters = Number(manga?.libraryChapters?.totalCount) || 0;
+    if (totalChapters <= 0 && latestChapterNum === null) return null;
+    const unread = Math.max(0, Number(manga?.unreadCount) || 0);
+    const label = latestChapterNum !== null
+        ? `Ch. ${store.formatChapterNum(latestChapterNum)}`
+        : `${totalChapters} ch`;
+    const isUnread = unread > 0;
+    const title = isUnread
+        ? `Latest: ${label} (${unread} unread)`
+        : `Latest: ${label} (all read)`;
+    return {
+        label,
+        title,
+        isUnread,
+        unread,
+        latestChapterNum,
+        totalChapters,
+    };
+}
+
+function extractTrackerIdsFromRecords(manga) {
+    const records = manga?.trackRecords?.nodes || manga?.trackRecords || [];
+    let malId = 0;
+    let anilistId = 0;
+    let muId = 0;
+    if (!Array.isArray(records)) return { malId, anilistId, muId };
+    for (const rec of records) {
+        const tid = Number(rec?.trackerId);
+        const rid = Math.trunc(Number(rec?.remoteId));
+        if (!Number.isFinite(rid) || rid <= 0) continue;
+        if (tid === 1 && !malId) malId = rid;
+        else if (tid === 2 && !anilistId) anilistId = rid;
+        else if (tid === 7 && !muId) muId = rid;
+    }
+    return { malId, anilistId, muId };
+}
+
+function parseIncomingTagParam(params) {
+    if (typeof params?.tag === 'string' && params.tag.trim()) {
+        return params.tag.trim();
+    }
+    const rawHash = typeof globalThis.location?.hash === 'string' ? globalThis.location.hash : '';
+    const qIdx = rawHash.indexOf('?');
+    if (qIdx < 0) return '';
+    const pathPart = rawHash.slice(0, qIdx).replace(/^#\/?/, '').trim();
+    if (pathPart && pathPart !== 'home') return '';
+    try {
+        const search = new URLSearchParams(rawHash.slice(qIdx + 1));
+        return (search.get('tag') || '').trim();
+    } catch {
+        return '';
+    }
+}
 
 function renderDensityControls(selected) {
     const buttons = [...VALID_DENSITIES].map((value, i) => {
@@ -128,25 +195,29 @@ function renderContinueHero(manga) {
     </section>`;
 }
 
-function renderMangaCard(manga, settings) {
+function renderMangaCard(manga, settings, { selectionMode = false, isSelected = false } = {}) {
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
-    const unread = Number(manga.unreadCount) || 0;
     const downloaded = Number(manga.downloadCount) || 0;
     const downloadLabel = downloaded > 0 ? `${downloaded} downloaded` : 'Local';
-    const showUnread = settings.showUnreadBadge && unread > 0;
+    const badge = getLatestChapterBadgeInfo(manga, settings);
     const showDownload = settings.showDownloadBadge && isDownloaded(manga);
+    const classes = ['manga-card'];
+    if (selectionMode) classes.push('is-selectable');
+    if (isSelected) classes.push('is-selected');
 
     return `
-    <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" title="${title}" style="text-decoration:none;color:inherit;min-width:0;">
+    <a class="${classes.join(' ')}" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" title="${title}"${selectionMode ? ` aria-selected="${isSelected ? 'true' : 'false'}"` : ''} style="text-decoration:none;color:inherit;min-width:0;">
       <div class="manga-cover-wrap">
         ${cover
             ? `<img class="manga-cover" src="${store.escapeHtml(cover)}" alt="" loading="lazy"/>`
             : `<div class="manga-cover-placeholder">No Cover</div>`}
-        ${showUnread
-            ? `<span class="badge-unread tnum" title="${unread} unread">${unread}</span>`
-            : ''}
-        ${showDownload
+        ${selectionMode
+            ? `<span class="manga-select-check${isSelected ? ' is-checked' : ''}" aria-hidden="true">${isSelected ? DL_CHECK_ICON : ''}</span>`
+            : (badge
+                ? `<span class="badge-chapter ${badge.isUnread ? 'is-unread' : 'is-read'} tnum" title="${store.escapeHtml(badge.title)}" aria-label="${store.escapeHtml(badge.title)}">${store.escapeHtml(badge.label)}</span>`
+                : '')}
+        ${showDownload && !selectionMode
             ? `<span class="badge-downloaded" title="${downloadLabel}" aria-label="${downloadLabel}">${DL_CHECK_ICON}</span>`
             : ''}
       </div>
@@ -164,7 +235,7 @@ function renderEmptyLibrary() {
     </div>`;
 }
 
-export async function renderHomeView(container) {
+export async function renderHomeView(container, params = {}) {
     let destroyed = false;
     let appSettings = readSettings();
     let activeCategoryId = 'all';
@@ -186,6 +257,31 @@ export async function renderHomeView(container) {
         hiddenMangaKeys: [],
     };
 
+    // Multi-select state
+    let selectionMode = false;
+    let selectedIds = new Set();
+    let lastSelectedId = null;
+    let batchBusy = false;
+
+    // Context menu state
+    let activeContextMenuEl = null;
+
+    // Tracker tag filter state
+    let tagPanelOpen = false;
+    let tagSearchQuery = '';
+    let tagMatchMode = 'all'; // 'all' (AND) | 'any' (OR)
+    const includedTags = new Set();
+    const excludedTags = new Set();
+    const tagDisplayLabels = new Map();
+    let tagFetchState = null; // { done, total, updated, cancelled }
+
+    const incomingTag = parseIncomingTagParam(params);
+    if (incomingTag) {
+        const key = incomingTag.toLowerCase();
+        includedTags.add(key);
+        tagDisplayLabels.set(key, incomingTag);
+    }
+
     function dispatchVaultChanged(nextVault) {
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
             window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: nextVault }));
@@ -198,6 +294,32 @@ export async function renderHomeView(container) {
             && v?.visibilityVerified !== false && typeof v?.isUnlocked === 'boolean'
             && typeof v.enabled === 'boolean' && Array.isArray(v.hiddenCategoryNames)
             && Array.isArray(v.hiddenMangaKeys);
+    }
+
+    function closeContextMenu() {
+        if (activeContextMenuEl) {
+            if (typeof activeContextMenuEl.remove === 'function') {
+                activeContextMenuEl.remove();
+            }
+            activeContextMenuEl = null;
+        }
+    }
+
+    function exitSelectionMode({ rerender = true } = {}) {
+        selectionMode = false;
+        selectedIds = new Set();
+        lastSelectedId = null;
+        if (rerender) {
+            updateToolbarToggles();
+            updateSelectionBar();
+            updateGrid();
+        }
+    }
+
+    function cancelTagFetch() {
+        if (tagFetchState) {
+            tagFetchState.cancelled = true;
+        }
     }
 
     function openHomeVaultUnlockModal() {
@@ -257,10 +379,19 @@ export async function renderHomeView(container) {
     }
 
     function refreshVaultView(next, available) {
-        // Never carry an unlocked session's search or draft into a locked view.
+        // Never carry an unlocked session's search, selection, tags, or draft into a locked view.
+        closeContextMenu();
+        cancelTagFetch();
+        selectionMode = false;
+        selectedIds = new Set();
+        lastSelectedId = null;
         searchQuery = '';
         activeShelf = null;
         editorOpen = false;
+        tagPanelOpen = false;
+        tagSearchQuery = '';
+        includedTags.clear();
+        excludedTags.clear();
         vaultState = next;
         vaultAvailable = available;
         const visibleCats = filterCategoriesByVault(categories, vaultState);
@@ -279,6 +410,30 @@ export async function renderHomeView(container) {
             if (destroyed || revision !== vaultRevision || !verifiedVaultStatus(res)) return;
             refreshVaultView(res.vault, true);
         }).catch(() => { /* Keep the last known exclusions. */ });
+    }
+
+    function onGlobalKeyDown(event) {
+        if (destroyed) return;
+        if (event?.key !== 'Escape') return;
+        if (activeContextMenuEl) {
+            closeContextMenu();
+            return;
+        }
+        if (selectionMode) {
+            exitSelectionMode();
+        }
+    }
+
+    function onGlobalPointerDown(event) {
+        if (destroyed || !activeContextMenuEl) return;
+        if (typeof activeContextMenuEl.contains === 'function' && activeContextMenuEl.contains(event?.target)) {
+            return;
+        }
+        closeContextMenu();
+    }
+
+    function onGlobalViewportChange() {
+        if (activeContextMenuEl) closeContextMenu();
     }
 
     container.innerHTML = `
@@ -311,13 +466,30 @@ export async function renderHomeView(container) {
             <button type="button" class="btn-primary" id="home-retry-btn">Retry</button>
           </div>`;
         container.querySelector('#home-retry-btn')?.addEventListener('click', () => {
-            renderHomeView(container);
+            renderHomeView(container, params);
         });
         return () => { destroyed = true; };
     }
 
     function getVisibleLibrary() {
         return filterMangasByVault(mangas, vaultState);
+    }
+
+    function getVisibleIdSet() {
+        return new Set(getVisibleLibrary().map((m) => Number(m.id)));
+    }
+
+    function sanitizeTargetIds(rawIds) {
+        const visibleSet = getVisibleIdSet();
+        const out = [];
+        const seen = new Set();
+        for (const raw of Array.isArray(rawIds) ? rawIds : []) {
+            const id = Number(raw);
+            if (!Number.isFinite(id) || id <= 0 || seen.has(id) || !visibleSet.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+        }
+        return out;
     }
 
     function getBaseLibrary() {
@@ -337,6 +509,40 @@ export async function renderHomeView(container) {
         }).length;
     }
 
+    function matchesActiveTags(manga) {
+        if (includedTags.size === 0 && excludedTags.size === 0) return true;
+        const lowerSet = new Set(getAllMangaTags(manga).map((t) => t.toLowerCase()));
+        for (const ex of excludedTags) {
+            if (lowerSet.has(ex)) return false;
+        }
+        if (includedTags.size === 0) return true;
+        if (tagMatchMode === 'any') {
+            for (const inc of includedTags) {
+                if (lowerSet.has(inc)) return true;
+            }
+            return false;
+        }
+        for (const inc of includedTags) {
+            if (!lowerSet.has(inc)) return false;
+        }
+        return true;
+    }
+
+    function getTagCounts(baseList = getBaseLibrary()) {
+        const map = new Map(); // lowerKey -> { label, count }
+        for (const manga of baseList) {
+            const tags = getAllMangaTags(manga);
+            for (const tag of tags) {
+                const key = tag.toLowerCase();
+                if (!tagDisplayLabels.has(key)) tagDisplayLabels.set(key, tag);
+                const existing = map.get(key);
+                if (existing) existing.count += 1;
+                else map.set(key, { key, label: tagDisplayLabels.get(key) || tag, count: 1 });
+            }
+        }
+        return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    }
+
     function getFilteredAndSorted() {
         const { matches } = compileShelfQuery(searchQuery);
         const baseList = getBaseLibrary();
@@ -347,6 +553,7 @@ export async function renderHomeView(container) {
                 const inCat = nodes.some((c) => String(c.id) === String(activeCategoryId));
                 if (!inDefault && !inCat) return false;
             }
+            if (!matchesActiveTags(m)) return false;
             return matches(m);
         });
 
@@ -402,6 +609,514 @@ export async function renderHomeView(container) {
         row.querySelector('#home-find-btn')?.addEventListener('click', searchSources);
     }
 
+    function updateToolbarToggles() {
+        const tagsBtn = container.querySelector('#home-tags-toggle');
+        if (tagsBtn) {
+            const activeCount = includedTags.size + excludedTags.size;
+            tagsBtn.textContent = activeCount > 0 ? `Tags (${activeCount})` : 'Tags';
+            tagsBtn.setAttribute('aria-expanded', String(tagPanelOpen));
+            tagsBtn.classList?.toggle?.('active', tagPanelOpen || activeCount > 0);
+        }
+        const selectBtn = container.querySelector('#home-select-toggle');
+        if (selectBtn) {
+            selectBtn.textContent = selectionMode ? 'Done' : 'Select';
+            selectBtn.setAttribute('aria-pressed', String(selectionMode));
+            selectBtn.classList?.toggle?.('active', selectionMode);
+        }
+    }
+
+    function updateActiveTagsStrip() {
+        const strip = container.querySelector('#home-active-tags');
+        if (!strip) return;
+        const hasAny = includedTags.size > 0 || excludedTags.size > 0;
+        strip.hidden = !hasAny;
+        if (!hasAny) {
+            strip.innerHTML = '';
+            return;
+        }
+        const pills = [];
+        for (const key of includedTags) {
+            const label = tagDisplayLabels.get(key) || key;
+            pills.push(`<button type="button" class="chip active-tag-chip is-included" data-clear-tag="${store.escapeHtml(key)}" title="Remove include filter">+ ${store.escapeHtml(label)} &times;</button>`);
+        }
+        for (const key of excludedTags) {
+            const label = tagDisplayLabels.get(key) || key;
+            pills.push(`<button type="button" class="chip active-tag-chip is-excluded" data-clear-tag="${store.escapeHtml(key)}" title="Remove exclude filter">&minus; ${store.escapeHtml(label)} &times;</button>`);
+        }
+        const modeLabel = includedTags.size > 1 ? `<span class="active-tag-mode">${tagMatchMode === 'all' ? 'AND' : 'OR'}</span>` : '';
+        strip.innerHTML = `${modeLabel}${pills.join('')}<button type="button" class="btn-ghost active-tag-clear" id="tag-clear-all">Clear</button>`;
+        strip.querySelectorAll?.('[data-clear-tag]')?.forEach?.((btn) => {
+            btn.addEventListener('click', () => {
+                const k = btn.dataset.clearTag;
+                includedTags.delete(k);
+                excludedTags.delete(k);
+                updateToolbarToggles();
+                updateActiveTagsStrip();
+                updateTagPanel();
+                updateGrid();
+            });
+        });
+        strip.querySelector('#tag-clear-all')?.addEventListener('click', () => {
+            includedTags.clear();
+            excludedTags.clear();
+            updateToolbarToggles();
+            updateActiveTagsStrip();
+            updateTagPanel();
+            updateGrid();
+        });
+    }
+
+    function updateTagPanel() {
+        const panel = container.querySelector('#home-tag-panel');
+        if (!panel) return;
+        panel.hidden = !tagPanelOpen;
+        if (!tagPanelOpen) {
+            panel.innerHTML = '';
+            return;
+        }
+        const baseList = getBaseLibrary();
+        const untaggedCount = baseList.filter((m) => trackerTagsFromMeta(m.meta).tags.length === 0).length;
+        const allTagCounts = getTagCounts(baseList);
+        const needle = tagSearchQuery.trim().toLowerCase();
+        const visibleTags = needle
+            ? allTagCounts.filter((entry) => entry.label.toLowerCase().includes(needle))
+            : allTagCounts;
+
+        const fetchControlsHtml = tagFetchState
+            ? `<div class="tag-fetch-progress tnum">
+                 <span>Fetching ${tagFetchState.done} / ${tagFetchState.total}...</span>
+                 <button type="button" class="btn-ghost" id="tag-fetch-cancel-btn">Cancel</button>
+               </div>`
+            : `<button type="button" class="btn-secondary" id="tag-fetch-all-btn"${untaggedCount === 0 ? ' disabled' : ''}>Fetch Tags${untaggedCount > 0 ? ` (${untaggedCount})` : ''}</button>`;
+
+        panel.innerHTML = `
+          <div class="tag-panel-head">
+            <input id="tag-filter-search" class="input-field" type="search" autocomplete="off" placeholder="Filter tags..." aria-label="Filter tags" value="${store.escapeHtml(tagSearchQuery)}"/>
+            <div class="tag-match-toggle" role="group" aria-label="Tag match mode">
+              <button type="button" class="btn-ghost${tagMatchMode === 'all' ? ' is-active' : ''}" data-tag-mode="all" aria-pressed="${tagMatchMode === 'all'}">Match All (AND)</button>
+              <button type="button" class="btn-ghost${tagMatchMode === 'any' ? ' is-active' : ''}" data-tag-mode="any" aria-pressed="${tagMatchMode === 'any'}">Match Any (OR)</button>
+            </div>
+            ${fetchControlsHtml}
+          </div>
+          <p class="tag-panel-hint">Click once to include, twice to exclude, three times to clear.</p>
+          <div class="tag-chip-list" id="home-tag-list">
+            ${visibleTags.length === 0
+                ? `<div class="tag-panel-empty">${allTagCounts.length === 0 ? 'No tags yet. Click Fetch Tags to enrich your library from AniList, MangaUpdates, and MyAnimeList.' : 'No tags match that filter.'}</div>`
+                : visibleTags.map((entry) => {
+                    const isInc = includedTags.has(entry.key);
+                    const isExc = excludedTags.has(entry.key);
+                    const stateClass = isInc ? ' is-included' : (isExc ? ' is-excluded' : '');
+                    const stateLabel = isInc ? 'included' : (isExc ? 'excluded' : 'neutral');
+                    return `<button type="button" class="chip tag-chip${stateClass}" data-tag-key="${store.escapeHtml(entry.key)}" aria-label="${store.escapeHtml(entry.label)} (${entry.count}), ${stateLabel}">${store.escapeHtml(entry.label)} <span class="tnum">${entry.count}</span></button>`;
+                }).join('')}
+          </div>
+        `;
+
+        const searchEl = panel.querySelector('#tag-filter-search');
+        searchEl?.addEventListener('input', (e) => {
+            tagSearchQuery = e.target?.value || '';
+            const nextList = panel.querySelector('#home-tag-list');
+            if (!nextList) {
+                updateTagPanel();
+                return;
+            }
+            const nextNeedle = tagSearchQuery.trim().toLowerCase();
+            const filtered = nextNeedle
+                ? getTagCounts(getBaseLibrary()).filter((entry) => entry.label.toLowerCase().includes(nextNeedle))
+                : getTagCounts(getBaseLibrary());
+            nextList.innerHTML = filtered.length === 0
+                ? `<div class="tag-panel-empty">No tags match that filter.</div>`
+                : filtered.map((entry) => {
+                    const isInc = includedTags.has(entry.key);
+                    const isExc = excludedTags.has(entry.key);
+                    const stateClass = isInc ? ' is-included' : (isExc ? ' is-excluded' : '');
+                    return `<button type="button" class="chip tag-chip${stateClass}" data-tag-key="${store.escapeHtml(entry.key)}">${store.escapeHtml(entry.label)} <span class="tnum">${entry.count}</span></button>`;
+                }).join('');
+            bindTagChips(nextList);
+        });
+
+        panel.querySelectorAll?.('[data-tag-mode]')?.forEach?.((btn) => {
+            btn.addEventListener('click', () => {
+                const mode = btn.dataset.tagMode === 'any' ? 'any' : 'all';
+                if (mode === tagMatchMode) return;
+                tagMatchMode = mode;
+                updateTagPanel();
+                updateActiveTagsStrip();
+                updateGrid();
+            });
+        });
+
+        panel.querySelector('#tag-fetch-all-btn')?.addEventListener('click', () => {
+            const untaggedIds = getBaseLibrary()
+                .filter((m) => trackerTagsFromMeta(m.meta).tags.length === 0)
+                .map((m) => Number(m.id));
+            if (untaggedIds.length === 0) {
+                store.showToast('All visible titles already have tracker tags.', 'info');
+                return;
+            }
+            void runFetchTags(untaggedIds);
+        });
+
+        panel.querySelector('#tag-fetch-cancel-btn')?.addEventListener('click', () => {
+            cancelTagFetch();
+        });
+
+        bindTagChips(panel.querySelector('#home-tag-list'));
+    }
+
+    function bindTagChips(listEl) {
+        if (!listEl || typeof listEl.querySelectorAll !== 'function') return;
+        listEl.querySelectorAll('[data-tag-key]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const key = btn.dataset.tagKey;
+                if (!key) return;
+                if (includedTags.has(key)) {
+                    includedTags.delete(key);
+                    excludedTags.add(key);
+                } else if (excludedTags.has(key)) {
+                    excludedTags.delete(key);
+                } else {
+                    includedTags.add(key);
+                }
+                updateToolbarToggles();
+                updateActiveTagsStrip();
+                updateTagPanel();
+                updateGrid();
+            });
+        });
+    }
+
+    function updateSelectionBar() {
+        const bar = container.querySelector('#home-selection-bar');
+        if (!bar) return;
+        bar.hidden = !selectionMode;
+        if (!selectionMode) {
+            bar.innerHTML = '';
+            return;
+        }
+        const visibleSet = getVisibleIdSet();
+        for (const id of [...selectedIds]) {
+            if (!visibleSet.has(id)) selectedIds.delete(id);
+        }
+        const count = selectedIds.size;
+        const disabledAttr = batchBusy || count === 0 ? ' disabled' : '';
+        bar.innerHTML = `
+          <div class="selection-bar-count tnum">${count} selected</div>
+          <div class="selection-bar-actions">
+            <button type="button" class="btn-secondary" id="sel-select-all"${batchBusy ? ' disabled' : ''}>Select All Visible</button>
+            <button type="button" class="btn-secondary" id="sel-mark-read"${disabledAttr}>Mark All Read</button>
+            <button type="button" class="btn-secondary" id="sel-mark-unread"${disabledAttr}>Mark All Unread</button>
+            <button type="button" class="btn-secondary" id="sel-change-shelves"${disabledAttr}>Change Shelves</button>
+            <button type="button" class="btn-secondary" id="sel-fetch-tags"${disabledAttr}>Fetch Tags</button>
+            <button type="button" class="btn-ghost" id="sel-cancel">Cancel</button>
+          </div>
+        `;
+
+        bar.querySelector('#sel-select-all')?.addEventListener('click', () => {
+            const visibleIds = sanitizeTargetIds(getFilteredAndSorted().map((m) => m.id));
+            selectedIds = new Set(visibleIds);
+            updateSelectionBar();
+            updateGrid();
+        });
+        bar.querySelector('#sel-mark-read')?.addEventListener('click', () => {
+            void runMarkMangasRead([...selectedIds], true);
+        });
+        bar.querySelector('#sel-mark-unread')?.addEventListener('click', () => {
+            void runMarkMangasRead([...selectedIds], false);
+        });
+        bar.querySelector('#sel-change-shelves')?.addEventListener('click', () => {
+            openBulkShelvesModal([...selectedIds]);
+        });
+        bar.querySelector('#sel-fetch-tags')?.addEventListener('click', () => {
+            void runFetchTags([...selectedIds]);
+        });
+        bar.querySelector('#sel-cancel')?.addEventListener('click', () => {
+            exitSelectionMode();
+        });
+    }
+
+    async function runMarkMangasRead(rawIds, isRead) {
+        if (batchBusy || destroyed) return;
+        const ids = sanitizeTargetIds(rawIds);
+        if (ids.length === 0) return;
+        batchBusy = true;
+        updateSelectionBar();
+        try {
+            const result = await api.markMangasRead(ids, isRead);
+            if (destroyed) return;
+            const idSet = new Set(ids);
+            if (isRead) {
+                for (const m of mangas) {
+                    if (idSet.has(Number(m.id))) {
+                        m.unreadCount = 0;
+                    }
+                }
+            } else {
+                const fresh = await api.getLibrary().catch(() => null);
+                if (Array.isArray(fresh) && !destroyed) {
+                    mangas = fresh;
+                }
+            }
+            const verb = isRead ? 'read' : 'unread';
+            if (result.updatedChapters === 0) {
+                store.showToast(`All chapters already marked ${verb}.`, 'info');
+            } else {
+                store.showToast(
+                    `Marked ${result.updatedChapters} chapter${result.updatedChapters === 1 ? '' : 's'} ${verb} across ${result.updatedMangas} series.`,
+                    'success',
+                );
+            }
+            updateSelectionBar();
+            updateGrid();
+        } catch (err) {
+            if (!destroyed) {
+                store.showToast(err?.message || 'Could not update chapters.', 'error');
+            }
+        } finally {
+            batchBusy = false;
+            if (!destroyed) updateSelectionBar();
+        }
+    }
+
+    function openBulkShelvesModal(rawIds) {
+        const ids = sanitizeTargetIds(rawIds);
+        if (ids.length === 0) return;
+        const customCats = filterCategoriesByVault(categories, vaultState).filter((c) => Number(c.id) !== 0);
+        const heading = ids.length === 1 ? 'Change Shelves' : `Change Shelves (${ids.length} series)`;
+        const firstManga = ids.length === 1
+            ? mangas.find((m) => Number(m.id) === ids[0])
+            : null;
+        const preChecked = new Set(
+            (firstManga?.categories?.nodes || firstManga?.categories || []).map((c) => Number(c.id)),
+        );
+
+        store.openModal(`
+          <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">${store.escapeHtml(heading)}</h2>
+          ${customCats.length === 0
+              ? `<p style="margin:0 0 16px;font-size:14px;color:var(--ink-muted);">No custom shelves yet. Create them under More.</p>
+                 <div style="display:flex;justify-content:flex-end;"><button type="button" class="btn-secondary" id="bulk-cat-close">Close</button></div>`
+              : `<form id="bulk-cat-form" style="display:flex;flex-direction:column;gap:10px;">
+                  ${ids.length > 1 ? `<p style="margin:0;font-size:12px;color:var(--ink-muted);">Replaces shelves on all ${ids.length} selected visible series.</p>` : ''}
+                  ${customCats.map((c) => `
+                    <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;cursor:pointer;font-size:14px;">
+                      <input type="checkbox" name="catIds" value="${c.id}"${preChecked.has(Number(c.id)) ? ' checked' : ''}/>
+                      <span>${store.escapeHtml(c.name || 'Shelf')}</span>
+                    </label>`).join('')}
+                  <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+                    <button type="button" class="btn-secondary" id="bulk-cat-close">Cancel</button>
+                    <button type="submit" class="btn-primary" id="bulk-cat-save">Save</button>
+                  </div>
+                </form>`}
+        `, (modal) => {
+            modal.querySelector('#bulk-cat-close')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#bulk-cat-form')?.addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                const safeIds = sanitizeTargetIds(ids);
+                const allowedCatIds = new Set(
+                    filterCategoriesByVault(categories, vaultState).map((c) => Number(c.id)),
+                );
+                const chosenCatIds = Array.from(modal.querySelectorAll('input[name="catIds"]:checked'))
+                    .map((el) => Number(el.value))
+                    .filter((cid) => Number.isFinite(cid) && allowedCatIds.has(cid));
+                const saveBtn = modal.querySelector('#bulk-cat-save');
+                if (saveBtn) saveBtn.disabled = true;
+                try {
+                    let okCount = 0;
+                    for (const id of safeIds) {
+                        const updated = await api.setMangaCategories(id, chosenCatIds);
+                        const target = mangas.find((m) => Number(m.id) === id);
+                        if (target && updated?.categories) {
+                            target.categories = updated.categories;
+                        }
+                        okCount += 1;
+                    }
+                    store.closeModal();
+                    store.showToast(`Updated shelves for ${okCount} series.`, 'success');
+                    updateChips();
+                    updateGrid();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not update shelves.', 'error');
+                    if (saveBtn) saveBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function openBulkRemoveConfirmModal(rawIds) {
+        const ids = sanitizeTargetIds(rawIds);
+        if (ids.length === 0) return;
+        const single = ids.length === 1 ? mangas.find((m) => Number(m.id) === ids[0]) : null;
+        const promptText = single
+            ? `Remove "${single.title || 'this series'}" from your library?`
+            : `Remove ${ids.length} selected series from your library?`;
+        store.openModal(`
+          <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Remove from Library</h2>
+          <p style="margin:0 0 18px;font-size:14px;color:var(--ink-muted);">${store.escapeHtml(promptText)}</p>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" class="btn-secondary" id="bulk-remove-cancel">Cancel</button>
+            <button type="button" class="btn-danger" id="bulk-remove-confirm">Remove</button>
+          </div>
+        `, (modal) => {
+            modal.querySelector('#bulk-remove-cancel')?.addEventListener('click', () => store.closeModal());
+            modal.querySelector('#bulk-remove-confirm')?.addEventListener('click', async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                const safeIds = sanitizeTargetIds(ids);
+                try {
+                    const removed = new Set();
+                    for (const id of safeIds) {
+                        await api.updateManga(id, { inLibrary: false });
+                        removed.add(id);
+                    }
+                    mangas = mangas.filter((m) => !removed.has(Number(m.id)));
+                    for (const id of removed) selectedIds.delete(id);
+                    store.closeModal();
+                    store.showToast(`Removed ${removed.size} series from library.`, 'info');
+                    renderFull();
+                } catch (err) {
+                    store.showToast(err?.message || 'Could not remove from library.', 'error');
+                    btn.disabled = false;
+                }
+            });
+        });
+    }
+
+    async function runFetchTags(rawIds) {
+        if (tagFetchState || destroyed) return;
+        const ids = sanitizeTargetIds(rawIds);
+        if (ids.length === 0) return;
+
+        tagFetchState = { done: 0, total: ids.length, updated: 0, cancelled: false };
+        if (!tagPanelOpen) {
+            tagPanelOpen = true;
+            updateToolbarToggles();
+        }
+        updateTagPanel();
+        updateSelectionBar();
+
+        let offlineStopped = false;
+        try {
+            for (const id of ids) {
+                if (destroyed || tagFetchState?.cancelled) break;
+                if (!getVisibleIdSet().has(id)) {
+                    tagFetchState.done += 1;
+                    continue;
+                }
+                const target = mangas.find((m) => Number(m.id) === id);
+                if (!target) {
+                    tagFetchState.done += 1;
+                    continue;
+                }
+                const { anilistId, malId, muId } = extractTrackerIdsFromRecords(target);
+                const res = await tagsBridge.lookup({
+                    title: target.title || '',
+                    anilistId,
+                    malId,
+                    muId,
+                }).catch(() => null);
+                if (destroyed || tagFetchState?.cancelled) break;
+                if (res?.offline) {
+                    offlineStopped = true;
+                    break;
+                }
+                if (res?.ok && Array.isArray(res.tags) && res.tags.length > 0 && getVisibleIdSet().has(id)) {
+                    const saved = await api.setMangaTrackerTags(id, {
+                        tags: res.tags,
+                        sources: Array.isArray(res.sources) ? res.sources : [],
+                        updatedAt: Date.now(),
+                    }).catch(() => null);
+                    if (saved) {
+                        const existingMeta = Array.isArray(target.meta)
+                            ? target.meta.filter((m) => m?.key !== TRACKER_TAGS_META_KEY)
+                            : [];
+                        target.meta = [
+                            ...existingMeta,
+                            { key: TRACKER_TAGS_META_KEY, value: JSON.stringify(saved) },
+                        ];
+                        tagFetchState.updated += 1;
+                    }
+                }
+                tagFetchState.done += 1;
+                updateTagPanel();
+            }
+            if (!destroyed) {
+                if (offlineStopped) {
+                    store.showToast('Tag lookup needs the TachiMeowmi desktop app running.', 'error');
+                } else if (tagFetchState.cancelled) {
+                    store.showToast(`Tag fetch cancelled (${tagFetchState.done} / ${tagFetchState.total}, ${tagFetchState.updated} updated).`, 'info');
+                } else {
+                    store.showToast(`Fetched tags for ${tagFetchState.updated} of ${tagFetchState.total} series.`, tagFetchState.updated > 0 ? 'success' : 'info');
+                }
+            }
+        } finally {
+            tagFetchState = null;
+            if (!destroyed) {
+                updateTagPanel();
+                updateSelectionBar();
+                updateActiveTagsStrip();
+                updateGrid();
+            }
+        }
+    }
+
+    function openContextMenu(event, clickedId) {
+        if (destroyed || typeof document === 'undefined' || !document.createElement) return;
+        const visibleSet = getVisibleIdSet();
+        if (!visibleSet.has(clickedId)) return;
+        event.preventDefault();
+        closeContextMenu();
+
+        const useSelection = selectionMode && selectedIds.has(clickedId);
+        const targetIds = useSelection ? sanitizeTargetIds([...selectedIds]) : [clickedId];
+        if (targetIds.length === 0) return;
+
+        const menu = document.createElement('div');
+        menu.className = 'context-menu';
+        menu.id = 'home-context-menu';
+        menu.setAttribute('role', 'menu');
+        const label = targetIds.length > 1 ? `<div class="context-menu-label tnum">${targetIds.length} selected</div>` : '';
+        menu.innerHTML = `
+          ${label}
+          <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="mark-read">Mark all chapters read</button>
+          <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="mark-unread">Mark all chapters unread</button>
+          <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="shelves">Change shelves...</button>
+          <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="fetch-tags">Fetch tags (AniList / MU / MAL)</button>
+          <div class="context-menu-sep" role="separator"></div>
+          <button type="button" class="context-menu-item is-danger" role="menuitem" data-ctx-action="remove">Remove from library</button>
+        `;
+
+        menu.addEventListener('click', (ev) => {
+            const btn = ev.target?.closest?.('[data-ctx-action]');
+            if (!btn) return;
+            const action = btn.dataset.ctxAction;
+            closeContextMenu();
+            if (action === 'mark-read') {
+                void runMarkMangasRead(targetIds, true);
+            } else if (action === 'mark-unread') {
+                void runMarkMangasRead(targetIds, false);
+            } else if (action === 'shelves') {
+                openBulkShelvesModal(targetIds);
+            } else if (action === 'fetch-tags') {
+                void runFetchTags(targetIds);
+            } else if (action === 'remove') {
+                openBulkRemoveConfirmModal(targetIds);
+            }
+        });
+
+        const host = document.body || container;
+        host.appendChild(menu);
+        activeContextMenuEl = menu;
+
+        const vw = Number(globalThis.innerWidth) || 1280;
+        const vh = Number(globalThis.innerHeight) || 720;
+        const mw = menu.offsetWidth || 240;
+        const mh = menu.offsetHeight || 220;
+        const x = Math.max(8, Math.min(Number(event.clientX) || 0, vw - mw - 8));
+        const y = Math.max(8, Math.min(Number(event.clientY) || 0, vh - mh - 8));
+        menu.style.left = `${x}px`;
+        menu.style.top = `${y}px`;
+    }
+
     function updateGrid() {
         const gridEl = container.querySelector('#home-grid-container');
         if (!gridEl) return;
@@ -411,6 +1126,7 @@ export async function renderHomeView(container) {
         if (list.length === 0) {
             const visibleCount = getVisibleLibrary().length;
             const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
+            const hasTagFilter = includedTags.size > 0 || excludedTags.size > 0;
             const q = sourceQuery();
             gridEl.innerHTML = downloadedEmpty
                 ? `
@@ -422,7 +1138,7 @@ export async function renderHomeView(container) {
                 : `
                   <div class="empty-state" style="padding:48px 16px;">
                     <h3 style="margin:0 0 6px;font-size:17px;font-weight:600;">${q ? 'Not in your library' : 'No matching titles'}</h3>
-                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">${q ? 'Search your sources to find it and add it.' : 'Try a different shelf or search term.'}</p>
+                    <p style="margin:0 0 14px;color:var(--ink-muted);font-size:14px;">${q ? 'Search your sources to find it and add it.' : (hasTagFilter ? 'Try clearing or changing your tag filters.' : 'Try a different shelf or search term.')}</p>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
                       ${q ? `<button type="button" class="btn-primary" id="home-grid-find">Search Sources</button>` : ''}
                       <button type="button" class="btn-secondary" id="home-reset-filters">Reset filters</button>
@@ -436,12 +1152,20 @@ export async function renderHomeView(container) {
             gridEl.querySelector('#home-grid-find')?.addEventListener('click', searchSources);
             gridEl.querySelector('#home-reset-filters')?.addEventListener('click', () => {
                 activeCategoryId = 'all';
+                includedTags.clear();
+                excludedTags.clear();
+                updateToolbarToggles();
+                updateActiveTagsStrip();
+                updateTagPanel();
                 applyShelf(null);
             });
             return;
         }
         const densityClass = `density-${appSettings.libraryGridColumns}`;
-        gridEl.innerHTML = `<div class="manga-grid ${densityClass}">${list.map((m) => renderMangaCard(m, appSettings)).join('')}</div>`;
+        gridEl.innerHTML = `<div class="manga-grid ${densityClass}">${list.map((m) => renderMangaCard(m, appSettings, {
+            selectionMode,
+            isSelected: selectedIds.has(Number(m.id)),
+        })).join('')}</div>`;
     }
 
     function updateChips() {
@@ -605,6 +1329,7 @@ export async function renderHomeView(container) {
 
     function renderFull() {
         if (destroyed) return;
+        closeContextMenu();
         const visibleLibrary = getVisibleLibrary();
         const homeVaultBtnHtml = renderHomeVaultButton();
 
@@ -652,10 +1377,17 @@ export async function renderHomeView(container) {
                 <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>
                 <option value="added"${sortBy === 'added' ? ' selected' : ''}>Recently Added</option>
               </select>
-              ${homeVaultBtnHtml}
+              <div class="home-toolbar-actions">
+                <button type="button" class="btn-secondary" id="home-tags-toggle" aria-controls="home-tag-panel" aria-expanded="${tagPanelOpen}">Tags</button>
+                <button type="button" class="btn-secondary" id="home-select-toggle" aria-pressed="${selectionMode}">${selectionMode ? 'Done' : 'Select'}</button>
+                ${homeVaultBtnHtml}
+              </div>
           </div>
 
           <div id="home-find-row" class="home-find-row" aria-live="polite"></div>
+
+          <div id="home-tag-panel" class="tag-panel" hidden></div>
+          <div id="home-active-tags" class="chip-row active-tag-strip" aria-label="Active tag filters" hidden></div>
 
           ${continueManga ? renderContinueHero(continueManga) : ''}
 
@@ -670,6 +1402,8 @@ export async function renderHomeView(container) {
           </div>
           <div class="chip-row smart-shelf-row" id="smart-shelf-row" role="group" aria-label="Smart shelves" hidden></div>
           <div class="smart-shelf-editor" id="smart-shelf-editor" hidden></div>
+
+          <div id="home-selection-bar" class="selection-bar" role="region" aria-label="Bulk selection actions" hidden></div>
 
           ${dlOnlyNote}
 
@@ -689,6 +1423,21 @@ export async function renderHomeView(container) {
                 updateSmartShelves();
             }
             updateFindRow();
+            updateGrid();
+        });
+        container.querySelector('#home-tags-toggle')?.addEventListener('click', () => {
+            tagPanelOpen = !tagPanelOpen;
+            updateToolbarToggles();
+            updateTagPanel();
+        });
+        container.querySelector('#home-select-toggle')?.addEventListener('click', () => {
+            selectionMode = !selectionMode;
+            if (!selectionMode) {
+                selectedIds = new Set();
+                lastSelectedId = null;
+            }
+            updateToolbarToggles();
+            updateSelectionBar();
             updateGrid();
         });
         const shelfToggle = container.querySelector('#smart-shelf-toggle');
@@ -728,6 +1477,44 @@ export async function renderHomeView(container) {
             updateGrid();
         });
 
+        const gridContainer = container.querySelector('#home-grid-container');
+        gridContainer?.addEventListener('click', (e) => {
+            if (!selectionMode) return;
+            const card = e.target?.closest?.('.manga-card');
+            if (!card) return;
+            e.preventDefault();
+            const clickedId = Number(card.dataset?.mangaId);
+            if (!Number.isFinite(clickedId) || !getVisibleIdSet().has(clickedId)) return;
+            if (e.shiftKey && lastSelectedId !== null) {
+                const orderedIds = getFilteredAndSorted().map((m) => Number(m.id));
+                const fromIdx = orderedIds.indexOf(lastSelectedId);
+                const toIdx = orderedIds.indexOf(clickedId);
+                if (fromIdx >= 0 && toIdx >= 0) {
+                    const start = Math.min(fromIdx, toIdx);
+                    const end = Math.max(fromIdx, toIdx);
+                    for (let i = start; i <= end; i += 1) {
+                        selectedIds.add(orderedIds[i]);
+                    }
+                } else {
+                    selectedIds.add(clickedId);
+                }
+            } else if (selectedIds.has(clickedId)) {
+                selectedIds.delete(clickedId);
+            } else {
+                selectedIds.add(clickedId);
+            }
+            lastSelectedId = clickedId;
+            updateSelectionBar();
+            updateGrid();
+        });
+        gridContainer?.addEventListener('contextmenu', (e) => {
+            const card = e.target?.closest?.('.manga-card');
+            if (!card) return;
+            const clickedId = Number(card.dataset?.mangaId);
+            if (!Number.isFinite(clickedId)) return;
+            openContextMenu(e, clickedId);
+        });
+
         container.querySelector('.cover-density')?.addEventListener('click', (event) => {
             const density = event.target.closest('[data-density]')?.dataset.density;
             if (!VALID_DENSITIES.has(density) || density === appSettings.libraryGridColumns) return;
@@ -735,8 +1522,12 @@ export async function renderHomeView(container) {
             container.querySelector(`[data-density="${density}"]`)?.focus({ preventScroll: true });
         });
         bindHomeVaultButton();
+        updateToolbarToggles();
         updateChips();
         updateSmartShelves();
+        updateTagPanel();
+        updateActiveTagsStrip();
+        updateSelectionBar();
         updateFindRow();
         updateGrid();
     }
@@ -768,15 +1559,29 @@ export async function renderHomeView(container) {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
         window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
+        window.addEventListener('keydown', onGlobalKeyDown);
+        window.addEventListener('scroll', onGlobalViewportChange, true);
+        window.addEventListener('resize', onGlobalViewportChange);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('mousedown', onGlobalPointerDown);
     }
 
     renderFull();
 
     return () => {
         destroyed = true;
+        closeContextMenu();
+        cancelTagFetch();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
             window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);
+            window.removeEventListener('keydown', onGlobalKeyDown);
+            window.removeEventListener('scroll', onGlobalViewportChange, true);
+            window.removeEventListener('resize', onGlobalViewportChange);
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('mousedown', onGlobalPointerDown);
         }
     };
 }

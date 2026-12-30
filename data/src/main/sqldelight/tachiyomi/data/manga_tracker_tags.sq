@@ -1,0 +1,29 @@
+CREATE TABLE manga_tracker_tags(
+    manga_id INTEGER NOT NULL PRIMARY KEY,
+    tags TEXT NOT NULL,
+    sources TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY(manga_id) REFERENCES manga (id)
+    ON DELETE CASCADE
+);
+
+getAll:
+SELECT manga_id, tags, sources, updated_at
+FROM manga_tracker_tags;
+
+getByMangaId:
+SELECT manga_id, tags, sources, updated_at
+FROM manga_tracker_tags
+WHERE manga_id = :mangaId;
+
+upsert:
+INSERT INTO manga_tracker_tags(manga_id, tags, sources, updated_at)
+VALUES (:mangaId, :tags, :sources, :updatedAt)
+ON CONFLICT(manga_id) DO UPDATE
+SET tags = excluded.tags,
+    sources = excluded.sources,
+    updated_at = excluded.updated_at;
+
+deleteByMangaId:
+DELETE FROM manga_tracker_tags
+WHERE manga_id = :mangaId;

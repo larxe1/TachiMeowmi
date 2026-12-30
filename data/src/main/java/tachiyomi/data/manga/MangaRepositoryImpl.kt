@@ -28,6 +28,13 @@ import tachiyomi.domain.manga.model.MangaWithChapterCount
 import tachiyomi.domain.manga.repository.MangaRepository
 import kotlin.time.Clock
 
+data class TrackerTagRow(
+    val mangaId: Long,
+    val tagsJson: String,
+    val sourcesJson: String,
+    val updatedAt: Long,
+)
+
 @Inject
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
@@ -205,6 +212,51 @@ class MangaRepositoryImpl(
         return mangaIds.chunked(500)
             .flatMap { database.chapterQueries.getMangaIdsWithRepeatedChapterNumbers(it).awaitAsList() }
             .toSet()
+    }
+
+    fun observeAllTrackerTags(): Flow<List<TrackerTagRow>> {
+        return database.manga_tracker_tagsQueries
+            .getAll()
+            .subscribeToList()
+            .map { rows ->
+                rows.map { TrackerTagRow(it.manga_id, it.tags, it.sources, it.updated_at) }
+            }
+    }
+
+    fun observeTrackerTagsByMangaId(mangaId: Long): Flow<TrackerTagRow?> {
+        return database.manga_tracker_tagsQueries
+            .getByMangaId(mangaId)
+            .subscribeToOneOrNull()
+            .map { row ->
+                row?.let { TrackerTagRow(it.manga_id, it.tags, it.sources, it.updated_at) }
+            }
+    }
+
+    suspend fun getAllTrackerTags(): List<TrackerTagRow> {
+        return database.manga_tracker_tagsQueries
+            .getAll()
+            .awaitAsList()
+            .map { TrackerTagRow(it.manga_id, it.tags, it.sources, it.updated_at) }
+    }
+
+    suspend fun getTrackerTagsByMangaId(mangaId: Long): TrackerTagRow? {
+        return database.manga_tracker_tagsQueries
+            .getByMangaId(mangaId)
+            .awaitAsOneOrNull()
+            ?.let { TrackerTagRow(it.manga_id, it.tags, it.sources, it.updated_at) }
+    }
+
+    suspend fun upsertTrackerTags(mangaId: Long, tagsJson: String, sourcesJson: String, updatedAt: Long) {
+        database.manga_tracker_tagsQueries.upsert(
+            mangaId = mangaId,
+            tags = tagsJson,
+            sources = sourcesJson,
+            updatedAt = updatedAt,
+        )
+    }
+
+    suspend fun deleteTrackerTagsByMangaId(mangaId: Long) {
+        database.manga_tracker_tagsQueries.deleteByMangaId(mangaId)
     }
 
     override suspend fun update(update: MangaUpdate): Boolean {

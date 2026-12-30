@@ -9,16 +9,25 @@ import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.data.MeowmiTagFetcher
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.MeowmiVaultVisibility
 import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
+import app.tachimeowmi.data.TrackerTagEntry
 import app.tachimeowmi.ui.home.ContinueReadingItem
 import app.tachimeowmi.ui.home.ShelfFilterItem
 import app.tachimeowmi.ui.home.SmartShelf
 import app.tachimeowmi.ui.home.SmartShelfPreferences
 import app.tachimeowmi.ui.home.SmartShelfSettings
+import app.tachimeowmi.ui.home.TagCountItem
+import app.tachimeowmi.ui.home.TagEnrichmentProgress
+import app.tachimeowmi.ui.home.TagFilterMode
+import app.tachimeowmi.ui.home.TagFilterState
 import app.tachimeowmi.ui.home.VaultCategoryItem
+import app.tachimeowmi.ui.home.aggregateTagCounts
+import app.tachimeowmi.ui.home.matchesTagFilter
+import app.tachimeowmi.ui.home.mergeTags
 import app.tachimeowmi.ui.home.smartShelfPredicate
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
@@ -41,8 +50,10 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -119,6 +130,7 @@ class LibraryViewModel(
     private val sampleDataManager: MeowmiSampleDataManager,
     private val chapterFolder: MeowmiChapterFolder,
     private val smartShelfPreferences: SmartShelfPreferences,
+    private val tagFetcher: MeowmiTagFetcher,
 ) : ViewModel() {
 
     init {
@@ -132,6 +144,9 @@ class LibraryViewModel(
 
     private val searchQuery = MutableStateFlow<String?>(null)
     private val activeShelf = MutableStateFlow<SmartShelf?>(null)
+    private val tagFilterState = MutableStateFlow(TagFilterState())
+    private val tagEnrichmentProgress = MutableStateFlow(TagEnrichmentProgress())
+    private var tagFetchJob: Job? = null
     val shelfSettings = smartShelfPreferences.state
 
     private val selection = MutableStateFlow(emptySet</* Manga */ Long>())
@@ -178,9 +193,18 @@ class LibraryViewModel(
         getLibraryItemPreferencesFlow(),
         meowmiShelfRepository.shelfMetaFlow,
         meowmiVaultController.isUnlocked,
-        getHistory.subscribe(""),
-        ::LibraryAuxInputs,
-    )
+        combine(getHistory.subscribe(""), tagFetcher.observeAllTags(), tagFilterState, ::Triple),
+    ) { tracksAndFilters, itemPreferences, shelfMeta, isVaultUnlocked, (history, trackerTags, tagFilter) ->
+        LibraryAuxInputs(
+            tracksAndFilters = tracksAndFilters,
+            itemPreferences = itemPreferences,
+            shelfMeta = shelfMeta,
+            isVaultUnlocked = isVaultUnlocked,
+            history = history,
+            trackerTagsMap = trackerTags,
+            tagFilter = tagFilter,
+        )
+    }
 
     // Shared separately so search, selection and dialog changes still reach [state] before the
     // first query result
@@ -208,13 +232,46 @@ class LibraryViewModel(
         val shelf = requestedShelf.takeUnless { aux.isVaultUnlocked }
         val search = searchQuery?.takeIf { it.isNotBlank() }?.let { smartShelfPredicate(it) }
         val rule = shelf?.let { smartShelfPredicate(it.query) }
+        val trackerTagsMap = aux.trackerTagsMap
+        val tagFilter = aux.tagFilter
+        val availableTags = aggregateTagCounts(visibleFavorites, trackerTagsMap)
+        val visibleTagFetchTargets = visibleFavorites.map { item ->
+            TagFetchTarget(
+                mangaId = item.id,
+                title = item.libraryManga.manga.title,
+                categories = item.libraryManga.categories,
+            )
+        }
         val filteredFavorites = visibleFavorites.applyFilters(tracksMap, trackingFilters, itemPreferences)
-            .let { items -> if (search == null) items else items.filter(search) }
+            .let { items ->
+                if (!tagFilter.isActive) {
+                    items
+                } else {
+                    items.filter { item ->
+                        matchesTagFilter(
+                            sourceGenres = item.libraryManga.manga.genre,
+                            trackerTags = trackerTagsMap[item.id]?.tags,
+                            filter = tagFilter,
+                        )
+                    }
+                }
+            }
+            .let { items ->
+                if (search == null) {
+                    items
+                } else {
+                    items.filter { item ->
+                        search(item.withMergedGenres(trackerTagsMap[item.id]?.tags))
+                    }
+                }
+            }
             .let { items ->
                 if (rule == null) {
                     items
                 } else {
-                    items.filter(rule).sortedWith { a, b ->
+                    items.filter { item ->
+                        rule(item.withMergedGenres(trackerTagsMap[item.id]?.tags))
+                    }.sortedWith { a, b ->
                         a.libraryManga.manga.title.compareToWithCollator(b.libraryManga.manga.title)
                     }
                 }
@@ -296,6 +353,8 @@ class LibraryViewModel(
             vaultCategoryIds = allHiddenCategoryIds,
             vaultCategories = vaultCategories,
             hasSampleManga = hasSampleManga,
+            availableTags = availableTags,
+            visibleTagFetchTargets = visibleTagFetchTargets,
         )
     }
         .distinctUntilChanged()
@@ -314,7 +373,13 @@ class LibraryViewModel(
         library,
         combine(searchQuery, selection, dialog, ::Triple),
         combine(activeCategoryIndex, displayPreferences, hasActiveFilters, ::Triple),
-    ) { library, (searchQuery, selection, dialog), (activeCategoryIndex, display, hasActiveFilters) ->
+        combine(tagFilterState, tagEnrichmentProgress, ::Pair),
+    ) {
+            library,
+            (searchQuery, selection, dialog),
+            (activeCategoryIndex, display, hasActiveFilters),
+            (tagFilter, tagProgress),
+        ->
         State(
             isLoading = library == null,
             searchQuery = searchQuery,
@@ -327,6 +392,8 @@ class LibraryViewModel(
             libraryData = library?.data ?: LibraryData(),
             activeCategoryIndex = activeCategoryIndex,
             groupedFavorites = library?.groupedFavorites.orEmpty(),
+            tagFilter = tagFilter,
+            tagEnrichmentProgress = tagProgress,
         )
     }
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State())
@@ -337,6 +404,8 @@ class LibraryViewModel(
         val shelfMeta: Map<Long, ShelfCategoryMeta>,
         val isVaultUnlocked: Boolean,
         val history: List<HistoryWithRelations>,
+        val trackerTagsMap: Map<Long, TrackerTagEntry>,
+        val tagFilter: TagFilterState,
     )
 
     private data class DisplayPreferences(
@@ -588,6 +657,16 @@ class LibraryViewModel(
                         } else {
                             ""
                         },
+                        latestChapterNumber = if (preferences.unreadBadge) {
+                            manga.latestChapterNumber
+                        } else {
+                            null
+                        },
+                        totalChapters = if (preferences.unreadBadge) {
+                            manga.totalChapters
+                        } else {
+                            0L
+                        },
                     ),
                 )
             }
@@ -786,12 +865,19 @@ class LibraryViewModel(
     private var lastSelection: LastSelection? = null
 
     init {
-        // The Vault also locks by itself when the app leaves the screen. Titles picked while it was open
-        // are hidden again at that point, so they must not stay selected.
+        // The Vault also locks by itself when the app leaves the screen. Titles picked or enriched while it
+        // was open are hidden again at that point, so clear selection, tag filters, and active tag fetches.
         viewModelScope.launch {
             var wasUnlocked = false
             meowmiVaultController.isUnlocked.collect { unlocked ->
+                if (!unlocked) {
+                    tagFetchJob?.cancel()
+                    tagFetchJob = null
+                    tagEnrichmentProgress.value = TagEnrichmentProgress()
+                    tagFilterState.update { it.clear() }
+                }
                 if (unlocked || wasUnlocked) applySmartShelf(null) else clearSelection()
+                if (!unlocked) clearSelection()
                 wasUnlocked = unlocked
             }
         }
@@ -850,6 +936,83 @@ class LibraryViewModel(
             lastSelection = LastSelection(category.id, manga.id)
             newSelection
         }
+    }
+
+    fun selectFirstVisible() {
+        val state = state.value
+        val category = state.activeCategory ?: return
+        val first = state.getItemsForCategory(category).firstOrNull() ?: return
+        selection.update { selection ->
+            selection.mutate { set -> set.add(first.id) }
+        }
+        lastSelection = LastSelection(category.id, first.id)
+    }
+
+    fun toggleTagFilter(tag: String) {
+        tagFilterState.update { it.toggle(tag) }
+    }
+
+    fun setTagFilterMode(mode: TagFilterMode) {
+        tagFilterState.update { it.copy(mode = mode) }
+    }
+
+    fun clearTagFilters() {
+        tagFilterState.update { it.clear() }
+    }
+
+    fun fetchTagsForVisibleLibrary(onlyMissing: Boolean = true) {
+        if (tagFetchJob?.isActive == true) return
+        tagFetchJob = appScope.launch(Dispatchers.IO) {
+            val hiddenCategoryIds = meowmiVaultController.effectiveHiddenCategoryIds()
+            val targets = MeowmiVaultVisibility.visibleItems(
+                state.value.libraryData.visibleTagFetchTargets,
+                hiddenCategoryIds,
+            ) { it.categories }.map { it.mangaId to it.title }
+            if (targets.isEmpty()) {
+                tagEnrichmentProgress.value = TagEnrichmentProgress(lastUpdatedCount = 0)
+                return@launch
+            }
+            tagEnrichmentProgress.value = TagEnrichmentProgress(
+                isRunning = true,
+                completed = 0,
+                total = targets.size,
+            )
+            try {
+                val updated = tagFetcher.fetchAndSaveTagsForLibrary(
+                    mangas = targets,
+                    onlyMissing = onlyMissing,
+                    onProgress = { completed, total ->
+                        tagEnrichmentProgress.value = TagEnrichmentProgress(
+                            isRunning = true,
+                            completed = completed,
+                            total = total,
+                        )
+                    },
+                )
+                tagEnrichmentProgress.value = TagEnrichmentProgress(
+                    isRunning = false,
+                    completed = targets.size,
+                    total = targets.size,
+                    lastUpdatedCount = updated,
+                )
+            } catch (e: CancellationException) {
+                tagEnrichmentProgress.value = TagEnrichmentProgress()
+                throw e
+            } catch (_: Exception) {
+                tagEnrichmentProgress.value = TagEnrichmentProgress(
+                    isRunning = false,
+                    lastUpdatedCount = 0,
+                )
+            }
+        }
+    }
+
+    private fun LibraryItem.withMergedGenres(trackerTags: List<String>?): LibraryItem {
+        if (trackerTags.isNullOrEmpty()) return this
+        val existing = libraryManga.manga.genre
+        val merged = mergeTags(existing, trackerTags)
+        if (merged.size == (existing?.size ?: 0)) return this
+        return copy(libraryManga = libraryManga.copy(manga = libraryManga.manga.copy(genre = merged)))
     }
 
     fun selectAll() {
@@ -977,6 +1140,13 @@ class LibraryViewModel(
     )
 
     @Immutable
+    data class TagFetchTarget(
+        val mangaId: Long,
+        val title: String,
+        val categories: List<Long>,
+    )
+
+    @Immutable
     data class LibraryData(
         val isInitialized: Boolean = false,
         val appliedSearch: String? = null,
@@ -993,6 +1163,8 @@ class LibraryViewModel(
         val vaultCategoryIds: Set<Long> = emptySet(),
         val vaultCategories: List<VaultCategoryItem> = emptyList(),
         val hasSampleManga: Boolean = false,
+        val availableTags: List<TagCountItem> = emptyList(),
+        val visibleTagFetchTargets: List<TagFetchTarget> = emptyList(),
     ) {
         val favoritesById by lazy { favorites.associateBy { it.id } }
     }
@@ -1011,6 +1183,8 @@ class LibraryViewModel(
         val libraryData: LibraryData = LibraryData(),
         private val activeCategoryIndex: Int = 0,
         private val groupedFavorites: Map<Category, List</* LibraryItem */ Long>> = emptyMap(),
+        val tagFilter: TagFilterState = TagFilterState(),
+        val tagEnrichmentProgress: TagEnrichmentProgress = TagEnrichmentProgress(),
     ) {
         val displayedCategories: List<Category> = groupedFavorites.keys.toList()
 

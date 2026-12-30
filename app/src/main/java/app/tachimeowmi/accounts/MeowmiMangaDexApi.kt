@@ -78,7 +78,14 @@ class MeowmiMangaDexApi(
         class SignInRequired : MangaDexException("Sign in to MangaDex again.")
         class InvalidCredentials : MangaDexException("MangaDex did not accept these sign-in details.")
         class RateLimited(val retryAtEpochSeconds: Long?) : MangaDexException("MangaDex asked the app to slow down.")
-        class ServerError(val code: Int) : MangaDexException("MangaDex returned an error ($code).")
+        class ServerError(val code: Int, val detail: String? = null) :
+            MangaDexException(
+                if (detail.isNullOrBlank()) {
+                    "MangaDex returned an error ($code)."
+                } else {
+                    "MangaDex returned an error ($code): $detail"
+                },
+            )
         class BadResponse : MangaDexException("MangaDex sent a reply the app could not read.")
     }
 
@@ -154,7 +161,8 @@ class MeowmiMangaDexApi(
         val titles = mutableListOf<RemoteTitle>()
         var offset = 0
         while (offset < MAX_COLLECTION_WINDOW) {
-            val url = "$API_URL/user/follows/manga?limit=$PAGE_SIZE&offset=$offset&${param("includes[]", COVER_ART)}"
+            val limit = minOf(PAGE_SIZE, MAX_COLLECTION_WINDOW - offset)
+            val url = "$API_URL/user/follows/manga?limit=$limit&offset=$offset&${param("includes[]", COVER_ART)}"
             val reply = parseObject(authorizedGet(url))
             val page = reply.array("data")
             if (page.isEmpty()) break
@@ -170,15 +178,33 @@ class MeowmiMangaDexApi(
     /** Name and cover for [ids], at most [PAGE_SIZE] per request. IDs that look wrong are skipped. */
     suspend fun fetchDetails(ids: List<String>): List<RemoteTitle> {
         val clean = ids.mapNotNull(MeowmiMangaDexFollows::normalizeId).distinct()
-        return MeowmiMangaDexFollows.chunkIds(clean).flatMap { batch ->
-            val query = buildList {
-                add("limit=$PAGE_SIZE")
-                add(param("includes[]", COVER_ART))
-                // The API leaves adult titles out unless every rating is asked for by name.
-                CONTENT_RATINGS.forEach { add(param("contentRating[]", it)) }
-                batch.forEach { add(param("ids[]", it)) }
-            }.joinToString("&")
+        val results = mutableListOf<RemoteTitle>()
+        for (batch in MeowmiMangaDexFollows.chunkIds(clean)) {
+            results += fetchDetailsBatchWithRetry(batch)
+        }
+        return results
+    }
+
+    private suspend fun fetchDetailsBatchWithRetry(batch: List<String>): List<RemoteTitle> {
+        if (batch.isEmpty()) return emptyList()
+        val query = buildList {
+            add("limit=$PAGE_SIZE")
+            add(param("includes[]", COVER_ART))
+            // The API leaves adult titles out unless every rating is asked for by name.
+            CONTENT_RATINGS.forEach { add(param("contentRating[]", it)) }
+            batch.forEach { add(param("ids[]", it)) }
+        }.joinToString("&")
+        return try {
             parseObject(authorizedGet("$API_URL/manga?$query")).array("data").mapNotNull(::parseTitle)
+        } catch (e: MangaDexException.ServerError) {
+            if (e.code != 400) throw e
+            if (batch.size <= MIN_DETAIL_RETRY_CHUNK_SIZE) {
+                // Skip unresolvable batches so the rest of the library still loads.
+                return emptyList()
+            }
+            val mid = batch.size / 2
+            fetchDetailsBatchWithRetry(batch.subList(0, mid)) +
+                fetchDetailsBatchWithRetry(batch.subList(mid, batch.size))
         }
     }
 
@@ -270,7 +296,12 @@ class MeowmiMangaDexApi(
 
     /** A 429 is reported, never retried here: MangaDex blocks apps that keep asking after one. */
     private fun errorFor(response: Response): MangaDexException {
-        if (response.code != 429) return MangaDexException.ServerError(response.code)
+        if (response.code != 429) {
+            return MangaDexException.ServerError(
+                code = response.code,
+                detail = extractSafeErrorDetail(response.body),
+            )
+        }
         val retryAt = response.headers.entries
             .firstOrNull { it.key.equals(HEADER_RETRY_AFTER, ignoreCase = true) }
             ?.value?.trim()?.toLongOrNull()
@@ -337,8 +368,53 @@ class MeowmiMangaDexApi(
         private const val COVER_ART = "cover_art"
         private const val DEFAULT_TOKEN_LIFETIME_SECONDS = 900
         private const val EXPIRY_MARGIN_MILLIS = 30_000L
+        private const val MIN_DETAIL_RETRY_CHUNK_SIZE = 25
+        private const val MAX_ERROR_DETAIL_LENGTH = 160
         private val CONTENT_RATINGS = listOf("safe", "suggestive", "erotica", "pornographic")
         private val json = Json { ignoreUnknownKeys = true }
+
+        private val BEARER_TOKEN_REGEX = Regex("(?i)bearer\\s+[A-Za-z0-9._~+/=-]+")
+        private val JWT_REGEX = Regex("eyJ[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]*")
+        private val LONG_THREE_PART_TOKEN_REGEX = Regex(
+            "\\b[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b",
+        )
+        private val URL_REGEX = Regex("(?i)\\b(?:https?|ftp)://\\S+")
+        private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]+")
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private val SECRET_ASSIGNMENT_REGEX = Regex(
+            "(?i)(?:password|passwd|client_secret|refresh_token|access_token|secret|api_key)\\s*[:=]",
+        )
+
+        internal fun extractSafeErrorDetail(body: String): String? {
+            if (body.isBlank()) return null
+            val root = try {
+                json.parseToJsonElement(body) as? JsonObject
+            } catch (_: Exception) {
+                null
+            } ?: return null
+
+            val firstError = (root["errors"] as? JsonArray)
+                ?.firstOrNull() as? JsonObject
+                ?: return null
+
+            val raw = (firstError["detail"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: (firstError["title"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return null
+
+            if (SECRET_ASSIGNMENT_REGEX.containsMatchIn(raw)) return null
+
+            val cleaned = raw
+                .replace(BEARER_TOKEN_REGEX, "")
+                .replace(JWT_REGEX, "")
+                .replace(LONG_THREE_PART_TOKEN_REGEX, "")
+                .replace(URL_REGEX, "")
+                .replace(CONTROL_CHAR_REGEX, " ")
+                .replace(MULTI_SPACE_REGEX, " ")
+                .trim()
+
+            if (cleaned.isEmpty()) return null
+            return cleaned.take(MAX_ERROR_DETAIL_LENGTH).trim().ifEmpty { null }
+        }
 
         /** One query piece with the name and value percent-encoded, square brackets included. */
         private fun param(name: String, value: String): String {

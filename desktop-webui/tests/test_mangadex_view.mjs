@@ -391,6 +391,7 @@ test('the page explains an offline app, a missing extension, an ended session an
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SIGN_IN_REQUIRED' })), 'id="md-signin-form"', 'data-md-id'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'RATE_LIMITED', retryAt: 1 })), 'MangaDex asked the app to slow down.', 'data-md-id'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SERVER_ERROR', upstreamStatus: 503, error: 'raw <i>text</i>' })), 'MangaDex returned an error (503).', 'raw'],
+        [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SERVER_ERROR', upstreamStatus: 400, upstreamDetail: 'Invalid token sub format', error: 'secret' })), 'known MangaDex issue with newly created personal clients', 'secret'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'NOT_FOUND' })), 'too old for MangaDex Follows', 'data-md-id'],
         [() => vaultBridge.getStatus.mock.mockImplementation(async () => ({ ok: false })), 'Could not read your library on this PC.', 'data-md-id'],
         [() => api.getLibrary.mock.mockImplementation(async () => { throw new Error('engine down'); }), 'Could not read your library on this PC.', 'engine down'],
