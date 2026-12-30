@@ -28,12 +28,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.covers.MeowmiCoverWorker
 import app.tachimeowmi.ui.accounts.MeowmiNhentaiFavoritesScreen
 import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
+import app.tachimeowmi.ui.home.MeowmiQuickPreviewDialog
 import app.tachimeowmi.ui.home.MeowmiShelfBar
 import app.tachimeowmi.ui.home.MeowmiShelfTools
 import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
 import app.tachimeowmi.ui.home.MeowmiTagFilterSheet
 import app.tachimeowmi.ui.home.MeowmiVaultNavigator
 import app.tachimeowmi.ui.home.MeowmiVaultSheet
+import app.tachimeowmi.ui.home.SmartShelfSettings
 import app.tachimeowmi.ui.home.globalLibraryQuery
 import app.tachimeowmi.ui.importwizard.MeowmiImportWizardScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
@@ -200,6 +202,13 @@ data object LibraryTab : Tab {
                     onClickSelect = if (hasVisibleItemsInActiveCategory) viewModel::selectFirstVisible else null,
                     hasActiveTagFilters = state.tagFilter.isActive,
                     onClickTags = { showTagFilterSheet = true },
+                    onClickQuickPreview = {
+                        val selectedId = state.selection.singleOrNull()
+                        if (selectedId != null) {
+                            viewModel.clearSelection()
+                            viewModel.openQuickPreview(selectedId)
+                        }
+                    }.takeIf { state.selection.size == 1 && state.homeHoverPreview },
                 )
             },
             bottomBar = {
@@ -249,6 +258,8 @@ data object LibraryTab : Tab {
                                 onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
                                 hasSampleManga = state.hasSampleManga,
                                 onClearSamples = viewModel::clearSampleManga,
+                                enableHoverPreview = state.homeHoverPreview,
+                                onHoverPreview = viewModel::openQuickPreview,
                             )
                         }
                         MeowmiEmptyLibraryContent(
@@ -365,6 +376,8 @@ data object LibraryTab : Tab {
                                             onSelectCategoryPage = viewModel::updateActiveCategoryIndex,
                                             hasSampleManga = state.hasSampleManga,
                                             onClearSamples = viewModel::clearSampleManga,
+                                            enableHoverPreview = state.homeHoverPreview,
+                                            onHoverPreview = viewModel::openQuickPreview,
                                         )
                                     }
                                 }
@@ -436,16 +449,41 @@ data object LibraryTab : Tab {
         }
 
         if (showShelfTools && !state.isVaultUnlocked) {
-            shelfSettings?.let { settings ->
-                MeowmiShelfTools(
-                    settings = settings,
-                    searchQuery = state.searchQuery.orEmpty(),
-                    activeShelf = shelf,
-                    onChange = viewModel::changeSmartShelves,
-                    onApply = viewModel::applySmartShelf,
-                    onDismiss = { showShelfTools = false },
-                )
-            }
+            MeowmiShelfTools(
+                settings = shelfSettings ?: SmartShelfSettings(),
+                searchQuery = state.searchQuery.orEmpty(),
+                activeShelf = shelf,
+                reviewScoreProgress = state.reviewScoreProgress,
+                hasCachedReviewScores = state.libraryData.reviewScoresMap.isNotEmpty(),
+                onFetchReviewScores = { viewModel.fetchReviewScoresForVisibleLibrary() },
+                onCancelReviewScoreFetch = viewModel::cancelReviewScoreFetch,
+                onChange = viewModel::changeSmartShelves,
+                onApply = viewModel::applySmartShelf,
+                onUpdateActiveSort = viewModel::updateActiveShelfSort,
+                onDismiss = { showShelfTools = false },
+            )
+        }
+
+        state.quickPreview?.let { preview ->
+            MeowmiQuickPreviewDialog(
+                data = preview,
+                onOpenDetails = {
+                    viewModel.dismissQuickPreview()
+                    navigator.push(MangaScreen(preview.mangaId))
+                },
+                onRead = {
+                    viewModel.dismissQuickPreview()
+                    scope.launch {
+                        val chapter = viewModel.getContinueChapter(preview.mangaId)
+                        if (chapter != null) {
+                            context.startActivity(ReaderActivity.newIntent(context, chapter.mangaId, chapter.id))
+                        } else {
+                            snackbarHostState.showSnackbar(context.stringResource(MR.strings.no_next_chapter))
+                        }
+                    }
+                },
+                onDismiss = viewModel::dismissQuickPreview,
+            )
         }
 
         if (showTagFilterSheet) {

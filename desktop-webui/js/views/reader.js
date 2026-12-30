@@ -269,6 +269,15 @@ export async function renderReaderView(container, params = {}) {
         return `#manga/${workId}`;
     }
 
+    function exitReader() {
+        const target = getBackHash();
+        if (typeof store.exitReaderTo === 'function') {
+            store.exitReaderTo(target);
+        } else {
+            store.navigate(target);
+        }
+    }
+
     function getChapterHash(targetId) {
         if (isDriveOnlyMode) {
             return buildDriveReadHash(activeDriveFolderId, targetId);
@@ -1395,7 +1404,7 @@ export async function renderReaderView(container, params = {}) {
             } else if (document.fullscreenElement) {
                 document.exitFullscreen().catch(() => {});
             } else {
-                store.navigate(getBackHash());
+                exitReader();
             }
             return;
         }
@@ -1424,6 +1433,11 @@ export async function renderReaderView(container, params = {}) {
             stepPage(e.shiftKey ? -1 : 1);
             return;
         }
+        if (e.key === 'ArrowLeft' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+            e.preventDefault();
+            exitReader();
+            return;
+        }
         if (e.key === 'ArrowLeft') {
             e.preventDefault();
             stepPage(prefs.mode === 'paged-rtl' ? 1 : -1);
@@ -1433,6 +1447,25 @@ export async function renderReaderView(container, params = {}) {
             e.preventDefault();
             stepPage(prefs.mode === 'paged-rtl' ? -1 : 1);
         }
+    }
+
+    function isReaderMouseBackBlocked(target) {
+        if (destroyed || vision || target?.closest?.('#modal-root') || document.getElementById?.('chapter-note-form')) {
+            return true;
+        }
+        const tag = target?.tagName;
+        return Boolean(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable);
+    }
+
+    function onMouseBackPrevent(e) {
+        if (e.button !== 3 || isReaderMouseBackBlocked(e.target)) return;
+        e.preventDefault();
+    }
+
+    function onMouseBackButton(e) {
+        if (e.button !== 3 || isReaderMouseBackBlocked(e.target)) return;
+        e.preventDefault();
+        exitReader();
     }
 
     container.innerHTML = `
@@ -1523,7 +1556,7 @@ export async function renderReaderView(container, params = {}) {
             <p style="margin:0;color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Unable to load pages.')}</p>
             <button type="button" class="btn-secondary" id="reader-error-back">${isDriveOnlyMode ? 'Back to Drive Library' : 'Back to Series'}</button>
           </div>`;
-        container.querySelector('#reader-error-back')?.addEventListener('click', () => store.navigate(getBackHash()));
+        container.querySelector('#reader-error-back')?.addEventListener('click', exitReader);
         return () => { destroyed = true; };
     }
 
@@ -1609,7 +1642,7 @@ export async function renderReaderView(container, params = {}) {
         }
     });
 
-    container.querySelector('#reader-back-btn')?.addEventListener('click', () => store.navigate(getBackHash()));
+    container.querySelector('#reader-back-btn')?.addEventListener('click', exitReader);
     container.querySelector('#reader-prev-ch')?.addEventListener('click', () => {
         if (prev) store.navigate(getChapterHash(prev.id));
     });
@@ -1656,6 +1689,9 @@ export async function renderReaderView(container, params = {}) {
     window.addEventListener('pagehide', flushPending);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseBackPrevent);
+    document.addEventListener('auxclick', onMouseBackPrevent);
+    document.addEventListener('mouseup', onMouseBackButton);
     window.addEventListener('tachimeowmi:vault-changed', clearPrivateTools);
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
@@ -1711,6 +1747,9 @@ export async function renderReaderView(container, params = {}) {
         window.removeEventListener('pagehide', flushPending);
         document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('keydown', onKeyDown);
+        document.removeEventListener('mousedown', onMouseBackPrevent);
+        document.removeEventListener('auxclick', onMouseBackPrevent);
+        document.removeEventListener('mouseup', onMouseBackButton);
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
         }

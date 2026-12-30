@@ -842,6 +842,193 @@ namespace TachiMeowmiLauncher
                 errors.Add("TagLookupService self-test threw: " + ex.Message);
             }
 
+            // ReviewScoreService offline normalization, sanitization, matching, partial-failure, and cache checks
+            string scoreTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-scores-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(scoreTempDir);
+                string scoreCachePath = Path.Combine(scoreTempDir, "review-scores-cache.json");
+
+                // (1) Average calculation helper & unrated null invariant
+                double? avg3 = ReviewScoreService.ComputeAverageScore(new double[] { 8.6, 8.72, 8.33 });
+                if (!avg3.HasValue || Math.Abs(avg3.Value - 8.55) > 0.001)
+                    errors.Add("ReviewScoreService average(8.6, 8.72, 8.33) expected 8.55, got " + (avg3.HasValue ? avg3.Value.ToString(CultureInfo.InvariantCulture) : "null"));
+                double? avgEmpty = ReviewScoreService.ComputeAverageScore(new double[0]);
+                if (avgEmpty.HasValue)
+                    errors.Add("ReviewScoreService average of empty scores must be null, never 0");
+
+                // (2) Review spoiler/HTML/markdown sanitization and 260-char clamp
+                string rawReview = "Great pacing! ~!Major plot twist spoiler!~ <b>Must read</b> with **bold** art and [notes](https://example.com) and img220(https://example.com/a.jpg).\n\nSecond paragraph.";
+                string cleanReview = ReviewScoreService.SanitizeReviewText(rawReview, ReviewScoreService.MaxReviewChars);
+                if (cleanReview.IndexOf("spoiler", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleanReview.IndexOf("~!", StringComparison.Ordinal) >= 0 ||
+                    cleanReview.IndexOf("<b>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleanReview.IndexOf("**", StringComparison.Ordinal) >= 0 ||
+                    cleanReview.IndexOf("img220", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleanReview.IndexOf("https://example.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cleanReview.IndexOf("Great pacing!", StringComparison.Ordinal) < 0 ||
+                    cleanReview.IndexOf("Second paragraph.", StringComparison.Ordinal) < 0)
+                {
+                    errors.Add("ReviewScoreService.SanitizeReviewText failed: " + cleanReview);
+                }
+                string longReview = new string('a', 150) + " " + new string('b', 150) + " " + new string('c', 150);
+                string clampedReview = ReviewScoreService.SanitizeReviewText(longReview, ReviewScoreService.MaxReviewChars);
+                if (clampedReview.Length > ReviewScoreService.MaxReviewChars || clampedReview.Length == 0)
+                    errors.Add("ReviewScoreService.SanitizeReviewText failed to clamp length <= 260: len=" + clampedReview.Length);
+
+                // (3) Full lookup with AniList + idMal fallback to Jikan + MangaUpdates + review + disk cache
+                int scoreCalls = 0;
+                string sawJikanUrl = "";
+                ReviewScoreService mockScores = new ReviewScoreService(
+                    scoreCachePath,
+                    delegate(string method, string url, string body)
+                    {
+                        scoreCalls++;
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            return "{\"data\":{\"Page\":{\"media\":[" +
+                                "{\"id\":999,\"idMal\":888,\"averageScore\":40,\"title\":{\"english\":\"Berserk of Gluttony\"},\"synonyms\":[]}," +
+                                "{\"id\":30002,\"idMal\":2,\"averageScore\":86,\"meanScore\":85,\"popularity\":12340,\"siteUrl\":\"https://anilist.co/manga/30002\"," +
+                                "\"title\":{\"english\":\"Berserk\",\"romaji\":\"Berserk\"},\"synonyms\":[]," +
+                                "\"reviews\":{\"nodes\":[{\"id\":123,\"summary\":\"A dark fantasy ~!secret ending!~ masterpiece.\",\"score\":85,\"rating\":42,\"user\":{\"name\":\"reviewer1\"},\"siteUrl\":\"https://anilist.co/review/123\"}]}}" +
+                                "]}}}";
+                        }
+                        if (url.Contains("api.jikan.moe"))
+                        {
+                            sawJikanUrl = url;
+                            return "{\"data\":{\"mal_id\":2,\"score\":8.72,\"scored_by\":54000,\"url\":\"https://myanimelist.net/manga/2\"}}";
+                        }
+                        if (url.Contains("api.mangaupdates.com"))
+                        {
+                            return "{\"results\":[{\"record\":{\"series_id\":99999,\"title\":\"Berserk\",\"bayesian_rating\":8.33,\"rating_votes\":920,\"url\":\"https://www.mangaupdates.com/series/abc\"}}]}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    null);
+
+                Dictionary<string, object> sRes = mockScores.Lookup("Berserk", null, 0, 0, 0, false);
+                Dictionary<string, object> sData = sRes.ContainsKey("data") ? sRes["data"] as Dictionary<string, object> : null;
+                if (!(sRes["ok"] is bool) || !(bool)sRes["ok"] || sData == null)
+                {
+                    errors.Add("ReviewScoreService lookup expected ok=true");
+                }
+                else
+                {
+                    object avgObj = sData.ContainsKey("averageScore") ? sData["averageScore"] : null;
+                    double avgVal = avgObj != null ? Convert.ToDouble(avgObj, CultureInfo.InvariantCulture) : -1.0;
+                    if (Math.Abs(avgVal - 8.55) > 0.001)
+                        errors.Add("ReviewScoreService lookup average expected 8.55, got " + avgVal.ToString(CultureInfo.InvariantCulture));
+                    if (!sawJikanUrl.Contains("/v4/manga/2"))
+                        errors.Add("ReviewScoreService should reuse AniList idMal=2 for Jikan lookup, saw: " + sawJikanUrl);
+                    Dictionary<string, object> sSites = sData.ContainsKey("sites") ? sData["sites"] as Dictionary<string, object> : null;
+                    if (sSites == null || !sSites.ContainsKey("anilist") || !sSites.ContainsKey("mal") || !sSites.ContainsKey("mangaupdates"))
+                        errors.Add("ReviewScoreService lookup missing one or more site entries");
+                    if (sData.ContainsKey("review") && sData["review"] != null)
+                        errors.Add("ReviewScoreService review should be null when includeReview=false");
+                }
+
+                // Cache hit without review should NOT hit transport again
+                int callsBeforeCacheHit = scoreCalls;
+                Dictionary<string, object> sCached = mockScores.Lookup("Berserk", null, 0, 0, 0, false);
+                if (scoreCalls != callsBeforeCacheHit || !(sCached["ok"] is bool) || !(bool)sCached["ok"])
+                    errors.Add("ReviewScoreService should return cached entry without extra HTTP calls");
+
+                // Upgrading to includeReview=true MUST re-fetch and return sanitized review
+                Dictionary<string, object> sWithReview = mockScores.Lookup("Berserk", null, 0, 0, 0, true);
+                if (scoreCalls <= callsBeforeCacheHit)
+                    errors.Add("ReviewScoreService includeReview=true should refresh cache lacking review");
+                Dictionary<string, object> srData = sWithReview.ContainsKey("data") ? sWithReview["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> revObj = srData != null && srData.ContainsKey("review") ? srData["review"] as Dictionary<string, object> : null;
+                if (revObj == null || Convert.ToString(revObj["summary"]).IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0)
+                    errors.Add("ReviewScoreService review missing or spoiler not stripped");
+
+                // Verify disk cache persistence with a fresh instance
+                int diskTestCalls = 0;
+                ReviewScoreService reloadedScores = new ReviewScoreService(
+                    scoreCachePath,
+                    delegate(string method, string url, string body) { diskTestCalls++; return "{}"; },
+                    true,
+                    null);
+                Dictionary<string, object> sFromDisk = reloadedScores.Lookup("Berserk", null, 0, 0, 0, true);
+                if (diskTestCalls != 0 || !(sFromDisk["ok"] is bool) || !(bool)sFromDisk["ok"])
+                    errors.Add("ReviewScoreService should load 7-day cache from disk");
+
+                // (4) Partial failure (Jikan fails) still returns AniList + MU cleanly
+                ReviewScoreService partialScores = new ReviewScoreService(
+                    Path.Combine(scoreTempDir, "partial-cache.json"),
+                    delegate(string method, string url, string body)
+                    {
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            return "{\"data\":{\"Media\":{\"id\":1,\"averageScore\":80,\"popularity\":500,\"siteUrl\":\"https://anilist.co/manga/1\"}}}";
+                        }
+                        if (url.Contains("api.jikan.moe"))
+                        {
+                            throw new WebException("Simulated HTTP 429 rate limit");
+                        }
+                        if (url.Contains("api.mangaupdates.com"))
+                        {
+                            return "{\"series_id\":10,\"bayesian_rating\":9.0,\"rating_votes\":100,\"url\":\"https://www.mangaupdates.com/series/10\"}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    null);
+                Dictionary<string, object> pRes = partialScores.Lookup("Test Work", null, 55, 1, 10, false);
+                Dictionary<string, object> pData = pRes.ContainsKey("data") ? pRes["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> pSites = pData != null ? pData["sites"] as Dictionary<string, object> : null;
+                if (!(pRes["ok"] is bool) || !(bool)pRes["ok"] || pSites == null ||
+                    !pSites.ContainsKey("anilist") || !pSites.ContainsKey("mangaupdates") || pSites.ContainsKey("mal"))
+                {
+                    errors.Add("ReviewScoreService should isolate Jikan failure and keep AniList/MU");
+                }
+                else
+                {
+                    double pAvg = Convert.ToDouble(pData["averageScore"], CultureInfo.InvariantCulture);
+                    if (Math.Abs(pAvg - 8.5) > 0.001)
+                        errors.Add("ReviewScoreService partial average expected 8.5, got " + pAvg.ToString(CultureInfo.InvariantCulture));
+                }
+
+                // (5) Unrelated title rejection & zero/unrated -> null averageScore
+                ReviewScoreService rejectScores = new ReviewScoreService(
+                    Path.Combine(scoreTempDir, "reject-cache.json"),
+                    delegate(string method, string url, string body)
+                    {
+                        if (url.Contains("graphql.anilist.co"))
+                        {
+                            return "{\"data\":{\"Page\":{\"media\":[{\"id\":1,\"averageScore\":0,\"meanScore\":0,\"title\":{\"english\":\"Berserk of Gluttony\"}}]}}}";
+                        }
+                        if (url.Contains("api.jikan.moe"))
+                        {
+                            return "{\"data\":[{\"mal_id\":9,\"title\":\"Berserk of Gluttony\",\"score\":7.1,\"scored_by\":100}]}";
+                        }
+                        if (url.Contains("api.mangaupdates.com"))
+                        {
+                            return "{\"results\":[{\"record\":{\"series_id\":8,\"title\":\"Berserk\",\"bayesian_rating\":0,\"rating_votes\":0}}]}";
+                        }
+                        return "{}";
+                    },
+                    true,
+                    null);
+                Dictionary<string, object> rRes = rejectScores.Lookup("Berserk", null, 0, 0, 0, false);
+                Dictionary<string, object> rData = rRes.ContainsKey("data") ? rRes["data"] as Dictionary<string, object> : null;
+                Dictionary<string, object> rSites = rData != null ? rData["sites"] as Dictionary<string, object> : null;
+                if (!(rRes["ok"] is bool) || !(bool)rRes["ok"] || rData == null ||
+                    rData["averageScore"] != null || (rSites != null && rSites.Count != 0))
+                {
+                    errors.Add("ReviewScoreService should reject unrelated titles and return null averageScore for unrated works");
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add("ReviewScoreService self-test threw: " + ex.Message);
+            }
+            finally
+            {
+                try { if (Directory.Exists(scoreTempDir)) Directory.Delete(scoreTempDir, true); } catch { }
+            }
+
             // SYNC-001 Phase 1A/1B/1C offline self-tests
             string syncTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sync-" + Guid.NewGuid().ToString("N"));
             try
@@ -1191,6 +1378,11 @@ namespace TachiMeowmiLauncher
         public static string GetPendingRemovalReviewPath()
         {
             return Path.Combine(GetSyncStateDir(), "pending_removal_review.json");
+        }
+
+        public static string GetReviewScoresCachePath()
+        {
+            return Path.Combine(GetSyncStateDir(), "review-scores-cache.json");
         }
 
         public static string GetVaultStatePath()
@@ -10892,6 +11084,1045 @@ namespace TachiMeowmiLauncher
     }
     // </mangadex-follows>
 
+    delegate string ReviewScoreHttpTransport(string method, string url, string jsonBody);
+    delegate DateTime ReviewScoreClock();
+
+    class ReviewScoreService
+    {
+        private const string UserAgent = "TachiMeowmi-Desktop/1.0";
+        private const int HttpTimeoutMs = 15000;
+        private const int AniListRateGapMs = 700;
+        private const int MangaUpdatesRateGapMs = 800;
+        private const int JikanRateGapMs = 1200;
+        private const int MaxRetryAfterSeconds = 2;
+
+        public const string AniListEndpoint = "https://graphql.anilist.co";
+        public const int MaxReviewChars = 260;
+        public const int MaxCacheEntries = 500;
+        public const int SchemaVersion = 1;
+        public static readonly TimeSpan CacheTtl = TimeSpan.FromDays(7);
+
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        private const string AniListBaseFields =
+            "id idMal averageScore meanScore popularity siteUrl title { english romaji native } synonyms";
+        private const string AniListReviewField =
+            "reviews(sort: RATING_DESC, perPage: 1) { nodes { id summary body(asHtml: false) score rating user { name } siteUrl } }";
+
+        private static readonly Regex AniListSpoilerRegex =
+            new Regex(@"~![\s\S]*?!~", RegexOptions.Compiled);
+        private static readonly Regex HtmlLineBreakRegex =
+            new Regex(@"<\s*(?:br\s*/?|/\s*p|/\s*div)\s*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HtmlTagRegex =
+            new Regex(@"<[^>]+>", RegexOptions.Compiled);
+        private static readonly Regex AniListMediaEmbedRegex =
+            new Regex(@"(?:img\d*|youtube|webm|video)\s*\([^)]*\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex MarkdownLinkRegex =
+            new Regex(@"\[([^\]]+)\]\([^)]+\)", RegexOptions.Compiled);
+        private static readonly Regex BbCodeTagRegex =
+            new Regex(@"\[/?(?:b|i|u|s|url|img|quote|spoiler|color|size|list|center|code|hr|\*)(?:=[^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex MarkdownNoiseRegex =
+            new Regex(@"[*_`~]+", RegexOptions.Compiled);
+        private static readonly Regex WhitespaceCollapseRegex =
+            new Regex(@"\s+", RegexOptions.Compiled);
+
+        private static readonly object HostRateLock = new object();
+        private static readonly Dictionary<string, DateTime> NextAllowedUtcByHost =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        private class CachedScoreEntry
+        {
+            public long UpdatedAtMs;
+            public bool HasReviewFetched;
+            public Dictionary<string, object> Data;
+        }
+
+        private class SiteFetchResult
+        {
+            public bool Ok;
+            public bool TransientError;
+            public string Error;
+            public Dictionary<string, object> SiteData;
+            public Dictionary<string, object> ReviewData;
+            public int DiscoveredMalId;
+            public double NormalizedScore;
+            public bool HasScore;
+        }
+
+        private readonly object cacheLock = new object();
+        private readonly string cachePath;
+        private readonly ReviewScoreHttpTransport transport;
+        private readonly bool skipRateLimit;
+        private readonly ReviewScoreClock clock;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private bool cacheLoaded;
+        private readonly Dictionary<string, CachedScoreEntry> cache =
+            new Dictionary<string, CachedScoreEntry>(StringComparer.Ordinal);
+
+        public ReviewScoreService()
+            : this(BridgeHelper.GetReviewScoresCachePath(), null, false, null)
+        {
+        }
+
+        public ReviewScoreService(
+            string cachePath,
+            ReviewScoreHttpTransport transport,
+            bool skipRateLimit,
+            ReviewScoreClock clock)
+        {
+            this.cachePath = string.IsNullOrEmpty(cachePath) ? BridgeHelper.GetReviewScoresCachePath() : cachePath;
+            this.transport = transport;
+            this.skipRateLimit = skipRateLimit;
+            this.clock = clock;
+            this.serializer.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        private DateTime NowUtc()
+        {
+            return clock != null ? clock() : DateTime.UtcNow;
+        }
+
+        private long NowUnixMs()
+        {
+            return (long)Math.Round((NowUtc() - UnixEpochUtc).TotalMilliseconds);
+        }
+
+        public static double? ComputeAverageScore(IEnumerable<double> normalizedScores)
+        {
+            if (normalizedScores == null) return null;
+            double sum = 0.0;
+            int count = 0;
+            foreach (double s in normalizedScores)
+            {
+                if (s > 0.0 && !double.IsNaN(s) && !double.IsInfinity(s))
+                {
+                    sum += s;
+                    count++;
+                }
+            }
+            if (count == 0) return null;
+            return Math.Round(sum / (double)count, 2, MidpointRounding.AwayFromZero);
+        }
+
+        public static string SanitizeReviewText(string raw, int maxChars)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || maxChars <= 0) return "";
+            string text = raw.Replace("\r\n", "\n").Replace("\r", "\n");
+            // Strip AniList spoiler blocks first so hidden content never leaks.
+            text = AniListSpoilerRegex.Replace(text, " ");
+            text = text.Replace("~!", " ").Replace("!~", " ");
+            text = HtmlLineBreakRegex.Replace(text, " ");
+            text = HtmlTagRegex.Replace(text, " ");
+            text = WebUtility.HtmlDecode(text);
+            text = text.Replace('\u00A0', ' ');
+            text = AniListMediaEmbedRegex.Replace(text, " ");
+            text = MarkdownLinkRegex.Replace(text, "$1");
+            text = BbCodeTagRegex.Replace(text, " ");
+            text = MarkdownNoiseRegex.Replace(text, "");
+            text = WhitespaceCollapseRegex.Replace(text, " ").Trim();
+
+            if (text.Length <= maxChars) return text;
+            if (maxChars <= 3) return text.Substring(0, maxChars);
+            int cut = maxChars - 3;
+            int lastSpace = text.LastIndexOf(' ', cut);
+            if (lastSpace > maxChars / 2) cut = lastSpace;
+            return text.Substring(0, cut).TrimEnd() + "...";
+        }
+
+        private static List<string> BuildQueryTitles(string title, IEnumerable<string> alternativeTitles)
+        {
+            List<string> list = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                string t = title.Trim();
+                if (seen.Add(t)) list.Add(t);
+            }
+            if (alternativeTitles != null)
+            {
+                foreach (string alt in alternativeTitles)
+                {
+                    if (string.IsNullOrWhiteSpace(alt)) continue;
+                    string a = alt.Trim();
+                    if (seen.Add(a)) list.Add(a);
+                }
+            }
+            return list;
+        }
+
+        private static bool MatchesAnyTitle(List<string> queryTitles, List<string> candidateTitles)
+        {
+            if (queryTitles == null || candidateTitles == null) return false;
+            for (int q = 0; q < queryTitles.Count; q++)
+            {
+                for (int c = 0; c < candidateTitles.Count; c++)
+                {
+                    double score;
+                    if (SynopsisService.IsStrictTitleMatch(queryTitles[q], candidateTitles[c], out score))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static string BuildCacheKey(string cleanTitle, int anilistId, int malId, long mangaUpdatesId)
+        {
+            string normTitle = SynopsisService.NormalizeTitleForMatch(cleanTitle);
+            return "al:" + anilistId.ToString(CultureInfo.InvariantCulture) +
+                "|mal:" + malId.ToString(CultureInfo.InvariantCulture) +
+                "|mu:" + mangaUpdatesId.ToString(CultureInfo.InvariantCulture) +
+                "|t:" + normTitle;
+        }
+
+        public Dictionary<string, object> Lookup(
+            string title,
+            IEnumerable<string> alternativeTitles,
+            int malId,
+            int anilistId,
+            long mangaUpdatesId,
+            bool includeReview)
+        {
+            string cleanTitle = (title ?? "").Trim();
+            int safeMalId = malId > 0 ? malId : 0;
+            int safeAnilistId = anilistId > 0 ? anilistId : 0;
+            long safeMuId = mangaUpdatesId > 0 ? mangaUpdatesId : 0;
+
+            if (safeAnilistId <= 0 && safeMalId <= 0 && safeMuId <= 0 && cleanTitle.Length == 0)
+            {
+                Dictionary<string, object> bad = new Dictionary<string, object>();
+                bad["ok"] = false;
+                bad["code"] = "INVALID_REQUEST";
+                bad["error"] = "Expected 'title' or at least one tracker ID.";
+                return bad;
+            }
+
+            List<string> queryTitles = BuildQueryTitles(cleanTitle, alternativeTitles);
+            string cacheKey = BuildCacheKey(cleanTitle, safeAnilistId, safeMalId, safeMuId);
+            long nowMs = NowUnixMs();
+            long ttlMs = (long)CacheTtl.TotalMilliseconds;
+
+            lock (cacheLock)
+            {
+                EnsureCacheLoadedLocked();
+                CachedScoreEntry cached;
+                if (cache.TryGetValue(cacheKey, out cached))
+                {
+                    bool fresh = (nowMs - cached.UpdatedAtMs) >= 0 && (nowMs - cached.UpdatedAtMs) < ttlMs;
+                    if (fresh && (!includeReview || cached.HasReviewFetched) && cached.Data != null)
+                    {
+                        Dictionary<string, object> hitPayload = new Dictionary<string, object>();
+                        hitPayload["ok"] = true;
+                        hitPayload["data"] = CloneData(cached.Data, includeReview);
+                        return hitPayload;
+                    }
+                    if (!fresh)
+                    {
+                        cache.Remove(cacheKey);
+                    }
+                }
+            }
+
+            int cleanSuccesses = 0;
+            bool hadTransientError = false;
+            string lastError = "";
+            Dictionary<string, object> sites = new Dictionary<string, object>();
+            List<double> normalizedScores = new List<double>();
+            Dictionary<string, object> reviewObj = null;
+
+            // (a) AniList (run first so idMal can aid Jikan when caller omitted malId)
+            SiteFetchResult aniRes = FetchAniList(cleanTitle, queryTitles, safeAnilistId, safeMalId, includeReview);
+            if (aniRes.Ok) cleanSuccesses++;
+            else if (!string.IsNullOrEmpty(aniRes.Error)) lastError = aniRes.Error;
+            if (aniRes.TransientError) hadTransientError = true;
+            if (aniRes.HasScore && aniRes.SiteData != null)
+            {
+                sites["anilist"] = aniRes.SiteData;
+                normalizedScores.Add(aniRes.NormalizedScore);
+            }
+            if (includeReview && aniRes.ReviewData != null)
+            {
+                reviewObj = aniRes.ReviewData;
+            }
+
+            // (b) MyAnimeList via Jikan v4
+            int effectiveMalId = safeMalId > 0 ? safeMalId : aniRes.DiscoveredMalId;
+            SiteFetchResult malRes = FetchJikan(cleanTitle, queryTitles, effectiveMalId);
+            if (malRes.Ok) cleanSuccesses++;
+            else if (!string.IsNullOrEmpty(malRes.Error)) lastError = malRes.Error;
+            if (malRes.TransientError) hadTransientError = true;
+            if (malRes.HasScore && malRes.SiteData != null)
+            {
+                sites["mal"] = malRes.SiteData;
+                normalizedScores.Add(malRes.NormalizedScore);
+            }
+
+            // (c) MangaUpdates v1
+            SiteFetchResult muRes = FetchMangaUpdates(cleanTitle, queryTitles, safeMuId);
+            if (muRes.Ok) cleanSuccesses++;
+            else if (!string.IsNullOrEmpty(muRes.Error)) lastError = muRes.Error;
+            if (muRes.TransientError) hadTransientError = true;
+            if (muRes.HasScore && muRes.SiteData != null)
+            {
+                sites["mangaupdates"] = muRes.SiteData;
+                normalizedScores.Add(muRes.NormalizedScore);
+            }
+
+            if (cleanSuccesses == 0 && sites.Count == 0 && !string.IsNullOrEmpty(lastError))
+            {
+                Dictionary<string, object> fail = new Dictionary<string, object>();
+                fail["ok"] = false;
+                fail["code"] = "UPSTREAM_ERROR";
+                fail["error"] = lastError;
+                return fail;
+            }
+
+            double? avgScore = ComputeAverageScore(normalizedScores);
+            long updatedAtMs = NowUnixMs();
+
+            Dictionary<string, object> data = new Dictionary<string, object>();
+            data["version"] = SchemaVersion;
+            data["updatedAt"] = updatedAtMs;
+            data["averageScore"] = avgScore.HasValue ? (object)avgScore.Value : null;
+            data["sites"] = sites;
+            data["review"] = includeReview ? (object)reviewObj : null;
+
+            if (!hadTransientError)
+            {
+                lock (cacheLock)
+                {
+                    StoreCacheEntryLocked(cacheKey, updatedAtMs, includeReview, data);
+                }
+            }
+
+            Dictionary<string, object> okPayload = new Dictionary<string, object>();
+            okPayload["ok"] = true;
+            okPayload["data"] = CloneData(data, includeReview);
+            return okPayload;
+        }
+
+        private SiteFetchResult FetchAniList(
+            string cleanTitle,
+            List<string> queryTitles,
+            int anilistId,
+            int malId,
+            bool includeReview)
+        {
+            SiteFetchResult res = new SiteFetchResult();
+            if (anilistId <= 0 && malId <= 0 && cleanTitle.Length == 0)
+            {
+                res.Ok = true;
+                return res;
+            }
+
+            try
+            {
+                string fields = includeReview ? (AniListBaseFields + " " + AniListReviewField) : AniListBaseFields;
+                Dictionary<string, object> vars = new Dictionary<string, object>();
+                Dictionary<string, object> reqBody = new Dictionary<string, object>();
+
+                bool isDirect = false;
+                if (anilistId > 0)
+                {
+                    isDirect = true;
+                    vars["id"] = anilistId;
+                    reqBody["query"] = "query ($id: Int) { Media(id: $id, type: MANGA) { " + fields + " } }";
+                }
+                else if (malId > 0)
+                {
+                    isDirect = true;
+                    vars["idMal"] = malId;
+                    reqBody["query"] = "query ($idMal: Int) { Media(idMal: $idMal, type: MANGA) { " + fields + " } }";
+                }
+                else
+                {
+                    vars["search"] = cleanTitle;
+                    reqBody["query"] = "query ($search: String) { Page(page: 1, perPage: 5) { media(search: $search, type: MANGA, sort: SEARCH_MATCH) { " + fields + " } } }";
+                }
+                reqBody["variables"] = vars;
+
+                bool transientErr;
+                string httpErr;
+                Dictionary<string, object> root = HttpPostJson(AniListEndpoint, reqBody, out transientErr, out httpErr);
+                if (root == null)
+                {
+                    res.TransientError = transientErr;
+                    res.Error = httpErr;
+                    if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                    return res;
+                }
+
+                Dictionary<string, object> data = GetDict(root, "data");
+                Dictionary<string, object> matched = null;
+                if (isDirect)
+                {
+                    matched = GetDict(data, "Media");
+                }
+                else
+                {
+                    Dictionary<string, object> page = GetDict(data, "Page");
+                    if (page != null && page.ContainsKey("media") && page["media"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object itemObj in (System.Collections.IEnumerable)page["media"])
+                        {
+                            Dictionary<string, object> media = itemObj as Dictionary<string, object>;
+                            if (media == null) continue;
+                            List<string> candidates = ExtractAniListCandidateTitles(media);
+                            if (MatchesAnyTitle(queryTitles, candidates))
+                            {
+                                matched = media;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                res.Ok = true;
+                if (matched == null) return res;
+
+                long id = GetDictLong(matched, "id", 0);
+                int idMal = GetDictInt(matched, "idMal", 0);
+                if (idMal > 0) res.DiscoveredMalId = idMal;
+
+                double rawScore = GetDictDouble(matched, "averageScore", 0.0);
+                if (rawScore <= 0.0) rawScore = GetDictDouble(matched, "meanScore", 0.0);
+                long votes = GetDictLong(matched, "popularity", 0);
+                string siteUrl = GetDictString(matched, "siteUrl").Trim();
+                if (siteUrl.Length == 0 && id > 0)
+                {
+                    siteUrl = "https://anilist.co/manga/" + id.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (rawScore > 0.0)
+                {
+                    double normalized = Math.Round(rawScore / 10.0, 2, MidpointRounding.AwayFromZero);
+                    Dictionary<string, object> site = new Dictionary<string, object>();
+                    site["score"] = normalized;
+                    site["rawScore"] = rawScore;
+                    site["scale"] = 100;
+                    site["votes"] = votes > 0 ? votes : 0;
+                    site["remoteId"] = id;
+                    site["url"] = siteUrl;
+                    res.SiteData = site;
+                    res.NormalizedScore = normalized;
+                    res.HasScore = true;
+                }
+
+                if (includeReview)
+                {
+                    Dictionary<string, object> reviewsConn = GetDict(matched, "reviews");
+                    if (reviewsConn != null && reviewsConn.ContainsKey("nodes") && reviewsConn["nodes"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object nodeObj in (System.Collections.IEnumerable)reviewsConn["nodes"])
+                        {
+                            Dictionary<string, object> node = nodeObj as Dictionary<string, object>;
+                            if (node == null) continue;
+                            string summaryRaw = GetDictString(node, "summary");
+                            if (string.IsNullOrWhiteSpace(summaryRaw)) summaryRaw = GetDictString(node, "body");
+                            string cleanSummary = SanitizeReviewText(summaryRaw, MaxReviewChars);
+                            if (cleanSummary.Length == 0) continue;
+
+                            long reviewId = GetDictLong(node, "id", 0);
+                            int revScore = GetDictInt(node, "score", 0);
+                            int revRating = revScore > 0 ? revScore : GetDictInt(node, "rating", 0);
+                            Dictionary<string, object> user = GetDict(node, "user");
+                            string author = user != null ? GetDictString(user, "name").Trim() : "";
+                            string revUrl = GetDictString(node, "siteUrl").Trim();
+                            if (revUrl.Length == 0 && reviewId > 0)
+                            {
+                                revUrl = "https://anilist.co/review/" + reviewId.ToString(CultureInfo.InvariantCulture);
+                            }
+
+                            Dictionary<string, object> rev = new Dictionary<string, object>();
+                            rev["source"] = "AniList";
+                            rev["summary"] = cleanSummary;
+                            rev["rating"] = revRating > 0 ? (object)revRating : null;
+                            rev["author"] = author;
+                            rev["url"] = revUrl;
+                            res.ReviewData = rev;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                res.TransientError = true;
+                res.Error = "AniList score lookup failed: " + ex.Message;
+            }
+            return res;
+        }
+
+        private SiteFetchResult FetchJikan(string cleanTitle, List<string> queryTitles, int malId)
+        {
+            SiteFetchResult res = new SiteFetchResult();
+            if (malId <= 0 && cleanTitle.Length == 0)
+            {
+                res.Ok = true;
+                return res;
+            }
+
+            try
+            {
+                bool isDirect = malId > 0;
+                string url = isDirect
+                    ? ("https://api.jikan.moe/v4/manga/" + malId.ToString(CultureInfo.InvariantCulture))
+                    : ("https://api.jikan.moe/v4/manga?q=" + Uri.EscapeDataString(cleanTitle) + "&limit=5");
+
+                bool transientErr;
+                string httpErr;
+                Dictionary<string, object> root = HttpGetJson(url, out transientErr, out httpErr);
+                if (root == null)
+                {
+                    res.TransientError = transientErr;
+                    res.Error = httpErr;
+                    if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                    return res;
+                }
+
+                Dictionary<string, object> matched = null;
+                if (isDirect)
+                {
+                    matched = GetDict(root, "data");
+                }
+                else if (root.ContainsKey("data") && root["data"] is System.Collections.IEnumerable)
+                {
+                    foreach (object itemObj in (System.Collections.IEnumerable)root["data"])
+                    {
+                        Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                        if (item == null) continue;
+                        List<string> candidates = ExtractJikanCandidateTitles(item);
+                        if (MatchesAnyTitle(queryTitles, candidates))
+                        {
+                            matched = item;
+                            break;
+                        }
+                    }
+                }
+
+                res.Ok = true;
+                if (matched == null) return res;
+
+                double rawScore = GetDictDouble(matched, "score", 0.0);
+                if (rawScore <= 0.0) return res;
+
+                long remoteId = GetDictLong(matched, "mal_id", malId);
+                long votes = GetDictLong(matched, "scored_by", 0);
+                string siteUrl = GetDictString(matched, "url").Trim();
+                if (siteUrl.Length == 0 && remoteId > 0)
+                {
+                    siteUrl = "https://myanimelist.net/manga/" + remoteId.ToString(CultureInfo.InvariantCulture);
+                }
+
+                double normalized = Math.Round(rawScore, 2, MidpointRounding.AwayFromZero);
+                Dictionary<string, object> site = new Dictionary<string, object>();
+                site["score"] = normalized;
+                site["rawScore"] = rawScore;
+                site["scale"] = 10;
+                site["votes"] = votes > 0 ? votes : 0;
+                site["remoteId"] = remoteId;
+                site["url"] = siteUrl;
+                res.SiteData = site;
+                res.NormalizedScore = normalized;
+                res.HasScore = true;
+            }
+            catch (Exception ex)
+            {
+                res.TransientError = true;
+                res.Error = "MyAnimeList score lookup failed: " + ex.Message;
+            }
+            return res;
+        }
+
+        private SiteFetchResult FetchMangaUpdates(string cleanTitle, List<string> queryTitles, long mangaUpdatesId)
+        {
+            SiteFetchResult res = new SiteFetchResult();
+            if (mangaUpdatesId <= 0 && cleanTitle.Length == 0)
+            {
+                res.Ok = true;
+                return res;
+            }
+
+            try
+            {
+                bool transientErr;
+                string httpErr;
+                Dictionary<string, object> matched = null;
+
+                if (mangaUpdatesId > 0)
+                {
+                    string url = "https://api.mangaupdates.com/v1/series/" + mangaUpdatesId.ToString(CultureInfo.InvariantCulture);
+                    matched = HttpGetJson(url, out transientErr, out httpErr);
+                    if (matched == null)
+                    {
+                        res.TransientError = transientErr;
+                        res.Error = httpErr;
+                        if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                        return res;
+                    }
+                }
+                else
+                {
+                    Dictionary<string, object> reqBody = new Dictionary<string, object>();
+                    reqBody["search"] = cleanTitle;
+                    reqBody["perpage"] = 5;
+                    Dictionary<string, object> root = HttpPostJson(
+                        "https://api.mangaupdates.com/v1/series/search",
+                        reqBody,
+                        out transientErr,
+                        out httpErr);
+                    if (root == null)
+                    {
+                        res.TransientError = transientErr;
+                        res.Error = httpErr;
+                        if (string.IsNullOrEmpty(httpErr)) res.Ok = true;
+                        return res;
+                    }
+                    if (root.ContainsKey("results") && root["results"] is System.Collections.IEnumerable)
+                    {
+                        foreach (object itemObj in (System.Collections.IEnumerable)root["results"])
+                        {
+                            Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                            if (item == null) continue;
+                            Dictionary<string, object> rec = GetDict(item, "record");
+                            if (rec == null) continue;
+                            List<string> candidates = ExtractMangaUpdatesCandidateTitles(rec);
+                            if (MatchesAnyTitle(queryTitles, candidates))
+                            {
+                                matched = rec;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                res.Ok = true;
+                if (matched == null) return res;
+
+                double rawScore = GetDictDouble(matched, "bayesian_rating", 0.0);
+                if (rawScore <= 0.0) return res;
+
+                long remoteId = GetDictLong(matched, "series_id", mangaUpdatesId);
+                long votes = GetDictLong(matched, "rating_votes", 0);
+                string siteUrl = GetDictString(matched, "url").Trim();
+                if (siteUrl.Length == 0 && remoteId > 0)
+                {
+                    siteUrl = "https://www.mangaupdates.com/series.html?id=" + remoteId.ToString(CultureInfo.InvariantCulture);
+                }
+
+                double normalized = Math.Round(rawScore, 2, MidpointRounding.AwayFromZero);
+                Dictionary<string, object> site = new Dictionary<string, object>();
+                site["score"] = normalized;
+                site["rawScore"] = rawScore;
+                site["scale"] = 10;
+                site["votes"] = votes > 0 ? votes : 0;
+                site["remoteId"] = remoteId;
+                site["url"] = siteUrl;
+                res.SiteData = site;
+                res.NormalizedScore = normalized;
+                res.HasScore = true;
+            }
+            catch (Exception ex)
+            {
+                res.TransientError = true;
+                res.Error = "MangaUpdates score lookup failed: " + ex.Message;
+            }
+            return res;
+        }
+
+        private static List<string> ExtractAniListCandidateTitles(Dictionary<string, object> media)
+        {
+            List<string> titles = new List<string>();
+            if (media == null) return titles;
+            Dictionary<string, object> t = GetDict(media, "title");
+            if (t != null)
+            {
+                AddIfNonEmpty(titles, GetDictString(t, "english"));
+                AddIfNonEmpty(titles, GetDictString(t, "romaji"));
+                AddIfNonEmpty(titles, GetDictString(t, "native"));
+            }
+            if (media.ContainsKey("synonyms") && media["synonyms"] is System.Collections.IEnumerable &&
+                !(media["synonyms"] is string) && !(media["synonyms"] is Dictionary<string, object>))
+            {
+                foreach (object s in (System.Collections.IEnumerable)media["synonyms"])
+                {
+                    AddIfNonEmpty(titles, s != null ? Convert.ToString(s) : "");
+                }
+            }
+            return titles;
+        }
+
+        private static List<string> ExtractJikanCandidateTitles(Dictionary<string, object> item)
+        {
+            List<string> titles = new List<string>();
+            if (item == null) return titles;
+            AddIfNonEmpty(titles, GetDictString(item, "title"));
+            AddIfNonEmpty(titles, GetDictString(item, "title_english"));
+            AddIfNonEmpty(titles, GetDictString(item, "title_japanese"));
+            if (item.ContainsKey("titles") && item["titles"] is System.Collections.IEnumerable &&
+                !(item["titles"] is string) && !(item["titles"] is Dictionary<string, object>))
+            {
+                foreach (object tObj in (System.Collections.IEnumerable)item["titles"])
+                {
+                    Dictionary<string, object> tDict = tObj as Dictionary<string, object>;
+                    if (tDict != null) AddIfNonEmpty(titles, GetDictString(tDict, "title"));
+                }
+            }
+            return titles;
+        }
+
+        private static List<string> ExtractMangaUpdatesCandidateTitles(Dictionary<string, object> record)
+        {
+            List<string> titles = new List<string>();
+            if (record == null) return titles;
+            AddIfNonEmpty(titles, WebUtility.HtmlDecode(GetDictString(record, "title")));
+            if (record.ContainsKey("associated") && record["associated"] is System.Collections.IEnumerable &&
+                !(record["associated"] is string) && !(record["associated"] is Dictionary<string, object>))
+            {
+                foreach (object aObj in (System.Collections.IEnumerable)record["associated"])
+                {
+                    Dictionary<string, object> aDict = aObj as Dictionary<string, object>;
+                    if (aDict != null) AddIfNonEmpty(titles, WebUtility.HtmlDecode(GetDictString(aDict, "title")));
+                }
+            }
+            return titles;
+        }
+
+        private void EnsureCacheLoadedLocked()
+        {
+            if (cacheLoaded) return;
+            cacheLoaded = true;
+            if (!File.Exists(cachePath)) return;
+            try
+            {
+                string raw = File.ReadAllText(cachePath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
+                Dictionary<string, object> entries = GetDict(root, "entries");
+                if (entries == null) return;
+                long nowMs = NowUnixMs();
+                long ttlMs = (long)CacheTtl.TotalMilliseconds;
+                foreach (KeyValuePair<string, object> kv in entries)
+                {
+                    Dictionary<string, object> eDict = kv.Value as Dictionary<string, object>;
+                    if (eDict == null) continue;
+                    Dictionary<string, object> data = GetDict(eDict, "data");
+                    if (data == null) continue;
+                    long updatedAtMs = GetDictLong(eDict, "updatedAtMs", GetDictLong(data, "updatedAt", 0));
+                    if (updatedAtMs <= 0 || (nowMs - updatedAtMs) >= ttlMs) continue;
+                    CachedScoreEntry entry = new CachedScoreEntry();
+                    entry.UpdatedAtMs = updatedAtMs;
+                    entry.HasReviewFetched = GetDictBool(eDict, "hasReviewFetched");
+                    entry.Data = data;
+                    cache[kv.Key] = entry;
+                }
+            }
+            catch
+            {
+                cache.Clear();
+            }
+        }
+
+        private void StoreCacheEntryLocked(string key, long updatedAtMs, bool hasReviewFetched, Dictionary<string, object> data)
+        {
+            EnsureCacheLoadedLocked();
+            long ttlMs = (long)CacheTtl.TotalMilliseconds;
+            if (cache.Count >= MaxCacheEntries && !cache.ContainsKey(key))
+            {
+                List<string> expired = new List<string>();
+                string oldestKey = null;
+                long oldestMs = long.MaxValue;
+                foreach (KeyValuePair<string, CachedScoreEntry> kv in cache)
+                {
+                    if ((updatedAtMs - kv.Value.UpdatedAtMs) >= ttlMs)
+                    {
+                        expired.Add(kv.Key);
+                    }
+                    else if (kv.Value.UpdatedAtMs < oldestMs)
+                    {
+                        oldestMs = kv.Value.UpdatedAtMs;
+                        oldestKey = kv.Key;
+                    }
+                }
+                for (int i = 0; i < expired.Count; i++) cache.Remove(expired[i]);
+                while (cache.Count >= MaxCacheEntries && oldestKey != null)
+                {
+                    cache.Remove(oldestKey);
+                    oldestKey = null;
+                    oldestMs = long.MaxValue;
+                    foreach (KeyValuePair<string, CachedScoreEntry> kv in cache)
+                    {
+                        if (kv.Value.UpdatedAtMs < oldestMs)
+                        {
+                            oldestMs = kv.Value.UpdatedAtMs;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                }
+            }
+
+            CachedScoreEntry entry = new CachedScoreEntry();
+            entry.UpdatedAtMs = updatedAtMs;
+            entry.HasReviewFetched = hasReviewFetched;
+            entry.Data = CloneData(data, true);
+            cache[key] = entry;
+
+            try
+            {
+                Dictionary<string, object> serializedEntries = new Dictionary<string, object>(cache.Count);
+                foreach (KeyValuePair<string, CachedScoreEntry> kv in cache)
+                {
+                    Dictionary<string, object> item = new Dictionary<string, object>();
+                    item["updatedAtMs"] = kv.Value.UpdatedAtMs;
+                    item["hasReviewFetched"] = kv.Value.HasReviewFetched;
+                    item["data"] = kv.Value.Data;
+                    serializedEntries[kv.Key] = item;
+                }
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                root["version"] = SchemaVersion;
+                root["entries"] = serializedEntries;
+                BridgeHelper.AtomicWriteText(cachePath, serializer.Serialize(root));
+            }
+            catch
+            {
+                // Disk cache persistence is best-effort and must not fail live lookups.
+            }
+        }
+
+        private static Dictionary<string, object> CloneData(Dictionary<string, object> src, bool includeReview)
+        {
+            Dictionary<string, object> copy = new Dictionary<string, object>();
+            if (src == null) return copy;
+            copy["version"] = GetDictInt(src, "version", SchemaVersion);
+            copy["updatedAt"] = GetDictLong(src, "updatedAt", 0);
+            copy["averageScore"] = src.ContainsKey("averageScore") ? src["averageScore"] : null;
+
+            Dictionary<string, object> sitesCopy = new Dictionary<string, object>();
+            Dictionary<string, object> srcSites = GetDict(src, "sites");
+            if (srcSites != null)
+            {
+                foreach (KeyValuePair<string, object> kv in srcSites)
+                {
+                    Dictionary<string, object> sDict = kv.Value as Dictionary<string, object>;
+                    if (sDict != null)
+                    {
+                        sitesCopy[kv.Key] = new Dictionary<string, object>(sDict);
+                    }
+                }
+            }
+            copy["sites"] = sitesCopy;
+
+            if (includeReview && src.ContainsKey("review") && src["review"] is Dictionary<string, object>)
+            {
+                copy["review"] = new Dictionary<string, object>((Dictionary<string, object>)src["review"]);
+            }
+            else
+            {
+                copy["review"] = null;
+            }
+            return copy;
+        }
+
+        private void WaitForHostRateLimit(string url)
+        {
+            if (skipRateLimit || string.IsNullOrEmpty(url)) return;
+            Uri parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed)) return;
+            string host = parsed.Host;
+            int gapMs = 800;
+            if (string.Equals(host, "graphql.anilist.co", StringComparison.OrdinalIgnoreCase)) gapMs = AniListRateGapMs;
+            else if (string.Equals(host, "api.mangaupdates.com", StringComparison.OrdinalIgnoreCase)) gapMs = MangaUpdatesRateGapMs;
+            else if (string.Equals(host, "api.jikan.moe", StringComparison.OrdinalIgnoreCase)) gapMs = JikanRateGapMs;
+
+            int waitMs = 0;
+            lock (HostRateLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                DateTime nextAllowed;
+                if (!NextAllowedUtcByHost.TryGetValue(host, out nextAllowed) || nextAllowed <= now)
+                {
+                    NextAllowedUtcByHost[host] = now.AddMilliseconds(gapMs);
+                }
+                else
+                {
+                    waitMs = (int)Math.Ceiling((nextAllowed - now).TotalMilliseconds);
+                    NextAllowedUtcByHost[host] = nextAllowed.AddMilliseconds(gapMs);
+                }
+            }
+            if (waitMs > 0) Thread.Sleep(waitMs);
+        }
+
+        private Dictionary<string, object> HttpGetJson(string url, out bool transientError, out string error)
+        {
+            return SendJsonRequest("GET", url, null, out transientError, out error);
+        }
+
+        private Dictionary<string, object> HttpPostJson(string url, object bodyObj, out bool transientError, out string error)
+        {
+            string jsonBody = serializer.Serialize(bodyObj);
+            return SendJsonRequest("POST", url, jsonBody, out transientError, out error);
+        }
+
+        private Dictionary<string, object> SendJsonRequest(string method, string url, string jsonBody, out bool transientError, out string error)
+        {
+            transientError = false;
+            error = null;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    string raw;
+                    if (transport != null)
+                    {
+                        raw = transport(method, url, jsonBody);
+                    }
+                    else
+                    {
+                        WaitForHostRateLimit(url);
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                        req.Method = method;
+                        req.UserAgent = UserAgent;
+                        req.Accept = "application/json";
+                        req.CookieContainer = null;
+                        req.Timeout = HttpTimeoutMs;
+                        req.ReadWriteTimeout = HttpTimeoutMs;
+                        if (method == "POST")
+                        {
+                            req.ContentType = "application/json; charset=utf-8";
+                            byte[] payload = Encoding.UTF8.GetBytes(jsonBody ?? "");
+                            req.ContentLength = payload.Length;
+                            using (Stream reqStream = req.GetRequestStream())
+                            {
+                                reqStream.Write(payload, 0, payload.Length);
+                            }
+                        }
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            raw = sr.ReadToEnd();
+                        }
+                    }
+                    if (string.IsNullOrWhiteSpace(raw)) return null;
+                    return serializer.Deserialize<Dictionary<string, object>>(raw);
+                }
+                catch (WebException ex)
+                {
+                    HttpWebResponse hresp = ex.Response as HttpWebResponse;
+                    if (hresp != null)
+                    {
+                        int status = (int)hresp.StatusCode;
+                        if (status == 404)
+                        {
+                            return null;
+                        }
+                        if (status == 429)
+                        {
+                            int retrySec = 0;
+                            string retryAfter = hresp.Headers != null ? hresp.Headers["Retry-After"] : null;
+                            if (attempt == 0 && !skipRateLimit &&
+                                int.TryParse((retryAfter ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out retrySec) &&
+                                retrySec > 0 && retrySec <= MaxRetryAfterSeconds)
+                            {
+                                Thread.Sleep(retrySec * 1000);
+                                continue;
+                            }
+                            transientError = true;
+                            error = "HTTP 429 rate limited.";
+                            return null;
+                        }
+                    }
+                    transientError = true;
+                    error = ex.Message;
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    transientError = true;
+                    error = ex.Message;
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private static void AddIfNonEmpty(List<string> list, string val)
+        {
+            if (!string.IsNullOrWhiteSpace(val)) list.Add(val.Trim());
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key)) return null;
+            return dict[key] as Dictionary<string, object>;
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]) ?? "";
+        }
+
+        private static bool GetDictBool(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return false;
+            object val = dict[key];
+            if (val is bool) return (bool)val;
+            bool parsed;
+            return bool.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), out parsed) && parsed;
+        }
+
+        private static int GetDictInt(Dictionary<string, object> dict, string key, int defaultValue)
+        {
+            long v = GetDictLong(dict, key, defaultValue);
+            if (v > int.MaxValue) return int.MaxValue;
+            if (v < int.MinValue) return int.MinValue;
+            return (int)v;
+        }
+
+        private static long GetDictLong(Dictionary<string, object> dict, string key, long defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            object val = dict[key];
+            try
+            {
+                if (val is long) return (long)val;
+                if (val is int) return (int)val;
+                if (val is decimal) return (long)Math.Round((decimal)val);
+                if (val is double) return (long)Math.Round((double)val);
+                long parsed;
+                if (long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+
+        private static double GetDictDouble(Dictionary<string, object> dict, string key, double defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            object val = dict[key];
+            try
+            {
+                if (val is double) return (double)val;
+                if (val is float) return (double)(float)val;
+                if (val is decimal) return (double)(decimal)val;
+                if (val is int) return (double)(int)val;
+                if (val is long) return (double)(long)val;
+                double parsed;
+                if (double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+    }
+
     class SyncHttpServer : IDisposable
     {
         private static readonly string[] AllowedOrigins = new string[]
@@ -10910,6 +12141,7 @@ namespace TachiMeowmiLauncher
         private readonly SynopsisService synopsisService;
         private readonly TagLookupService tagLookupService;
         private readonly SimilarWorksService similarWorksService;
+        private readonly ReviewScoreService reviewScoreService;
         private readonly PanelBookmarkStore bookmarkStore;
         private readonly MangaDexService mangaDexService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
@@ -10933,6 +12165,7 @@ namespace TachiMeowmiLauncher
             this.synopsisService = new SynopsisService();
             this.tagLookupService = new TagLookupService();
             this.similarWorksService = new SimilarWorksService();
+            this.reviewScoreService = new ReviewScoreService();
             this.bookmarkStore = new PanelBookmarkStore();
             // MangaDex asks apps to name themselves honestly, so this is not a browser-like identity.
             this.mangaDexService = new MangaDexService(
@@ -11723,6 +12956,56 @@ namespace TachiMeowmiLauncher
                 }
 
                 Dictionary<string, object> lookupRes = similarWorksService.Lookup(title, anilistId);
+                bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
+                int statusCode = ok ? 200 : 502;
+                WriteJson(resp, statusCode, lookupRes);
+                return;
+            }
+
+            if (method == "POST" && path == "/scores/lookup")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                string title = body.ContainsKey("title") && body["title"] != null
+                    ? Convert.ToString(body["title"]).Trim() : "";
+                List<string> altTitles = new List<string>();
+                if (body.ContainsKey("alternativeTitles") && body["alternativeTitles"] is System.Collections.IEnumerable &&
+                    !(body["alternativeTitles"] is string) && !(body["alternativeTitles"] is Dictionary<string, object>))
+                {
+                    foreach (object a in (System.Collections.IEnumerable)body["alternativeTitles"])
+                    {
+                        if (a == null) continue;
+                        string s = Convert.ToString(a).Trim();
+                        if (s.Length > 0) altTitles.Add(s);
+                    }
+                }
+                int malId = ParsePositiveInt(body, "malId");
+                int anilistId = ParsePositiveInt(body, "anilistId");
+                long mangaUpdatesId = ParsePositiveLong(body, "mangaUpdatesId");
+                bool includeReview = false;
+                if (body.ContainsKey("includeReview") && body["includeReview"] != null)
+                {
+                    if (body["includeReview"] is bool) includeReview = (bool)body["includeReview"];
+                    else bool.TryParse(Convert.ToString(body["includeReview"], CultureInfo.InvariantCulture), out includeReview);
+                }
+
+                if (anilistId <= 0 && malId <= 0 && mangaUpdatesId <= 0 && string.IsNullOrWhiteSpace(title))
+                {
+                    WriteError(resp, 400, "INVALID_REQUEST", "Expected 'title' or at least one tracker ID.");
+                    return;
+                }
+
+                Dictionary<string, object> lookupRes = reviewScoreService.Lookup(
+                    title,
+                    altTitles,
+                    malId,
+                    anilistId,
+                    mangaUpdatesId,
+                    includeReview);
                 bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
                 int statusCode = ok ? 200 : 502;
                 WriteJson(resp, statusCode, lookupRes);

@@ -9,21 +9,26 @@ import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.chapters.MeowmiChapterFolder
+import app.tachimeowmi.data.MangaReviewScores
+import app.tachimeowmi.data.MeowmiReviewScoreFetcher
 import app.tachimeowmi.data.MeowmiSampleDataManager
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiTagFetcher
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.MeowmiVaultVisibility
+import app.tachimeowmi.data.ReviewScoreFetchProgress
 import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.data.TrackerTagEntry
 import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import app.tachimeowmi.sync.SyncPhase
 import app.tachimeowmi.ui.home.ContinueReadingItem
+import app.tachimeowmi.ui.home.QuickPreviewData
 import app.tachimeowmi.ui.home.ShelfFilterItem
 import app.tachimeowmi.ui.home.SmartShelf
 import app.tachimeowmi.ui.home.SmartShelfPreferences
 import app.tachimeowmi.ui.home.SmartShelfSettings
+import app.tachimeowmi.ui.home.SmartShelfSort
 import app.tachimeowmi.ui.home.TagCountItem
 import app.tachimeowmi.ui.home.TagEnrichmentProgress
 import app.tachimeowmi.ui.home.TagFilterMode
@@ -33,6 +38,7 @@ import app.tachimeowmi.ui.home.aggregateTagCounts
 import app.tachimeowmi.ui.home.matchesTagFilter
 import app.tachimeowmi.ui.home.mergeTags
 import app.tachimeowmi.ui.home.smartShelfPredicate
+import app.tachimeowmi.ui.home.sortSmartShelfItems
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -76,6 +82,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import mihon.core.common.utils.mutate
 import mihon.core.metro.AppCoroutineScope
 import tachiyomi.core.common.preference.CheckboxState
@@ -108,6 +115,7 @@ import tachiyomi.domain.track.model.Track
 import tachiyomi.source.local.isLocal
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 @Inject
@@ -138,6 +146,7 @@ class LibraryViewModel(
     private val chapterFolder: MeowmiChapterFolder,
     private val smartShelfPreferences: SmartShelfPreferences,
     private val tagFetcher: MeowmiTagFetcher,
+    private val reviewScoreFetcher: MeowmiReviewScoreFetcher,
     private val cloudSyncManager: MeowmiCloudSyncManager,
 ) : ViewModel() {
 
@@ -160,10 +169,16 @@ class LibraryViewModel(
     private val activeShelf = MutableStateFlow<SmartShelf?>(null)
     private val tagFilterState = MutableStateFlow(TagFilterState())
     private val tagEnrichmentProgress = MutableStateFlow(TagEnrichmentProgress())
+    private val reviewScoreFetchProgress = MutableStateFlow(ReviewScoreFetchProgress())
+    private val quickPreviewState = MutableStateFlow<QuickPreviewData?>(null)
     private val dismissedBannerKey = MutableStateFlow<String?>(null)
     private val manualSyncInFlight = AtomicBoolean(false)
     private var tagFetchJob: Job? = null
+    private var reviewScoreFetchJob: Job? = null
+    private var quickPreviewJob: Job? = null
     val shelfSettings = smartShelfPreferences.state
+
+    private val homeHoverPreviewFlow = libraryPreferences.homeHoverPreview().changes()
 
     private val isCloudSyncing: Flow<Boolean> = cloudSyncManager.state
         .map { it.phase == SyncPhase.SYNCING }
@@ -213,16 +228,24 @@ class LibraryViewModel(
         getLibraryItemPreferencesFlow(),
         meowmiShelfRepository.shelfMetaFlow,
         meowmiVaultController.isUnlocked,
-        combine(getHistory.subscribe(""), tagFetcher.observeAllTags(), tagFilterState, ::Triple),
-    ) { tracksAndFilters, itemPreferences, shelfMeta, isVaultUnlocked, (history, trackerTags, tagFilter) ->
+        combine(
+            getHistory.subscribe(""),
+            tagFetcher.observeAllTags(),
+            tagFilterState,
+            reviewScoreFetcher.scoresState,
+        ) { history, trackerTags, tagFilter, reviewScores ->
+            ExtraAuxInputs(history, trackerTags, tagFilter, reviewScores)
+        },
+    ) { tracksAndFilters, itemPreferences, shelfMeta, isVaultUnlocked, extra ->
         LibraryAuxInputs(
             tracksAndFilters = tracksAndFilters,
             itemPreferences = itemPreferences,
             shelfMeta = shelfMeta,
             isVaultUnlocked = isVaultUnlocked,
-            history = history,
-            trackerTagsMap = trackerTags,
-            tagFilter = tagFilter,
+            history = extra.history,
+            trackerTagsMap = extra.trackerTags,
+            tagFilter = extra.tagFilter,
+            reviewScoresMap = extra.reviewScores,
         )
     }
 
@@ -291,8 +314,6 @@ class LibraryViewModel(
                 } else {
                     items.filter { item ->
                         rule(item.withMergedGenres(trackerTagsMap[item.id]?.tags))
-                    }.sortedWith { a, b ->
-                        a.libraryManga.manga.title.compareToWithCollator(b.libraryManga.manga.title)
                     }
                 }
             }
@@ -448,15 +469,41 @@ class LibraryViewModel(
             hasSampleManga = hasSampleManga,
             availableTags = availableTags,
             visibleTagFetchTargets = visibleTagFetchTargets,
+            reviewScoresMap = aux.reviewScoresMap,
         )
     }
         .distinctUntilChanged()
         .map { data ->
+            val shelf = data.activeShelf
+            val sortedData = if (shelf != null) {
+                val sortedShelfFavorites = if (shelf.sort == SmartShelfSort.LIBRARY_DEFAULT) {
+                    val activeCatSort = data.categories
+                        .getOrNull(activeCategoryIndex.value.coerceIn(0, (data.categories.size - 1).coerceAtLeast(0)))
+                        ?.sort
+                        ?: libraryPreferences.sortingMode.get()
+                    sortItemsByLibrarySort(
+                        items = data.favorites,
+                        sort = activeCatSort,
+                        trackMap = data.tracksMap,
+                        loggedInTrackerIds = data.loggedInTrackerIds,
+                    )
+                } else {
+                    sortSmartShelfItems(
+                        items = data.favorites,
+                        sort = shelf.sort,
+                        ascending = shelf.sortAscending,
+                        scoresByMangaId = data.reviewScoresMap,
+                    )
+                }
+                data.copy(favorites = sortedShelfFavorites)
+            } else {
+                data
+            }
             Library(
-                data = data,
-                groupedFavorites = data.favorites
-                    .applyGrouping(data.categories, data.showSystemCategory)
-                    .applySort(data.favoritesById, data.tracksMap, data.loggedInTrackerIds),
+                data = sortedData,
+                groupedFavorites = sortedData.favorites
+                    .applyGrouping(sortedData.categories, sortedData.showSystemCategory)
+                    .applySort(sortedData.favoritesById, sortedData.tracksMap, sortedData.loggedInTrackerIds),
             )
         }
         .flowOn(Dispatchers.Default)
@@ -467,13 +514,20 @@ class LibraryViewModel(
         combine(searchQuery, selection, dialog, ::Triple),
         combine(activeCategoryIndex, displayPreferences, hasActiveFilters, ::Triple),
         combine(tagFilterState, tagEnrichmentProgress, dismissedBannerKey, ::Triple),
-        isCloudSyncing,
+        combine(
+            isCloudSyncing,
+            reviewScoreFetchProgress,
+            homeHoverPreviewFlow,
+            quickPreviewState,
+        ) { sync, scoreProgress, hoverPreview, quickPreview ->
+            UiExtraState(sync, scoreProgress, hoverPreview, quickPreview)
+        },
     ) {
             library,
             (searchQuery, selection, dialog),
             (activeCategoryIndex, display, hasActiveFilters),
             (tagFilter, tagProgress, dismissedKey),
-            isCloudSyncing,
+            extras,
         ->
         State(
             isLoading = library == null,
@@ -490,10 +544,27 @@ class LibraryViewModel(
             tagFilter = tagFilter,
             tagEnrichmentProgress = tagProgress,
             dismissedBannerKey = dismissedKey,
-            isCloudSyncing = isCloudSyncing,
+            isCloudSyncing = extras.isCloudSyncing,
+            reviewScoreProgress = extras.reviewScoreProgress,
+            homeHoverPreview = extras.homeHoverPreview,
+            quickPreview = extras.quickPreview,
         )
     }
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State())
+
+    private data class ExtraAuxInputs(
+        val history: List<HistoryWithRelations>,
+        val trackerTags: Map<Long, TrackerTagEntry>,
+        val tagFilter: TagFilterState,
+        val reviewScores: Map<Long, MangaReviewScores>,
+    )
+
+    private data class UiExtraState(
+        val isCloudSyncing: Boolean,
+        val reviewScoreProgress: ReviewScoreFetchProgress,
+        val homeHoverPreview: Boolean,
+        val quickPreview: QuickPreviewData?,
+    )
 
     private data class LibraryAuxInputs(
         val tracksAndFilters: Pair<Map<Long, List<Track>>, Map<Long, TriState>>,
@@ -503,6 +574,7 @@ class LibraryViewModel(
         val history: List<HistoryWithRelations>,
         val trackerTagsMap: Map<Long, TrackerTagEntry>,
         val tagFilter: TagFilterState,
+        val reviewScoresMap: Map<Long, MangaReviewScores>,
     )
 
     private data class DisplayPreferences(
@@ -600,16 +672,19 @@ class LibraryViewModel(
             .associateWith { groupCache[it.id]?.toList().orEmpty() }
     }
 
-    private fun Map<Category, List</* LibraryItem */ Long>>.applySort(
-        favoritesById: Map<Long, LibraryItem>,
+    private fun sortItemsByLibrarySort(
+        items: List<LibraryItem>,
+        sort: LibrarySort,
         trackMap: Map<Long, List<Track>>,
         loggedInTrackerIds: Set<Long>,
-    ): Map<Category, List</* LibraryItem */ Long>> {
-        // The collator already ignores case, and lowercasing on every comparison is slow on large libraries
+    ): List<LibraryItem> {
+        if (sort.type == LibrarySort.Type.Random) {
+            val seed = libraryPreferences.randomSortSeed.get()
+            return items.shuffled(Random(seed))
+        }
         val sortAlphabetically: (LibraryItem, LibraryItem) -> Int = { manga1, manga2 ->
             manga1.libraryManga.manga.title.compareToWithCollator(manga2.libraryManga.manga.title)
         }
-
         val defaultTrackerScoreSortValue = -1.0
         val trackerScores by lazy {
             val trackerMap = trackerManager.getAll(loggedInTrackerIds).associateBy { e -> e.id }
@@ -623,23 +698,17 @@ class LibraryViewModel(
                 }
             }
         }
-
-        fun LibrarySort.comparator(): Comparator<LibraryItem> = Comparator { manga1, manga2 ->
-            when (this.type) {
-                LibrarySort.Type.Alphabetical -> {
-                    sortAlphabetically(manga1, manga2)
-                }
-                LibrarySort.Type.LastRead -> {
-                    compareValues(manga1.libraryManga.lastRead, manga2.libraryManga.lastRead)
-                }
+        val comparator = Comparator<LibraryItem> { manga1, manga2 ->
+            when (sort.type) {
+                LibrarySort.Type.Alphabetical -> sortAlphabetically(manga1, manga2)
+                LibrarySort.Type.LastRead -> compareValues(manga1.libraryManga.lastRead, manga2.libraryManga.lastRead)
                 LibrarySort.Type.LastUpdate -> {
                     compareValues(manga1.libraryManga.manga.lastUpdate, manga2.libraryManga.manga.lastUpdate)
                 }
                 LibrarySort.Type.UnreadCount -> when {
-                    // Ensure unread content comes first
                     manga1.libraryManga.unreadCount == manga2.libraryManga.unreadCount -> 0
-                    manga1.libraryManga.unreadCount == 0L -> if (this.isAscending) 1 else -1
-                    manga2.libraryManga.unreadCount == 0L -> if (this.isAscending) -1 else 1
+                    manga1.libraryManga.unreadCount == 0L -> if (sort.isAscending) 1 else -1
+                    manga2.libraryManga.unreadCount == 0L -> if (sort.isAscending) -1 else 1
                     else -> manga1.libraryManga.unreadCount.compareTo(manga2.libraryManga.unreadCount)
                 }
                 LibrarySort.Type.TotalChapters -> {
@@ -659,24 +728,25 @@ class LibraryViewModel(
                     val item2Score = trackerScores[manga2.id] ?: defaultTrackerScoreSortValue
                     item1Score.compareTo(item2Score)
                 }
-                LibrarySort.Type.Random -> {
-                    error("Why Are We Still Here? Just To Suffer?")
-                }
+                LibrarySort.Type.Random -> 0
             }
         }
+            .let { if (sort.isAscending) it else it.reversed() }
+            .thenComparator(sortAlphabetically)
+        return items.sortedWith(comparator)
+    }
 
+    private fun Map<Category, List</* LibraryItem */ Long>>.applySort(
+        favoritesById: Map<Long, LibraryItem>,
+        trackMap: Map<Long, List<Track>>,
+        loggedInTrackerIds: Set<Long>,
+    ): Map<Category, List</* LibraryItem */ Long>> {
         return mapValues { (key, value) ->
             if (key.sort.type == LibrarySort.Type.Random) {
                 return@mapValues value.shuffled(Random(libraryPreferences.randomSortSeed.get()))
             }
-
             val manga = value.mapNotNull { favoritesById[it] }
-
-            val comparator = key.sort.comparator()
-                .let { if (key.sort.isAscending) it else it.reversed() }
-                .thenComparator(sortAlphabetically)
-
-            manga.sortedWith(comparator).map { it.id }
+            sortItemsByLibrarySort(manga, key.sort, trackMap, loggedInTrackerIds).map { it.id }
         }
     }
 
@@ -958,13 +1028,21 @@ class LibraryViewModel(
     }
 
     suspend fun getRandomLibraryItemForCurrentCategory(): LibraryItem? {
-        // Don't draw from the preceding query while the search field is debouncing.
-        val current = state.first {
-            !it.isLoading && it.libraryData.appliedSearch == searchQuery.value &&
-                it.libraryData.activeShelf == activeShelf.value &&
-                it.isVaultUnlocked == meowmiVaultController.isUnlocked.value
+        // Wait briefly for any active search debounce, but never suspend indefinitely.
+        val current = withTimeoutOrNull(750.milliseconds) {
+            state.first {
+                !it.isLoading && it.libraryData.appliedSearch == searchQuery.value &&
+                    it.libraryData.activeShelf == activeShelf.value &&
+                    it.isVaultUnlocked == meowmiVaultController.isUnlocked.value
+            }
+        } ?: state.value.takeIf {
+            !it.isLoading && it.isVaultUnlocked == meowmiVaultController.isUnlocked.value
+        } ?: return null
+        val items = if (current.libraryData.activeShelf != null || current.activeCategory == null) {
+            current.libraryData.favorites
+        } else {
+            current.getItemsForCategoryId(current.activeCategory?.id)
         }
-        val items = current.getItemsForCategoryId(current.activeCategory?.id)
         return MeowmiVaultVisibility.visibleItems(items, meowmiVaultController.effectiveHiddenCategoryIds()) {
             it.libraryManga.categories
         }.randomOrNull()
@@ -975,6 +1053,123 @@ class LibraryViewModel(
         clearSelection()
         searchQuery.value = null
         activeShelf.value = shelf
+    }
+
+    fun updateActiveShelfSort(sort: SmartShelfSort, ascending: Boolean) {
+        if (meowmiVaultController.isUnlocked.value) return
+        val current = activeShelf.value ?: return
+        val updated = current.copy(sort = sort, sortAscending = ascending)
+        activeShelf.value = updated
+        if (!current.automatic) {
+            val settings = smartShelfPreferences.state.value ?: return
+            if (current in settings.saved) {
+                smartShelfPreferences.save(settings.replace(current, updated))
+            }
+        }
+    }
+
+    fun fetchReviewScoresForVisibleLibrary(onlyMissing: Boolean = true) {
+        if (reviewScoreFetchJob?.isActive == true) return
+        val vaultUnlocked = meowmiVaultController.isUnlocked.value
+        reviewScoreFetchJob = appScope.launch(Dispatchers.IO) {
+            val hiddenCategoryIds = meowmiVaultController.effectiveHiddenCategoryIds()
+            val targets = MeowmiVaultVisibility.visibleItems(
+                state.value.libraryData.visibleTagFetchTargets,
+                hiddenCategoryIds,
+            ) { it.categories }.map { it.mangaId to it.title }
+            if (targets.isEmpty()) {
+                reviewScoreFetchProgress.value = ReviewScoreFetchProgress(lastUpdatedCount = 0)
+                return@launch
+            }
+            reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
+                isRunning = true,
+                completed = 0,
+                total = targets.size,
+            )
+            try {
+                val updated = reviewScoreFetcher.fetchScoresForLibrary(
+                    targets = targets,
+                    onlyMissing = onlyMissing,
+                    isVaultUnlocked = vaultUnlocked,
+                    onProgress = { completed, total ->
+                        reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
+                            isRunning = true,
+                            completed = completed,
+                            total = total,
+                        )
+                    },
+                )
+                reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
+                    isRunning = false,
+                    completed = targets.size,
+                    total = targets.size,
+                    lastUpdatedCount = updated,
+                )
+            } catch (e: CancellationException) {
+                reviewScoreFetchProgress.value = ReviewScoreFetchProgress()
+                throw e
+            } catch (_: Exception) {
+                reviewScoreFetchProgress.value = ReviewScoreFetchProgress(
+                    isRunning = false,
+                    lastUpdatedCount = 0,
+                )
+            }
+        }
+    }
+
+    fun cancelReviewScoreFetch() {
+        reviewScoreFetchJob?.cancel()
+        reviewScoreFetchJob = null
+        reviewScoreFetchProgress.value = ReviewScoreFetchProgress()
+    }
+
+    fun openQuickPreview(mangaId: Long) {
+        if (!libraryPreferences.homeHoverPreview().get()) return
+        val item = state.value.libraryData.favoritesById[mangaId] ?: return
+        val hiddenIds = meowmiVaultController.effectiveHiddenCategoryIds()
+        if (hiddenIds.isNotEmpty() && item.libraryManga.categories.any { it in hiddenIds }) return
+        val libManga = item.libraryManga
+        val cached = reviewScoreFetcher.getCachedScores(mangaId)
+        val needsReviewFetch = cached == null || !cached.reviewFetched
+        val preview = QuickPreviewData(
+            mangaId = mangaId,
+            title = libManga.manga.title,
+            coverData = libManga.manga.asMangaCover(),
+            status = libManga.manga.status,
+            author = libManga.manga.author,
+            synopsis = libManga.manga.description,
+            latestChapterNumber = libManga.latestChapterNumber,
+            latestUploadEpochMs = libManga.latestUpload?.toEpochMilliseconds(),
+            totalChapters = libManga.totalChapters,
+            unreadCount = libManga.unreadCount,
+            reviewScores = cached,
+            isLoadingScores = needsReviewFetch,
+        )
+        quickPreviewJob?.cancel()
+        quickPreviewState.value = preview
+        if (!needsReviewFetch) return
+        val isVaultUnlocked = meowmiVaultController.isUnlocked.value
+        quickPreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            val fetched = reviewScoreFetcher.fetchScores(
+                mangaId = mangaId,
+                title = libManga.manga.title,
+                includeReview = true,
+                isVaultUnlocked = isVaultUnlocked,
+            )
+            quickPreviewState.update { current ->
+                if (current?.mangaId == mangaId) {
+                    current.copy(reviewScores = fetched, isLoadingScores = false)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    fun dismissQuickPreview() {
+        quickPreviewJob?.cancel()
+        quickPreviewJob = null
+        quickPreviewState.value = null
     }
 
     fun changeSmartShelves(settings: SmartShelfSettings) {
@@ -1003,6 +1198,10 @@ class LibraryViewModel(
                     tagFetchJob?.cancel()
                     tagFetchJob = null
                     tagEnrichmentProgress.value = TagEnrichmentProgress()
+                    reviewScoreFetchJob?.cancel()
+                    reviewScoreFetchJob = null
+                    reviewScoreFetchProgress.value = ReviewScoreFetchProgress()
+                    dismissQuickPreview()
                     tagFilterState.update { it.clear() }
                 }
                 if (unlocked || wasUnlocked) applySmartShelf(null) else clearSelection()
@@ -1327,6 +1526,7 @@ class LibraryViewModel(
         val hasSampleManga: Boolean = false,
         val availableTags: List<TagCountItem> = emptyList(),
         val visibleTagFetchTargets: List<TagFetchTarget> = emptyList(),
+        val reviewScoresMap: Map<Long, MangaReviewScores> = emptyMap(),
     ) {
         val favoritesById by lazy { favorites.associateBy { it.id } }
     }
@@ -1349,6 +1549,9 @@ class LibraryViewModel(
         val tagEnrichmentProgress: TagEnrichmentProgress = TagEnrichmentProgress(),
         val dismissedBannerKey: String? = null,
         val isCloudSyncing: Boolean = false,
+        val reviewScoreProgress: ReviewScoreFetchProgress = ReviewScoreFetchProgress(),
+        val homeHoverPreview: Boolean = true,
+        val quickPreview: QuickPreviewData? = null,
     ) {
         val displayedCategories: List<Category> = groupedFavorites.keys.toList()
 

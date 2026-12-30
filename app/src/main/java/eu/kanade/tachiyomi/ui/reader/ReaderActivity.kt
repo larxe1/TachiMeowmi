@@ -18,6 +18,7 @@ import android.view.View
 import android.view.View.LAYER_TYPE_HARDWARE
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.core.Animatable
@@ -130,15 +131,39 @@ class ReaderActivity : BaseActivity() {
 
     private val graph: AppGraph by lazy { metroGraph() }
 
+    sealed interface ReaderBackTarget {
+        data object Finish : ReaderBackTarget
+        data class OpenManga(val mangaId: Long) : ReaderBackTarget
+    }
+
     companion object {
-        fun newIntent(context: Context, mangaId: Long?, chapterId: Long?): Intent {
+        internal const val EXTRA_FROM_MANGA_SCREEN = "from_manga_screen"
+
+        fun newIntent(
+            context: Context,
+            mangaId: Long?,
+            chapterId: Long?,
+            fromMangaScreen: Boolean = false,
+        ): Intent {
             return Intent(context, ReaderActivity::class.java).apply {
                 putExtra("manga", mangaId)
                 putExtra("chapter", chapterId)
+                putExtra(EXTRA_FROM_MANGA_SCREEN, fromMangaScreen)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
+
+        internal fun resolveReaderBackTarget(fromMangaScreen: Boolean, mangaId: Long?): ReaderBackTarget {
+            return if (!fromMangaScreen && mangaId != null && mangaId > 0L) {
+                ReaderBackTarget.OpenManga(mangaId)
+            } else {
+                ReaderBackTarget.Finish
+            }
+        }
     }
+
+    private val fromMangaScreen: Boolean
+        get() = intent.getBooleanExtra(EXTRA_FROM_MANGA_SCREEN, false)
 
     @Inject private lateinit var readerPreferences: ReaderPreferences
 
@@ -189,6 +214,11 @@ class ReaderActivity : BaseActivity() {
         windowInsetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
         super.onCreate(savedInstanceState)
+
+        // Registered before Compose content so active dialogs, sheets, and drawers intercept Back first.
+        onBackPressedDispatcher.addCallback(this) {
+            handleReaderBack()
+        }
 
         binding = ReaderActivityBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -289,19 +319,34 @@ class ReaderActivity : BaseActivity() {
 
         if (newMangaId == viewModel.mangaId) {
             if (newChapterId > 0L && !viewModel.loadChapterById(newChapterId)) {
-                relaunchReader(newMangaId, newChapterId)
+                relaunchReader(newMangaId, newChapterId, preserveFromManga = true)
             }
         } else if (newChapterId > 0L) {
-            relaunchReader(newMangaId, newChapterId)
+            relaunchReader(newMangaId, newChapterId, preserveFromManga = false)
         }
     }
 
-    private fun relaunchReader(mangaId: Long, chapterId: Long) {
+    private fun relaunchReader(mangaId: Long, chapterId: Long, preserveFromManga: Boolean) {
         finish()
         startActivity(
-            newIntent(this, mangaId, chapterId)
+            newIntent(
+                context = this,
+                mangaId = mangaId,
+                chapterId = chapterId,
+                fromMangaScreen = preserveFromManga && fromMangaScreen,
+            )
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+    }
+
+    private fun handleReaderBack() {
+        when (val target = resolveReaderBackTarget(fromMangaScreen, viewModel.manga?.id)) {
+            ReaderBackTarget.Finish -> finish()
+            is ReaderBackTarget.OpenManga -> {
+                openMangaScreen(target.mangaId)
+                finish()
+            }
+        }
     }
 
     private fun ReaderActivityBinding.setComposeOverlay(): Unit = composeOverlay.setComposeContent {
@@ -778,7 +823,7 @@ class ReaderActivity : BaseActivity() {
             mangaTitle = state.manga?.title,
             chapterTitle = state.currentChapter?.chapter?.name,
             navigateUp = onBackPressedDispatcher::onBackPressed,
-            onClickTopAppBar = ::openMangaScreen,
+            onClickTopAppBar = { openMangaScreen() },
             bookmarked = state.bookmarked,
             onToggleBookmarked = viewModel::toggleChapterBookmark,
             onOpenInWebView = ::openChapterInWebView.takeIf { isHttpSource },
@@ -907,16 +952,15 @@ class ReaderActivity : BaseActivity() {
         startPostponedEnterTransition()
     }
 
-    private fun openMangaScreen() {
-        viewModel.manga?.id?.let { id ->
-            startActivity(
-                Intent(this, MainActivity::class.java).apply {
-                    action = Constants.SHORTCUT_MANGA
-                    putExtra(Constants.MANGA_EXTRA, id)
-                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                },
-            )
-        }
+    private fun openMangaScreen(mangaId: Long? = viewModel.manga?.id) {
+        val id = mangaId?.takeIf { it > 0L } ?: return
+        startActivity(
+            Intent(this, MainActivity::class.java).apply {
+                action = Constants.SHORTCUT_MANGA
+                putExtra(Constants.MANGA_EXTRA, id)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+        )
     }
 
     private fun openChapterInWebView() {

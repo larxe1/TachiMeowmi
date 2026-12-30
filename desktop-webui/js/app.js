@@ -17,6 +17,7 @@ let currentCleanup = null;
 let renderToken = 0;
 const navHistory = createNavigationHistory(80);
 let navigatingBack = false;
+let skipNextHistoryPush = false;
 let pendingRestoreScrollY = null;
 let lastWasReader = false;
 let currentVaultState = {
@@ -201,6 +202,24 @@ function updateBackButtons() {
     }
 }
 
+function isReaderHash(hash) {
+    const cleaned = String(hash || '').trim().toLowerCase().replace(/^#\/?/, '').split('?')[0];
+    return cleaned === 'reader' || cleaned.startsWith('reader/') || cleaned.startsWith('drive/read/');
+}
+
+function replaceUrlHash(hash) {
+    if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function') {
+        try {
+            window.history.replaceState(null, '', hash);
+            return true;
+        } catch {
+            // Fall through to store.navigate.
+        }
+    }
+    store.navigate(hash);
+    return false;
+}
+
 function performGoBack(fallbackHash = '#home') {
     if (!isVaultUnlocked()) {
         navHistory.prune(isVaultOnlyHash);
@@ -211,18 +230,43 @@ function performGoBack(fallbackHash = '#home') {
     }
     updateBackButtons();
     if (!target) {
-        store.navigate(fallbackHash);
+        const replaced = replaceUrlHash(fallbackHash);
+        if (replaced) void handleRoute();
         return null;
     }
     const currentHash = window.location.hash || '#home';
     pendingRestoreScrollY = target.scrollY;
     navigatingBack = true;
-    if (target.hash === currentHash) {
+    const replaced = replaceUrlHash(target.hash);
+    if (replaced || target.hash === currentHash) {
         void handleRoute();
-    } else {
-        store.navigate(target.hash);
     }
     return target;
+}
+
+function performExitReaderTo(targetHash = '#home') {
+    const normalizedTarget = String(targetHash || '#home').trim() || '#home';
+    navHistory.popWhile(isReaderHash);
+    if (!isVaultUnlocked()) {
+        navHistory.prune(isVaultOnlyHash);
+    }
+    const top = navHistory.current();
+    if (top && top.hash === normalizedTarget) {
+        pendingRestoreScrollY = top.scrollY;
+        navigatingBack = true;
+    } else {
+        navHistory.push(normalizedTarget, top ? top.scrollY : 0);
+        pendingRestoreScrollY = 0;
+        navigatingBack = false;
+        skipNextHistoryPush = true;
+    }
+    updateBackButtons();
+    const currentHash = window.location.hash || '#home';
+    const replaced = replaceUrlHash(normalizedTarget);
+    if (replaced || normalizedTarget === currentHash) {
+        void handleRoute();
+    }
+    return navHistory.current();
 }
 
 async function handleRoute() {
@@ -232,15 +276,26 @@ async function handleRoute() {
     if (!shell || !viewRoot || !readerRoot) return;
 
     const token = ++renderToken;
-    const isBackNav = navigatingBack;
-    const restoreScrollY = isBackNav ? pendingRestoreScrollY : null;
+    let isBackNav = navigatingBack;
+    const skipPush = skipNextHistoryPush;
+    let restoreScrollY = isBackNav ? pendingRestoreScrollY : null;
     navigatingBack = false;
+    skipNextHistoryPush = false;
     pendingRestoreScrollY = null;
 
     const outgoingScrollY = lastWasReader ? 0 : (Number(window.scrollY) || 0);
     const rawHash = window.location.hash || '#home';
-    if (!isBackNav && (!isVaultOnlyHash(rawHash) || isVaultUnlocked())) {
-        navHistory.push(rawHash, outgoingScrollY);
+    if (!isBackNav && !skipPush) {
+        const prev = navHistory.peekBack();
+        if (prev && prev.hash === rawHash && (!isVaultOnlyHash(rawHash) || isVaultUnlocked())) {
+            const popped = navHistory.back();
+            isBackNav = true;
+            restoreScrollY = popped ? popped.scrollY : null;
+        } else if (isReaderHash(rawHash) && navHistory.current() && isReaderHash(navHistory.current().hash)) {
+            navHistory.replaceCurrent(rawHash, 0);
+        } else if (!isVaultOnlyHash(rawHash) || isVaultUnlocked()) {
+            navHistory.push(rawHash, outgoingScrollY);
+        }
     }
     updateBackButtons();
 
@@ -553,6 +608,7 @@ function bootstrap() {
         canGoBack: () => canSafelyGoBack(),
         peekBack: () => peekSafeBack(),
         goBack: (fallbackHash = '#home') => performGoBack(fallbackHash),
+        exitReaderTo: (targetHash = '#home') => performExitReaderTo(targetHash),
     });
     for (const id of ['nav-back-btn', 'nav-bottom-back-btn']) {
         document.getElementById(id)?.addEventListener('click', () => {

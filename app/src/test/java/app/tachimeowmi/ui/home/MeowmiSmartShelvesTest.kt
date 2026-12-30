@@ -1,6 +1,8 @@
 package app.tachimeowmi.ui.home
 
+import app.tachimeowmi.data.MangaReviewScores
 import app.tachimeowmi.data.MeowmiVaultVisibility
+import app.tachimeowmi.data.ReviewSiteScore
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.ui.library.LibraryItem
 import io.kotest.matchers.shouldBe
@@ -16,15 +18,19 @@ class MeowmiSmartShelvesTest {
     private val now = Instant.parse("2026-12-30T12:00:00Z")
 
     private fun item(
+        id: Long = 1L,
+        title: String = "A Blue Sky",
         read: Long = 2,
         unread: Long = 10,
         lastRead: Instant? = null,
+        latestUpload: Instant? = null,
         status: Int = SManga.ONGOING,
         added: Instant? = now - 7.days,
         categories: List<Long> = listOf(1L),
     ): LibraryItem {
         val manga = Manga.create().copy(
-            title = "A Blue Sky",
+            id = id,
+            title = title,
             author = "One Writer",
             artist = "Two Artists",
             genre = listOf("Science Fiction", "Comedy"),
@@ -38,7 +44,7 @@ class MeowmiSmartShelvesTest {
                 totalChapters = read + unread,
                 readCount = read,
                 bookmarkCount = 1,
-                latestUpload = null,
+                latestUpload = latestUpload,
                 chapterFetchedAt = null,
                 lastRead = lastRead,
             ),
@@ -143,5 +149,89 @@ class MeowmiSmartShelvesTest {
         candidates shouldBe listOf(visible)
         candidates.randomOrNull() shouldBe visible
         candidates.filter(smartShelfPredicate("progress:completed")).randomOrNull() shouldBe null
+    }
+
+    @Test
+    fun `legacy smart shelf json without sort fields deserializes with library default`() {
+        val legacyJson = """{"saved":[{"name":"Read","query":"progress:reading"}],"autoOrganize":false}"""
+        val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<SmartShelfSettings>(legacyJson)
+        decoded.saved.size shouldBe 1
+        decoded.saved[0].name shouldBe "Read"
+        decoded.saved[0].query shouldBe "progress:reading"
+        decoded.saved[0].sort shouldBe SmartShelfSort.LIBRARY_DEFAULT
+        decoded.saved[0].sortAscending shouldBe false
+    }
+
+    @Test
+    fun `smart shelf replace preserves chosen sort and direction`() {
+        val initial = SmartShelf("Top", "status:ongoing", sort = SmartShelfSort.REVIEW_AVG, sortAscending = false)
+        val settings = SmartShelfSettings().replace(null, initial)
+        settings.saved shouldBe listOf(initial)
+        val updated = initial.copy(sort = SmartShelfSort.REVIEW_ANILIST, sortAscending = true)
+        val replaced = settings.replace(initial, updated)
+        replaced.saved shouldBe listOf(updated)
+    }
+
+    @Test
+    fun `last updated sort always keeps missing timestamps at bottom`() {
+        val oldest = item(id = 1L, title = "Charlie", latestUpload = now - 5.days)
+        val newest = item(id = 2L, title = "Alpha", latestUpload = now - 1.days)
+        val missingB = item(id = 3L, title = "Bravo", latestUpload = null)
+        val missingZ = item(id = 4L, title = "Zulu", latestUpload = Instant.fromEpochMilliseconds(0))
+        val items = listOf(missingZ, oldest, missingB, newest)
+
+        sortSmartShelfItems(items, SmartShelfSort.LAST_UPDATED, ascending = false, emptyMap())
+            .map { it.id } shouldBe listOf(2L, 1L, 3L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.LAST_UPDATED, ascending = true, emptyMap())
+            .map { it.id } shouldBe listOf(1L, 2L, 3L, 4L)
+    }
+
+    @Test
+    fun `review score sorts keep unrated entries last in both asc and desc`() {
+        val low = item(id = 1L, title = "Beta")
+        val high = item(id = 2L, title = "Alpha")
+        val unratedA = item(id = 3L, title = "Aardvark")
+        val zeroRated = item(id = 4L, title = "Delta")
+        val scores = mapOf(
+            1L to MangaReviewScores(
+                updatedAt = 1L,
+                averageScore = 7.5,
+                anilist = ReviewSiteScore(score = 7.0, rawScore = 70.0, scale = 100),
+                mal = ReviewSiteScore(score = 8.0, rawScore = 8.0, scale = 10),
+                mangaUpdates = null,
+            ),
+            2L to MangaReviewScores(
+                updatedAt = 1L,
+                averageScore = 9.0,
+                anilist = ReviewSiteScore(score = 9.2, rawScore = 92.0, scale = 100),
+                mal = ReviewSiteScore(score = 8.5, rawScore = 8.5, scale = 10),
+                mangaUpdates = ReviewSiteScore(score = 9.3, rawScore = 9.3, scale = 10),
+            ),
+            4L to MangaReviewScores(
+                updatedAt = 1L,
+                averageScore = 0.0,
+                anilist = ReviewSiteScore(score = 0.0, rawScore = 0.0, scale = 100),
+            ),
+        )
+        val items = listOf(unratedA, zeroRated, low, high)
+
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_AVG, ascending = false, scores)
+            .map { it.id } shouldBe listOf(2L, 1L, 3L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_AVG, ascending = true, scores)
+            .map { it.id } shouldBe listOf(1L, 2L, 3L, 4L)
+
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_ANILIST, ascending = false, scores)
+            .map { it.id } shouldBe listOf(2L, 1L, 3L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_MAL, ascending = true, scores)
+            .map { it.id } shouldBe listOf(1L, 2L, 3L, 4L)
+        sortSmartShelfItems(items, SmartShelfSort.REVIEW_MANGA_UPDATES, ascending = false, scores)
+            .map { it.id } shouldBe listOf(2L, 3L, 1L, 4L)
+    }
+
+    @Test
+    fun `added field query never leaks to global extension search`() {
+        globalLibraryQuery("added:7d") shouldBe null
+        globalLibraryQuery("status:ongoing added:30d") shouldBe null
+        globalLibraryQuery("Added Works") shouldBe "Added Works"
     }
 }

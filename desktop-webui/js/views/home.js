@@ -7,11 +7,18 @@ import {
     hasRequiredCategorySelection,
     resolveAssetUrl,
     syncBridge,
+    synopsisBridge,
     tagsBridge,
     trackerTagsFromMeta,
     vaultBridge,
 } from '../graphql.js';
-import { store } from '../state.js';
+import {
+    SORT_OPTIONS,
+    VALID_SORT_KEYS,
+    defaultSortDirection,
+    normalizeSortDir,
+    store,
+} from '../state.js';
 import {
     buildSmartShelfQuery,
     compileShelfQuery,
@@ -23,6 +30,14 @@ import {
     toEpochMs,
     writeSmartShelves,
 } from '../smart-shelves.js';
+import {
+    fetchAndCacheMangaScores,
+    formatScoreBadge,
+    getMangaReviewScores,
+    getReviewScoreValue,
+    isReviewSortKey,
+    reviewSortSiteKey,
+} from '../review-scores.js';
 
 const CAT_BOOK_IMG = `
 <img src="/icons/icon-192.png" width="84" height="84" style="border-radius:18px;margin-bottom:8px;object-fit:cover;" alt="" aria-hidden="true">`;
@@ -51,6 +66,20 @@ const SYNC_ICON = `
   <path d="M16 16h5v5"/>
 </svg>`;
 
+const SORT_ASC_ICON = `
+<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 13V3"/>
+  <path d="M4.2 6.8L8 3l3.8 3.8"/>
+</svg>`;
+
+const SORT_DESC_ICON = `
+<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 3v10"/>
+  <path d="M4.2 9.2L8 13l3.8-3.8"/>
+</svg>`;
+
+const VAULT_UNVERIFIED_TITLE = 'Vault status not verified — click to reconnect to TachiMeowmi.exe';
+
 function formatSyncRelativeTime(rawValue) {
     if (!rawValue) return '';
     if (typeof rawValue === 'number') {
@@ -73,7 +102,7 @@ function getSyncTooltip(status) {
 }
 
 const VALID_DENSITIES = new Set(['compact', 'comfortable', 'spacious']);
-const VALID_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
+const VALID_SORTS = VALID_SORT_KEYS;
 
 export function getLatestChapterBadgeInfo(manga, settings = { showUnreadBadge: true }) {
     if (settings?.showUnreadBadge === false) return null;
@@ -195,6 +224,7 @@ function readSettings() {
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
         showContinueReading: raw?.showContinueReading !== false,
+        homeHoverPreview: raw?.homeHoverPreview !== false,
     };
 }
 
@@ -233,13 +263,16 @@ function renderContinueHero(manga) {
     </section>`;
 }
 
-function renderMangaCard(manga, settings, { selectionMode = false, isSelected = false } = {}) {
+function renderMangaCard(manga, settings, { selectionMode = false, isSelected = false, sortBy = 'lastRead' } = {}) {
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
     const downloaded = Number(manga.downloadCount) || 0;
     const downloadLabel = downloaded > 0 ? `${downloaded} downloaded` : 'Local';
     const badge = getLatestChapterBadgeInfo(manga, settings);
     const showDownload = settings.showDownloadBadge && isDownloaded(manga);
+    const scoreBadge = !selectionMode && isReviewSortKey(sortBy)
+        ? formatScoreBadge(getMangaReviewScores(manga), sortBy)
+        : null;
     const classes = ['manga-card'];
     if (selectionMode) classes.push('is-selectable');
     if (isSelected) classes.push('is-selected');
@@ -257,6 +290,9 @@ function renderMangaCard(manga, settings, { selectionMode = false, isSelected = 
                 : '')}
         ${showDownload && !selectionMode
             ? `<span class="badge-downloaded" title="${downloadLabel}" aria-label="${downloadLabel}">${DL_CHECK_ICON}</span>`
+            : ''}
+        ${scoreBadge
+            ? `<span class="badge-score tnum" title="${store.escapeHtml(scoreBadge.title)}" aria-label="${store.escapeHtml(scoreBadge.title)}">${store.escapeHtml(scoreBadge.text)}</span>`
             : ''}
       </div>
       <div class="manga-title">${title}</div>
@@ -282,13 +318,18 @@ export async function renderHomeView(container, params = {}) {
     let activeShelf = null;
     let editorOpen = false;
     let sortBy = appSettings.libraryDefaultSort;
+    let sortDir = defaultSortDirection(sortBy);
     let mangas = [];
     let categories = [];
     let vaultAvailable = false;
     let vaultRevision = 0;
+    let vaultOfflineRetryTimer = null;
+    let vaultVerifyPromise = null;
+    let initialVaultOffline = false;
     let syncStatus = null;
     let syncing = false;
     let syncChecking = false;
+    let scoresFetchState = null; // { done, total, updated, cancelled }
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -306,6 +347,14 @@ export async function renderHomeView(container, params = {}) {
 
     // Context menu state
     let activeContextMenuEl = null;
+
+    // Netflix-style hover preview state
+    let hoverOpenTimer = null;
+    let hoverCloseTimer = null;
+    let hoverPreviewEl = null;
+    let hoverMangaId = null;
+    let hoverAnchorEl = null;
+    let hoverToken = 0;
 
     // Tracker tag filter state
     let tagPanelOpen = false;
@@ -337,6 +386,43 @@ export async function renderHomeView(container, params = {}) {
             && Array.isArray(v.hiddenMangaKeys);
     }
 
+    function clearVaultRetryTimer() {
+        if (vaultOfflineRetryTimer !== null) {
+            clearTimeout(vaultOfflineRetryTimer);
+            vaultOfflineRetryTimer = null;
+        }
+    }
+
+    function cancelScoresFetch() {
+        if (scoresFetchState) {
+            scoresFetchState.cancelled = true;
+        }
+    }
+
+    function clearHoverTimers() {
+        if (hoverOpenTimer !== null) {
+            clearTimeout(hoverOpenTimer);
+            hoverOpenTimer = null;
+        }
+        if (hoverCloseTimer !== null) {
+            clearTimeout(hoverCloseTimer);
+            hoverCloseTimer = null;
+        }
+    }
+
+    function closeHoverPreview() {
+        clearHoverTimers();
+        hoverToken += 1;
+        hoverMangaId = null;
+        hoverAnchorEl = null;
+        if (hoverPreviewEl) {
+            if (typeof hoverPreviewEl.remove === 'function') {
+                hoverPreviewEl.remove();
+            }
+            hoverPreviewEl = null;
+        }
+    }
+
     function closeContextMenu() {
         if (activeContextMenuEl) {
             if (typeof activeContextMenuEl.remove === 'function') {
@@ -361,6 +447,66 @@ export async function renderHomeView(container, params = {}) {
         if (tagFetchState) {
             tagFetchState.cancelled = true;
         }
+    }
+
+    function updateSmartShelfButtonStates(visibleListLength = null) {
+        const shelfToggle = container.querySelector('#smart-shelf-toggle');
+        const random = container.querySelector('#smart-shelf-random');
+        if (shelfToggle) {
+            shelfToggle.disabled = false;
+            if (!vaultAvailable) {
+                shelfToggle.setAttribute?.('data-vault-unverified', 'true');
+                shelfToggle.setAttribute?.('title', VAULT_UNVERIFIED_TITLE);
+            } else {
+                shelfToggle.removeAttribute?.('data-vault-unverified');
+                shelfToggle.setAttribute?.('title', 'Create or edit local smart shelves');
+            }
+        }
+        if (random) {
+            const count = visibleListLength === null ? getFilteredAndSorted().length : visibleListLength;
+            if (!vaultAvailable) {
+                random.disabled = false;
+                random.setAttribute?.('data-vault-unverified', 'true');
+                random.setAttribute?.('title', VAULT_UNVERIFIED_TITLE);
+            } else {
+                random.removeAttribute?.('data-vault-unverified');
+                random.setAttribute?.('title', count === 0 ? 'No matching titles' : 'Open a random title from the current view');
+                random.disabled = count === 0;
+            }
+        }
+    }
+
+    async function ensureVaultAvailable({ showToast = true } = {}) {
+        if (vaultAvailable) return true;
+        if (vaultVerifyPromise) return vaultVerifyPromise;
+        const revision = vaultRevision;
+        vaultVerifyPromise = (async () => {
+            try {
+                if (typeof syncBridge.loadConfig === 'function') {
+                    await syncBridge.loadConfig(true).catch(() => null);
+                }
+                const res = await vaultBridge.getStatus().catch(() => ({ ok: false, offline: true }));
+                if (destroyed || revision !== vaultRevision) return false;
+                if (verifiedVaultStatus(res)) {
+                    vaultAvailable = true;
+                    vaultState = res.vault;
+                    updateSmartShelves();
+                    updateSmartShelfButtonStates();
+                    updateScoresBar();
+                    return true;
+                }
+                if (showToast && !destroyed) {
+                    const msg = res?.error && !res?.offline
+                        ? res.error
+                        : 'Desktop bridge is offline — launch TachiMeowmi.exe to verify Vault and use Smart Shelves / Random.';
+                    store.showToast(msg, 'warning');
+                }
+                return false;
+            } finally {
+                vaultVerifyPromise = null;
+            }
+        })();
+        return vaultVerifyPromise;
     }
 
     function openHomeVaultUnlockModal() {
@@ -438,8 +584,12 @@ export async function renderHomeView(container, params = {}) {
         if (destroyed) return;
         const prevDefaultSort = appSettings.libraryDefaultSort;
         appSettings = readSettings();
+        if (!appSettings.homeHoverPreview) {
+            closeHoverPreview();
+        }
         if (appSettings.libraryDefaultSort !== prevDefaultSort) {
             sortBy = appSettings.libraryDefaultSort;
+            sortDir = defaultSortDirection(sortBy);
         }
         renderFull();
     }
@@ -447,7 +597,9 @@ export async function renderHomeView(container, params = {}) {
     function refreshVaultView(next, available) {
         // Never carry an unlocked session's search, selection, tags, or draft into a locked view.
         closeContextMenu();
+        closeHoverPreview();
         cancelTagFetch();
+        cancelScoresFetch();
         selectionMode = false;
         selectedIds = new Set();
         lastSelectedId = null;
@@ -481,6 +633,10 @@ export async function renderHomeView(container, params = {}) {
     function onGlobalKeyDown(event) {
         if (destroyed) return;
         if (event?.key !== 'Escape') return;
+        if (hoverPreviewEl) {
+            closeHoverPreview();
+            return;
+        }
         if (activeContextMenuEl) {
             closeContextMenu();
             return;
@@ -491,15 +647,22 @@ export async function renderHomeView(container, params = {}) {
     }
 
     function onGlobalPointerDown(event) {
-        if (destroyed || !activeContextMenuEl) return;
-        if (typeof activeContextMenuEl.contains === 'function' && activeContextMenuEl.contains(event?.target)) {
-            return;
+        if (destroyed) return;
+        if (activeContextMenuEl) {
+            if (!(typeof activeContextMenuEl.contains === 'function' && activeContextMenuEl.contains(event?.target))) {
+                closeContextMenu();
+            }
         }
-        closeContextMenu();
+        if (hoverPreviewEl) {
+            if (!(typeof hoverPreviewEl.contains === 'function' && hoverPreviewEl.contains(event?.target))) {
+                closeHoverPreview();
+            }
+        }
     }
 
     function onGlobalViewportChange() {
         if (activeContextMenuEl) closeContextMenu();
+        if (hoverPreviewEl) closeHoverPreview();
     }
 
     container.innerHTML = `
@@ -527,7 +690,11 @@ export async function renderHomeView(container, params = {}) {
         mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
         vaultAvailable = verifiedVaultStatus(vaultRes);
-        if (vaultAvailable) vaultState = vaultRes.vault;
+        if (vaultAvailable) {
+            vaultState = vaultRes.vault;
+        } else if (vaultRes?.offline === true) {
+            initialVaultOffline = true;
+        }
     } catch (err) {
         if (destroyed) return () => {};
         container.innerHTML = `
@@ -631,22 +798,62 @@ export async function renderHomeView(container, params = {}) {
             return matches(m);
         });
 
+        const dirMul = sortDir === 'asc' ? 1 : -1;
+        const cmpTitle = (a, b) => (a.title || '').localeCompare(b.title || '');
+        const cmpNullableNumeric = (va, vb, missingA, missingB) => {
+            if (missingA && missingB) return 0;
+            if (missingA) return 1;
+            if (missingB) return -1;
+            if (va === vb) return 0;
+            return (va - vb) * dirMul;
+        };
+
         filtered.sort((a, b) => {
             switch (sortBy) {
                 case 'title':
-                    return (a.title || '').localeCompare(b.title || '');
-                case 'unread':
-                    return (Number(b.unreadCount) || 0) - (Number(a.unreadCount) || 0)
-                        || (a.title || '').localeCompare(b.title || '');
-                case 'added':
-                    return toEpochMs(b.inLibraryAt) - toEpochMs(a.inLibraryAt)
-                        || (a.title || '').localeCompare(b.title || '');
+                    return cmpTitle(a, b) * dirMul;
+                case 'lastUpdated': {
+                    const ta = toEpochMs(a.latestUploadedChapter?.uploadDate);
+                    const tb = toEpochMs(b.latestUploadedChapter?.uploadDate);
+                    const res = cmpNullableNumeric(ta, tb, ta <= 0, tb <= 0);
+                    return res !== 0 ? res : cmpTitle(a, b);
+                }
+                case 'reviewAvg':
+                case 'reviewAnilist':
+                case 'reviewMal':
+                case 'reviewMu': {
+                    const siteKey = reviewSortSiteKey(sortBy);
+                    const va = getReviewScoreValue(a, siteKey);
+                    const vb = getReviewScoreValue(b, siteKey);
+                    const res = cmpNullableNumeric(va, vb, va === null, vb === null);
+                    return res !== 0 ? res : cmpTitle(a, b);
+                }
+                case 'unread': {
+                    const diff = ((Number(a.unreadCount) || 0) - (Number(b.unreadCount) || 0)) * dirMul;
+                    return diff !== 0 ? diff : cmpTitle(a, b);
+                }
+                case 'added': {
+                    const diff = (toEpochMs(a.inLibraryAt) - toEpochMs(b.inLibraryAt)) * dirMul;
+                    return diff !== 0 ? diff : cmpTitle(a, b);
+                }
+                case 'totalChapters': {
+                    const ca = Number(a.libraryChapters?.totalCount) || 0;
+                    const cb = Number(b.libraryChapters?.totalCount) || 0;
+                    const diff = (ca - cb) * dirMul;
+                    return diff !== 0 ? diff : cmpTitle(a, b);
+                }
+                case 'downloaded': {
+                    const da = Number(a.downloadCount) || 0;
+                    const db = Number(b.downloadCount) || 0;
+                    const diff = (da - db) * dirMul;
+                    return diff !== 0 ? diff : cmpTitle(a, b);
+                }
                 case 'lastRead':
                 default: {
                     const ta = toEpochMs(a.lastReadChapter?.lastReadAt);
                     const tb = toEpochMs(b.lastReadChapter?.lastReadAt);
-                    if (tb !== ta) return tb - ta;
-                    return (a.title || '').localeCompare(b.title || '');
+                    if (ta !== tb) return (ta - tb) * dirMul;
+                    return cmpTitle(a, b);
                 }
             }
         });
@@ -1262,12 +1469,370 @@ export async function renderHomeView(container, params = {}) {
         menu.style.top = `${y}px`;
     }
 
+    function updateSortControls() {
+        const sortEl = container.querySelector('#home-sort');
+        if (sortEl) sortEl.value = sortBy;
+        const dirBtn = container.querySelector('#home-sort-dir');
+        if (dirBtn) {
+            const label = sortDir === 'asc' ? 'Sort ascending (click to reverse)' : 'Sort descending (click to reverse)';
+            dirBtn.innerHTML = sortDir === 'asc' ? SORT_ASC_ICON : SORT_DESC_ICON;
+            dirBtn.setAttribute?.('data-sort-dir', sortDir);
+            dirBtn.setAttribute?.('title', label);
+            dirBtn.setAttribute?.('aria-label', label);
+        }
+    }
+
+    function updateScoresBar() {
+        const bar = container.querySelector('#home-scores-bar');
+        if (!bar) return;
+        const showForSort = isReviewSortKey(sortBy);
+        if (!showForSort && !scoresFetchState) {
+            bar.hidden = true;
+            bar.innerHTML = '';
+            return;
+        }
+        const siteKey = reviewSortSiteKey(sortBy);
+        const visibleList = getFilteredAndSorted();
+        const total = visibleList.length;
+        const scored = visibleList.filter((m) => getReviewScoreValue(m, siteKey) !== null).length;
+        const missing = visibleList.filter((m) => getMangaReviewScores(m) === null).length;
+        if (!scoresFetchState && (total === 0 || missing === 0)) {
+            bar.hidden = true;
+            bar.innerHTML = '';
+            return;
+        }
+        bar.hidden = false;
+        const statusText = scoresFetchState
+            ? `Fetching review scores ${scoresFetchState.done} / ${scoresFetchState.total} (${scoresFetchState.updated} updated)...`
+            : `${scored} / ${total} scored · ${missing} missing`;
+        bar.innerHTML = `
+          <div class="home-scores-bar-info tnum">
+            <span>${store.escapeHtml(statusText)}</span>
+          </div>
+          <div class="home-scores-bar-actions">
+            ${scoresFetchState
+                ? '<button type="button" class="btn-ghost" id="home-scores-cancel-btn">Cancel</button>'
+                : `<button type="button" class="btn-secondary" id="home-scores-fetch-btn">Fetch review scores</button>`}
+          </div>`;
+        bar.querySelector('#home-scores-fetch-btn')?.addEventListener('click', async () => {
+            if (!vaultAvailable) {
+                const ok = await ensureVaultAvailable();
+                if (!ok || destroyed) return;
+            }
+            const ids = getFilteredAndSorted()
+                .filter((m) => getMangaReviewScores(m) === null)
+                .map((m) => Number(m.id));
+            void runFetchReviewScores(ids);
+        });
+        bar.querySelector('#home-scores-cancel-btn')?.addEventListener('click', () => {
+            cancelScoresFetch();
+        });
+    }
+
+    async function runFetchReviewScores(rawIds) {
+        if (scoresFetchState || destroyed) return;
+        if (!vaultAvailable) {
+            const ok = await ensureVaultAvailable();
+            if (!ok || destroyed) return;
+        }
+        const ids = sanitizeTargetIds(rawIds);
+        if (ids.length === 0) return;
+
+        scoresFetchState = { done: 0, total: ids.length, updated: 0, cancelled: false };
+        updateScoresBar();
+
+        let offlineStopped = false;
+        try {
+            for (const id of ids) {
+                if (destroyed || scoresFetchState?.cancelled) break;
+                // Re-check Vault availability and visibility before every external score lookup.
+                if (!vaultAvailable || !getVisibleIdSet().has(id)) {
+                    scoresFetchState.done += 1;
+                    continue;
+                }
+                const target = mangas.find((m) => Number(m.id) === id);
+                if (!target) {
+                    scoresFetchState.done += 1;
+                    continue;
+                }
+                const res = await fetchAndCacheMangaScores(target, { includeReview: false, saveMeta: true });
+                if (destroyed || scoresFetchState?.cancelled) break;
+                if (res?.offline) {
+                    offlineStopped = true;
+                    break;
+                }
+                if (res?.ok && res?.data) {
+                    scoresFetchState.updated += 1;
+                }
+                scoresFetchState.done += 1;
+                updateScoresBar();
+                updateGrid();
+            }
+            if (!destroyed) {
+                if (offlineStopped) {
+                    store.showToast('Review score lookup needs TachiMeowmi.exe running.', 'warning');
+                } else if (scoresFetchState.cancelled) {
+                    store.showToast(`Score fetch cancelled (${scoresFetchState.done} / ${scoresFetchState.total}, ${scoresFetchState.updated} updated).`, 'info');
+                } else {
+                    store.showToast(`Fetched review scores for ${scoresFetchState.updated} of ${scoresFetchState.total} series.`, scoresFetchState.updated > 0 ? 'success' : 'info');
+                }
+            }
+        } finally {
+            scoresFetchState = null;
+            if (!destroyed) {
+                updateScoresBar();
+                updateGrid();
+            }
+        }
+    }
+
+    function updateHoverPreviewToggle() {
+        const btn = container.querySelector('#home-hover-preview-toggle');
+        if (!btn) return;
+        const enabled = appSettings.homeHoverPreview !== false;
+        btn.setAttribute?.('aria-pressed', String(enabled));
+        btn.classList?.toggle?.('is-active', enabled);
+        btn.setAttribute?.('title', enabled ? 'Disable hover preview cards' : 'Enable hover preview cards');
+        btn.textContent = enabled ? 'Preview: On' : 'Preview: Off';
+    }
+
+    function buildHoverPreviewHtml(manga, { scoresLoading = false, synopsisLoading = false } = {}) {
+        const cover = resolveAssetUrl(manga.thumbnailUrl);
+        const title = store.escapeHtml(manga.title || 'Untitled');
+        const author = store.escapeHtml(manga.author || manga.artist || '');
+        const statusRaw = String(manga.status || '').replace(/_/g, ' ').trim();
+        const status = statusRaw ? store.escapeHtml(statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1).toLowerCase()) : '';
+        const sourceName = store.escapeHtml(manga.source?.displayName || manga.source?.name || '');
+
+        const scores = getMangaReviewScores(manga);
+        const scorePills = [];
+        if (scores && scores.averageScore !== null) {
+            scorePills.push(`<span class="hover-preview-pill is-avg tnum">\u2605 ${scores.averageScore.toFixed(1)}</span>`);
+        }
+        if (scores?.sites?.anilist?.score) {
+            scorePills.push(`<span class="hover-preview-pill tnum">AniList ${scores.sites.anilist.score.toFixed(1)}</span>`);
+        }
+        if (scores?.sites?.mal?.score) {
+            scorePills.push(`<span class="hover-preview-pill tnum">MAL ${scores.sites.mal.score.toFixed(1)}</span>`);
+        }
+        if (scores?.sites?.mangaupdates?.score) {
+            scorePills.push(`<span class="hover-preview-pill tnum">MU ${scores.sites.mangaupdates.score.toFixed(1)}</span>`);
+        }
+
+        const review = scores?.review;
+        const reviewHtml = review?.summary
+            ? `<div class="hover-preview-review">
+                 <div class="hover-preview-review-meta">
+                   <span>${store.escapeHtml(review.source || 'AniList')} Review${review.author ? ` · ${store.escapeHtml(review.author)}` : ''}</span>
+                   ${review.rating ? `<span class="tnum">${store.escapeHtml(String(review.rating))}/100</span>` : ''}
+                 </div>
+                 <p class="hover-preview-review-text">${store.escapeHtml(review.summary)}</p>
+               </div>`
+            : '';
+
+        const latestBadge = getLatestChapterBadgeInfo(manga, { showUnreadBadge: true });
+        const latestTs = toEpochMs(manga.latestUploadedChapter?.uploadDate);
+        const updatedRel = latestTs > 0 ? store.formatRelativeTime(latestTs) : '';
+        const unreadCount = Math.max(0, Number(manga.unreadCount) || 0);
+        const progressLabel = unreadCount > 0 ? `${unreadCount} unread` : (latestBadge ? 'All read' : '');
+        const chapterLine = latestBadge
+            ? `${latestBadge.label}${updatedRel ? ` · Updated ${updatedRel}` : ''}`
+            : (updatedRel ? `Updated ${updatedRel}` : 'No chapters yet');
+
+        const synopsisKey = manga.sourceId && manga.url ? `${manga.sourceId}|${manga.url}` : String(manga.id);
+        const cachedSyn = typeof store.getCachedSynopsis === 'function' ? store.getCachedSynopsis(synopsisKey) : null;
+        const rawSynopsis = String(manga.description || cachedSyn?.synopsis || '').trim();
+        const synopsisHtml = rawSynopsis
+            ? `<p class="hover-preview-synopsis">${store.escapeHtml(rawSynopsis)}</p>`
+            : (synopsisLoading ? '<p class="hover-preview-synopsis">Loading synopsis...</p>' : '');
+
+        const topTags = getAllMangaTags(manga).slice(0, 4);
+        const tagsHtml = topTags.length > 0
+            ? `<div class="hover-preview-tags">${topTags.map((t) => `<span class="hover-preview-tag">${store.escapeHtml(t)}</span>`).join('')}</div>`
+            : '';
+
+        const resumeChapterId = manga.lastReadChapter?.id || manga.latestUploadedChapter?.id || null;
+        const resumeLabel = manga.lastReadChapter?.id ? 'Continue' : 'Start Reading';
+
+        return `
+          <div class="hover-preview-head">
+            ${cover
+                ? `<img class="hover-preview-cover" src="${store.escapeHtml(cover)}" alt="" loading="eager"/>`
+                : `<div class="hover-preview-cover"></div>`}
+            <div class="hover-preview-meta">
+              <div class="hover-preview-title">${title}</div>
+              ${author ? `<div class="hover-preview-sub">${author}</div>` : ''}
+              <div class="hover-preview-pills">
+                ${status ? `<span class="hover-preview-pill">${status}</span>` : ''}
+                ${sourceName ? `<span class="hover-preview-pill">${sourceName}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          ${scorePills.length > 0
+              ? `<div class="hover-preview-scores">${scorePills.join('')}</div>`
+              : (scoresLoading ? '<div class="hover-preview-scores-loading">Loading review scores...</div>' : '')}
+          ${reviewHtml}
+          <div class="hover-preview-chapter tnum">
+            <span>${store.escapeHtml(chapterLine)}</span>
+            ${progressLabel ? `<span class="hover-preview-chapter-muted">${store.escapeHtml(progressLabel)}</span>` : ''}
+          </div>
+          ${synopsisHtml}
+          ${tagsHtml}
+          <div class="hover-preview-actions">
+            ${resumeChapterId ? `<a class="btn-primary" data-hover-read href="#reader/${encodeURIComponent(manga.id)}/${encodeURIComponent(resumeChapterId)}">${resumeLabel}</a>` : ''}
+            <a class="btn-secondary" data-hover-details href="#manga/${encodeURIComponent(manga.id)}">Open Details</a>
+          </div>
+        `;
+    }
+
+    function positionHoverPreview(pop, anchorEl) {
+        if (!pop || !pop.style) return;
+        const vw = Number(globalThis.innerWidth) || 1280;
+        const vh = Number(globalThis.innerHeight) || 720;
+        const rect = typeof anchorEl?.getBoundingClientRect === 'function'
+            ? anchorEl.getBoundingClientRect()
+            : { left: 120, right: 280, top: 120, bottom: 340 };
+        const pw = Number(pop.offsetWidth) || 380;
+        const ph = Number(pop.offsetHeight) || 320;
+        let left = rect.right + 12;
+        if (left + pw + 12 > vw) {
+            left = rect.left - pw - 12;
+        }
+        if (left < 12) {
+            left = Math.max(12, Math.min(vw - pw - 12, rect.left));
+        }
+        const top = Math.max(12, Math.min(vh - ph - 12, rect.top));
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function openHoverPreview(cardEl, mangaId) {
+        if (destroyed || !appSettings.homeHoverPreview || selectionMode || activeContextMenuEl) return;
+        if (typeof document === 'undefined' || !document.createElement) return;
+        if (!getVisibleIdSet().has(mangaId)) return;
+        const manga = mangas.find((m) => Number(m.id) === mangaId);
+        if (!manga) return;
+
+        closeHoverPreview();
+        const myToken = ++hoverToken;
+        hoverMangaId = mangaId;
+        hoverAnchorEl = cardEl;
+
+        const existingScores = getMangaReviewScores(manga);
+        const needsScoreFetch = vaultAvailable && (!existingScores || !existingScores.review);
+        const synopsisKey = manga.sourceId && manga.url ? `${manga.sourceId}|${manga.url}` : String(manga.id);
+        const cachedSyn = typeof store.getCachedSynopsis === 'function' ? store.getCachedSynopsis(synopsisKey) : null;
+        const needsSynopsisFetch = vaultAvailable && !String(manga.description || cachedSyn?.synopsis || '').trim();
+
+        const pop = document.createElement('div');
+        pop.className = 'home-hover-preview';
+        pop.id = 'home-hover-preview';
+        pop.setAttribute('role', 'dialog');
+        pop.setAttribute('aria-label', `${manga.title || 'Series'} preview`);
+        pop.innerHTML = buildHoverPreviewHtml(manga, {
+            scoresLoading: needsScoreFetch,
+            synopsisLoading: needsSynopsisFetch,
+        });
+
+        pop.addEventListener?.('mouseenter', () => {
+            if (hoverCloseTimer !== null) {
+                clearTimeout(hoverCloseTimer);
+                hoverCloseTimer = null;
+            }
+        });
+        pop.addEventListener?.('mouseleave', () => {
+            scheduleCloseHoverPreview();
+        });
+        pop.addEventListener?.('click', (ev) => {
+            if (ev.target?.closest?.('a')) {
+                closeHoverPreview();
+            }
+        });
+
+        const host = document.body || container;
+        host.appendChild(pop);
+        hoverPreviewEl = pop;
+        positionHoverPreview(pop, cardEl);
+
+        if (vaultAvailable && needsScoreFetch && getVisibleIdSet().has(mangaId)) {
+            void fetchAndCacheMangaScores(manga, { includeReview: true, saveMeta: true }).then(() => {
+                if (destroyed || myToken !== hoverToken || hoverMangaId !== mangaId || !hoverPreviewEl) return;
+                if (!vaultAvailable || !getVisibleIdSet().has(mangaId)) {
+                    closeHoverPreview();
+                    return;
+                }
+                const hasSyn = Boolean(String(manga.description || (store.getCachedSynopsis?.(synopsisKey)?.synopsis) || '').trim());
+                hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
+                    scoresLoading: false,
+                    synopsisLoading: needsSynopsisFetch && !hasSyn,
+                });
+                positionHoverPreview(hoverPreviewEl, hoverAnchorEl);
+                if (isReviewSortKey(sortBy)) updateGrid();
+            }).catch(() => {});
+        }
+
+        if (vaultAvailable && needsSynopsisFetch && getVisibleIdSet().has(mangaId) && typeof synopsisBridge?.lookup === 'function') {
+            const { malId, muId } = extractTrackerIdsFromRecords(manga);
+            void synopsisBridge.lookup(manga.title || '', { malId, muId }).then((res) => {
+                if (destroyed || myToken !== hoverToken || hoverMangaId !== mangaId || !hoverPreviewEl) return;
+                if (!vaultAvailable || !getVisibleIdSet().has(mangaId)) {
+                    closeHoverPreview();
+                    return;
+                }
+                const text = String(res?.synopsis || '').trim();
+                if (res?.ok && text) {
+                    store.setCachedSynopsis?.(synopsisKey, { synopsis: text, source: res.source || '' });
+                    hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
+                        scoresLoading: false,
+                        synopsisLoading: false,
+                    });
+                    positionHoverPreview(hoverPreviewEl, hoverAnchorEl);
+                } else {
+                    hoverPreviewEl.innerHTML = buildHoverPreviewHtml(manga, {
+                        scoresLoading: false,
+                        synopsisLoading: false,
+                    });
+                }
+            }).catch(() => {});
+        }
+    }
+
+    function scheduleOpenHoverPreview(cardEl, mangaId) {
+        if (!appSettings.homeHoverPreview || selectionMode || activeContextMenuEl) return;
+        if (hoverCloseTimer !== null) {
+            clearTimeout(hoverCloseTimer);
+            hoverCloseTimer = null;
+        }
+        if (hoverMangaId === mangaId && hoverPreviewEl) return;
+        if (hoverOpenTimer !== null) {
+            clearTimeout(hoverOpenTimer);
+        }
+        hoverOpenTimer = setTimeout(() => {
+            hoverOpenTimer = null;
+            openHoverPreview(cardEl, mangaId);
+        }, 280);
+    }
+
+    function scheduleCloseHoverPreview() {
+        if (hoverOpenTimer !== null) {
+            clearTimeout(hoverOpenTimer);
+            hoverOpenTimer = null;
+        }
+        if (hoverCloseTimer !== null) {
+            clearTimeout(hoverCloseTimer);
+        }
+        hoverCloseTimer = setTimeout(() => {
+            hoverCloseTimer = null;
+            closeHoverPreview();
+        }, 180);
+    }
+
     function updateGrid() {
         const gridEl = container.querySelector('#home-grid-container');
         if (!gridEl) return;
         const list = getFilteredAndSorted();
-        const random = container.querySelector('#smart-shelf-random');
-        if (random) random.disabled = !vaultAvailable || list.length === 0;
+        updateSmartShelfButtonStates(list.length);
+        updateScoresBar();
         if (list.length === 0) {
             const visibleCount = getVisibleLibrary().length;
             const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
@@ -1310,6 +1875,7 @@ export async function renderHomeView(container, params = {}) {
         gridEl.innerHTML = `<div class="manga-grid ${densityClass}">${list.map((m) => renderMangaCard(m, appSettings, {
             selectionMode,
             isSelected: selectedIds.has(Number(m.id)),
+            sortBy,
         })).join('')}</div>`;
     }
 
@@ -1325,7 +1891,14 @@ export async function renderHomeView(container, params = {}) {
 
     function applyShelf(shelf) {
         activeShelf = shelf;
-        if (shelf) activeCategoryId = 'all';
+        if (shelf) {
+            activeCategoryId = 'all';
+            if (shelf.sortBy && VALID_SORTS.has(shelf.sortBy)) {
+                sortBy = shelf.sortBy;
+                sortDir = normalizeSortDir(shelf.sortDir, shelf.sortBy);
+                updateSortControls();
+            }
+        }
         searchQuery = shelf?.query ?? '';
         const input = container.querySelector('#home-search');
         if (input) input.value = searchQuery;
@@ -1493,6 +2066,20 @@ export async function renderHomeView(container, params = {}) {
                   <option value="30d"${rules.added === '30d' ? ' selected' : ''}>Last 30 days</option>
                 </select>
               </label>
+              <label class="smart-shelf-field">
+                <span>Default sort</span>
+                <select class="settings-select" id="smart-shelf-sort">
+                  <option value="">Use Home sort</option>
+                  ${SORT_OPTIONS.map((opt) => `<option value="${opt.value}"${editing && activeShelf.sortBy === opt.value ? ' selected' : ''}>${store.escapeHtml(opt.label)}</option>`).join('')}
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Sort direction</span>
+                <select class="settings-select" id="smart-shelf-sort-dir">
+                  <option value="desc"${editing && activeShelf.sortDir === 'desc' ? ' selected' : ''}>Descending</option>
+                  <option value="asc"${editing && activeShelf.sortDir === 'asc' ? ' selected' : ''}>Ascending</option>
+                </select>
+              </label>
             </div>
             <div class="smart-shelf-toggles">
               <label class="smart-shelf-checkbox">
@@ -1582,6 +2169,12 @@ export async function renderHomeView(container, params = {}) {
                 return;
             }
             const shelf = { name, query };
+            const chosenSort = panel.querySelector('#smart-shelf-sort')?.value || '';
+            if (chosenSort && VALID_SORTS.has(chosenSort)) {
+                const chosenDir = panel.querySelector('#smart-shelf-sort-dir')?.value;
+                shelf.sortBy = chosenSort;
+                shelf.sortDir = normalizeSortDir(chosenDir, chosenSort);
+            }
             const shelves = smart.shelves.filter((s) => s !== activeShelf);
             shelves.push(shelf);
             shelves.sort((a, b) => a.name.localeCompare(b.name));
@@ -1652,12 +2245,12 @@ export async function renderHomeView(container, params = {}) {
                 <input id="home-search" class="search-input" type="search" autocomplete="off" placeholder="Search library or find new manga" value="${store.escapeHtml(searchQuery)}" aria-label="Search library. Enter searches sources for plain text." aria-keyshortcuts="Control+k Meta+k /"/>
                 <kbd aria-hidden="true">Ctrl K</kbd>
               </label>
-              <select id="home-sort" class="settings-select" aria-label="Sort library">
-                <option value="lastRead"${sortBy === 'lastRead' ? ' selected' : ''}>Last Read</option>
-                <option value="title"${sortBy === 'title' ? ' selected' : ''}>Title A-Z</option>
-                <option value="unread"${sortBy === 'unread' ? ' selected' : ''}>Unread Count</option>
-                <option value="added"${sortBy === 'added' ? ' selected' : ''}>Recently Added</option>
-              </select>
+              <div class="home-sort-group">
+                <select id="home-sort" class="settings-select" aria-label="Sort library">
+                  ${SORT_OPTIONS.map((opt) => `<option value="${opt.value}"${sortBy === opt.value ? ' selected' : ''}>${store.escapeHtml(opt.label)}</option>`).join('')}
+                </select>
+                <button type="button" class="home-sort-dir-btn" id="home-sort-dir" data-sort-dir="${sortDir}" aria-label="${sortDir === 'asc' ? 'Sort ascending (click to reverse)' : 'Sort descending (click to reverse)'}" title="${sortDir === 'asc' ? 'Sort ascending (click to reverse)' : 'Sort descending (click to reverse)'}">${sortDir === 'asc' ? SORT_ASC_ICON : SORT_DESC_ICON}</button>
+              </div>
               <div class="home-toolbar-actions">
                 <button type="button" class="btn-secondary" id="home-tags-toggle" aria-controls="home-tag-panel" aria-expanded="${tagPanelOpen}">Tags</button>
                 <button type="button" class="btn-secondary" id="home-select-toggle" aria-pressed="${selectionMode}">${selectionMode ? 'Done' : 'Select'}</button>
@@ -1679,6 +2272,7 @@ export async function renderHomeView(container, params = {}) {
               <button type="button" class="btn-ghost" id="smart-shelf-toggle"
                   aria-controls="smart-shelf-editor" aria-expanded="false">Smart shelves</button>
               <button type="button" class="btn-ghost" id="smart-shelf-random">Random</button>
+              <button type="button" class="btn-ghost home-preview-toggle${appSettings.homeHoverPreview ? ' is-active' : ''}" id="home-hover-preview-toggle" aria-pressed="${appSettings.homeHoverPreview}" title="${appSettings.homeHoverPreview ? 'Disable hover preview cards' : 'Enable hover preview cards'}">${appSettings.homeHoverPreview ? 'Preview: On' : 'Preview: Off'}</button>
             </div>
             ${renderDensityControls(appSettings.libraryGridColumns)}
           </div>
@@ -1686,6 +2280,7 @@ export async function renderHomeView(container, params = {}) {
           <div class="smart-shelf-editor" id="smart-shelf-editor" hidden></div>
 
           <div id="home-selection-bar" class="selection-bar" role="region" aria-label="Bulk selection actions" hidden></div>
+          <div id="home-scores-bar" class="home-scores-bar" role="region" aria-label="Review score lookup" hidden></div>
 
           ${dlOnlyNote}
 
@@ -1714,7 +2309,9 @@ export async function renderHomeView(container, params = {}) {
         });
         container.querySelector('#home-select-toggle')?.addEventListener('click', () => {
             selectionMode = !selectionMode;
-            if (!selectionMode) {
+            if (selectionMode) {
+                closeHoverPreview();
+            } else {
                 selectedIds = new Set();
                 lastSelectedId = null;
             }
@@ -1722,15 +2319,31 @@ export async function renderHomeView(container, params = {}) {
             updateSelectionBar();
             updateGrid();
         });
+        container.querySelector('#home-hover-preview-toggle')?.addEventListener('click', () => {
+            const next = !appSettings.homeHoverPreview;
+            appSettings = { ...appSettings, homeHoverPreview: next };
+            if (!next) closeHoverPreview();
+            updateHoverPreviewToggle();
+            if (typeof store.setAppSettings === 'function') {
+                store.setAppSettings({ homeHoverPreview: next });
+            }
+        });
         const shelfToggle = container.querySelector('#smart-shelf-toggle');
-        if (shelfToggle) shelfToggle.disabled = !vaultAvailable;
-        shelfToggle?.addEventListener('click', () => {
-            if (destroyed || !vaultAvailable) return;
+        shelfToggle?.addEventListener('click', async () => {
+            if (destroyed) return;
+            if (!vaultAvailable) {
+                const ok = await ensureVaultAvailable();
+                if (!ok || destroyed) return;
+            }
             editorOpen = !editorOpen;
             updateShelfEditor();
         });
-        container.querySelector('#smart-shelf-random')?.addEventListener('click', () => {
-            if (destroyed || !vaultAvailable) return;
+        container.querySelector('#smart-shelf-random')?.addEventListener('click', async () => {
+            if (destroyed) return;
+            if (!vaultAvailable) {
+                const ok = await ensureVaultAvailable();
+                if (!ok || destroyed) return;
+            }
             const list = getFilteredAndSorted();
             if (!list.length) return;
             const pick = list[Math.floor(Math.random() * list.length)];
@@ -1743,7 +2356,15 @@ export async function renderHomeView(container, params = {}) {
         });
 
         container.querySelector('#home-sort')?.addEventListener('change', (e) => {
-            sortBy = e.target.value || 'lastRead';
+            const nextSort = e.target.value || 'lastRead';
+            sortBy = VALID_SORTS.has(nextSort) ? nextSort : 'lastRead';
+            sortDir = defaultSortDirection(sortBy);
+            updateSortControls();
+            updateGrid();
+        });
+        container.querySelector('#home-sort-dir')?.addEventListener('click', () => {
+            sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+            updateSortControls();
             updateGrid();
         });
 
@@ -1760,7 +2381,24 @@ export async function renderHomeView(container, params = {}) {
         });
 
         const gridContainer = container.querySelector('#home-grid-container');
+        gridContainer?.addEventListener('mouseover', (e) => {
+            const card = e.target?.closest?.('.manga-card');
+            if (!card) return;
+            const hoveredId = Number(card.dataset?.mangaId);
+            if (!Number.isFinite(hoveredId)) return;
+            scheduleOpenHoverPreview(card, hoveredId);
+        });
+        gridContainer?.addEventListener('mouseout', (e) => {
+            const card = e.target?.closest?.('.manga-card');
+            if (!card) return;
+            const related = e.relatedTarget;
+            if (related && (card.contains?.(related) || hoverPreviewEl?.contains?.(related))) {
+                return;
+            }
+            scheduleCloseHoverPreview();
+        });
         gridContainer?.addEventListener('click', (e) => {
+            closeHoverPreview();
             if (!selectionMode) return;
             const card = e.target?.closest?.('.manga-card');
             if (!card) return;
@@ -1806,6 +2444,8 @@ export async function renderHomeView(container, params = {}) {
         bindHomeSyncButton();
         bindHomeVaultButton();
         updateToolbarToggles();
+        updateSortControls();
+        updateHoverPreviewToggle();
         updateChips();
         updateSmartShelves();
         updateTagPanel();
@@ -1944,10 +2584,21 @@ export async function renderHomeView(container, params = {}) {
 
     renderFull();
 
+    if (initialVaultOffline && !vaultAvailable && !destroyed) {
+        vaultOfflineRetryTimer = setTimeout(() => {
+            vaultOfflineRetryTimer = null;
+            if (destroyed || vaultAvailable) return;
+            void ensureVaultAvailable({ showToast: false });
+        }, 1500);
+    }
+
     return () => {
         destroyed = true;
+        clearVaultRetryTimer();
         closeContextMenu();
+        closeHoverPreview();
         cancelTagFetch();
+        cancelScoresFetch();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
             window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);

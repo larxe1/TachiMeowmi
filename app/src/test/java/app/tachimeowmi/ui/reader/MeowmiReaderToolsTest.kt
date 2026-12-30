@@ -1,6 +1,7 @@
 package app.tachimeowmi.ui.reader
 
 import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.loader.PageLoader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
@@ -105,5 +106,19 @@ class MeowmiReaderToolsTest {
         page.status = Page.State.Ready
         page.localPreview() shouldBe null
         opened shouldBe 0
+    }
+
+    @Test
+    fun `reader back opens manga screen only when launched outside manga screen with valid id`() {
+        ReaderActivity.resolveReaderBackTarget(fromMangaScreen = true, mangaId = 42L) shouldBe
+            ReaderActivity.ReaderBackTarget.Finish
+        ReaderActivity.resolveReaderBackTarget(fromMangaScreen = false, mangaId = 42L) shouldBe
+            ReaderActivity.ReaderBackTarget.OpenManga(42L)
+        ReaderActivity.resolveReaderBackTarget(fromMangaScreen = false, mangaId = null) shouldBe
+            ReaderActivity.ReaderBackTarget.Finish
+        ReaderActivity.resolveReaderBackTarget(fromMangaScreen = false, mangaId = 0L) shouldBe
+            ReaderActivity.ReaderBackTarget.Finish
+        ReaderActivity.resolveReaderBackTarget(fromMangaScreen = false, mangaId = -5L) shouldBe
+            ReaderActivity.ReaderBackTarget.Finish
     }
 }

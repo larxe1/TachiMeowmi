@@ -1701,7 +1701,9 @@ class MangaViewModel(
                 targetChapterId = unifiedChapter.displayChapter.id
             }
         }
-        context.startActivity(ReaderActivity.newIntent(context, targetMangaId, targetChapterId))
+        context.startActivity(
+            ReaderActivity.newIntent(context, targetMangaId, targetChapterId, fromMangaScreen = true),
+        )
     }
 
     fun downloadUnifiedVariant(variant: ChapterVariant) {

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.28",
-  "build": 33,
+  "version": "1.0.29",
+  "build": 34,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.28: Tucks empty and erroring sources into a collapsible drawer with a single progress bar in Global and Migrate Search on PC and Android. Redesigns Updates into a MangaDex-style calendar feed sorted by upload date, grouped by day and manga, with a date-jump strip and expandable chapter rows. Adds a Hide decimal chapters filter across Manga, Reader, and Updates on both PC and Android to skip split chapters while keeping whole chapters and any currently open decimal chapter intact."
+  "releaseNotes": "TachiMeowmi v1.0.29: Fixes Smart Shelves and Random selection across Android and PC. Adds Last Updated sorting and review-site score sorting (average, AniList, MyAnimeList, and MangaUpdates) with unrated titles placed last, on-demand Vault-safe score lookups, and an optional Home hover preview. Adds Previous and Next Chapter buttons and a Chapters pill to the Android reader controls, fixes the PC Back history stack loop, and makes Reader Back return to the manga chapter list when opened from Home or other tabs on both Android and PC."
 }

@@ -1,4 +1,5 @@
 import { trackerTagsFromMeta } from './graphql.js';
+import { VALID_SORT_KEYS, normalizeSortDir } from './state.js';
 
 // Rules, not title lists: never send these to Suwayomi, source search or sync.
 const STORAGE_KEY = 'tachimeowmi.smartShelves.v1';
@@ -55,7 +56,14 @@ export function readSmartShelves() {
             autoOrganize: saved?.autoOrganize === true,
             shelves: shelves.filter((s) => typeof s?.name === 'string' && s.name.trim()
                 && typeof s.query === 'string' && s.query.trim())
-                .map(({ name, query }) => ({ name: name.trim(), query: query.trim() })),
+                .map((s) => {
+                    const entry = { name: s.name.trim(), query: s.query.trim() };
+                    if (typeof s.sortBy === 'string' && VALID_SORT_KEYS.has(s.sortBy)) {
+                        entry.sortBy = s.sortBy;
+                        entry.sortDir = normalizeSortDir(s.sortDir, s.sortBy);
+                    }
+                    return entry;
+                }),
         };
     } catch {
         return { autoOrganize: false, shelves: [] };

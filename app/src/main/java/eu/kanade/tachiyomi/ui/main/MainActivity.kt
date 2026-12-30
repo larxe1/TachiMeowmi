@@ -697,7 +697,7 @@ class MainActivity : BaseActivity() {
                 HomeScreen.Tab.Library()
             }
             Constants.SHORTCUT_MANGA -> {
-                val idToOpen = intent.extras?.getLong(Constants.MANGA_EXTRA) ?: return false
+                val idToOpen = intent.extras?.getLong(Constants.MANGA_EXTRA)?.takeIf { it > 0L } ?: return false
                 navigator.popUntilRoot()
                 HomeScreen.Tab.Library(idToOpen)
             }

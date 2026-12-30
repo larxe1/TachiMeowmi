@@ -2,6 +2,8 @@ package app.tachimeowmi.ui.home
 
 import android.content.Context
 import androidx.core.content.edit
+import app.tachimeowmi.data.MangaReviewScores
+import app.tachimeowmi.data.MeowmiReviewScoreFetcher
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -27,12 +29,44 @@ import mihon.domain.library.model.search.NotNode
 import mihon.domain.library.model.search.OrNode
 import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
+import tachiyomi.core.common.util.lang.compareToWithCollator
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Instant
 
 @Serializable
-data class SmartShelf(val name: String, val query: String, val automatic: Boolean = false)
+enum class SmartShelfSort {
+    LIBRARY_DEFAULT,
+    LAST_UPDATED,
+    REVIEW_AVG,
+    REVIEW_ANILIST,
+    REVIEW_MAL,
+    REVIEW_MANGA_UPDATES,
+    LAST_READ,
+    ALPHABETICAL,
+    UNREAD_COUNT,
+    TOTAL_CHAPTERS,
+    DATE_ADDED,
+    ;
+
+    val defaultAscending: Boolean
+        get() = this == ALPHABETICAL
+
+    val isReviewSort: Boolean
+        get() = this == REVIEW_AVG ||
+            this == REVIEW_ANILIST ||
+            this == REVIEW_MAL ||
+            this == REVIEW_MANGA_UPDATES
+}
+
+@Serializable
+data class SmartShelf(
+    val name: String,
+    val query: String,
+    val automatic: Boolean = false,
+    val sort: SmartShelfSort = SmartShelfSort.LIBRARY_DEFAULT,
+    val sortAscending: Boolean = false,
+)
 
 @Serializable
 data class SmartShelfSettings(
@@ -42,7 +76,13 @@ data class SmartShelfSettings(
     fun replace(original: SmartShelf?, shelf: SmartShelf?): SmartShelfSettings {
         val others = saved.filterNot { it == original }
         if (shelf == null) return copy(saved = others)
-        val clean = SmartShelf(shelf.name.trim(), shelf.query.trim())
+        val clean = SmartShelf(
+            name = shelf.name.trim(),
+            query = shelf.query.trim(),
+            automatic = false,
+            sort = shelf.sort,
+            sortAscending = shelf.sortAscending,
+        )
         if (clean.name.isBlank() || clean.query.isBlank() || shelf.automatic ||
             others.any { it.name.equals(clean.name, ignoreCase = true) }
         ) {
@@ -56,6 +96,9 @@ data class SmartShelfSettings(
 @Inject
 @SingleIn(AppScope::class)
 class SmartShelfPreferences(context: Context, @AppCoroutineScope scope: CoroutineScope) {
+    private val lock = Any()
+    private var pendingSave: SmartShelfSettings? = null
+    private val json = Json { ignoreUnknownKeys = true }
     private val settings = MutableStateFlow<SmartShelfSettings?>(null)
     val state = settings.asStateFlow()
 
@@ -63,17 +106,24 @@ class SmartShelfPreferences(context: Context, @AppCoroutineScope scope: Coroutin
         scope.launch(Dispatchers.IO) {
             val prefs = context.applicationContext.getSharedPreferences("meowmi_smart_shelves", Context.MODE_PRIVATE)
             val stored = prefs.getString("settings", null)
-            settings.value = stored?.let {
-                runCatching { Json.decodeFromString<SmartShelfSettings>(it) }.getOrNull()
+            val loaded = stored?.let {
+                runCatching { json.decodeFromString<SmartShelfSettings>(it) }.getOrNull()
             } ?: SmartShelfSettings()
+            val initial = synchronized(lock) {
+                pendingSave ?: loaded
+            }
+            settings.value = initial
             settings.filterNotNull().collect { value ->
-                prefs.edit { putString("settings", Json.encodeToString(SmartShelfSettings.serializer(), value)) }
+                prefs.edit { putString("settings", json.encodeToString(SmartShelfSettings.serializer(), value)) }
             }
         }
     }
 
     fun save(value: SmartShelfSettings) {
-        if (settings.value != null) settings.value = value
+        synchronized(lock) {
+            pendingSave = value
+            settings.value = value
+        }
     }
 }
 
@@ -85,10 +135,79 @@ internal val LibraryItem.progressKey: String
         else -> "caughtup"
     }
 
+internal fun sortSmartShelfItems(
+    items: List<LibraryItem>,
+    sort: SmartShelfSort,
+    ascending: Boolean,
+    scoresByMangaId: Map<Long, MangaReviewScores>,
+): List<LibraryItem> {
+    if (items.size <= 1) return items
+    val titleTieBreaker: (LibraryItem, LibraryItem) -> Int = { a, b ->
+        val byTitle = a.libraryManga.manga.title.compareToWithCollator(b.libraryManga.manga.title)
+        if (byTitle != 0) byTitle else a.id.compareTo(b.id)
+    }
+
+    fun compareNullableDouble(a: Double?, b: Double?): Int {
+        if (a == null && b == null) return 0
+        if (a == null) return 1
+        if (b == null) return -1
+        return if (ascending) a.compareTo(b) else b.compareTo(a)
+    }
+
+    fun compareNullableLong(a: Long?, b: Long?): Int {
+        if (a == null && b == null) return 0
+        if (a == null) return 1
+        if (b == null) return -1
+        return if (ascending) a.compareTo(b) else b.compareTo(a)
+    }
+
+    val comparator = Comparator<LibraryItem> { a, b ->
+        val primary = when (sort) {
+            SmartShelfSort.LIBRARY_DEFAULT,
+            SmartShelfSort.ALPHABETICAL,
+            -> {
+                val cmp = a.libraryManga.manga.title.compareToWithCollator(b.libraryManga.manga.title)
+                if (sort == SmartShelfSort.ALPHABETICAL && !ascending) -cmp else cmp
+            }
+            SmartShelfSort.LAST_UPDATED -> compareNullableLong(
+                a.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L },
+                b.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L },
+            )
+            SmartShelfSort.REVIEW_AVG,
+            SmartShelfSort.REVIEW_ANILIST,
+            SmartShelfSort.REVIEW_MAL,
+            SmartShelfSort.REVIEW_MANGA_UPDATES,
+            -> compareNullableDouble(
+                MeowmiReviewScoreFetcher.sortScoreFor(scoresByMangaId[a.id], sort),
+                MeowmiReviewScoreFetcher.sortScoreFor(scoresByMangaId[b.id], sort),
+            )
+            SmartShelfSort.LAST_READ -> compareNullableLong(
+                a.libraryManga.lastRead?.toEpochMilliseconds()?.takeIf { it > 0L },
+                b.libraryManga.lastRead?.toEpochMilliseconds()?.takeIf { it > 0L },
+            )
+            SmartShelfSort.DATE_ADDED -> compareNullableLong(
+                a.libraryManga.manga.favoriteAt?.toEpochMilliseconds()?.takeIf { it > 0L },
+                b.libraryManga.manga.favoriteAt?.toEpochMilliseconds()?.takeIf { it > 0L },
+            )
+            SmartShelfSort.UNREAD_COUNT -> {
+                if (ascending) a.unreadCount.compareTo(b.unreadCount) else b.unreadCount.compareTo(a.unreadCount)
+            }
+            SmartShelfSort.TOTAL_CHAPTERS -> {
+                val totalA = a.libraryManga.totalChapters
+                val totalB = b.libraryManga.totalChapters
+                if (ascending) totalA.compareTo(totalB) else totalB.compareTo(totalA)
+            }
+        }
+        if (primary != 0) primary else titleTieBreaker(a, b)
+    }
+
+    return items.sortedWith(comparator)
+}
+
 private typealias ShelfPredicate = (LibraryItem) -> Boolean
 
 private val localSyntax = Regex("""(?:^|[\s,(])(?:-\S|["']|\|\||&&|([a-zA-Z_][a-zA-Z_0-9]*)[:<>=])""")
-private val shelfFields = setOf("progress", "status", "downloaded", "bookmarked")
+private val shelfFields = setOf("progress", "status", "downloaded", "bookmarked", "added")
 
 /** Never offer local rules (even unfinished expressions) to extension search. */
 internal fun globalLibraryQuery(query: String?): String? {

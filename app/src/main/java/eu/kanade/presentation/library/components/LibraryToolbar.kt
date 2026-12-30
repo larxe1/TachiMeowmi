@@ -22,6 +22,7 @@ import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.Label
 import mihon.icons.materialsymbols.rounded.FilterList
 import mihon.icons.materialsymbols.rounded.FlipToBack
+import mihon.icons.materialsymbols.rounded.Preview
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.SelectAll
 import mihon.icons.materialsymbols.rounded.Sync
@@ -56,12 +57,14 @@ fun LibraryToolbar(
     onClickTags: (() -> Unit)? = null,
     isCloudSyncing: Boolean = false,
     onClickSync: (() -> Unit)? = null,
+    onClickQuickPreview: (() -> Unit)? = null,
 ) = when {
     selectedCount > 0 -> LibrarySelectionToolbar(
         selectedCount = selectedCount,
         onClickUnselectAll = onClickUnselectAll,
         onClickSelectAll = onClickSelectAll,
         onClickInvertSelection = onClickInvertSelection,
+        onClickQuickPreview = onClickQuickPreview,
     )
     else -> LibraryRegularToolbar(
         title = title,
@@ -255,23 +258,37 @@ private fun LibrarySelectionToolbar(
     onClickUnselectAll: () -> Unit,
     onClickSelectAll: () -> Unit,
     onClickInvertSelection: () -> Unit,
+    onClickQuickPreview: (() -> Unit)? = null,
 ) {
     AppBar(
         titleContent = { Text(text = "$selectedCount") },
         actions = {
             AppBarActions(
-                listOf(
-                    AppBar.Action(
-                        title = stringResource(MR.strings.action_select_all),
-                        icon = MaterialSymbols.Rounded.SelectAll,
-                        onClick = onClickSelectAll,
-                    ),
-                    AppBar.Action(
-                        title = stringResource(MR.strings.action_select_inverse),
-                        icon = MaterialSymbols.Rounded.FlipToBack,
-                        onClick = onClickInvertSelection,
-                    ),
-                ),
+                buildList {
+                    if (selectedCount == 1 && onClickQuickPreview != null) {
+                        add(
+                            AppBar.Action(
+                                title = stringResource(MR.strings.meowmi_quick_preview_action),
+                                icon = MaterialSymbols.Rounded.Preview,
+                                onClick = onClickQuickPreview,
+                            ),
+                        )
+                    }
+                    add(
+                        AppBar.Action(
+                            title = stringResource(MR.strings.action_select_all),
+                            icon = MaterialSymbols.Rounded.SelectAll,
+                            onClick = onClickSelectAll,
+                        ),
+                    )
+                    add(
+                        AppBar.Action(
+                            title = stringResource(MR.strings.action_select_inverse),
+                            icon = MaterialSymbols.Rounded.FlipToBack,
+                            onClick = onClickInvertSelection,
+                        ),
+                    )
+                },
             )
         },
         isActionMode = true,

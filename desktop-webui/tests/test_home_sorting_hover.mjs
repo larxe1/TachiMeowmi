@@ -1,0 +1,822 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+    REVIEW_SCORES_META_KEY,
+    api,
+    scoreBridge,
+    syncBridge,
+    synopsisBridge,
+    vaultBridge,
+} from '../js/graphql.js';
+import {
+    REVIEW_SCORES_CACHE_KEY,
+    REVIEW_SCORES_TTL_MS,
+    fetchAndCacheMangaScores,
+    formatScoreBadge,
+    getMangaReviewScores,
+    getReviewScoreValue,
+    normalizeReviewScoresData,
+    sanitizeReviewSummary,
+} from '../js/review-scores.js';
+import {
+    createNavigationHistory,
+    defaultSortDirection,
+    normalizeSortDir,
+    SORT_OPTIONS,
+    store,
+    VALID_SORT_KEYS,
+} from '../js/state.js';
+import { readSmartShelves } from '../js/smart-shelves.js';
+import { renderHomeView } from '../js/views/home.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const webuiRoot = path.resolve(__dirname, '..');
+const SMART_SHELVES_KEY = 'tachimeowmi.smartShelves.v1';
+
+function withMockFetch(mockImpl, fn) {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockImpl;
+    return Promise.resolve()
+        .then(fn)
+        .finally(() => {
+            globalThis.fetch = originalFetch;
+        });
+}
+
+function makeFakeElement(tag, docRef) {
+    const attrs = new Map();
+    const classes = new Set();
+    const children = [];
+    const el = Object.assign(new EventTarget(), {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        className: '',
+        dataset: {},
+        style: {},
+        value: '',
+        hidden: false,
+        disabled: false,
+        offsetWidth: 380,
+        offsetHeight: 300,
+        parentNode: null,
+        children,
+        classList: {
+            add: (...names) => names.forEach((n) => classes.add(n)),
+            remove: (...names) => names.forEach((n) => classes.delete(n)),
+            toggle(name, force) {
+                if (force === undefined) {
+                    if (classes.has(name)) {
+                        classes.delete(name);
+                        return false;
+                    }
+                    classes.add(name);
+                    return true;
+                }
+                if (force) classes.add(name);
+                else classes.delete(name);
+                return Boolean(force);
+            },
+            contains: (name) => classes.has(name),
+        },
+        setAttribute(name, val) {
+            const s = String(val);
+            attrs.set(name, s);
+            if (name === 'id') el.id = s;
+        },
+        getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+        removeAttribute: (name) => attrs.delete(name),
+        appendChild(child) {
+            child.parentNode = el;
+            children.push(child);
+            if (child.id) docRef._byId.set(child.id, child);
+            return child;
+        },
+        remove() {
+            if (el.id && docRef._byId.get(el.id) === el) {
+                docRef._byId.delete(el.id);
+            }
+            if (el.parentNode) {
+                const idx = el.parentNode.children.indexOf(el);
+                if (idx >= 0) el.parentNode.children.splice(idx, 1);
+                el.parentNode = null;
+            }
+        },
+        contains: (target) => target === el || children.some((c) => c === target || c.contains?.(target)),
+        getBoundingClientRect: () => ({ left: 100, right: 260, top: 100, bottom: 320, width: 160, height: 220 }),
+        closest: () => null,
+        focus() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+    });
+    let html = '';
+    Object.defineProperty(el, 'innerHTML', {
+        get: () => html,
+        set: (v) => { html = String(v); },
+    });
+    return el;
+}
+
+function createMemoryStorage() {
+    const map = new Map();
+    return {
+        map,
+        api: {
+            getItem: (k) => (map.has(k) ? map.get(k) : null),
+            setItem: (k, v) => map.set(k, String(v)),
+            removeItem: (k) => map.delete(k),
+        },
+    };
+}
+
+async function createHomeStage(t, {
+    library,
+    categories = [],
+    vaultRes = { ok: true, vault: { enabled: false, hasPin: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] } },
+    settings = {},
+    savedShelves = null,
+} = {}) {
+    const elements = new Map();
+    const routes = [];
+    const toasts = [];
+    const storage = createMemoryStorage();
+    if (savedShelves) {
+        storage.map.set(SMART_SHELVES_KEY, JSON.stringify(savedShelves));
+    }
+
+    const fakeDoc = Object.assign(new EventTarget(), {
+        _byId: new Map(),
+        body: null,
+        createElement(tag) {
+            return makeFakeElement(tag, fakeDoc);
+        },
+        getElementById(id) {
+            return fakeDoc._byId.get(id) ?? null;
+        },
+    });
+    fakeDoc.body = makeFakeElement('body', fakeDoc);
+
+    const prev = {
+        window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
+        document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+        localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
+        innerWidth: Object.getOwnPropertyDescriptor(globalThis, 'innerWidth'),
+        innerHeight: Object.getOwnPropertyDescriptor(globalThis, 'innerHeight'),
+    };
+    const fakeWin = new EventTarget();
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWin });
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
+    Object.defineProperty(globalThis, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(globalThis, 'innerHeight', { configurable: true, value: 720 });
+
+    t.after(() => {
+        for (const [k, desc] of Object.entries(prev)) {
+            if (desc) Object.defineProperty(globalThis, k, desc);
+            else delete globalThis[k];
+        }
+    });
+
+    let appSettings = {
+        downloadedOnly: false,
+        libraryGridColumns: 'comfortable',
+        libraryDefaultSort: 'lastRead',
+        showUnreadBadge: true,
+        showDownloadBadge: true,
+        showContinueReading: true,
+        homeHoverPreview: true,
+        ...settings,
+    };
+
+    t.mock.method(api, 'getLibrary', async () => library);
+    t.mock.method(api, 'getCategories', async () => categories);
+    t.mock.method(vaultBridge, 'getStatus', async () => vaultRes);
+    t.mock.method(syncBridge, 'getStatus', async () => ({ available: false }));
+    t.mock.method(store, 'getAppSettings', () => appSettings);
+    t.mock.method(store, 'setAppSettings', (patch) => {
+        appSettings = { ...appSettings, ...patch };
+        return appSettings;
+    });
+    t.mock.method(store, 'navigate', (hash) => routes.push(hash));
+    t.mock.method(store, 'showToast', (msg, level = 'info') => toasts.push({ msg, level }));
+
+    const el = (selector) => elements.get(selector) ?? null;
+    function makeNode(selector) {
+        const attrs = new Map();
+        const classes = new Set();
+        const node = Object.assign(new EventTarget(), {
+            dataset: {},
+            value: '',
+            textContent: '',
+            hidden: false,
+            disabled: false,
+            checked: false,
+            focus() {},
+            setAttribute(name, val) { attrs.set(name, String(val)); },
+            getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            removeAttribute: (name) => attrs.delete(name),
+            classList: {
+                toggle(name, force) {
+                    if (force === undefined) {
+                        if (classes.has(name)) { classes.delete(name); return false; }
+                        classes.add(name); return true;
+                    }
+                    if (force) classes.add(name); else classes.delete(name);
+                    return Boolean(force);
+                },
+                contains: (name) => classes.has(name),
+            },
+            querySelector: el,
+            querySelectorAll(sel) {
+                if (sel === '[data-smart-index]') return node.chips || [];
+                return [];
+            },
+        });
+        elements.set(selector, node);
+        let html = '';
+        Object.defineProperty(node, 'innerHTML', {
+            get: () => html,
+            set: (value) => {
+                html = String(value);
+                for (const [, id] of html.matchAll(/\bid="([a-z][\w-]*)"/g)) {
+                    makeNode('#' + id);
+                }
+                node.chips = [...html.matchAll(/data-smart-index="(\d+)"/g)].map(([, idx]) => {
+                    const chip = makeNode(`[data-smart-index="${idx}"]`);
+                    chip.dataset.smartIndex = idx;
+                    return chip;
+                });
+            },
+        });
+        return node;
+    }
+
+    const root = makeNode('root');
+    const cleanup = await renderHomeView(root);
+    t.after(cleanup);
+
+    const ids = () => [...(el('#home-grid-container')?.innerHTML || '').matchAll(/data-manga-id="(\d+)"/g)].map((m) => m[1]);
+    const fire = (selector, type = 'click', props = {}) => {
+        const target = el(selector);
+        assert.ok(target, `Expected ${selector}`);
+        target.dispatchEvent(Object.assign(new Event(type), props));
+    };
+    const settle = () => new Promise((r) => setImmediate(r));
+    return { root, el, fire, ids, routes, toasts, storage, fakeDoc, fakeWin, settle, cleanup };
+}
+
+test('syncBridge.loadConfig does not cache null forever and recovers when bridge comes online', async () => {
+    let online = false;
+    await withMockFetch(
+        async (url) => {
+            if (url.startsWith('/sync-config.json')) {
+                if (!online) return new Response('offline', { status: 503 });
+                return new Response(JSON.stringify({
+                    apiBase: 'http://127.0.0.1:4568',
+                    token: 'live-tok-99',
+                    version: '1.0.29',
+                    build: 34,
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            if (url.includes('/sync/handshake')) {
+                if (!online) throw new Error('ECONNREFUSED');
+                return new Response('Not found', { status: 404 });
+            }
+            return new Response(JSON.stringify({ ok: true, data: { averageScore: 8.5, sites: {} } }), { status: 200 });
+        },
+        async () => {
+            // Reset any prior cached state first.
+            const first = await syncBridge.loadConfig(true);
+            assert.equal(first, null);
+
+            // Second call without force must retry instead of returning cached null forever.
+            online = true;
+            const second = await syncBridge.loadConfig(false);
+            assert.ok(second, 'Expected loadConfig() to retry after previous null');
+            assert.equal(second.token, 'live-tok-99');
+        },
+    );
+});
+
+test('scoreBridge.lookup and api.saveMangaReviewScores match contract #6', async () => {
+    const calls = [];
+    await withMockFetch(
+        async (url, init) => {
+            calls.push({ url, init });
+            if (url.startsWith('/sync-config.json')) {
+                return new Response(JSON.stringify({
+                    apiBase: 'http://127.0.0.1:4568',
+                    token: 'score-tok',
+                    version: '1.0.29',
+                    build: 34,
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            if (url === '/api/graphql') {
+                return new Response(JSON.stringify({
+                    data: { setMangaMeta: { meta: { key: REVIEW_SCORES_META_KEY, value: '{}' } } },
+                }), { status: 200 });
+            }
+            return new Response(JSON.stringify({
+                ok: true,
+                data: {
+                    version: 1,
+                    updatedAt: 1735550000000,
+                    averageScore: 8.55,
+                    sites: {
+                        anilist: { score: 8.6, rawScore: 86, scale: 100 },
+                        mal: { score: 8.72, rawScore: 8.72, scale: 10 },
+                        mangaupdates: { score: 8.33, rawScore: 8.33, scale: 10 },
+                    },
+                    review: null,
+                },
+            }), { status: 200 });
+        },
+        async () => {
+            await syncBridge.loadConfig(true);
+            calls.length = 0;
+            const res = await scoreBridge.lookup({
+                title: 'Frieren',
+                malId: 126287,
+                anilistId: 118586,
+                mangaUpdatesId: 0,
+                includeReview: true,
+            });
+            assert.equal(res.ok, true);
+            assert.equal(calls[0].url, 'http://127.0.0.1:4568/scores/lookup');
+            assert.equal(calls[0].init.method, 'POST');
+            assert.equal(calls[0].init.headers['X-Meowmi-Token'], 'score-tok');
+            assert.deepEqual(JSON.parse(calls[0].init.body), {
+                title: 'Frieren',
+                malId: 126287,
+                anilistId: 118586,
+                includeReview: true,
+            });
+
+            calls.length = 0;
+            await api.saveMangaReviewScores(77, res.data);
+            assert.equal(calls[0].url, '/api/graphql');
+            const gqlBody = JSON.parse(calls[0].init.body);
+            assert.equal(gqlBody.variables.input.meta.mangaId, 77);
+            assert.equal(gqlBody.variables.input.meta.key, REVIEW_SCORES_META_KEY);
+            assert.equal(JSON.parse(gqlBody.variables.input.meta.value).averageScore, 8.55);
+        },
+    );
+});
+
+test('review-scores normalizes sites, strips spoilers, ignores 0/missing, and formats badges', () => {
+    const cleaned = sanitizeReviewSummary('Great ~!secret spoiler!~ <b>story</b> **with** [markdown](https://example.com) ' + 'x'.repeat(280));
+    assert.doesNotMatch(cleaned, /secret spoiler/);
+    assert.doesNotMatch(cleaned, /<b>|\*\*/);
+    assert.equal(cleaned.length <= 260, true);
+
+    const normalized = normalizeReviewScoresData({
+        sites: {
+            anilist: { score: 86, rawScore: 86, scale: 100 },
+            mal: { score: 0 },
+            mangaupdates: { score: 8.33, rawScore: 8.33, scale: 10 },
+        },
+        review: { source: 'AniList', summary: 'Top tier ~!ending!~ fantasy.', rating: 90, author: 'alice' },
+    });
+    assert.equal(normalized.sites.anilist.score, 8.6);
+    assert.equal(normalized.sites.mal, undefined);
+    assert.equal(normalized.sites.mangaupdates.score, 8.33);
+    assert.equal(normalized.averageScore, 8.47);
+    assert.equal(normalized.review.summary, 'Top tier fantasy.');
+
+    const empty = normalizeReviewScoresData({ sites: { anilist: { score: 0 }, mal: { score: -1 } } });
+    assert.equal(empty.averageScore, null);
+
+    assert.equal(formatScoreBadge(normalized, 'reviewAvg').text, '\u2605 8.5');
+    assert.equal(formatScoreBadge(normalized, 'reviewAnilist').text, 'AL 8.6');
+    assert.equal(formatScoreBadge(normalized, 'reviewMal'), null);
+    assert.equal(formatScoreBadge(normalized, 'reviewMu').text, 'MU 8.3');
+});
+
+test('getReviewScoreValue returns null for missing/expired scores and never 0', (t) => {
+    const storage = createMemoryStorage();
+    const prev = globalThis.localStorage;
+    globalThis.localStorage = storage.api;
+    t.after(() => {
+        if (prev === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = prev;
+    });
+
+    const manga = { id: 10, sourceId: '1', url: '/m/10', title: 'Test', meta: [] };
+    storage.map.set(REVIEW_SCORES_CACHE_KEY, JSON.stringify({
+        '1|/m/10': {
+            version: 1,
+            updatedAt: Date.now() - REVIEW_SCORES_TTL_MS - 1000,
+            averageScore: 9.0,
+            sites: { anilist: { score: 9.0 } },
+        },
+    }));
+    assert.equal(getMangaReviewScores(manga), null);
+    assert.equal(getReviewScoreValue(manga, 'average'), null);
+
+    manga.meta = [{
+        key: REVIEW_SCORES_META_KEY,
+        value: JSON.stringify({
+            version: 1,
+            updatedAt: Date.now(),
+            averageScore: 0,
+            sites: { anilist: { score: 0 }, mal: { score: 8.8 } },
+        }),
+    }];
+    assert.equal(getReviewScoreValue(manga, 'anilist'), null);
+    assert.equal(getReviewScoreValue(manga, 'mal'), 8.8);
+    assert.equal(getReviewScoreValue(manga, 'average'), 8.8);
+});
+
+test('Smart Shelves & Random retry on click when vault unverified, recover cleanly, and toast when offline', async (t) => {
+    const library = [
+        { id: 1, title: 'Public One', categories: [{ id: 1, name: 'Pub' }] },
+        { id: 2, title: 'Vault Secret', categories: [{ id: 9, name: 'Vault' }] },
+    ];
+    let online = false;
+    const vault = { enabled: true, hasPin: true, isUnlocked: false, hiddenCategoryNames: ['Vault'], hiddenMangaKeys: [] };
+
+    const s = await createHomeStage(t, {
+        library,
+        categories: [{ id: 1, name: 'Pub' }, { id: 9, name: 'Vault' }],
+        vaultRes: { ok: false, offline: true, vault: { enabled: false, hasPin: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] } },
+    });
+
+    t.mock.method(syncBridge, 'loadConfig', async () => (online ? { apiBase: 'http://127.0.0.1:4568', token: 't' } : null));
+    vaultBridge.getStatus.mock.mockImplementation(async () => (online ? { ok: true, vault } : { ok: false, offline: true, vault }));
+
+    // Buttons must be clickable with data-vault-unverified="true", NOT silently disabled.
+    assert.equal(s.el('#smart-shelf-toggle').disabled, false);
+    assert.equal(s.el('#smart-shelf-toggle').getAttribute('data-vault-unverified'), 'true');
+    assert.equal(s.el('#smart-shelf-random').disabled, false);
+    assert.equal(s.el('#smart-shelf-random').getAttribute('data-vault-unverified'), 'true');
+
+    // Offline click shows clear toast explaining why.
+    s.fire('#smart-shelf-toggle');
+    await s.settle();
+    await s.settle();
+    assert.match(s.toasts.at(-1)?.msg || '', /Desktop bridge is offline/);
+    assert.equal(s.el('#smart-shelf-editor').hidden, true);
+
+    // Bridge comes online: clicking Smart Shelves verifies Vault and opens editor!
+    online = true;
+    s.fire('#smart-shelf-toggle');
+    await s.settle();
+    await s.settle();
+    assert.equal(s.el('#smart-shelf-toggle').getAttribute('data-vault-unverified'), null);
+    assert.equal(s.el('#smart-shelf-editor').hidden, false);
+
+    // Clicking Random now picks ONLY from visible (Public One), never Vault Secret.
+    s.fire('#smart-shelf-random');
+    await s.settle();
+    assert.deepEqual(s.routes, ['#manga/1']);
+});
+
+test('sorting supports lastUpdated, review sites, totalChapters, downloaded, asc/desc toggle, and unrated always last', async (t) => {
+    const now = Date.now();
+    const metaScores = (obj) => [{ key: REVIEW_SCORES_META_KEY, value: JSON.stringify({ version: 1, updatedAt: now, ...obj }) }];
+    const library = [
+        {
+            id: 1,
+            title: 'Alpha',
+            latestUploadedChapter: { id: 101, chapterNumber: 10, uploadDate: now - 5000 },
+            libraryChapters: { totalCount: 10 },
+            downloadCount: 2,
+            meta: metaScores({ sites: { anilist: { score: 7.0 }, mal: { score: 9.0 }, mangaupdates: { score: 6.5 } } }),
+        },
+        {
+            id: 2,
+            title: 'Beta',
+            latestUploadedChapter: { id: 102, chapterNumber: 20, uploadDate: now - 1000 },
+            libraryChapters: { totalCount: 50 },
+            downloadCount: 0,
+            meta: metaScores({ sites: { anilist: { score: 9.2 }, mal: { score: 7.5 }, mangaupdates: { score: 8.9 } } }),
+        },
+        {
+            id: 3,
+            title: 'Gamma',
+            latestUploadedChapter: null,
+            libraryChapters: { totalCount: 30 },
+            downloadCount: 5,
+            meta: [],
+        },
+    ];
+
+    const s = await createHomeStage(t, { library });
+
+    // Confirm shared sort keys include all required values.
+    for (const key of ['lastUpdated', 'lastRead', 'reviewAvg', 'reviewAnilist', 'reviewMal', 'reviewMu', 'title', 'unread', 'added', 'totalChapters', 'downloaded']) {
+        assert.ok(VALID_SORT_KEYS.has(key), key);
+    }
+    assert.equal(SORT_OPTIONS.length, 11);
+    assert.equal(defaultSortDirection('title'), 'asc');
+    assert.equal(defaultSortDirection('lastUpdated'), 'desc');
+    assert.equal(normalizeSortDir('invalid', 'title'), 'asc');
+
+    const pickSort = (val) => {
+        s.el('#home-sort').value = val;
+        s.fire('#home-sort', 'change');
+    };
+
+    // lastUpdated: missing (id 3) ALWAYS last in both desc and asc!
+    pickSort('lastUpdated');
+    assert.deepEqual(s.ids(), ['2', '1', '3']);
+    s.fire('#home-sort-dir');
+    assert.deepEqual(s.ids(), ['1', '2', '3']);
+
+    // reviewAvg: Beta avg=8.53, Alpha avg=7.50, Gamma unrated ALWAYS last!
+    pickSort('reviewAvg');
+    assert.deepEqual(s.ids(), ['2', '1', '3']);
+    assert.match(s.el('#home-grid-container').innerHTML, /class="badge-score tnum"/);
+    s.fire('#home-sort-dir');
+    assert.deepEqual(s.ids(), ['1', '2', '3']);
+
+    // reviewAnilist: Beta 9.2 > Alpha 7.0, Gamma last
+    pickSort('reviewAnilist');
+    assert.deepEqual(s.ids(), ['2', '1', '3']);
+    // Fetch bar shown because Gamma is missing scores
+    assert.equal(s.el('#home-scores-bar').hidden, false);
+    assert.match(s.el('#home-scores-bar').innerHTML, /2 \/ 3 scored/);
+
+    // reviewMal: Alpha 9.0 > Beta 7.5, Gamma last
+    pickSort('reviewMal');
+    assert.deepEqual(s.ids(), ['1', '2', '3']);
+
+    // reviewMu: Beta 8.9 > Alpha 6.5, Gamma last
+    pickSort('reviewMu');
+    assert.deepEqual(s.ids(), ['2', '1', '3']);
+
+    // totalChapters: desc 50, 30, 10 -> 2, 3, 1; asc -> 1, 3, 2
+    pickSort('totalChapters');
+    assert.deepEqual(s.ids(), ['2', '3', '1']);
+    s.fire('#home-sort-dir');
+    assert.deepEqual(s.ids(), ['1', '3', '2']);
+
+    // downloaded: desc 5, 2, 0 -> 3, 1, 2
+    pickSort('downloaded');
+    assert.deepEqual(s.ids(), ['3', '1', '2']);
+});
+
+test('smart shelf saved sort is backward compatible and applies/re-sorts live', async (t) => {
+    const library = [
+        { id: 1, title: 'Zeta', libraryChapters: { totalCount: 5 }, unreadCount: 1 },
+        { id: 2, title: 'Alpha', libraryChapters: { totalCount: 40 }, unreadCount: 8 },
+    ];
+    const s = await createHomeStage(t, { library });
+
+    // Save WITHOUT custom sort -> omits sortBy/sortDir
+    s.fire('#smart-shelf-toggle');
+    s.el('#smart-shelf-name').value = 'DefaultSort';
+    s.el('#smart-shelf-query').value = 'unread:>=1';
+    s.el('#smart-shelf-sort').value = '';
+    s.fire('#smart-shelf-form', 'submit');
+    assert.deepEqual(readSmartShelves().shelves, [{ name: 'DefaultSort', query: 'unread:>=1' }]);
+
+    // Save WITH custom sort -> persists sortBy/sortDir
+    s.fire('#smart-shelf-toggle');
+    s.el('#smart-shelf-name').value = 'BigSeries';
+    s.el('#smart-shelf-query').value = 'unread:>=1';
+    s.el('#smart-shelf-sort').value = 'totalChapters';
+    s.el('#smart-shelf-sort-dir').value = 'desc';
+    s.fire('#smart-shelf-form', 'submit');
+    const saved = readSmartShelves().shelves;
+    assert.deepEqual(saved[0], { name: 'BigSeries', query: 'unread:>=1', sortBy: 'totalChapters', sortDir: 'desc' });
+    assert.deepEqual(s.ids(), ['2', '1']);
+
+    // Changing #home-sort re-sorts the active Smart Shelf live
+    s.el('#home-sort').value = 'title';
+    s.fire('#home-sort', 'change');
+    s.fire('#home-sort-dir'); // desc
+    assert.deepEqual(s.ids(), ['1', '2']);
+});
+
+test('Netflix hover preview renders details, lazy-fetches scores/synopsis, respects toggle, and cleans up', async (t) => {
+    const library = [
+        {
+            id: 42,
+            title: 'Dungeon Meshi',
+            author: 'Ryoko Kui',
+            status: 'COMPLETED',
+            source: { id: '1', displayName: 'ExampleSource' },
+            sourceId: '1',
+            url: '/m/42',
+            description: '',
+            genre: ['Fantasy', 'Comedy', 'Adventure', 'Cooking', 'Seinen'],
+            unreadCount: 3,
+            latestUploadedChapter: { id: 900, chapterNumber: 97, uploadDate: Date.now() - 86400000 },
+            lastReadChapter: { id: 897, chapterNumber: 94, lastReadAt: Date.now() - 3600000 },
+            meta: [],
+        },
+    ];
+
+    t.mock.method(scoreBridge, 'lookup', async () => ({
+        ok: true,
+        data: {
+            version: 1,
+            updatedAt: Date.now(),
+            averageScore: 8.9,
+            sites: {
+                anilist: { score: 8.9 },
+                mal: { score: 8.85 },
+                mangaupdates: { score: 8.95 },
+            },
+            review: { source: 'AniList', summary: 'Warm worldbuilding and great cast.', rating: 92, author: 'bob' },
+        },
+    }));
+    t.mock.method(synopsisBridge, 'lookup', async () => ({
+        ok: true,
+        synopsis: 'Adventurers cook monsters to save a sister.',
+        source: 'AniList',
+    }));
+
+    const s = await createHomeStage(t, { library });
+    const fakeCard = {
+        dataset: { mangaId: '42' },
+        contains: () => false,
+        getBoundingClientRect: () => ({ left: 100, right: 260, top: 100, bottom: 320 }),
+    };
+    const ev = new Event('mouseover');
+    Object.defineProperty(ev, 'target', {
+        value: { closest: (sel) => (sel === '.manga-card' ? fakeCard : null) },
+    });
+    s.el('#home-grid-container').dispatchEvent(ev);
+
+    // Wait past 280ms hover-intent delay + lazy fetch promises.
+    await new Promise((r) => setTimeout(r, 340));
+    await s.settle();
+    await s.settle();
+
+    const pop = s.fakeDoc.getElementById('home-hover-preview');
+    assert.ok(pop, '#home-hover-preview must open after hover-intent delay');
+    assert.match(pop.innerHTML, /Dungeon Meshi/);
+    assert.match(pop.innerHTML, /Ryoko Kui/);
+    assert.match(pop.innerHTML, /AniList 8\.9/);
+    assert.match(pop.innerHTML, /MAL 8\.8|MAL 8\.9/);
+    assert.match(pop.innerHTML, /MU 8\.9|MU 9\.0/);
+    assert.match(pop.innerHTML, /Warm worldbuilding and great cast\./);
+    assert.match(pop.innerHTML, /Adventurers cook monsters to save a sister\./);
+    assert.match(pop.innerHTML, /Ch\. 97/);
+    assert.match(pop.innerHTML, /Continue/);
+    assert.match(pop.innerHTML, /Open Details/);
+
+    // Escape closes popover.
+    s.fakeWin.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+    assert.equal(s.fakeDoc.getElementById('home-hover-preview'), null);
+
+    // Toggle off suppresses preview.
+    s.fire('#home-hover-preview-toggle');
+    assert.equal(s.el('#home-hover-preview-toggle').getAttribute('aria-pressed'), 'false');
+    s.el('#home-grid-container').dispatchEvent(ev);
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(s.fakeDoc.getElementById('home-hover-preview'), null);
+
+    // Cleanup removes any open popover cleanly.
+    s.fire('#home-hover-preview-toggle');
+    s.el('#home-grid-container').dispatchEvent(ev);
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(s.fakeDoc.getElementById('home-hover-preview'));
+    s.cleanup();
+    assert.equal(s.fakeDoc.getElementById('home-hover-preview'), null);
+});
+
+test('createNavigationHistory supports replaceCurrent and popWhile for loop-free Reader back', () => {
+    const h = createNavigationHistory(20);
+    h.push('#home', 0);
+    h.push('#browse', 200);
+    h.push('#manga/1', 450);
+
+    // Multi-step back: #manga/1 -> #browse -> #home -> disabled
+    assert.deepEqual(h.back(), { hash: '#browse', scrollY: 450 });
+    assert.deepEqual(h.back(), { hash: '#home', scrollY: 200 });
+    assert.equal(h.back(), null);
+    assert.equal(h.canGoBack(), false);
+
+    // Reader chapter-to-chapter navigation replaces current instead of polluting Back stack.
+    h.push('#reader/1/10', 300);
+    h.replaceCurrent('#reader/1/11', 0);
+    h.replaceCurrent('#reader/1/12', 0);
+    assert.equal(h.current().hash, '#reader/1/12');
+    assert.deepEqual(h.peekBack(), { hash: '#home', scrollY: 300 });
+
+    // Exiting Reader pops all #reader/* entries and lands cleanly on #manga/1 -> #home.
+    h.popWhile((hash) => hash.startsWith('#reader/'));
+    assert.deepEqual(h.current(), { hash: '#home', scrollY: 300 });
+    h.push('#manga/1', 0);
+    assert.deepEqual(h.back(), { hash: '#home', scrollY: 0 });
+    assert.equal(h.canGoBack(), false);
+});
+
+test('hover preview and review score fetch never leak lookups when vault is unverified or locked', async (t) => {
+    const library = [
+        {
+            id: 1,
+            title: 'Public Title',
+            sourceId: '1',
+            url: '/m/1',
+            description: '',
+            categories: [{ id: 1, name: 'Pub' }],
+            meta: [],
+        },
+        {
+            id: 2,
+            title: 'Vault Hidden Title',
+            sourceId: '9',
+            url: '/m/secret',
+            description: '',
+            categories: [{ id: 9, name: 'Vault' }],
+            meta: [],
+        },
+    ];
+    const scoreCalls = [];
+    const synCalls = [];
+    t.mock.method(scoreBridge, 'lookup', async (payload) => {
+        scoreCalls.push(payload?.title || '');
+        return { ok: true, data: { version: 1, updatedAt: Date.now(), averageScore: 8.1, sites: { anilist: { score: 8.1 } }, review: null } };
+    });
+    t.mock.method(synopsisBridge, 'lookup', async (title) => {
+        synCalls.push(title);
+        return { ok: true, synopsis: 'Loaded.', source: 'AniList' };
+    });
+
+    // Case 1: Vault unverified (offline) -> hover preview opens WITHOUT external lookups or loading labels,
+    // and score fetch bar refuses to lookup until Vault is verified.
+    const sOffline = await createHomeStage(t, {
+        library,
+        categories: [{ id: 1, name: 'Pub' }, { id: 9, name: 'Vault' }],
+        vaultRes: { ok: false, offline: true, vault: { enabled: false, hasPin: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] } },
+    });
+    t.mock.method(syncBridge, 'loadConfig', async () => null);
+    vaultBridge.getStatus.mock.mockImplementation(async () => ({ ok: false, offline: true, vault: { enabled: false, hasPin: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] } }));
+
+    const secretCard = {
+        dataset: { mangaId: '2' },
+        contains: () => false,
+        getBoundingClientRect: () => ({ left: 100, right: 260, top: 100, bottom: 320 }),
+    };
+    const ev = new Event('mouseover');
+    Object.defineProperty(ev, 'target', {
+        value: { closest: (sel) => (sel === '.manga-card' ? secretCard : null) },
+    });
+    sOffline.el('#home-grid-container').dispatchEvent(ev);
+    await new Promise((r) => setTimeout(r, 340));
+    await sOffline.settle();
+    const popOffline = sOffline.fakeDoc.getElementById('home-hover-preview');
+    assert.ok(popOffline, 'Hover preview should still display local fields');
+    assert.doesNotMatch(popOffline.innerHTML, /Loading review scores/);
+    assert.doesNotMatch(popOffline.innerHTML, /Loading synopsis/);
+    assert.deepEqual(scoreCalls, []);
+    assert.deepEqual(synCalls, []);
+
+    // Switch to review score sort and click Fetch review scores while offline -> must NOT call scoreBridge.lookup.
+    sOffline.el('#home-sort').value = 'reviewAvg';
+    sOffline.fire('#home-sort', 'change');
+    sOffline.fire('#home-scores-fetch-btn');
+    await sOffline.settle();
+    await sOffline.settle();
+    assert.deepEqual(scoreCalls, []);
+    assert.match(sOffline.toasts.at(-1)?.msg || '', /Desktop bridge is offline/);
+    sOffline.cleanup();
+
+    // Case 2: Vault verified & locked -> score fetch only queries Public Title, never Vault Hidden Title.
+    const lockedVault = { enabled: true, hasPin: true, isUnlocked: false, hiddenCategoryNames: ['Vault'], hiddenMangaKeys: ['9|/m/secret'] };
+    const sLocked = await createHomeStage(t, {
+        library,
+        categories: [{ id: 1, name: 'Pub' }, { id: 9, name: 'Vault' }],
+        vaultRes: { ok: true, vault: lockedVault },
+    });
+    sLocked.el('#home-sort').value = 'reviewAvg';
+    sLocked.fire('#home-sort', 'change');
+    sLocked.fire('#home-scores-fetch-btn');
+    await sLocked.settle();
+    await sLocked.settle();
+    await sLocked.settle();
+    assert.deepEqual(scoreCalls, ['Public Title']);
+});
+
+test('reader.js handles Alt+ArrowLeft and Mouse Back (button 3) via exitReader()', () => {
+    const readerJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'reader.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(webuiRoot, 'js', 'app.js'), 'utf8');
+    assert.match(readerJs, /e\.key === 'ArrowLeft' && e\.altKey[\s\S]*?exitReader\(\)/);
+    assert.match(readerJs, /function onMouseBackPrevent[\s\S]*?e\.button !== 3/);
+    assert.match(readerJs, /function onMouseBackButton[\s\S]*?exitReader\(\)/);
+    assert.match(appJs, /navHistory\.push\(normalizedTarget, top \? top\.scrollY : 0\)/);
+});
+
+test('review-scores.js, state.js, app.js, reader.js, more.js, and styles.css contain zero emojis', () => {
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    const files = [
+        'js/review-scores.js',
+        'js/state.js',
+        'js/app.js',
+        'js/views/reader.js',
+        'js/views/more.js',
+        'js/views/home.js',
+        'styles.css',
+    ];
+    for (const rel of files) {
+        const src = fs.readFileSync(path.join(webuiRoot, rel), 'utf8');
+        assert.equal(emojiRe.test(src), false, `${rel} must not contain emojis`);
+    }
+});

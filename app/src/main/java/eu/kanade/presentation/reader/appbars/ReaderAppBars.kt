@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -51,10 +53,15 @@ import eu.kanade.presentation.reader.components.ChapterNavigator
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.SkipNext
+import mihon.icons.materialsymbols.rounded.SkipPrevious
+import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.MeowmiSliderThumb
 import tachiyomi.presentation.core.components.material.MeowmiSliderTrack
 import tachiyomi.presentation.core.components.material.meowmiSliderColors
 import tachiyomi.presentation.core.components.material.padding
+import tachiyomi.presentation.core.i18n.stringResource
 import kotlin.math.roundToInt
 
 private val readerBarsSlideAnimationSpec = tween<IntOffset>(200)
@@ -202,12 +209,16 @@ fun ReaderAppBars(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (chapterNavigatorType.isHorizontal()) {
                             EditorialScrubberRow(
                                 isRtl = chapterNavigatorType == ChapterNavigatorType.HORIZONTAL_RTL,
+                                enabledPrevious = enabledPrevious,
+                                enabledNext = enabledNext,
+                                onPreviousChapter = onPreviousChapter,
+                                onNextChapter = onNextChapter,
                                 currentPage = currentPage,
                                 totalPages = totalPages,
                                 onPageIndexChange = onPageIndexChange,
@@ -225,6 +236,7 @@ fun ReaderAppBars(
                             onClickSettings = onClickSettings,
                             panelCount = panelCount,
                             isAutoScrollActive = isAutoScrollActive,
+                            onClickOpenChapterDrawer = onClickOpenChapterDrawer,
                             onClickToggleAutoScroll = onClickToggleAutoScroll,
                             onClickOpenPanels = onClickOpenPanels,
                             onClickOpenQuickControls = onClickOpenQuickControls,
@@ -270,6 +282,10 @@ fun ReaderAppBars(
 @Composable
 private fun EditorialScrubberRow(
     isRtl: Boolean,
+    enabledPrevious: Boolean,
+    enabledNext: Boolean,
+    onPreviousChapter: () -> Unit,
+    onNextChapter: () -> Unit,
     currentPage: Int,
     totalPages: Int,
     onPageIndexChange: (Int) -> Unit,
@@ -283,35 +299,18 @@ private fun EditorialScrubberRow(
         fontWeight = FontWeight.SemiBold,
     )
     val layoutDirection = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-
-    if (totalPages <= 1) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = safeCurrent.toString(),
-                style = pageStyle,
-                color = MaterialTheme.colorScheme.onSurface,
+    val state = if (totalPages > 1) {
+        key(totalPages) {
+            rememberSliderState(
+                value = safeCurrent.toFloat(),
+                steps = totalPages - 2,
+                trackRange = 1f..totalPages.toFloat(),
             )
-            Text(
-                text = totalPages.coerceAtLeast(0).toString(),
-                style = pageStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        }.also {
+            it.value = safeCurrent.toFloat()
         }
-        return
-    }
-
-    val state = key(totalPages) {
-        rememberSliderState(
-            value = safeCurrent.toFloat(),
-            steps = totalPages - 2,
-            trackRange = 1f..totalPages.toFloat(),
-        )
-    }.also {
-        it.value = safeCurrent.toFloat()
+    } else {
+        null
     }
 
     val sliderColors = meowmiSliderColors()
@@ -323,41 +322,89 @@ private fun EditorialScrubberRow(
         }
     }
 
-    CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Box(contentAlignment = Alignment.CenterEnd) {
-                Text(
-                    text = safeCurrent.toString(),
-                    style = pageStyle,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = totalPages.toString(),
-                    style = pageStyle,
-                    color = Color.Transparent,
+            IconButton(
+                enabled = if (isRtl) enabledNext else enabledPrevious,
+                onClick = if (isRtl) onNextChapter else onPreviousChapter,
+            ) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.SkipPrevious,
+                    contentDescription = stringResource(
+                        if (isRtl) MR.strings.action_next_chapter else MR.strings.action_previous_chapter,
+                    ),
                 )
             }
 
-            Slider(
-                state = state,
-                modifier = Modifier.weight(1f),
-                onValueChange = { onPageIndexChange((it.roundToInt() - 1).coerceIn(0, totalPages - 1)) },
-                onValueChangeFinished = onPageIndexChangeFinished,
-                interactionSource = interactionSource,
-                colors = sliderColors,
-                thumb = { MeowmiSliderThumb(interactionSource = interactionSource, colors = sliderColors) },
-                track = { MeowmiSliderTrack(sliderState = it, colors = sliderColors) },
-            )
+            CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+                if (state != null) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.CenterEnd) {
+                            Text(
+                                text = safeCurrent.toString(),
+                                style = pageStyle,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = totalPages.toString(),
+                                style = pageStyle,
+                                color = Color.Transparent,
+                            )
+                        }
 
-            Text(
-                text = totalPages.toString(),
-                style = pageStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+                        Slider(
+                            state = state,
+                            modifier = Modifier.weight(1f),
+                            onValueChange = { onPageIndexChange((it.roundToInt() - 1).coerceIn(0, totalPages - 1)) },
+                            onValueChangeFinished = onPageIndexChangeFinished,
+                            interactionSource = interactionSource,
+                            colors = sliderColors,
+                            thumb = {
+                                MeowmiSliderThumb(interactionSource = interactionSource, colors = sliderColors)
+                            },
+                            track = { MeowmiSliderTrack(sliderState = it, colors = sliderColors) },
+                        )
+
+                        Text(
+                            text = totalPages.toString(),
+                            style = pageStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "$safeCurrent / ${totalPages.coerceAtLeast(0)}",
+                            style = pageStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            IconButton(
+                enabled = if (isRtl) enabledPrevious else enabledNext,
+                onClick = if (isRtl) onPreviousChapter else onNextChapter,
+            ) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.SkipNext,
+                    contentDescription = stringResource(
+                        if (isRtl) MR.strings.action_previous_chapter else MR.strings.action_next_chapter,
+                    ),
+                )
+            }
         }
     }
 }

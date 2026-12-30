@@ -1,11 +1,42 @@
 // TachiMeowmi Desktop v2 — Client State Store & Formatting Helpers
 
+export const SORT_OPTIONS = Object.freeze([
+    { value: 'lastUpdated', label: 'Last Updated', defaultDir: 'desc' },
+    { value: 'lastRead', label: 'Last Read', defaultDir: 'desc' },
+    { value: 'reviewAvg', label: 'Review Score (Avg)', defaultDir: 'desc' },
+    { value: 'reviewAnilist', label: 'AniList Score', defaultDir: 'desc' },
+    { value: 'reviewMal', label: 'MyAnimeList Score', defaultDir: 'desc' },
+    { value: 'reviewMu', label: 'MangaUpdates Score', defaultDir: 'desc' },
+    { value: 'title', label: 'Title', defaultDir: 'asc' },
+    { value: 'unread', label: 'Unread Count', defaultDir: 'desc' },
+    { value: 'added', label: 'Recently Added', defaultDir: 'desc' },
+    { value: 'totalChapters', label: 'Total Chapters', defaultDir: 'desc' },
+    { value: 'downloaded', label: 'Downloaded', defaultDir: 'desc' },
+]);
+
+export const VALID_SORT_KEYS = new Set(SORT_OPTIONS.map((opt) => opt.value));
+
+export function defaultSortDirection(sortBy) {
+    return sortBy === 'title' ? 'asc' : 'desc';
+}
+
+export function normalizeSortKey(value, fallback = 'lastRead') {
+    const key = String(value ?? '');
+    return VALID_SORT_KEYS.has(key) ? key : fallback;
+}
+
+export function normalizeSortDir(value, sortBy = 'lastRead') {
+    const dir = String(value ?? '').toLowerCase();
+    if (dir === 'asc' || dir === 'desc') return dir;
+    return defaultSortDirection(sortBy);
+}
+
 const VALID_THEMES = new Set(['charcoal', 'oled', 'paper']);
 const VALID_MODES = new Set(['webtoon', 'paged-rtl', 'paged-ltr', 'double']);
 const VALID_FITS = new Set(['width', 'height', 'original']);
 const VALID_PAGE_SOURCES = new Set(['auto', 'drive', 'local_online']);
 const VALID_GRID_COLUMNS = new Set(['compact', 'comfortable', 'spacious']);
-const VALID_LIBRARY_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
+const VALID_LIBRARY_SORTS = VALID_SORT_KEYS;
 const VALID_CONTENT_FILTERS = new Set(['safe', 'mixed', 'all', 'mature', 'nsfw', 'strict']);
 
 const THEME_STORAGE_KEY = 'tachimeowmi.theme';
@@ -33,6 +64,7 @@ const DEFAULT_APP_SETTINGS = Object.freeze({
     showUnreadBadge: true,
     showDownloadBadge: true,
     showContinueReading: true,
+    homeHoverPreview: true,
     contentFilterMode: 'safe',
     // The language of the sources and extensions Browse lists; 'all' lists every language.
     preferredLanguage: 'en',
@@ -108,6 +140,9 @@ function normalizeAppSettings(raw) {
         showContinueReading: src.showContinueReading !== undefined
             ? Boolean(src.showContinueReading)
             : DEFAULT_APP_SETTINGS.showContinueReading,
+        homeHoverPreview: src.homeHoverPreview !== undefined
+            ? Boolean(src.homeHoverPreview)
+            : DEFAULT_APP_SETTINGS.homeHoverPreview,
         contentFilterMode: VALID_CONTENT_FILTERS.has(filter) ? filter : DEFAULT_APP_SETTINGS.contentFilterMode,
         preferredLanguage: savedLanguage || DEFAULT_APP_SETTINGS.preferredLanguage,
         sourceLanguageChosen,
@@ -240,6 +275,28 @@ export function createNavigationHistory(maxEntries = 80) {
         },
         reset() {
             stack.length = 0;
+        },
+        replaceCurrent(hash, scrollY = 0) {
+            const normalized = normalizeRouteHash(hash);
+            const safeScroll = Number.isFinite(Number(scrollY))
+                ? Math.max(0, Math.round(Number(scrollY)))
+                : 0;
+            const entry = { hash: normalized, scrollY: safeScroll };
+            if (stack.length === 0) {
+                stack.push(entry);
+            } else {
+                stack[stack.length - 1] = entry;
+            }
+            return entry;
+        },
+        popWhile(predicate) {
+            if (typeof predicate !== 'function') return 0;
+            let count = 0;
+            while (stack.length > 0 && predicate(stack[stack.length - 1].hash)) {
+                stack.pop();
+                count += 1;
+            }
+            return count;
         },
         prune(predicate) {
             if (typeof predicate !== 'function') return;
@@ -463,6 +520,14 @@ export const store = {
             return prev;
         }
         this.navigate(fallbackHash);
+        return null;
+    },
+
+    exitReaderTo(targetHash = '#home') {
+        if (typeof navigationHistoryController?.exitReaderTo === 'function') {
+            return navigationHistoryController.exitReaderTo(targetHash);
+        }
+        this.navigate(targetHash);
         return null;
     },
 

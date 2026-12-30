@@ -3,6 +3,7 @@ package eu.kanade.presentation.reader.appbars
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -29,6 +30,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import mihon.icons.custommaterialsymbols.CustomMaterialSymbols
 import mihon.icons.custommaterialsymbols.rounded.CropOff
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.automirroredrounded.FormatListBulleted
 import mihon.icons.materialsymbols.rounded.ArrowDownward
 import mihon.icons.materialsymbols.rounded.Bookmark
 import mihon.icons.materialsymbols.rounded.Crop
@@ -50,12 +52,14 @@ fun ReaderBottomBar(
     modifier: Modifier = Modifier,
     panelCount: Int = 0,
     isAutoScrollActive: Boolean = false,
+    onClickOpenChapterDrawer: (() -> Unit)? = null,
     onClickToggleAutoScroll: (() -> Unit)? = null,
     onClickOpenPanels: (() -> Unit)? = null,
     onClickOpenQuickControls: (() -> Unit)? = null,
     onClickOpenPages: (() -> Unit)? = null,
 ) {
-    val useEditorialPills = onClickOpenPages != null ||
+    val useEditorialPills = onClickOpenChapterDrawer != null ||
+        onClickOpenPages != null ||
         onClickToggleAutoScroll != null ||
         onClickOpenPanels != null ||
         onClickOpenQuickControls != null
@@ -106,9 +110,18 @@ fun ReaderBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .pointerInput(Unit) {},
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (onClickOpenChapterDrawer != null) {
+            ReaderActionPill(
+                label = androidStringResource(R.string.meowmi_reader_chapters),
+                icon = MaterialSymbols.AutoMirroredRounded.FormatListBulleted,
+                active = false,
+                onClick = onClickOpenChapterDrawer,
+                modifier = Modifier.weight(1f),
+            )
+        }
         if (onClickOpenPages != null) {
             ReaderActionPill(
                 label = stringResource(MR.strings.meowmi_reader_tools_pages),
@@ -180,31 +193,54 @@ private fun ReaderActionPill(
         onClick = onClick,
     ) {
         BoxWithConstraints(contentAlignment = Alignment.Center) {
-            val showIcon = maxWidth >= 112.dp
-            Row(
-                modifier = Modifier.padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (showIcon) {
+            if (maxWidth >= 104.dp) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
                         tint = contentColor,
                         modifier = Modifier.size(16.dp),
                     )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = contentColor,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontFeatureSettings = "tnum",
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = contentColor,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            } else {
+                Column(
+                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = contentColor,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

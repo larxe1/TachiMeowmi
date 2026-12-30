@@ -18,6 +18,7 @@ const SYNC_CONFIG_ENDPOINT = '/sync-config.json';
 const DEFAULT_BRIDGE_API_BASE = 'http://127.0.0.1:4568';
 
 export const TRACKER_TAGS_META_KEY = 'meowmi_tracker_tags_v1';
+export const REVIEW_SCORES_META_KEY = 'meowmi_review_scores_v1';
 
 /**
  * Determines whether reading to [pageIndex] (0-based) in a chapter of [pageCount] pages
@@ -938,6 +939,22 @@ export const api = {
             { input: { meta: { mangaId: normalizeIntId(mangaId), key: TRACKER_TAGS_META_KEY, value } } },
         );
         return normalized;
+    },
+
+    /**
+     * Stores normalized AniList / MyAnimeList / MangaUpdates review scores in Suwayomi manga metadata.
+     */
+    async saveMangaReviewScores(mangaId, scoresPayload = {}) {
+        const value = JSON.stringify(scoresPayload && typeof scoresPayload === 'object' ? scoresPayload : {});
+        await gql(
+            `mutation SaveMangaReviewScores($input: SetMangaMetaInput!) {
+                setMangaMeta(input: $input) {
+                    meta { key value }
+                }
+            }`,
+            { input: { meta: { mangaId: normalizeIntId(mangaId), key: REVIEW_SCORES_META_KEY, value } } },
+        );
+        return scoresPayload;
     },
 
     /**
@@ -1941,7 +1958,18 @@ async function syncRequest(path, { method = 'GET', body } = {}, hasRetried = fal
 export const syncBridge = {
     loadConfig(force = false) {
         if (force || !cachedSyncConfigPromise) {
-            cachedSyncConfigPromise = fetchSyncConfig(force);
+            const p = fetchSyncConfig(force).then((cfg) => {
+                if (!cfg && cachedSyncConfigPromise === p) {
+                    cachedSyncConfigPromise = null;
+                }
+                return cfg;
+            }).catch(() => {
+                if (cachedSyncConfigPromise === p) {
+                    cachedSyncConfigPromise = null;
+                }
+                return null;
+            });
+            cachedSyncConfigPromise = p;
         }
         return cachedSyncConfigPromise;
     },
@@ -2260,6 +2288,33 @@ export const similarBridge = {
                 title: String(title ?? ''),
                 anilistId: Number(anilistId) || 0,
             },
+        });
+    },
+};
+
+export const scoreBridge = {
+    lookup(payload = {}) {
+        const src = payload && typeof payload === 'object' ? payload : {};
+        const body = {
+            title: String(src.title ?? '').trim(),
+        };
+        if (Array.isArray(src.alternativeTitles) && src.alternativeTitles.length > 0) {
+            body.alternativeTitles = src.alternativeTitles
+                .filter((t) => typeof t === 'string' && t.trim())
+                .map((t) => t.trim());
+        }
+        const malId = Math.trunc(Number(src.malId) || 0);
+        const anilistId = Math.trunc(Number(src.anilistId) || 0);
+        const mangaUpdatesId = Math.trunc(Number(src.mangaUpdatesId) || 0);
+        if (malId > 0) body.malId = malId;
+        if (anilistId > 0) body.anilistId = anilistId;
+        if (mangaUpdatesId > 0) body.mangaUpdatesId = mangaUpdatesId;
+        if (src.includeReview !== undefined) {
+            body.includeReview = Boolean(src.includeReview);
+        }
+        return syncRequest('/scores/lookup', {
+            method: 'POST',
+            body,
         });
     },
 };

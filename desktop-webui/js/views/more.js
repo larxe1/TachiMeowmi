@@ -12,7 +12,7 @@ import {
 } from '../graphql.js';
 import { MANGADEX_ROUTE } from '../mangadex-follows.js';
 import { NHENTAI_ROUTE } from '../nhentai-favorites.js';
-import { store } from '../state.js';
+import { SORT_OPTIONS, VALID_SORT_KEYS, store } from '../state.js';
 import {
     TRACKER_OAUTH_MAX_AGE_MS,
     cancelTrackerOAuth,
@@ -163,12 +163,13 @@ function readAppSettings() {
         libraryGridColumns: ['compact', 'comfortable', 'spacious'].includes(raw?.libraryGridColumns)
             ? raw.libraryGridColumns
             : 'comfortable',
-        libraryDefaultSort: ['lastRead', 'title', 'unread', 'added'].includes(raw?.libraryDefaultSort)
+        libraryDefaultSort: VALID_SORT_KEYS.has(raw?.libraryDefaultSort)
             ? raw.libraryDefaultSort
             : 'lastRead',
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
         showContinueReading: raw?.showContinueReading !== false,
+        homeHoverPreview: raw?.homeHoverPreview !== false,
         contentFilterMode: ['safe', 'mixed', 'all'].includes(raw?.contentFilterMode)
             ? raw.contentFilterMode
             : 'safe',
@@ -1466,10 +1467,7 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-size:12px;color:var(--ink-muted);">Initial ordering when opening Home.</div>
                   </div>
                   <select class="settings-select" id="set-default-sort" aria-label="Default library sort">
-                    <option value="lastRead"${s.libraryDefaultSort === 'lastRead' ? ' selected' : ''}>Last Read</option>
-                    <option value="title"${s.libraryDefaultSort === 'title' ? ' selected' : ''}>Title A-Z</option>
-                    <option value="unread"${s.libraryDefaultSort === 'unread' ? ' selected' : ''}>Unread Count</option>
-                    <option value="added"${s.libraryDefaultSort === 'added' ? ' selected' : ''}>Date Added</option>
+                    ${SORT_OPTIONS.map((opt) => `<option value="${opt.value}"${s.libraryDefaultSort === opt.value ? ' selected' : ''}>${store.escapeHtml(opt.label)}</option>`).join('')}
                   </select>
                 </div>
                 <label class="settings-row" style="cursor:pointer;">
@@ -1568,6 +1566,13 @@ export async function renderMoreView(container, params = {}) {
                     <div style="font-size:12px;color:var(--ink-muted);">Display the resume hero card for your most recently read series on Home.</div>
                   </div>
                   <input type="checkbox" class="switch" role="switch" id="set-show-continue-reading"${s.showContinueReading ? ' checked' : ''}/>
+                </label>
+                <label class="settings-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-weight:600;">Hover Preview Cards on Home</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">Show a floating card with synopsis, latest chapter, review scores, and quick actions when hovering covers.</div>
+                  </div>
+                  <input type="checkbox" class="switch" role="switch" id="set-home-hover-preview"${s.homeHoverPreview ? ' checked' : ''}/>
                 </label>
                 <label class="settings-row" style="cursor:pointer;">
                   <div>
@@ -1866,6 +1871,9 @@ export async function renderMoreView(container, params = {}) {
 
         container.querySelector('#set-show-continue-reading')?.addEventListener('change', (e) => {
             store.setAppSettings({ showContinueReading: Boolean(e.target.checked) });
+        });
+        container.querySelector('#set-home-hover-preview')?.addEventListener('change', (e) => {
+            store.setAppSettings({ homeHoverPreview: Boolean(e.target.checked) });
         });
         container.querySelector('#set-auto-synopsis')?.addEventListener('change', async (e) => {
             const enabled = Boolean(e.target.checked);

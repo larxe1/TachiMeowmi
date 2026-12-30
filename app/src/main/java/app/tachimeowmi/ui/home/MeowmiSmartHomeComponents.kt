@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,11 +23,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,18 +54,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import app.tachimeowmi.data.MangaReviewScores
+import app.tachimeowmi.data.MeowmiReviewScoreFetcher
 import app.tachimeowmi.data.ShelfKind
 import eu.kanade.presentation.manga.components.MangaCover
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.util.system.AuthenticatorUtil.authenticate
 import eu.kanade.tachiyomi.util.system.AuthenticatorUtil.isAuthenticationSupported
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
@@ -73,9 +85,13 @@ import mihon.icons.materialsymbols.rounded.Folder
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.roundedfilled.CheckBox
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.MeowmiSeal
+import java.text.DateFormat
 import java.text.DecimalFormat
+import java.util.Date
 import tachiyomi.domain.manga.model.MangaCover as MangaCoverModel
+import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
 
 object MeowmiVaultNavigator {
     val openVaultRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -114,6 +130,24 @@ data class VaultCategoryItem(
     val count: Int,
 )
 
+@Immutable
+data class QuickPreviewData(
+    val mangaId: Long,
+    val title: String,
+    val coverData: MangaCoverModel,
+    val status: Long,
+    val author: String?,
+    val synopsis: String?,
+    val latestChapterNumber: Double?,
+    val latestUploadEpochMs: Long?,
+    val totalChapters: Long,
+    val unreadCount: Long,
+    val reviewScores: MangaReviewScores? = null,
+    val isLoadingScores: Boolean = false,
+)
+
+private const val HOVER_PREVIEW_DELAY_MS = 280L
+
 private val ChapterNumberFormat = DecimalFormat("0.##")
 
 @Composable
@@ -127,6 +161,8 @@ fun MeowmiSmartHomeHeader(
     onSelectCategoryPage: (Int) -> Unit,
     hasSampleManga: Boolean = false,
     onClearSamples: () -> Unit = {},
+    enableHoverPreview: Boolean = false,
+    onHoverPreview: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -147,6 +183,8 @@ fun MeowmiSmartHomeHeader(
                 items = continueReading,
                 onClickManga = onClickContinueManga,
                 onClickResume = onClickResumeChapter,
+                enableHoverPreview = enableHoverPreview,
+                onHoverPreview = onHoverPreview,
             )
         }
 
@@ -317,6 +355,8 @@ private fun MeowmiContinueReadingStrip(
     items: List<ContinueReadingItem>,
     onClickManga: (Long) -> Unit,
     onClickResume: (ContinueReadingItem) -> Unit,
+    enableHoverPreview: Boolean = false,
+    onHoverPreview: ((Long) -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
@@ -342,6 +382,8 @@ private fun MeowmiContinueReadingStrip(
                     item = item,
                     onClickManga = { onClickManga(item.mangaId) },
                     onClickResume = { onClickResume(item) },
+                    enableHoverPreview = enableHoverPreview,
+                    onHoverPreview = onHoverPreview,
                 )
             }
         }
@@ -353,7 +395,33 @@ private fun ContinueReadingCard(
     item: ContinueReadingItem,
     onClickManga: () -> Unit,
     onClickResume: () -> Unit,
+    enableHoverPreview: Boolean = false,
+    onHoverPreview: ((Long) -> Unit)? = null,
 ) {
+    var isHovered by remember { mutableStateOf(false) }
+    LaunchedEffect(isHovered, enableHoverPreview, item.mangaId) {
+        if (isHovered && enableHoverPreview && onHoverPreview != null) {
+            delay(HOVER_PREVIEW_DELAY_MS)
+            onHoverPreview(item.mangaId)
+        }
+    }
+    val hoverModifier = if (enableHoverPreview && onHoverPreview != null) {
+        Modifier.pointerInput(item.mangaId) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    when (event.type) {
+                        PointerEventType.Enter -> isHovered = true
+                        PointerEventType.Exit,
+                        PointerEventType.Press,
+                        -> isHovered = false
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
     val progressText = if (item.chapterNumber >= 0.0) {
         stringResource(
             R.string.meowmi_home_chapter_progress,
@@ -370,6 +438,7 @@ private fun ContinueReadingCard(
         modifier = Modifier
             .width(264.dp)
             .clip(RoundedCornerShape(14.dp))
+            .then(hoverModifier)
             .clickable(onClick = onClickManga),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1022,4 +1091,242 @@ private fun VaultFlagSecureBadge() {
 @Composable
 private fun MeowmiVaultMark(modifier: Modifier = Modifier) {
     MeowmiSeal(modifier = modifier)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MeowmiQuickPreviewDialog(
+    data: QuickPreviewData,
+    onOpenDetails: () -> Unit,
+    onRead: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val statusText = when (data.status.toInt()) {
+        SManga.ONGOING -> mokoStringResource(MR.strings.ongoing)
+        SManga.COMPLETED -> mokoStringResource(MR.strings.completed)
+        SManga.ON_HIATUS -> mokoStringResource(MR.strings.on_hiatus)
+        SManga.CANCELLED -> mokoStringResource(MR.strings.cancelled)
+        SManga.PUBLISHING_FINISHED -> mokoStringResource(MR.strings.publishing_finished)
+        SManga.LICENSED -> mokoStringResource(MR.strings.licensed)
+        else -> mokoStringResource(MR.strings.unknown_status)
+    }
+    val latestDateText = remember(data.latestUploadEpochMs) {
+        data.latestUploadEpochMs?.takeIf { it > 0L }?.let { ms ->
+            DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(ms))
+        }
+    }
+    val latestChapterText = remember(data.latestChapterNumber) {
+        data.latestChapterNumber?.takeIf { it >= 0.0 }?.let { ChapterNumberFormat.format(it) }
+    }
+    val coverShape = RoundedCornerShape(10.dp)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                MangaCover.Book(
+                    data = data.coverData,
+                    contentDescription = data.title,
+                    shape = coverShape,
+                    modifier = Modifier.width(68.dp).height(100.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = data.title,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val meta = buildList {
+                        data.author?.takeIf { it.isNotBlank() }?.let(::add)
+                        add(statusText)
+                    }.joinToString(" · ")
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (latestChapterText != null || latestDateText != null) {
+                        val line = buildList {
+                            latestChapterText?.let {
+                                add(mokoStringResource(MR.strings.meowmi_quick_preview_latest_chapter, it))
+                            }
+                            latestDateText?.let(::add)
+                        }.joinToString(" · ")
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val scores = data.reviewScores
+                when {
+                    scores != null && (
+                        scores.averageScore != null ||
+                            scores.anilist != null ||
+                            scores.mal != null ||
+                            scores.mangaUpdates != null
+                        ) -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            scores.averageScore?.let { avg ->
+                                ScoreBadge(
+                                    label = mokoStringResource(
+                                        MR.strings.meowmi_quick_preview_avg,
+                                        MeowmiReviewScoreFetcher.formatScore(avg),
+                                    ),
+                                    highlighted = true,
+                                )
+                            }
+                            scores.anilist?.let { site ->
+                                ScoreBadge(
+                                    label = mokoStringResource(
+                                        MR.strings.meowmi_quick_preview_anilist,
+                                        MeowmiReviewScoreFetcher.formatScore(site.score),
+                                    ),
+                                )
+                            }
+                            scores.mal?.let { site ->
+                                ScoreBadge(
+                                    label = mokoStringResource(
+                                        MR.strings.meowmi_quick_preview_mal,
+                                        MeowmiReviewScoreFetcher.formatScore(site.score),
+                                    ),
+                                )
+                            }
+                            scores.mangaUpdates?.let { site ->
+                                ScoreBadge(
+                                    label = mokoStringResource(
+                                        MR.strings.meowmi_quick_preview_mu,
+                                        MeowmiReviewScoreFetcher.formatScore(site.score),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    data.isLoadingScores -> {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = mokoStringResource(MR.strings.meowmi_quick_preview_loading),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    else -> {
+                        Text(
+                            text = mokoStringResource(MR.strings.meowmi_quick_preview_no_scores),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                val review = scores?.review
+                if (review != null && review.summary.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "\"${review.summary}\"",
+                                style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val attribution = buildList {
+                                add(review.source)
+                                review.rating?.let { add("$it/100") }
+                                review.author?.let { add(it) }
+                            }.joinToString(" · ")
+                            Text(
+                                text = attribution,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = data.synopsis?.takeIf { it.isNotBlank() }
+                        ?: mokoStringResource(MR.strings.meowmi_quick_preview_no_synopsis),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(mokoStringResource(MR.strings.meowmi_quick_preview_close))
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onOpenDetails) {
+                    Text(mokoStringResource(MR.strings.meowmi_quick_preview_open))
+                }
+                Button(onClick = onRead) {
+                    Text(mokoStringResource(MR.strings.meowmi_quick_preview_read))
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ScoreBadge(label: String, highlighted: Boolean = false) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (highlighted) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+        contentColor = if (highlighted) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            maxLines = 1,
+        )
+    }
 }

@@ -73,6 +73,11 @@ class LibraryPreferences(
         false,
     )
 
+    fun homeHoverPreview(): Preference<Boolean> = preferenceStore.getBoolean(
+        "pref_home_hover_preview_key",
+        true,
+    )
+
     val markDuplicateReadChapterAsRead: Preference<Set<String>> = preferenceStore.getStringSet(
         "mark_duplicate_read_chapter_read",
         emptySet(),
