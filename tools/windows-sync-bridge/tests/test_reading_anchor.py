@@ -219,12 +219,26 @@ class TestReadingAnchorValidation(unittest.TestCase):
             + ("]" * 4000)
             + "}"
         )
+        depth_33 = (
+            '{"chapterUrl":"/ch/1","page":0,"pageCount":1,"offsetPpm":0,"updatedAt":1,"d":'
+            + ("[" * 33)
+            + ("]" * 33)
+            + "}"
+        )
         self.assertLessEqual(len(deep_nested), READING_ANCHOR_MAX_LENGTH)
 
-        for bad in (page_count_overflow, updated_at_overflow, lone_surrogate, deep_nested):
+        for bad in (page_count_overflow, updated_at_overflow, lone_surrogate, deep_nested, depth_33):
             with self.subTest(bad=bad[:80]):
                 self.assertIsNone(validate_reading_anchor(bad))
                 self.assertIsNone(reading_anchor_updated_at(bad))
+
+        valid_depth_4 = _anchor(extra={"a": [1, {"b": [2]}]})
+        self.assertEqual(validate_reading_anchor(valid_depth_4), valid_depth_4)
+        self.assertEqual(parse_reading_anchor(valid_depth_4)["extra"], {"a": [1, {"b": [2]}]})  # type: ignore[index]
+
+        quoted_brackets = _anchor(note="[" * 50)
+        self.assertEqual(validate_reading_anchor(quoted_brackets), quoted_brackets)
+        self.assertEqual(parse_reading_anchor(quoted_brackets)["note"], "[" * 50)  # type: ignore[index]
 
 
 class TestReadingAnchorMergeAndWire(unittest.TestCase):

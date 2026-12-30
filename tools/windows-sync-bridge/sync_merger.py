@@ -257,6 +257,32 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Unsupported JSON constant: {token}")
 
 
+def _exceeds_json_depth(raw: str, max_depth: int = 32) -> bool:
+    """Return True if JSON container nesting in ``raw`` exceeds ``max_depth``."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+    return False
+
+
 def merge_activity(*raw_values: Any) -> str | None:
     """Normalize and join per-day, per-device counters without consulting any clocks."""
     counters: dict[tuple[str, str], tuple[int, int]] = {}
@@ -265,6 +291,8 @@ def merge_activity(*raw_values: Any) -> str | None:
             continue
         try:
             if len(raw.encode("utf-8")) > ACTIVITY_MAX_BYTES:
+                continue
+            if _exceeds_json_depth(raw):
                 continue
             rows = json.loads(raw, parse_constant=_reject_json_constant)
         except (ValueError, RecursionError):
@@ -325,6 +353,8 @@ def parse_reading_anchor(raw: Any) -> dict[str, Any] | None:
         return None
     try:
         if len(raw.encode("utf-8")) > READING_ANCHOR_MAX_LENGTH:
+            return None
+        if _exceeds_json_depth(raw):
             return None
         parsed = json.loads(raw, parse_constant=_reject_json_constant)
     except (ValueError, TypeError, UnicodeError, RecursionError):
