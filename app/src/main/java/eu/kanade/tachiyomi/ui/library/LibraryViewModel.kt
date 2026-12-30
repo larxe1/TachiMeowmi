@@ -15,7 +15,11 @@ import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.ui.home.ContinueReadingItem
 import app.tachimeowmi.ui.home.ShelfFilterItem
+import app.tachimeowmi.ui.home.SmartShelf
+import app.tachimeowmi.ui.home.SmartShelfPreferences
+import app.tachimeowmi.ui.home.SmartShelfSettings
 import app.tachimeowmi.ui.home.VaultCategoryItem
+import app.tachimeowmi.ui.home.smartShelfPredicate
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -46,6 +50,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -57,8 +62,6 @@ import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 import mihon.core.common.utils.mutate
 import mihon.core.metro.AppCoroutineScope
-import mihon.domain.library.model.search.QueryNode
-import mihon.feature.library.matches
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.util.lang.SubscriberGate
@@ -115,6 +118,7 @@ class LibraryViewModel(
     private val meowmiVaultController: MeowmiVaultController,
     private val sampleDataManager: MeowmiSampleDataManager,
     private val chapterFolder: MeowmiChapterFolder,
+    private val smartShelfPreferences: SmartShelfPreferences,
 ) : ViewModel() {
 
     init {
@@ -127,6 +131,8 @@ class LibraryViewModel(
     private val subscriberGate = SubscriberGate()
 
     private val searchQuery = MutableStateFlow<String?>(null)
+    private val activeShelf = MutableStateFlow<SmartShelf?>(null)
+    val shelfSettings = smartShelfPreferences.state
 
     private val selection = MutableStateFlow(emptySet</* Manga */ Long>())
 
@@ -183,7 +189,8 @@ class LibraryViewModel(
         getCategories.subscribe(),
         getFavoritesFlow(),
         auxInputs,
-    ) { searchQuery, categories, favorites, aux ->
+        activeShelf,
+    ) { searchQuery, categories, favorites, aux, requestedShelf ->
         val (tracksMap, trackingFilters) = aux.tracksAndFilters
         val itemPreferences = aux.itemPreferences
         val allHiddenCategoryIds = MeowmiVaultVisibility.vaultCategoryIds(aux.shelfMeta.values)
@@ -198,14 +205,18 @@ class LibraryViewModel(
         }
 
         val showSystemCategory = visibleFavorites.any { it.libraryManga.categories.contains(0) }
-        val filteredFavorites = visibleFavorites
-            .applyFilters(tracksMap, trackingFilters, itemPreferences)
-            .let { libraryItems ->
-                if (searchQuery.isNullOrEmpty()) {
-                    libraryItems
+        val shelf = requestedShelf.takeUnless { aux.isVaultUnlocked }
+        val search = searchQuery?.takeIf { it.isNotBlank() }?.let { smartShelfPredicate(it) }
+        val rule = shelf?.let { smartShelfPredicate(it.query) }
+        val filteredFavorites = visibleFavorites.applyFilters(tracksMap, trackingFilters, itemPreferences)
+            .let { items -> if (search == null) items else items.filter(search) }
+            .let { items ->
+                if (rule == null) {
+                    items
                 } else {
-                    val queryNode = QueryNode.from(searchQuery)
-                    libraryItems.filter { queryNode.matches(it) }
+                    items.filter(rule).sortedWith { a, b ->
+                        a.libraryManga.manga.title.compareToWithCollator(b.libraryManga.manga.title)
+                    }
                 }
             }
 
@@ -271,6 +282,8 @@ class LibraryViewModel(
 
         LibraryData(
             isInitialized = true,
+            appliedSearch = searchQuery,
+            activeShelf = shelf,
             showSystemCategory = showSystemCategory,
             categories = visibleCategories,
             favorites = filteredFavorites,
@@ -736,9 +749,32 @@ class LibraryViewModel(
             .asState(viewModelScope)
     }
 
-    fun getRandomLibraryItemForCurrentCategory(): LibraryItem? {
-        val state = state.value
-        return state.getItemsForCategoryId(state.activeCategory?.id).randomOrNull()
+    suspend fun getRandomLibraryItemForCurrentCategory(): LibraryItem? {
+        // Don't draw from the preceding query while the search field is debouncing.
+        val current = state.first {
+            !it.isLoading && it.libraryData.appliedSearch == searchQuery.value &&
+                it.libraryData.activeShelf == activeShelf.value &&
+                it.isVaultUnlocked == meowmiVaultController.isUnlocked.value
+        }
+        val items = current.getItemsForCategoryId(current.activeCategory?.id)
+        return MeowmiVaultVisibility.visibleItems(items, meowmiVaultController.effectiveHiddenCategoryIds()) {
+            it.libraryManga.categories
+        }.randomOrNull()
+    }
+
+    fun applySmartShelf(shelf: SmartShelf?) {
+        if (shelf != null && meowmiVaultController.isUnlocked.value) return
+        clearSelection()
+        searchQuery.value = null
+        activeShelf.value = shelf
+    }
+
+    fun changeSmartShelves(settings: SmartShelfSettings) {
+        if (meowmiVaultController.isUnlocked.value) return
+        smartShelfPreferences.save(settings)
+        val current = activeShelf.value ?: return
+        val retained = if (current.automatic) settings.autoOrganize else current in settings.saved
+        if (!retained) applySmartShelf(null)
     }
 
     fun showSettingsDialog() {
@@ -753,8 +789,10 @@ class LibraryViewModel(
         // The Vault also locks by itself when the app leaves the screen. Titles picked while it was open
         // are hidden again at that point, so they must not stay selected.
         viewModelScope.launch {
+            var wasUnlocked = false
             meowmiVaultController.isUnlocked.collect { unlocked ->
-                if (!unlocked) clearSelection()
+                if (unlocked || wasUnlocked) applySmartShelf(null) else clearSelection()
+                wasUnlocked = unlocked
             }
         }
     }
@@ -941,6 +979,8 @@ class LibraryViewModel(
     @Immutable
     data class LibraryData(
         val isInitialized: Boolean = false,
+        val appliedSearch: String? = null,
+        val activeShelf: SmartShelf? = null,
         val showSystemCategory: Boolean = false,
         val categories: List<Category> = emptyList(),
         val favorites: List<LibraryItem> = emptyList(),
@@ -1052,6 +1092,8 @@ class LibraryViewModel(
         }
 
         fun getItemsForCategory(category: Category): List<LibraryItem> {
+            // A smart shelf is one cross-category page. Keep actual category ids for edits and selection.
+            if (libraryData.activeShelf != null) return libraryData.favorites
             return groupedFavorites[category].orEmpty().mapNotNull { libraryData.favoritesById[it] }
         }
 
@@ -1064,6 +1106,9 @@ class LibraryViewModel(
             defaultCategoryTitle: String,
             page: Int,
         ): LibraryToolbarTitle {
+            libraryData.activeShelf?.let {
+                return LibraryToolbarTitle(it.name, libraryData.favorites.size.takeIf { showMangaCount })
+            }
             val category = displayedCategories.getOrNull(page) ?: return LibraryToolbarTitle(defaultTitle)
             val categoryName = category.let {
                 if (it.isSystemCategory) defaultCategoryTitle else it.name

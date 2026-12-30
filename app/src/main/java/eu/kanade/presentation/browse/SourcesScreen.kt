@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,11 +29,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tachimeowmi.data.SourceHealthRecord
 import app.tachimeowmi.data.SourceHealthStatus
+import app.tachimeowmi.ui.accounts.MeowmiMangaDexFollowsScreen
 import app.tachimeowmi.ui.migration.MeowmiBatchMigrateScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -40,11 +43,13 @@ import eu.kanade.presentation.browse.components.BaseSourceItem
 import eu.kanade.presentation.browse.components.SourceIcon
 import eu.kanade.presentation.components.MeowmiGroupLabel
 import eu.kanade.presentation.components.MeowmiGroupSegment
+import eu.kanade.presentation.components.MeowmiSectionGroup
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.browse.source.SourcesViewModel
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel.Listing
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Keep
 import mihon.icons.materialsymbols.roundedfilled.Keep
 import tachiyomi.domain.source.model.Pin
@@ -88,16 +93,21 @@ fun SourcesScreen(
         }
     }
 
+    val openFollows = { navigator.push(MeowmiMangaDexFollowsScreen) }
     when {
         state.isLoading -> LoadingScreen(Modifier.padding(contentPadding))
-        state.isEmpty -> EmptyScreen(
-            stringRes = MR.strings.source_empty_screen,
-            modifier = Modifier.padding(contentPadding),
-        )
+        state.isEmpty -> Column(modifier = Modifier.padding(contentPadding)) {
+            ConnectedAccounts(openFollows)
+            EmptyScreen(stringRes = MR.strings.source_empty_screen)
+        }
         else -> {
             ScrollbarLazyColumn(
                 contentPadding = contentPadding + topSmallPaddingValues + PaddingValues(bottom = 12.dp),
             ) {
+                item(key = "meowmi-connected-accounts") {
+                    ConnectedAccounts(openFollows)
+                }
+
                 if (deadEnabledSourceIds.isNotEmpty()) {
                     item(key = "meowmi-dead-sources-banner", contentType = "banner") {
                         DeadSourcesBanner(
@@ -151,6 +161,35 @@ fun SourcesScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ConnectedAccounts(onImport: () -> Unit) {
+    MeowmiSectionGroup(
+        title = stringResource(MR.strings.meowmi_connected_accounts),
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .clickable(role = Role.Button, onClick = onImport)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.Rounded.Favorite,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = stringResource(MR.strings.meowmi_import_mangadex_follows),
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

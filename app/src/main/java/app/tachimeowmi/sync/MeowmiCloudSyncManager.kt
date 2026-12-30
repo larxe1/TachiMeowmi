@@ -1329,6 +1329,8 @@ class MeowmiCloudSyncManager(
                         )
                     }
 
+                val hiddenIds = meowmiShelfRepository.hiddenCategoryIds()
+                val inVault = categoriesByManga[manga.id].orEmpty().any { it.id in hiddenIds }
                 syncMangaList.add(
                     SyncMangaV1(
                         source = manga.source,
@@ -1356,6 +1358,12 @@ class MeowmiCloudSyncManager(
                         initialized = manga.initialized,
                         chapterGroupChoice = chapterGroupChoicesByManga[manga.id]?.choice,
                         chapterGroupChoiceUpdatedAt = chapterGroupChoicesByManga[manga.id]?.updatedAt ?: 0L,
+                        readingAnchor = MeowmiReadingAnchor.exportRaw(appContext, manga.id),
+                        activityV1 = if (!inVault && canSyncActivity(manga.source)) {
+                            MeowmiReadingActivity.exportRaw(appContext, manga.id)
+                        } else {
+                            null
+                        },
                     ),
                 )
             }
@@ -1912,6 +1920,12 @@ class MeowmiCloudSyncManager(
         }
     }
 
+    private suspend fun canSyncActivity(sourceId: Long): Boolean {
+        if (basePreferences.incognitoMode.get()) return false
+        val privateExtensions = sourcePreferences.incognitoExtensions.get()
+        return privateExtensions.isEmpty() || extensionManager.getExtensionPackage(sourceId) !in privateExtensions
+    }
+
     private suspend fun applyMangaLibrary(merged: SyncEnvelopeV1, now: Long) {
         for (syncSource in merged.sources) {
             if (syncSource.name.isBlank()) continue
@@ -2109,6 +2123,12 @@ class MeowmiCloudSyncManager(
                 }
             }
 
+            // Precise scroll/page resume position. An anchor saved locally while sync was running
+            // carries a newer timestamp and is left untouched.
+            syncManga.readingAnchor?.let { rawAnchor ->
+                MeowmiReadingAnchor.importRaw(appContext, localManga.id, rawAnchor)
+            }
+
             // Categories assignment
             val targetCategoryIds = syncManga.categories
                 .mapNotNull { categoriesByName[it]?.id }
@@ -2117,6 +2137,15 @@ class MeowmiCloudSyncManager(
                 .filterNot { it.isSystemCategory }
                 .map { it.id }
                 .distinct()
+            val hiddenIds = meowmiShelfRepository.hiddenCategoryIds()
+            if (syncManga.favorite &&
+                syncManga.activityV1 != null &&
+                currentCategoryIds.none { it in hiddenIds } &&
+                targetCategoryIds.none { it in hiddenIds } &&
+                canSyncActivity(syncManga.source)
+            ) {
+                MeowmiReadingActivity.importRaw(appContext, localManga.id, syncManga.activityV1)
+            }
             if (targetCategoryIds.toSet() != currentCategoryIds.toSet()) {
                 setMangaCategories.await(localManga.id, targetCategoryIds)
             }
@@ -3011,10 +3040,24 @@ class MeowmiCloudSyncManager(
                 }
                 byName.values.sortedBy { it.name }
             }
+            // A remote shelf change can put a previously visible local title in the Vault.
+            // Enforce that boundary after merge, without altering disabled scopes or other progress fields.
+            val scopedManga = if (syncLibrary) {
+                val hidden = preservedCategories.filter { it.isHiddenVault == true }.mapTo(hashSetOf()) { it.name }
+                merged.manga.map { manga ->
+                    if (manga.activityV1 != null && (!manga.favorite || manga.categories.any { it in hidden })) {
+                        manga.copy(activityV1 = null)
+                    } else {
+                        manga
+                    }
+                }
+            } else {
+                remote.manga
+            }
             return merged.copy(
                 categories = preservedCategories,
                 deletedCategories = if (syncShelves) merged.deletedCategories else remote.deletedCategories,
-                manga = if (syncLibrary) merged.manga else remote.manga,
+                manga = scopedManga,
                 deletedManga = if (syncLibrary) merged.deletedManga else remote.deletedManga,
                 sources = if (syncLibrary) merged.sources else remote.sources,
                 unifiedWorks = if (syncWorks) merged.unifiedWorks else remote.unifiedWorks,

@@ -4,11 +4,13 @@ import {
     driveBridge,
     filterCategoriesByVault,
     filterMangasByVault,
+    isMangaHiddenByVault,
     resolveAssetUrl,
     syncBridge,
     updaterBridge,
     vaultBridge,
 } from '../graphql.js';
+import { MANGADEX_ROUTE } from '../mangadex-follows.js';
 import { NHENTAI_ROUTE } from '../nhentai-favorites.js';
 import { store } from '../state.js';
 import {
@@ -17,6 +19,15 @@ import {
     readTrackerOAuthStatus,
     startTrackerOAuth,
 } from '../tracker-oauth.js';
+import {
+    bookmarkCollections,
+    collectionOptions,
+    editCollection,
+    forgetMembership,
+    needsBookmarkLibrary,
+    visibleBookmarks,
+} from '../notebook.js';
+import { dailyGoal, localDay, pendingActivity, readingVault, summarizeActivity } from '../reading-activity.js';
 
 const TRACKER_OAUTH_POLL_MS = 2000;
 
@@ -281,11 +292,11 @@ function computeLibraryStats(library = []) {
         let read = 0;
         if (Number.isFinite(Number(m?.readCount)) && Number(m?.readCount) >= 0) {
             read = Math.trunc(Number(m.readCount));
-        } else if (Number.isFinite(Number(m?.chapters?.totalCount)) && Number(m.chapters.totalCount) >= unread) {
-            read = Math.max(0, Math.trunc(Number(m.chapters.totalCount)) - unread);
-        } else if (m?.lastReadChapter) {
-            const num = Number(m.lastReadChapter.chapterNumber);
-            read = Number.isFinite(num) && num > 0 ? Math.floor(num) : 1;
+        } else {
+            const total = Number(m?.libraryChapters?.totalCount ?? m?.chapters?.totalCount);
+            // A chapter number isn't a count. Folded titles have per-upload totals.
+            const unreadUploads = m?.uploadUnreadCount ?? unread;
+            if (Number.isInteger(total) && total >= unreadUploads) read = total - unreadUploads;
         }
         chaptersRead += read;
         chaptersUnread += unread;
@@ -362,9 +373,12 @@ export async function renderMoreView(container, params = {}) {
     let trackersError = '';
     let statsLibrary = [];
     let statsError = '';
+    let statsRequest = 0;
     let bookmarksList = [];
     let bookmarksOffline = false;
     let bookmarksError = '';
+    let bookmarkRequest = 0;
+    let collectionFilter = '';
 
     function clearPoll() {
         if (pollTimer) {
@@ -470,13 +484,21 @@ export async function renderMoreView(container, params = {}) {
             if (activeSettingsTab === 'sync') {
                 renderSettingsView();
             }
-        } else if (activeSection === 'stats') {
-            renderStatsView();
         }
     }
 
     function onVaultChanged(event) {
         if (destroyed) return;
+        if (activeSection === 'stats') {
+            // A lock event can contain an offline fallback, never an authorization.
+            void loadStats();
+            return;
+        }
+        if (activeSection === 'bookmarks') {
+            store.closeModal();
+            void loadBookmarks();
+            return;
+        }
         if (event?.detail && typeof event.detail === 'object') {
             applyVaultUpdate(event.detail);
         } else {
@@ -676,6 +698,17 @@ export async function renderMoreView(container, params = {}) {
               ${chevron}
             </a>
           </nav>`;
+    }
+
+    function renderMangaDexLink() {
+        return `
+          <a class="section-card" id="more-mangadex-link" href="${MANGADEX_ROUTE}" style="display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 20px;text-decoration:none;color:inherit;">
+            <span style="min-width:0;">
+              <span style="display:block;font-weight:600;">MangaDex Follows</span>
+              <span style="display:block;font-size:13px;color:var(--ink-muted);margin-top:2px;">Pick titles from your MangaDex account to add.</span>
+            </span>
+            <span aria-hidden="true" style="font-size:20px;color:var(--ink-muted);">&rsaquo;</span>
+          </a>`;
     }
 
     function renderUpdateSection() {
@@ -1973,6 +2006,125 @@ export async function renderMoreView(container, params = {}) {
     }
 
     // --- STATS SECTION ---
+    let calendarMonth = null;
+    function duration(ms) {
+        if (ms > 0 && ms < 60000) return 'Under 1 min';
+        const minutes = Math.floor(ms / 60000);
+        return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+    }
+
+    function activityButton(action, label, path, disabled) {
+        return `<button class="icon-btn" data-activity="${action}" aria-label="${label}" title="${label}"
+                  ${disabled ? 'disabled' : ''}>
+                  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"
+                    stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="${path}"/>
+                  </svg>
+                </button>`;
+    }
+
+    function activityLeaders(label, items) {
+        if (!items.length) return '';
+        return `<div><h3>${label}</h3>${items.map(item => `
+            <div class="activity-row"><span title="${store.escapeHtml(item.label)}">${store.escapeHtml(item.label)}</span>
+              <strong>${duration(item.ms)}</strong></div>`).join('')}</div>`;
+    }
+
+    function renderActivity(library) {
+        const request = statsRequest;
+        const panel = container.querySelector('#reading-activity');
+        if (!panel) return;
+        const now = new Date();
+        const current = new Date(now.getFullYear(), now.getMonth(), 1);
+        calendarMonth ??= current;
+        const year = calendarMonth.getFullYear();
+        const month = calendarMonth.getMonth();
+        const { days, totals, streak, review, speed, series, genres } = summarizeActivity(library, now, year);
+        const goal = dailyGoal();
+        const monthLabel = calendarMonth.toLocaleDateString('en', { month: 'long', year: 'numeric' });
+        const cells = [];
+        let monthTime = 0;
+        for (let d = 1; d <= new Date(year, month + 1, 0).getDate(); d++) {
+            const date = localDay(new Date(year, month, d));
+            const day = days.get(date);
+            const label = day ? `${date}: ${duration(day.ms)}, ${day.count} completed` : date;
+            monthTime += day?.ms ?? 0;
+            const column = d === 1 ? `style="grid-column:${(calendarMonth.getDay() + 6) % 7 + 1}"` : '';
+            cells.push(`<time datetime="${date}" ${column} class="${day ? 'active' : ''}"
+                ${date === localDay(now) ? 'aria-current="date"' : ''} title="${label}" aria-label="${label}">${d}</time>`);
+        }
+        const progress = Math.min(100, Math.floor(totals.today / (goal * 60000 || 1) * 100));
+        panel.innerHTML = `
+          <div class="activity-pair">
+            <section>
+              <h2 class="more-group-label">Reading calendar</h2>
+              <div class="settings-group">
+                <div class="activity-row">
+                  ${activityButton('prev', 'Previous month', 'M15 6l-6 6 6 6', year <= 100 && !month)}
+                  <h3 aria-live="polite">${monthLabel}</h3>
+                  ${activityButton('next', 'Next month', 'M9 6l6 6-6 6', calendarMonth >= current)}
+                </div>
+                <div class="activity-calendar">
+                  ${['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(day => `<span>${day}</span>`).join('')}
+                  ${cells.join('')}
+                </div>
+                <div class="activity-row">Active time<strong>${duration(monthTime)}</strong></div>
+              </div>
+            </section>
+            <section>
+              <h2 class="more-group-label">Reading time</h2>
+              <div class="settings-group">
+                <div class="activity-row">Daily goal
+                  <div class="activity-controls">
+                    ${activityButton('decrease', 'Decrease daily goal', 'M5 12h14', !goal)}
+                    <strong id="activity-goal" aria-live="polite">${goal ? goal + ' min' : 'Off'}</strong>
+                    ${activityButton('increase', 'Increase daily goal', 'M5 12h14M12 5v14', goal >= 180)}
+                  </div>
+                </div>
+                ${goal ? `<div class="progress-bar" role="progressbar" aria-label="Daily goal" aria-valuenow="${progress}">
+                  <div class="progress-bar-fill" style="width:${progress}%"></div></div>` : ''}
+                <div class="activity-row">Today<strong>${duration(totals.today)}</strong></div>
+                <div class="activity-row">This week<strong>${duration(totals.week)}</strong></div>
+                <div class="activity-row">This month<strong>${duration(totals.month)}</strong></div>
+                <div class="activity-row">This year<strong>${duration(totals.year)}</strong></div>
+                <div class="activity-row">Current streak<strong>${streak} ${streak === 1 ? 'day' : 'days'}</strong></div>
+              </div>
+            </section>
+          </div>
+          <section>
+            <h2 class="more-group-label">${year} in review</h2>
+            <div class="settings-group">
+              ${review.days ? `<div class="activity-review">
+                <strong>${duration(review.ms)}</strong>
+                <span>${review.days} reading ${review.days === 1 ? 'day' : 'days'}</span>
+                <span>${review.titles} series</span>
+                <span>${review.count} ${review.count === 1 ? 'chapter' : 'chapters'}</span>
+                <span>${speed === null ? 'No speed yet' : speed.toLocaleString('en', { maximumFractionDigits: 1 }) + ' chapters/h'}</span>
+              </div>
+              <div class="activity-pair">
+                ${activityLeaders('Top series', series)}
+                ${activityLeaders('Top genres', genres)}
+              </div>` : '<div class="activity-row">No activity recorded</div>'}
+            </div>
+          </section>`;
+        for (const button of panel.querySelectorAll('[data-activity]')) {
+            button.addEventListener('click', () => {
+                if (destroyed || request !== statsRequest || !vaultAvailable) return;
+                const action = button.dataset.activity;
+                if (action === 'prev' || action === 'next') {
+                    calendarMonth = new Date(year, month + (action === 'prev' ? -1 : 1), 1);
+                } else if (dailyGoal(goal + (action === 'decrease' ? -5 : 5)) === null) {
+                    store.showToast('Could not save daily goal.', 'error');
+                    return;
+                }
+                renderActivity(library);
+                const target = panel.querySelector(`[data-activity="${action}"]`);
+                const opposite = { next: 'prev', prev: 'next', decrease: 'increase', increase: 'decrease' };
+                (target.disabled ? panel.querySelector(`[data-activity="${opposite[action]}"]`) : target).focus();
+            });
+        }
+    }
+
     function renderBarList(items, emptyText) {
         if (!items.length) {
             return `<div style="font-size:13px;color:var(--ink-muted);">${store.escapeHtml(emptyText)}</div>`;
@@ -1994,9 +2146,42 @@ export async function renderMoreView(container, params = {}) {
           </div>`;
     }
 
+    async function loadStats() {
+        const request = ++statsRequest;
+        statsLibrary = [];
+        vaultAvailable = false;
+        statsError = '';
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
+          ${renderSubNav()}
+          <div class="section-card" role="status">Calculating reading statistics...</div>`;
+        try {
+            const status = await vaultBridge.getStatus().catch(() => null);
+            if (destroyed || request !== statsRequest) return;
+            const vault = status?.vault;
+            if (status?.ok !== true || status.offline || status.visibilityVerified === false ||
+                !vault || vault.visibilityVerified === false || !Array.isArray(vault.hiddenMangaKeys) ||
+                !Array.isArray(vault.hiddenCategoryNames)) {
+                statsError = 'Could not check Vault privacy. Reopen Statistics to retry.';
+            } else {
+                await pendingActivity();
+                if (destroyed || request !== statsRequest) return;
+                const library = await api.getLibrary();
+                if (destroyed || request !== statsRequest) return;
+                statsLibrary = Array.isArray(library) ? library : (library?.nodes || []);
+                vaultState = vault;
+                vaultAvailable = true;
+            }
+        } catch {
+            if (destroyed || request !== statsRequest) return;
+            statsError = 'Could not load library statistics.';
+        }
+        renderStatsView();
+    }
+
     function renderStatsView() {
         if (destroyed) return;
-        if (statsError) {
+        if (statsError || !vaultAvailable) {
             container.innerHTML = `
               <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
               ${renderSubNav()}
@@ -2006,10 +2191,15 @@ export async function renderMoreView(container, params = {}) {
             return;
         }
         const visibleStatsLibrary = filterMangasByVault(statsLibrary, vaultState);
-        const st = computeLibraryStats(visibleStatsLibrary);
+        const publicLibrary = filterMangasByVault(
+            visibleStatsLibrary, readingVault(statsLibrary, vaultState, isMangaHiddenByVault),
+        );
+        const st = computeLibraryStats(publicLibrary);
         container.innerHTML = `
           <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
           ${renderSubNav()}
+          <div id="reading-activity"></div>
+          <h2 class="more-group-label activity-library-label">Library</h2>
           <div class="stats-grid" style="margin-bottom:16px;">
             <div class="stats-tile">
               <div class="tnum" style="font-size:26px;font-weight:700;">${st.totalSeries}</div>
@@ -2039,33 +2229,87 @@ export async function renderMoreView(container, params = {}) {
               ${renderBarList(st.topSources, 'No source statistics yet.')}
             </section>
             <section class="section-card">
-              <h2 style="margin:0 0 12px;font-size:16px;font-weight:600;">Top Genres</h2>
+              <h2 style="margin:0 0 12px;font-size:16px;font-weight:600;">Genres in library</h2>
               ${renderBarList(st.topGenres, 'No genre tags found in your library.')}
             </section>
           </div>
         `;
+        renderActivity(publicLibrary);
     }
 
     // --- BOOKMARKS SECTION ---
-    function renderBookmarksView() {
-        if (destroyed) return;
+    async function loadBookmarks() {
+        const request = ++bookmarkRequest;
+        bookmarksList = [];
+        collectionFilter = '';
+        bookmarksOffline = false;
+        bookmarksError = '';
         container.innerHTML = `
           <div class="page-header"><h1 style="margin:0;">Panel Bookmarks</h1></div>
           ${renderSubNav()}
+          <div class="section-card" role="status">Loading panel bookmarks...</div>`;
+        try {
+            const result = await bookmarksBridge.list();
+            if (destroyed || request !== bookmarkRequest) return;
+            if (result?.offline) {
+                bookmarksOffline = true;
+            } else {
+                if (result?.ok !== true || !Array.isArray(result.bookmarks)) throw new Error();
+                const status = await vaultBridge.getStatus();
+                if (destroyed || request !== bookmarkRequest) return;
+                if (status?.ok !== true) throw new Error();
+                const library = needsBookmarkLibrary(status.vault) ? await api.getLibrary() : [];
+                if (destroyed || request !== bookmarkRequest) return;
+                bookmarksList = visibleBookmarks(result.bookmarks, status.vault, library);
+            }
+        } catch {
+            if (destroyed || request !== bookmarkRequest) return;
+            bookmarksError = 'Could not verify bookmark visibility.';
+        }
+        renderBookmarksView();
+    }
+
+    function renderBookmarksView() {
+        if (destroyed) return;
+        const request = bookmarkRequest;
+        let collections;
+        try {
+            if (bookmarksList.length) collections = bookmarkCollections(bookmarksList);
+        } catch {
+            // Storage failures must not prevent access to verified, existing bookmarks.
+            store.showToast('Collections are unavailable. Check local storage.', 'error');
+        }
+        if (!collections?.names.includes(collectionFilter)) collectionFilter = '';
+        const filtered = collectionFilter
+            ? bookmarksList.filter((b) => collections.group(b) === collectionFilter) : bookmarksList;
+        container.innerHTML = `
+          <div class="page-header"><h1 style="margin:0;">Panel Bookmarks</h1></div>
+          ${renderSubNav()}
+          ${collections?.names.length ? `
+            <div class="notebook-actions notebook-filter">
+              <select class="settings-select" id="collection-filter" aria-label="Filter by collection">
+                <option value="">All bookmarks</option>
+                ${collectionOptions(collections.names, collectionFilter)}
+              </select>
+              ${collectionFilter ? `
+                <button type="button" class="btn-secondary" id="collection-rename">Rename</button>
+                <button type="button" class="btn-ghost" id="collection-delete">Delete collection</button>` : ''}
+            </div>` : ''}
           ${bookmarksOffline
               ? `<section class="section-card">
                   <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Desktop Bridge Offline</div>
                   <p style="margin:0;font-size:13px;color:var(--ink-muted);">Start TachiMeowmi.exe to view and manage saved panel bookmarks.</p>
                 </section>`
               : bookmarksError
-                  ? `<div class="empty-state"><p style="color:var(--error);">${store.escapeHtml(bookmarksError)}</p></div>`
+                  ? `<div class="empty-state"><p style="color:var(--error);">${store.escapeHtml(bookmarksError)}</p>
+                      <button type="button" class="btn-secondary" id="bookmarks-retry">Retry</button></div>`
                   : bookmarksList.length === 0
                       ? `<div class="empty-state">
                           <h2 style="margin:0 0 6px;font-size:18px;">No panel bookmarks yet</h2>
                           <p style="margin:0;color:var(--ink-muted);font-size:14px;">Use the Bookmark Panel button in the reader toolbar to save favorite pages and notes.</p>
                         </div>`
                       : `<div class="bookmark-grid">
-                          ${bookmarksList.map((b) => {
+                          ${filtered.map((b, index) => {
                               const mId = Number(b.mangaId);
                               const cId = Number(b.chapterId);
                               const canOpen = Number.isInteger(mId) && mId > 0 && Number.isInteger(cId) && cId > 0;
@@ -2079,6 +2323,10 @@ export async function renderMoreView(container, params = {}) {
                                       ${store.escapeHtml(b.chapterName || 'Chapter')} · Page ${pageNum}${when ? ` · ${store.escapeHtml(when)}` : ''}
                                     </div>
                                     ${b.note ? `<p style="margin:8px 0 0;font-size:13px;line-height:1.45;color:var(--ink);white-space:pre-line;">${store.escapeHtml(b.note)}</p>` : ''}
+                                    ${collections ? `
+                                      <button type="button" class="btn-secondary notebook-assign" data-organize="${index}">
+                                        <span>${store.escapeHtml(collections.group(b) || 'Add to collection')}</span>
+                                      </button>` : ''}
                                     <div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap;">
                                       ${canOpen ? `<a class="btn-primary" href="#reader/${mId}/${cId}" style="text-decoration:none;">Open Reader</a>` : ''}
                                       <button type="button" class="btn-ghost" data-delete-bookmark="${store.escapeHtml(String(b.id || ''))}" style="color:var(--error);margin-left:auto;">Delete</button>
@@ -2089,19 +2337,48 @@ export async function renderMoreView(container, params = {}) {
                         </div>`}
         `;
 
+        function organize(action, bookmark) {
+            if (destroyed || request !== bookmarkRequest) return;
+            editCollection({
+                action,
+                targets: bookmark ? [bookmark] : filtered,
+                current: bookmark ? collections.group(bookmark) : collectionFilter,
+                names: collections.names,
+                onSaved(next) {
+                    if (destroyed || request !== bookmarkRequest) return;
+                    if (!bookmark) collectionFilter = next;
+                    renderBookmarksView();
+                },
+            });
+        }
+        container.querySelector('#bookmarks-retry')?.addEventListener('click', loadBookmarks);
+        container.querySelector('#collection-filter')?.addEventListener('change', (event) => {
+            collectionFilter = event.target.value;
+            renderBookmarksView();
+            container.querySelector('#collection-filter')?.focus();
+        });
+        container.querySelector('#collection-rename')?.addEventListener('click', () => organize('rename'));
+        container.querySelector('#collection-delete')?.addEventListener('click', () => organize('delete'));
+        container.querySelectorAll('[data-organize]').forEach((btn) => {
+            btn.addEventListener('click', () => organize('assign', filtered[Number(btn.dataset.organize)]));
+        });
         container.querySelectorAll('[data-delete-bookmark]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 const id = btn.dataset.deleteBookmark;
-                if (!id) return;
+                const bookmark = filtered.find((item) => item.id === id);
+                if (!bookmark || destroyed || request !== bookmarkRequest) return;
                 btn.disabled = true;
                 try {
                     const res = await bookmarksBridge.remove(id);
-                    if (!res?.ok) throw new Error(res?.error || 'Could not remove bookmark.');
+                    if (!res?.ok) throw new Error();
+                    if (destroyed || request !== bookmarkRequest) return;
+                    if (collections?.group(bookmark)) forgetMembership(bookmark);
                     bookmarksList = bookmarksList.filter((item) => String(item.id) !== String(id));
                     store.showToast('Panel bookmark deleted.', 'info');
                     renderBookmarksView();
-                } catch (err) {
-                    store.showToast(err?.message || 'Could not remove bookmark.', 'error');
+                } catch {
+                    if (destroyed || request !== bookmarkRequest) return;
+                    store.showToast('Could not remove bookmark.', 'error');
                     btn.disabled = false;
                 }
             });
@@ -2634,6 +2911,7 @@ export async function renderMoreView(container, params = {}) {
                 <h2 class="more-group-label">Library</h2>
                 ${renderDownloadsSection()}
                 ${renderCategoriesSection()}
+                ${renderMangaDexLink()}
               </div>
               <div class="more-column">
                 <h2 class="more-group-label">Sync and backup</h2>
@@ -2728,43 +3006,12 @@ export async function renderMoreView(container, params = {}) {
     }
 
     if (activeSection === 'stats') {
-        container.innerHTML = `
-          <div class="page-header"><h1 style="margin:0;">Reading Statistics</h1></div>
-          ${renderSubNav()}
-          <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Calculating reading statistics...</div>`;
-        try {
-            const [libRes, vRes] = await Promise.all([
-                api.getLibrary(),
-                vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
-            ]);
-            if (destroyed) return cleanup;
-            statsLibrary = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
-            vaultAvailable = vRes?.ok === true;
-            if (vRes?.vault) vaultState = vRes.vault;
-            statsError = '';
-        } catch (err) {
-            if (destroyed) return cleanup;
-            statsError = err?.message || 'Could not load library statistics.';
-        }
-        renderStatsView();
+        void loadStats();
         return cleanup;
     }
 
     if (activeSection === 'bookmarks') {
-        container.innerHTML = `
-          <div class="page-header"><h1 style="margin:0;">Panel Bookmarks</h1></div>
-          ${renderSubNav()}
-          <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading panel bookmarks...</div>`;
-        const bRes = await bookmarksBridge.list().catch(() => ({ offline: true, ok: false }));
-        if (destroyed) return cleanup;
-        if (bRes?.offline) {
-            bookmarksOffline = true;
-        } else if (!bRes?.ok) {
-            bookmarksError = bRes?.error || 'Could not load panel bookmarks.';
-        } else {
-            bookmarksList = Array.isArray(bRes.bookmarks) ? bRes.bookmarks : [];
-        }
-        renderBookmarksView();
+        void loadBookmarks();
         return cleanup;
     }
 

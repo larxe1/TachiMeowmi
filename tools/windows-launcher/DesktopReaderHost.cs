@@ -88,6 +88,8 @@ namespace TachiMeowmiLauncher
         private readonly Uri home;
         private readonly string appDir;
         private readonly Action<Exception> failed;
+        private readonly ReaderOcr ocr = new ReaderOcr();
+        private long documentId;
         private static bool loaderReady;
         private bool allowClose, initialized;
         private string request;
@@ -158,7 +160,11 @@ namespace TachiMeowmiLauncher
                 core.Settings.IsWebMessageEnabled = true;
                 core.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs args)
                 {
-                    if (SameOrigin(args.Uri)) return;
+                    if (SameOrigin(args.Uri))
+                    {
+                        documentId++;
+                        return;
+                    }
                     args.Cancel = true;
                     if (args.IsUserInitiated && !args.IsRedirected) OpenWebLink(args.Uri);
                 };
@@ -216,14 +222,26 @@ namespace TachiMeowmiLauncher
             catch { /* Keep the reader open if Windows has no associated browser. */ }
         }
 
-        private void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args)
+        private async void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args)
         {
-            if (ack == null || !SameOrigin(args.Source)) return;
+            if (!SameOrigin(args.Source)) return;
             string message;
             try { message = args.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }
-            if (message == "saved:" + request) ack.TrySetResult(true);
-            else if (message == "failed:" + request) ack.TrySetResult(false);
+            if (ack != null && message == "saved:" + request) ack.TrySetResult(true);
+            else if (ack != null && message == "failed:" + request) ack.TrySetResult(false);
+            else if (closing == null && message != null && message.StartsWith("ocr:", StringComparison.Ordinal))
+            {
+                long sourceDocument = documentId;
+                try
+                {
+                    string reply = await ocr.ReplyAsync(message);
+                    if (reply != null && !IsDisposed && closing == null && sourceDocument == documentId &&
+                        SameOrigin(view.CoreWebView2.Source))
+                        view.CoreWebView2.PostWebMessageAsString(reply);
+                }
+                catch (Exception) { /* A closed or failed WebView cannot accept the reply. */ }
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

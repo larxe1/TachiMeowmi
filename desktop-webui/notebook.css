@@ -1,0 +1,75 @@
+.notebook-editor {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+}
+
+.notebook-editor :is(.modal-title, p) {
+    margin: 0;
+}
+
+.notebook-editor .input-field,
+.notebook-editor .settings-select,
+.notebook-actions > *,
+.bookmark-card-body .notebook-assign {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 48px;
+}
+
+.notebook-editor textarea.input-field {
+    height: clamp(120px, 28vh, 300px);
+    padding: 12px;
+    resize: vertical;
+    font: inherit;
+    line-height: 1.5;
+    caret-color: var(--primary);
+}
+
+#chapter-note-scope,
+.notebook-editor .input-field::placeholder {
+    color: var(--ink-muted);
+    font-size: 13px;
+    opacity: 1;
+}
+
+.notebook-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.notebook-filter {
+    justify-content: flex-start;
+    margin-bottom: 16px;
+}
+
+.notebook-filter .settings-select {
+    max-width: min(100%, 32ch);
+}
+
+#chapter-note-delete,
+#collection-delete {
+    color: var(--error);
+}
+
+#chapter-note-delete {
+    margin-right: auto;
+}
+
+.bookmark-card-body {
+    flex: 1;
+    overflow-wrap: anywhere;
+}
+
+.bookmark-card-body .notebook-assign {
+    margin-top: auto;
+}
+
+.notebook-assign span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

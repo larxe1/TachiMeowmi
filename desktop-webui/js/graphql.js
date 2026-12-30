@@ -9,6 +9,8 @@ import {
     hiddenUploadIds,
 } from './chapter-groups.js';
 import { LINKED_SOURCES_META_KEY } from './linked-sources.js';
+import { READING_ANCHOR_KEY } from './reader-tools.js';
+import { ACTIVITY_KEY } from './reading-activity.js';
 
 const GRAPHQL_ENDPOINT = '/api/graphql';
 const BACKUP_IMPORT_ENDPOINT = '/api/v1/backup/import/file';
@@ -327,6 +329,7 @@ query LibraryMangas {
             unreadCount
             downloadCount
             bookmarkCount
+            libraryChapters: chapters { totalCount }
             hasDuplicateChapters
             meta {
                 key
@@ -492,6 +495,7 @@ query Sources {
             lang
             iconUrl
             supportsLatest
+            extension { pkgName }
         }
     }
 }`;
@@ -718,6 +722,41 @@ export const api = {
                 choice: { meta: { mangaId: id, key: CHOICE_META_KEY, value: String(choice ?? '') } },
                 chosenAt: { meta: { mangaId: id, key: CHOICE_AT_META_KEY, value: String(Date.now()) } },
             },
+        );
+        return true;
+    },
+
+    // Re-read only the fields needed by the activity writer, not every chapter.
+    async setReadingActivity(mangaId, derive) {
+        const id = normalizeIntId(mangaId);
+        const fresh = await gql(
+            `query ReadingActivity($id: Int!) {
+                manga(id: $id) {
+                    id sourceId url inLibrary categories { nodes { name } } meta { key value }
+                }
+            }`,
+            { id },
+        );
+        if (Number(fresh?.manga?.id) !== id) return false;
+        const value = derive(fresh.manga);
+        if (!value) return true;
+        const result = await gql(
+            `mutation SetReadingActivity($input: SetMangaMetaInput!) {
+                setMangaMeta(input: $input) { meta { key value } }
+            }`,
+            { input: { meta: { mangaId: id, key: ACTIVITY_KEY, value } } },
+        );
+        return result?.setMangaMeta?.meta?.value === value;
+    },
+
+    async setReadingAnchor(mangaId, raw) {
+        await gql(
+            `mutation SetReadingAnchor($input: SetMangaMetaInput!) {
+                setMangaMeta(input: $input) {
+                    meta { key value }
+                }
+            }`,
+            { input: { meta: { mangaId: normalizeIntId(mangaId), key: READING_ANCHOR_KEY, value: raw } } },
         );
         return true;
     },
@@ -1753,13 +1792,48 @@ export const syncBridge = {
     },
 };
 
+/**
+ * MangaDex Follows. The launcher talks to MangaDex; this page only ever receives lists and short
+ * failure codes, never a token. Nothing here changes anything on the MangaDex account.
+ */
+export const mangaDexBridge = {
+    getStatus() {
+        return syncRequest('/mangadex/status', { method: 'GET' });
+    },
+
+    getLibrary() {
+        return syncRequest('/mangadex/library', { method: 'GET' });
+    },
+
+    signIn({ username, password, clientId, clientSecret } = {}) {
+        return syncRequest('/mangadex/sign-in', {
+            method: 'POST',
+            body: {
+                username: String(username ?? ''),
+                password: String(password ?? ''),
+                clientId: String(clientId ?? ''),
+                clientSecret: String(clientSecret ?? ''),
+            },
+        });
+    },
+
+    signOut() {
+        return syncRequest('/mangadex/sign-out', { method: 'POST' });
+    },
+};
+
 export const vaultBridge = {
     async getStatus() {
         const result = await syncRequest('/vault/status', { method: 'GET' });
-        if (result && result.ok === true && result.vault && typeof result.vault === 'object') {
+        // Missing visibility lists must not become a successful "everything is public" response.
+        const v = result?.vault;
+        const names = list => Array.isArray(list) && list.every(name => typeof name === 'string');
+        if (result?.ok === true && v?.visibilityVerified !== false &&
+            typeof v?.enabled === 'boolean' && typeof v.isUnlocked === 'boolean'
+            && names(v.hiddenCategoryNames) && names(v.hiddenMangaKeys)) {
             return {
                 ok: true,
-                vault: normalizeVaultState(result.vault),
+                vault: normalizeVaultState(v),
             };
         }
         if (result && result.offline) {

@@ -299,6 +299,8 @@ object MeowmiSyncMerger {
             chapters = manga.chapters.sortedWith(compareBy<SyncChapterV1>({ it.sourceOrder }, { it.url })),
             history = manga.history.sortedBy { it.chapterUrl },
             tracks = manga.tracks.sortedBy { it.trackerId },
+            readingAnchor = MeowmiReadingAnchor.sanitizeRaw(manga.readingAnchor),
+            activityV1 = MeowmiReadingActivity.mergeRaw(manga.activityV1, null),
         )
     }
 
@@ -407,6 +409,8 @@ object MeowmiSyncMerger {
             initialized = initialized,
             chapterGroupChoice = mergedChapterGroupChoice(local, remote),
             chapterGroupChoiceUpdatedAt = maxOf(local.chapterGroupChoiceUpdatedAt, remote.chapterGroupChoiceUpdatedAt),
+            readingAnchor = MeowmiReadingAnchor.mergeRaw(local.readingAnchor, remote.readingAnchor),
+            activityV1 = MeowmiReadingActivity.mergeRaw(local.activityV1, remote.activityV1),
         )
     }
 

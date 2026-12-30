@@ -1,0 +1,348 @@
+package app.tachimeowmi.accounts
+
+import app.tachimeowmi.accounts.MeowmiMangaDexFollows.RemoteTitle
+import kotlinx.coroutines.delay
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import java.net.URLEncoder
+
+/**
+ * Read-only MangaDex account client for the Follows screen.
+ *
+ * Sign-in uses the user's own personal API client (MangaDex's documented route for a single owner).
+ * The password is sent once to MangaDex's sign-in address and is never stored or logged; only the
+ * refresh token and the client id and secret are handed to [credentials]. Every request is checked
+ * with [MeowmiMangaDexFollows.shouldSendAuth] before the account token is attached, so the token can
+ * only go to the two MangaDex API hosts. Nothing here changes anything on the MangaDex account.
+ *
+ * The network is reached through [transport] so tests can supply canned replies.
+ */
+class MeowmiMangaDexApi(
+    private val transport: Transport,
+    private val credentials: CredentialStore,
+    private val userAgent: String,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val pause: suspend (Long) -> Unit = { delay(it) },
+) {
+
+    fun interface Transport {
+        suspend fun execute(request: Request): Response
+    }
+
+    /** What survives between app starts. Implementations must keep it encrypted and out of backups. */
+    interface CredentialStore {
+        fun load(): SavedCredentials?
+        fun save(credentials: SavedCredentials)
+
+        /** Forgets the refresh token only, so the user signs in again without retyping the client. */
+        fun clearSession()
+        fun clearAll()
+    }
+
+    /** Holds secrets, so it never prints them. */
+    data class SavedCredentials(
+        val clientId: String,
+        val clientSecret: String,
+        val refreshToken: String?,
+    ) {
+        override fun toString(): String = "SavedCredentials(redacted)"
+    }
+
+    /** May carry a password or token in [headers] or [form], so only the method and host are printed. */
+    data class Request(
+        val method: String,
+        val url: String,
+        val headers: Map<String, String> = emptyMap(),
+        val form: Map<String, String> = emptyMap(),
+    ) {
+        override fun toString(): String = "Request($method ${url.substringBefore('?')})"
+    }
+
+    data class Response(
+        val code: Int,
+        val body: String,
+        val headers: Map<String, String> = emptyMap(),
+    ) {
+        override fun toString(): String = "Response($code)"
+    }
+
+    /** Messages are fixed text: no reply body, address, token or password is ever placed in them. */
+    sealed class MangaDexException(message: String) : Exception(message) {
+        class SignInRequired : MangaDexException("Sign in to MangaDex again.")
+        class InvalidCredentials : MangaDexException("MangaDex did not accept these sign-in details.")
+        class RateLimited(val retryAtEpochSeconds: Long?) : MangaDexException("MangaDex asked the app to slow down.")
+        class ServerError(val code: Int) : MangaDexException("MangaDex returned an error ($code).")
+        class BadResponse : MangaDexException("MangaDex sent a reply the app could not read.")
+    }
+
+    private var accessToken: String? = null
+    private var accessTokenExpiresAtMillis: Long = 0L
+    private var lastRequestAtMillis: Long? = null
+
+    fun isSignedIn(): Boolean = credentials.load()?.refreshToken != null
+
+    fun signOut() {
+        accessToken = null
+        accessTokenExpiresAtMillis = 0L
+        credentials.clearAll()
+    }
+
+    /**
+     * Signs in once with the account password and the user's own personal client. On success only
+     * the refresh token and the client id and secret are saved; the password is not kept anywhere.
+     */
+    suspend fun signIn(username: String, password: String, clientId: String, clientSecret: String) {
+        val user = username.trim()
+        val id = clientId.trim()
+        val secret = clientSecret.trim()
+        if (user.isEmpty() || password.isEmpty() || id.isEmpty() || secret.isEmpty()) {
+            throw MangaDexException.InvalidCredentials()
+        }
+
+        val response = sendTokenRequest(
+            mapOf(
+                "grant_type" to "password",
+                "username" to user,
+                "password" to password,
+                "client_id" to id,
+                "client_secret" to secret,
+            ),
+        )
+        when (response.code) {
+            in 200..299 -> Unit
+            400, 401 -> throw MangaDexException.InvalidCredentials()
+            else -> throw errorFor(response)
+        }
+
+        val reply = parseObject(response.body)
+        val newAccessToken = reply.string("access_token")
+        val refreshToken = reply.string("refresh_token")
+        if (newAccessToken == null || refreshToken == null) throw MangaDexException.BadResponse()
+
+        credentials.save(SavedCredentials(clientId = id, clientSecret = secret, refreshToken = refreshToken))
+        rememberAccessToken(newAccessToken, reply.int("expires_in"))
+    }
+
+    /** True when the client id and secret are still saved, so signing in again needs only the name and password. */
+    fun hasSavedClient(): Boolean = credentials.load() != null
+
+    /** Signs in again after a session ended, reusing the client id and secret that are still saved. */
+    suspend fun signInWithSavedClient(username: String, password: String) {
+        val saved = credentials.load() ?: throw MangaDexException.SignInRequired()
+        signIn(username, password, saved.clientId, saved.clientSecret)
+    }
+
+    /** Reading status of every title on the account: MangaDex ID to status value. One request. */
+    suspend fun fetchStatuses(): Map<String, String> {
+        val statuses = parseObject(authorizedGet("$API_URL/manga/status"))["statuses"]
+        // MangaDex sends an empty list instead of an empty object when the account has no statuses.
+        if (statuses !is JsonObject) return emptyMap()
+        return statuses.mapNotNull { (id, value) ->
+            (value as? JsonPrimitive)?.contentOrNull?.let { id to it }
+        }.toMap()
+    }
+
+    /** Every followed title, [PAGE_SIZE] per request, stopping at MangaDex's collection limit. */
+    suspend fun fetchFollows(): List<RemoteTitle> {
+        val titles = mutableListOf<RemoteTitle>()
+        var offset = 0
+        while (offset < MAX_COLLECTION_WINDOW) {
+            val url = "$API_URL/user/follows/manga?limit=$PAGE_SIZE&offset=$offset&${param("includes[]", COVER_ART)}"
+            val reply = parseObject(authorizedGet(url))
+            val page = reply.array("data")
+            if (page.isEmpty()) break
+            titles += page.mapNotNull(::parseTitle)
+            // Advance by what actually arrived, never by what was asked for.
+            offset += page.size
+            val total = reply.int("total") ?: break
+            if (offset >= total) break
+        }
+        return titles
+    }
+
+    /** Name and cover for [ids], at most [PAGE_SIZE] per request. IDs that look wrong are skipped. */
+    suspend fun fetchDetails(ids: List<String>): List<RemoteTitle> {
+        val clean = ids.mapNotNull(MeowmiMangaDexFollows::normalizeId).distinct()
+        return MeowmiMangaDexFollows.chunkIds(clean).flatMap { batch ->
+            val query = buildList {
+                add("limit=$PAGE_SIZE")
+                add(param("includes[]", COVER_ART))
+                // The API leaves adult titles out unless every rating is asked for by name.
+                CONTENT_RATINGS.forEach { add(param("contentRating[]", it)) }
+                batch.forEach { add(param("ids[]", it)) }
+            }.joinToString("&")
+            parseObject(authorizedGet("$API_URL/manga?$query")).array("data").mapNotNull(::parseTitle)
+        }
+    }
+
+    private suspend fun authorizedGet(url: String): String {
+        // The token never leaves for an address that is not one of MangaDex's two API hosts.
+        if (!MeowmiMangaDexFollows.shouldSendAuth(url)) {
+            throw IllegalArgumentException("Refusing to send the MangaDex token to another address.")
+        }
+
+        var response = send(Request("GET", url, authHeaders(currentAccessToken(forceRefresh = false))))
+        if (response.code == 401) {
+            // The token ran out early: get one new token and try exactly once more.
+            response = send(Request("GET", url, authHeaders(currentAccessToken(forceRefresh = true))))
+            if (response.code == 401) {
+                forgetSession()
+                throw MangaDexException.SignInRequired()
+            }
+        }
+        if (response.code !in 200..299) throw errorFor(response)
+        return response.body
+    }
+
+    private suspend fun currentAccessToken(forceRefresh: Boolean): String {
+        val cached = accessToken
+        if (!forceRefresh && cached != null && nowMillis() < accessTokenExpiresAtMillis - EXPIRY_MARGIN_MILLIS) {
+            return cached
+        }
+
+        val saved = credentials.load() ?: throw MangaDexException.SignInRequired()
+        val refreshToken = saved.refreshToken ?: throw MangaDexException.SignInRequired()
+        val response = sendTokenRequest(
+            mapOf(
+                "grant_type" to "refresh_token",
+                "refresh_token" to refreshToken,
+                "client_id" to saved.clientId,
+                "client_secret" to saved.clientSecret,
+            ),
+        )
+        when (response.code) {
+            in 200..299 -> Unit
+            400, 401 -> {
+                forgetSession()
+                throw MangaDexException.SignInRequired()
+            }
+            else -> throw errorFor(response)
+        }
+
+        val reply = parseObject(response.body)
+        val newAccessToken = reply.string("access_token") ?: throw MangaDexException.BadResponse()
+        // The sign-in service may hand out a replacement refresh token; keep the newest one.
+        val newRefreshToken = reply.string("refresh_token")
+        if (newRefreshToken != null && newRefreshToken != refreshToken) {
+            credentials.save(saved.copy(refreshToken = newRefreshToken))
+        }
+        rememberAccessToken(newAccessToken, reply.int("expires_in"))
+        return newAccessToken
+    }
+
+    private suspend fun sendTokenRequest(form: Map<String, String>): Response {
+        return send(Request("POST", TOKEN_URL, mapOf(HEADER_USER_AGENT to userAgent), form))
+    }
+
+    /** Sends one request, keeping a small gap after the previous one so the app stays well under the limit. */
+    private suspend fun send(request: Request): Response {
+        val last = lastRequestAtMillis
+        if (last != null) {
+            val wait = MIN_REQUEST_GAP_MILLIS - (nowMillis() - last)
+            if (wait > 0) pause(wait)
+        }
+        lastRequestAtMillis = nowMillis()
+        return transport.execute(request)
+    }
+
+    private fun authHeaders(token: String): Map<String, String> {
+        return mapOf(HEADER_USER_AGENT to userAgent, HEADER_AUTHORIZATION to "Bearer $token")
+    }
+
+    private fun rememberAccessToken(token: String, expiresInSeconds: Int?) {
+        accessToken = token
+        val lifetime = (expiresInSeconds ?: DEFAULT_TOKEN_LIFETIME_SECONDS).coerceAtLeast(0)
+        accessTokenExpiresAtMillis = nowMillis() + lifetime * 1000L
+    }
+
+    private fun forgetSession() {
+        accessToken = null
+        accessTokenExpiresAtMillis = 0L
+        credentials.clearSession()
+    }
+
+    /** A 429 is reported, never retried here: MangaDex blocks apps that keep asking after one. */
+    private fun errorFor(response: Response): MangaDexException {
+        if (response.code != 429) return MangaDexException.ServerError(response.code)
+        val retryAt = response.headers.entries
+            .firstOrNull { it.key.equals(HEADER_RETRY_AFTER, ignoreCase = true) }
+            ?.value?.trim()?.toLongOrNull()
+        return MangaDexException.RateLimited(retryAt)
+    }
+
+    private fun parseTitle(element: JsonElement): RemoteTitle? {
+        val item = element as? JsonObject ?: return null
+        val id = MeowmiMangaDexFollows.normalizeId(item.string("id")) ?: return null
+        val attributes = item["attributes"] as? JsonObject
+        val titles = attributes?.get("title") as? JsonObject
+        val title = titles?.string("en")
+            ?: titles?.values?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?: ""
+        val coverFileName = item.array("relationships")
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull { it.string("type") == COVER_ART }
+            ?.let { it["attributes"] as? JsonObject }
+            ?.string("fileName")
+        val languages = attributes?.array("availableTranslatedLanguages").orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        return RemoteTitle(
+            id = id,
+            title = title,
+            coverFileName = coverFileName,
+            contentRating = attributes?.string("contentRating"),
+            languages = languages,
+        )
+    }
+
+    private fun parseObject(body: String): JsonObject {
+        return try {
+            json.parseToJsonElement(body) as? JsonObject
+        } catch (_: SerializationException) {
+            null
+        } ?: throw MangaDexException.BadResponse()
+    }
+
+    private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonObject.int(key: String): Int? {
+        val value = this[key] as? JsonPrimitive ?: return null
+        return value.intOrNull ?: value.longOrNull?.toInt()
+    }
+
+    private fun JsonObject.array(key: String): List<JsonElement> = (this[key] as? JsonArray).orEmpty()
+
+    companion object {
+        const val API_URL = "https://${MeowmiMangaDexFollows.API_HOST}"
+        const val TOKEN_URL =
+            "https://${MeowmiMangaDexFollows.AUTH_HOST}/realms/mangadex/protocol/openid-connect/token"
+        const val PAGE_SIZE = MeowmiMangaDexFollows.PAGE_SIZE
+
+        /** MangaDex does not serve anything past this many items of one collection. */
+        const val MAX_COLLECTION_WINDOW = 10_000
+
+        /** About three requests a second, under MangaDex's limit of roughly five. */
+        const val MIN_REQUEST_GAP_MILLIS = 350L
+
+        const val HEADER_AUTHORIZATION = "Authorization"
+        const val HEADER_USER_AGENT = "User-Agent"
+        const val HEADER_RETRY_AFTER = "X-RateLimit-Retry-After"
+
+        private const val COVER_ART = "cover_art"
+        private const val DEFAULT_TOKEN_LIFETIME_SECONDS = 900
+        private const val EXPIRY_MARGIN_MILLIS = 30_000L
+        private val CONTENT_RATINGS = listOf("safe", "suggestive", "erotica", "pornographic")
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /** One query piece with the name and value percent-encoded, square brackets included. */
+        private fun param(name: String, value: String): String {
+            return "${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+        }
+    }
+}

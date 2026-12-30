@@ -101,6 +101,7 @@ fun ReaderAppBars(
     onClickToggleAutoScroll: (() -> Unit)? = null,
     onClickOpenPanels: (() -> Unit)? = null,
     onClickOpenQuickControls: (() -> Unit)? = null,
+    onClickOpenPages: (() -> Unit)? = null,
 ) {
     val baseBackground = MaterialTheme.colorScheme.background
     val backgroundColor = baseBackground.copy(
@@ -111,7 +112,8 @@ fun ReaderAppBars(
         },
     )
     val hairlineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-    val useEditorialBottom = onClickToggleAutoScroll != null ||
+    val useEditorialBottom = onClickOpenPages != null ||
+        onClickToggleAutoScroll != null ||
         onClickOpenPanels != null ||
         onClickOpenQuickControls != null
 
@@ -226,6 +228,7 @@ fun ReaderAppBars(
                             onClickToggleAutoScroll = onClickToggleAutoScroll,
                             onClickOpenPanels = onClickOpenPanels,
                             onClickOpenQuickControls = onClickOpenQuickControls,
+                            onClickOpenPages = onClickOpenPages,
                         )
                     }
                 }

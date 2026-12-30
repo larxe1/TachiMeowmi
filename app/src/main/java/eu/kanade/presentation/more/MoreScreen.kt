@@ -37,6 +37,7 @@ import mihon.icons.materialsymbols.rounded.CloudOff
 import mihon.icons.materialsymbols.rounded.CollectionsBookmark
 import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Eyeglasses2
+import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Info
 import mihon.icons.materialsymbols.rounded.KeyboardArrowRight
 import mihon.icons.materialsymbols.rounded.QueryStats
@@ -62,6 +63,7 @@ fun MoreScreen(
     onClickDownloadQueue: () -> Unit,
     onClickCategories: () -> Unit,
     onClickPanelBookmarks: () -> Unit,
+    onClickMangaDexFollows: () -> Unit = {},
     onClickCloudSync: () -> Unit = {},
     onClickImportWizard: () -> Unit,
     onClickStats: () -> Unit,
@@ -162,6 +164,12 @@ fun MoreScreen(
                             title = androidStringResource(R.string.meowmi_bookmarks_title),
                             icon = MaterialSymbols.Rounded.CollectionsBookmark,
                             onClick = onClickPanelBookmarks,
+                        )
+                        MoreRowDivider()
+                        MoreActionRow(
+                            title = androidStringResource(R.string.meowmi_mangadex_follows_title),
+                            icon = MaterialSymbols.Rounded.Favorite,
+                            onClick = onClickMangaDexFollows,
                         )
                         MoreRowDivider()
                         MoreActionRow(

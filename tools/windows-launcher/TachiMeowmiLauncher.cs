@@ -649,6 +649,93 @@ namespace TachiMeowmiLauncher
                 catch { }
             }
 
+            // <mangadex-selfcheck>
+            // ACCT-003 MangaDex Follows: the rules, Windows' data protection and one sign-in against a
+            // stand-in server. Offline, made-up values only, and nothing outside a temporary folder.
+            string mdTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-md-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(mdTempDir);
+                if (MangaDexService.NormalizeId("11111111-1111-4111-8111-11111111111A") != "11111111-1111-4111-8111-11111111111a")
+                    errors.Add("MangaDex NormalizeId should lower-case a valid id");
+                if (MangaDexService.NormalizeId("/manga/11111111-1111-4111-8111-111111111111") != null)
+                    errors.Add("MangaDex NormalizeId should refuse anything that is not exactly an id");
+                if (!MangaDexService.ShouldSendAuth("https://api.mangadex.org/manga/status") ||
+                    !MangaDexService.ShouldSendAuth(MangaDexService.TokenUrl))
+                    errors.Add("MangaDex ShouldSendAuth should allow the API and sign-in hosts");
+                foreach (string mdBad in new string[]
+                {
+                    "http://api.mangadex.org/",
+                    "https://uploads.mangadex.org/covers/a/b.jpg",
+                    "https://api.mangadex.org.evil.example/",
+                    "https://api.mangadex.org@evil.example/"
+                })
+                {
+                    if (MangaDexService.ShouldSendAuth(mdBad))
+                        errors.Add("MangaDex ShouldSendAuth should refuse " + mdBad);
+                }
+
+                byte[] mdSealed = MangaDexProtection.Protect(Encoding.UTF8.GetBytes("selftest-made-up-value"));
+                if (Encoding.UTF8.GetString(mdSealed).Contains("selftest-made-up-value"))
+                    errors.Add("MangaDex protection should not leave the value readable");
+                if (Encoding.UTF8.GetString(MangaDexProtection.Unprotect(mdSealed)) != "selftest-made-up-value")
+                    errors.Add("MangaDex protection should return the value it was given");
+
+                string mdStore = Path.Combine(mdTempDir, "mangadex-account.dat");
+                List<string> mdCalls = new List<string>();
+                MangaDexTransport mdFake = delegate(string mdMethod, string mdUrl, string mdBearer, string mdForm)
+                {
+                    mdCalls.Add(mdMethod + " " + mdUrl);
+                    MangaDexHttpResult mdReply = new MangaDexHttpResult();
+                    if (mdUrl == MangaDexService.TokenUrl)
+                    {
+                        mdReply.Status = 200;
+                        mdReply.Body = "{\"access_token\":\"selftest-access\",\"refresh_token\":\"selftest-refresh\",\"expires_in\":900}";
+                    }
+                    else
+                    {
+                        mdReply.Status = 429;
+                        mdReply.Body = "{}";
+                    }
+                    return mdReply;
+                };
+                MangaDexService mdService = new MangaDexService(mdStore, mdFake, 0);
+                Dictionary<string, object> mdSignIn = mdService.SignIn(
+                    "selftest-user", "selftest-password", "selftest-client", "selftest-secret");
+                if (!(mdSignIn["ok"] is bool) || !(bool)mdSignIn["ok"])
+                    errors.Add("MangaDex sign-in with a stand-in server should succeed");
+                string mdOnDisk = File.Exists(mdStore) ? File.ReadAllText(mdStore) : "";
+                if (!mdOnDisk.StartsWith("v1:", StringComparison.Ordinal))
+                    errors.Add("MangaDex store should be written in its sealed form");
+                string mdOpened = mdOnDisk.StartsWith("v1:", StringComparison.Ordinal)
+                    ? Encoding.UTF8.GetString(MangaDexProtection.Unprotect(Convert.FromBase64String(mdOnDisk.Substring(3))))
+                    : "";
+                if (!mdOpened.Contains("selftest-refresh") || mdOpened.Contains("selftest-password") || mdOpened.Contains("selftest-user"))
+                    errors.Add("MangaDex store should keep the refresh token and never the password or user name");
+                mdCalls.Clear();
+                Dictionary<string, object> mdLimited = mdService.FetchLibrary();
+                string mdCode = mdLimited.ContainsKey("code") ? Convert.ToString(mdLimited["code"]) : "";
+                if (mdCode != MangaDexService.CodeRateLimited || mdCalls.Count != 1)
+                    errors.Add("MangaDex rate limit should be reported once and never retried");
+                mdService.SignOut();
+                if (File.Exists(mdStore))
+                    errors.Add("MangaDex sign-out should remove the saved sign-in");
+            }
+            catch (Exception ex)
+            {
+                errors.Add("MangaDex Follows self-test threw: " + ex.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(mdTempDir))
+                        Directory.Delete(mdTempDir, true);
+                }
+                catch { }
+            }
+            // </mangadex-selfcheck>
+
             // SYNC-001 Phase 1A/1B/1C offline self-tests
             string syncTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sync-" + Guid.NewGuid().ToString("N"));
             try
@@ -2638,32 +2725,25 @@ namespace TachiMeowmiLauncher
             try
             {
                 string raw = File.ReadAllText(path, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(raw)) return true;
+                if (string.IsNullOrWhiteSpace(raw)) return false;
                 Dictionary<string, object> root = serializer.Deserialize<Dictionary<string, object>>(raw);
                 if (root == null) return false;
 
-                if (root.ContainsKey("hiddenCategoryNames") && root["hiddenCategoryNames"] is System.Collections.IEnumerable && !(root["hiddenCategoryNames"] is string))
+                // The bridge always writes both lists. A partial write is not proof of an empty Vault.
+                foreach (string field in new string[] { "hiddenCategoryNames", "hiddenMangaKeys" })
                 {
-                    foreach (object item in (System.Collections.IEnumerable)root["hiddenCategoryNames"])
+                    object values;
+                    if (!root.TryGetValue(field, out values) || !(values is System.Collections.IList)) return false;
+                    foreach (object item in (System.Collections.IList)values)
                     {
-                        if (item == null) continue;
-                        string name = Convert.ToString(item).Trim();
-                        if (name.Length > 0 && categoryNamesSet.Add(name))
+                        string value = item as string;
+                        if (string.IsNullOrWhiteSpace(value)) return false;
+                        value = value.Trim();
+                        if (field == "hiddenCategoryNames")
                         {
-                            categoryNamesList.Add(name);
+                            if (categoryNamesSet.Add(value)) categoryNamesList.Add(value);
                         }
-                    }
-                }
-                if (root.ContainsKey("hiddenMangaKeys") && root["hiddenMangaKeys"] is System.Collections.IEnumerable && !(root["hiddenMangaKeys"] is string))
-                {
-                    foreach (object item in (System.Collections.IEnumerable)root["hiddenMangaKeys"])
-                    {
-                        if (item == null) continue;
-                        string key = Convert.ToString(item).Trim();
-                        if (key.Length > 0 && mangaKeysSet.Add(key))
-                        {
-                            mangaKeysList.Add(key);
-                        }
+                        else if (mangaKeysSet.Add(value)) mangaKeysList.Add(value);
                     }
                 }
                 return true;
@@ -2746,10 +2826,11 @@ namespace TachiMeowmiLauncher
             List<string> keyList;
             HashSet<string> catSet;
             HashSet<string> keySet;
-            TryLoadHiddenSets(out catList, out keyList, out catSet, out keySet);
+            bool visibilityVerified = TryLoadHiddenSets(out catList, out keyList, out catSet, out keySet);
 
             bool hasPin = !string.IsNullOrEmpty(pinSaltBase64) && !string.IsNullOrEmpty(pinHashBase64);
             Dictionary<string, object> status = new Dictionary<string, object>();
+            status["visibilityVerified"] = visibilityVerified;
             status["enabled"] = enabled;
             status["hasPin"] = hasPin;
             status["isUnlocked"] = enabled && isUnlocked;
@@ -7948,6 +8029,815 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    // <mangadex-follows>
+    // ACCT-003 MangaDex Follows. The web UI cannot ask MangaDex anything itself (MangaDex gives other
+    // sites no cross-origin access), so the launcher makes these few fixed requests for it. This is
+    // not a general relay: the only addresses ever contacted are the ones built in this class, and
+    // nothing is ever changed on the MangaDex account. The web UI never sees a token.
+    class MangaDexHttpResult
+    {
+        public int Status;
+        public string Body = "";
+        public string RetryAfter = "";
+    }
+
+    /// <summary>Sends one request. bearerToken and formBody are null when not used.</summary>
+    delegate MangaDexHttpResult MangaDexTransport(string method, string url, string bearerToken, string formBody);
+
+    class MangaDexRelayException : Exception
+    {
+        public readonly string Code;
+        public readonly int UpstreamStatus;
+        public readonly long RetryAtEpochSeconds;
+
+        public MangaDexRelayException(string code, int upstreamStatus, long retryAtEpochSeconds)
+            : base(code)
+        {
+            Code = code;
+            UpstreamStatus = upstreamStatus;
+            RetryAtEpochSeconds = retryAtEpochSeconds;
+        }
+    }
+
+    class MangaDexService
+    {
+        public const string ApiBase = "https://api.mangadex.org";
+        public const string TokenUrl = "https://auth.mangadex.org/realms/mangadex/protocol/openid-connect/token";
+        public const int DefaultRequestGapMs = 350;
+
+        public const string CodeSignInRequired = "SIGN_IN_REQUIRED";
+        public const string CodeInvalidCredentials = "INVALID_CREDENTIALS";
+        public const string CodeRateLimited = "RATE_LIMITED";
+        public const string CodeServerError = "SERVER_ERROR";
+        public const string CodeBadResponse = "BAD_RESPONSE";
+        public const string CodeNetwork = "NETWORK";
+        public const string CodeStoreFailed = "STORE_FAILED";
+
+        private const int PageSize = 100;
+        private const int MaxCollectionWindow = 10000;
+        private const int DefaultTokenLifetimeSeconds = 900;
+        private const int ExpiryMarginSeconds = 30;
+        private const string StorePrefix = "v1:";
+        private const string CoverArt = "cover_art";
+        private static readonly string[] ContentRatings = new string[] { "safe", "suggestive", "erotica", "pornographic" };
+        private static readonly Regex IdPattern = new Regex(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            RegexOptions.CultureInvariant);
+
+        private readonly object gate = new object();
+        private readonly string storePath;
+        private readonly MangaDexTransport transport;
+        private readonly int requestGapMs;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private string accessToken = "";
+        private DateTime accessTokenExpiresUtc = DateTime.MinValue;
+        private DateTime lastRequestUtc = DateTime.MinValue;
+
+        public MangaDexService(string storePath, MangaDexTransport transport, int requestGapMs)
+        {
+            this.storePath = storePath;
+            this.transport = transport;
+            this.requestGapMs = requestGapMs < 0 ? 0 : requestGapMs;
+            this.serializer.MaxJsonLength = 16 * 1024 * 1024;
+        }
+
+        // ---- What the web UI can ask for -----------------------------------------------------
+
+        public Dictionary<string, object> GetStatus()
+        {
+            lock (gate)
+            {
+                Dictionary<string, object> result = new Dictionary<string, object>();
+                try
+                {
+                    Dictionary<string, string> saved = LoadSaved();
+                    result["ok"] = true;
+                    result["signedIn"] = saved != null && Get(saved, "refreshToken").Length > 0;
+                    result["clientSaved"] = saved != null;
+                }
+                catch (Exception ex)
+                {
+                    return Failure(ex);
+                }
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// Signs in once with the account password and the user's own personal client. Only the
+        /// refresh token and the client id and secret are saved; the password is not kept anywhere.
+        /// When the client id and secret are left empty, the saved ones are used.
+        /// </summary>
+        public Dictionary<string, object> SignIn(string username, string password, string clientId, string clientSecret)
+        {
+            lock (gate)
+            {
+                try
+                {
+                    string user = (username ?? "").Trim();
+                    string id = (clientId ?? "").Trim();
+                    string secret = (clientSecret ?? "").Trim();
+                    string pass = password ?? "";
+                    if (id.Length == 0 && secret.Length == 0)
+                    {
+                        Dictionary<string, string> saved = LoadSaved();
+                        if (saved != null)
+                        {
+                            id = Get(saved, "clientId");
+                            secret = Get(saved, "clientSecret");
+                        }
+                    }
+                    if (user.Length == 0 || pass.Length == 0 || id.Length == 0 || secret.Length == 0)
+                    {
+                        throw new MangaDexRelayException(CodeInvalidCredentials, 0, 0);
+                    }
+
+                    MangaDexHttpResult response = Send("POST", TokenUrl, null, Form(
+                        "grant_type", "password",
+                        "username", user,
+                        "password", pass,
+                        "client_id", id,
+                        "client_secret", secret));
+                    if (response.Status == 400 || response.Status == 401)
+                    {
+                        throw new MangaDexRelayException(CodeInvalidCredentials, response.Status, 0);
+                    }
+                    if (response.Status < 200 || response.Status > 299) throw ErrorFor(response);
+
+                    Dictionary<string, object> reply = ParseObject(response.Body);
+                    string newAccess = Str(reply, "access_token");
+                    string newRefresh = Str(reply, "refresh_token");
+                    if (newAccess.Length == 0 || newRefresh.Length == 0)
+                    {
+                        throw new MangaDexRelayException(CodeBadResponse, response.Status, 0);
+                    }
+
+                    Dictionary<string, string> toSave = new Dictionary<string, string>();
+                    toSave["clientId"] = id;
+                    toSave["clientSecret"] = secret;
+                    toSave["refreshToken"] = newRefresh;
+                    Save(toSave);
+                    RememberAccessToken(newAccess, Int(reply, "expires_in", DefaultTokenLifetimeSeconds));
+
+                    Dictionary<string, object> result = new Dictionary<string, object>();
+                    result["ok"] = true;
+                    result["signedIn"] = true;
+                    result["clientSaved"] = true;
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    return Failure(ex);
+                }
+            }
+        }
+
+        /// <summary>Forgets the saved sign-in on this PC. Nothing changes on the MangaDex account.</summary>
+        public Dictionary<string, object> SignOut()
+        {
+            lock (gate)
+            {
+                accessToken = "";
+                accessTokenExpiresUtc = DateTime.MinValue;
+                try
+                {
+                    if (File.Exists(storePath)) File.Delete(storePath);
+                }
+                catch (Exception ex)
+                {
+                    return Failure(new MangaDexRelayException(CodeStoreFailed, 0, 0), ex);
+                }
+                Dictionary<string, object> result = new Dictionary<string, object>();
+                result["ok"] = true;
+                result["signedIn"] = false;
+                result["clientSaved"] = false;
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// Everything the account follows, every reading status, and the name and cover of titles
+        /// that only have a status. The web UI merges the three lists and decides what to show.
+        /// </summary>
+        public Dictionary<string, object> FetchLibrary()
+        {
+            lock (gate)
+            {
+                try
+                {
+                    List<object> follows = FetchFollows();
+                    Dictionary<string, object> statuses = FetchStatuses();
+
+                    HashSet<string> known = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (object item in follows)
+                    {
+                        known.Add((string)((Dictionary<string, object>)item)["id"]);
+                    }
+                    List<string> missing = new List<string>();
+                    foreach (string rawId in statuses.Keys)
+                    {
+                        string id = NormalizeId(rawId);
+                        if (id != null && !known.Contains(id) && !missing.Contains(id)) missing.Add(id);
+                    }
+                    List<object> details = FetchDetails(missing);
+
+                    Dictionary<string, object> result = new Dictionary<string, object>();
+                    result["ok"] = true;
+                    result["follows"] = follows;
+                    result["statuses"] = statuses;
+                    result["details"] = details;
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    return Failure(ex);
+                }
+            }
+        }
+
+        // ---- Rules that can be checked without a network ---------------------------------------
+
+        /// <summary>The ID in lower case, or null when the value is not exactly a MangaDex ID.</summary>
+        public static string NormalizeId(string value)
+        {
+            if (value == null || !IdPattern.IsMatch(value)) return null;
+            return value.ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// True only for https requests to MangaDex's API and sign-in hosts. The account token must
+        /// never go to the image hosts or to any other site, so every request is checked against this.
+        /// </summary>
+        public static bool ShouldSendAuth(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            Uri parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed)) return false;
+            if (!string.Equals(parsed.Scheme, "https", StringComparison.Ordinal)) return false;
+            if (!string.IsNullOrEmpty(parsed.UserInfo)) return false;
+            if (!parsed.IsDefaultPort) return false;
+            if (url.IndexOf('\\') >= 0) return false;
+            return string.Equals(parsed.Host, "api.mangadex.org", StringComparison.Ordinal) ||
+                   string.Equals(parsed.Host, "auth.mangadex.org", StringComparison.Ordinal);
+        }
+
+        // ---- Requests ------------------------------------------------------------------------
+
+        private List<object> FetchFollows()
+        {
+            List<object> titles = new List<object>();
+            int offset = 0;
+            while (offset < MaxCollectionWindow)
+            {
+                string url = ApiBase + "/user/follows/manga?limit=" + PageSize + "&offset=" + offset +
+                             "&" + Param("includes[]", CoverArt);
+                Dictionary<string, object> reply = ParseObject(AuthorizedGet(url));
+                List<object> page = List(reply, "data");
+                if (page.Count == 0) break;
+                foreach (object element in page)
+                {
+                    Dictionary<string, object> title = ParseTitle(element);
+                    if (title != null) titles.Add(title);
+                }
+                // Advance by what actually arrived, never by what was asked for.
+                offset += page.Count;
+                int total = Int(reply, "total", -1);
+                if (total < 0 || offset >= total) break;
+            }
+            return titles;
+        }
+
+        private Dictionary<string, object> FetchStatuses()
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            Dictionary<string, object> reply = ParseObject(AuthorizedGet(ApiBase + "/manga/status"));
+            object raw;
+            // MangaDex sends an empty list instead of an empty object when the account has no statuses.
+            if (!reply.TryGetValue("statuses", out raw)) return result;
+            Dictionary<string, object> statuses = raw as Dictionary<string, object>;
+            if (statuses == null) return result;
+            foreach (KeyValuePair<string, object> pair in statuses)
+            {
+                string id = NormalizeId(pair.Key);
+                string value = pair.Value as string;
+                if (id != null && value != null) result[id] = value;
+            }
+            return result;
+        }
+
+        private List<object> FetchDetails(List<string> ids)
+        {
+            List<object> titles = new List<object>();
+            for (int start = 0; start < ids.Count; start += PageSize)
+            {
+                StringBuilder query = new StringBuilder();
+                query.Append("limit=").Append(PageSize);
+                query.Append('&').Append(Param("includes[]", CoverArt));
+                // The API leaves adult titles out unless every rating is asked for by name.
+                foreach (string rating in ContentRatings)
+                {
+                    query.Append('&').Append(Param("contentRating[]", rating));
+                }
+                int end = Math.Min(ids.Count, start + PageSize);
+                for (int i = start; i < end; i++)
+                {
+                    query.Append('&').Append(Param("ids[]", ids[i]));
+                }
+                Dictionary<string, object> reply = ParseObject(AuthorizedGet(ApiBase + "/manga?" + query));
+                foreach (object element in List(reply, "data"))
+                {
+                    Dictionary<string, object> title = ParseTitle(element);
+                    if (title != null) titles.Add(title);
+                }
+            }
+            return titles;
+        }
+
+        private string AuthorizedGet(string url)
+        {
+            MangaDexHttpResult response = Send("GET", url, CurrentAccessToken(false), null);
+            if (response.Status == 401)
+            {
+                // The token ran out early: get one new token and try exactly once more.
+                response = Send("GET", url, CurrentAccessToken(true), null);
+                if (response.Status == 401)
+                {
+                    ForgetSession();
+                    throw new MangaDexRelayException(CodeSignInRequired, 401, 0);
+                }
+            }
+            if (response.Status < 200 || response.Status > 299) throw ErrorFor(response);
+            return response.Body;
+        }
+
+        private string CurrentAccessToken(bool forceRefresh)
+        {
+            if (!forceRefresh && accessToken.Length > 0 &&
+                DateTime.UtcNow < accessTokenExpiresUtc.AddSeconds(-ExpiryMarginSeconds))
+            {
+                return accessToken;
+            }
+
+            Dictionary<string, string> saved = LoadSaved();
+            string refreshToken = saved == null ? "" : Get(saved, "refreshToken");
+            if (refreshToken.Length == 0) throw new MangaDexRelayException(CodeSignInRequired, 0, 0);
+
+            MangaDexHttpResult response = Send("POST", TokenUrl, null, Form(
+                "grant_type", "refresh_token",
+                "refresh_token", refreshToken,
+                "client_id", Get(saved, "clientId"),
+                "client_secret", Get(saved, "clientSecret")));
+            if (response.Status == 400 || response.Status == 401)
+            {
+                ForgetSession();
+                throw new MangaDexRelayException(CodeSignInRequired, response.Status, 0);
+            }
+            if (response.Status < 200 || response.Status > 299) throw ErrorFor(response);
+
+            Dictionary<string, object> reply = ParseObject(response.Body);
+            string newAccess = Str(reply, "access_token");
+            if (newAccess.Length == 0) throw new MangaDexRelayException(CodeBadResponse, response.Status, 0);
+            // The sign-in service may hand out a replacement refresh token; keep the newest one.
+            string newRefresh = Str(reply, "refresh_token");
+            if (newRefresh.Length > 0 && !string.Equals(newRefresh, refreshToken, StringComparison.Ordinal))
+            {
+                saved["refreshToken"] = newRefresh;
+                Save(saved);
+            }
+            RememberAccessToken(newAccess, Int(reply, "expires_in", DefaultTokenLifetimeSeconds));
+            return newAccess;
+        }
+
+        /// <summary>Sends one request, keeping a small gap after the previous one.</summary>
+        private MangaDexHttpResult Send(string method, string url, string bearerToken, string formBody)
+        {
+            // The token and the sign-in details never leave for an address that is not MangaDex's.
+            if (!ShouldSendAuth(url))
+            {
+                throw new MangaDexRelayException(CodeBadResponse, 0, 0);
+            }
+            if (lastRequestUtc != DateTime.MinValue)
+            {
+                double waitMs = requestGapMs - (DateTime.UtcNow - lastRequestUtc).TotalMilliseconds;
+                if (waitMs > 0) Thread.Sleep((int)Math.Ceiling(waitMs));
+            }
+            lastRequestUtc = DateTime.UtcNow;
+
+            MangaDexHttpResult response;
+            try
+            {
+                response = transport(method, url, bearerToken, formBody);
+            }
+            catch (MangaDexRelayException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                throw new MangaDexRelayException(CodeNetwork, 0, 0);
+            }
+            if (response == null) throw new MangaDexRelayException(CodeNetwork, 0, 0);
+            return response;
+        }
+
+        /// <summary>A 429 is reported, never retried here: MangaDex blocks apps that keep asking.</summary>
+        private static MangaDexRelayException ErrorFor(MangaDexHttpResult response)
+        {
+            if (response.Status != 429) return new MangaDexRelayException(CodeServerError, response.Status, 0);
+            long retryAt;
+            if (!long.TryParse((response.RetryAfter ?? "").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out retryAt))
+            {
+                retryAt = 0;
+            }
+            return new MangaDexRelayException(CodeRateLimited, 429, retryAt);
+        }
+
+        private void RememberAccessToken(string token, int expiresInSeconds)
+        {
+            accessToken = token;
+            accessTokenExpiresUtc = DateTime.UtcNow.AddSeconds(Math.Max(0, expiresInSeconds));
+        }
+
+        /// <summary>Ends the session but keeps the client id and secret, so signing in again is short.</summary>
+        private void ForgetSession()
+        {
+            accessToken = "";
+            accessTokenExpiresUtc = DateTime.MinValue;
+            Dictionary<string, string> saved = LoadSaved();
+            if (saved == null) return;
+            saved.Remove("refreshToken");
+            Save(saved);
+        }
+
+        // ---- Reading MangaDex's replies -----------------------------------------------------------
+
+        private Dictionary<string, object> ParseTitle(object element)
+        {
+            Dictionary<string, object> item = element as Dictionary<string, object>;
+            if (item == null) return null;
+            string id = NormalizeId(Str(item, "id"));
+            if (id == null) return null;
+
+            Dictionary<string, object> attributes = Obj(item, "attributes");
+            Dictionary<string, object> titles = attributes == null ? null : Obj(attributes, "title");
+            string title = titles == null ? "" : Str(titles, "en");
+            if (title.Length == 0 && titles != null)
+            {
+                foreach (object value in titles.Values)
+                {
+                    string text = value as string;
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        title = text;
+                        break;
+                    }
+                }
+            }
+
+            object coverFileName = null;
+            foreach (object rel in List(item, "relationships"))
+            {
+                Dictionary<string, object> relationship = rel as Dictionary<string, object>;
+                if (relationship == null || Str(relationship, "type") != CoverArt) continue;
+                Dictionary<string, object> coverAttributes = Obj(relationship, "attributes");
+                string fileName = coverAttributes == null ? "" : Str(coverAttributes, "fileName");
+                if (fileName.Length > 0) coverFileName = fileName;
+                break;
+            }
+
+            List<object> languages = new List<object>();
+            if (attributes != null)
+            {
+                foreach (object language in List(attributes, "availableTranslatedLanguages"))
+                {
+                    string code = language as string;
+                    if (code != null) languages.Add(code);
+                }
+            }
+
+            string rating = attributes == null ? "" : Str(attributes, "contentRating");
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["id"] = id;
+            result["title"] = title;
+            result["coverFileName"] = coverFileName;
+            result["contentRating"] = rating.Length > 0 ? (object)rating : null;
+            result["languages"] = languages;
+            return result;
+        }
+
+        private Dictionary<string, object> ParseObject(string body)
+        {
+            Dictionary<string, object> parsed = null;
+            try
+            {
+                parsed = serializer.DeserializeObject(body ?? "") as Dictionary<string, object>;
+            }
+            catch (Exception)
+            {
+                parsed = null;
+            }
+            if (parsed == null) throw new MangaDexRelayException(CodeBadResponse, 0, 0);
+            return parsed;
+        }
+
+        private static string Str(Dictionary<string, object> source, string key)
+        {
+            object value;
+            if (source == null || !source.TryGetValue(key, out value)) return "";
+            string text = value as string;
+            return text ?? "";
+        }
+
+        private static int Int(Dictionary<string, object> source, string key, int fallback)
+        {
+            object value;
+            if (source == null || !source.TryGetValue(key, out value) || value == null) return fallback;
+            try
+            {
+                if (value is int) return (int)value;
+                if (value is long) return (int)Math.Min(int.MaxValue, Math.Max(int.MinValue, (long)value));
+                if (value is decimal || value is double) return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            }
+            catch (Exception)
+            {
+                return fallback;
+            }
+            return fallback;
+        }
+
+        private static Dictionary<string, object> Obj(Dictionary<string, object> source, string key)
+        {
+            object value;
+            if (source == null || !source.TryGetValue(key, out value)) return null;
+            return value as Dictionary<string, object>;
+        }
+
+        private static List<object> List(Dictionary<string, object> source, string key)
+        {
+            List<object> result = new List<object>();
+            object value;
+            if (source == null || !source.TryGetValue(key, out value)) return result;
+            System.Collections.IEnumerable items = value as System.Collections.IEnumerable;
+            if (items == null || value is string || value is Dictionary<string, object>) return result;
+            foreach (object item in items) result.Add(item);
+            return result;
+        }
+
+        private static string Get(Dictionary<string, string> source, string key)
+        {
+            string value;
+            return source != null && source.TryGetValue(key, out value) && value != null ? value : "";
+        }
+
+        /// <summary>One query piece with the name and value percent-encoded, square brackets included.</summary>
+        private static string Param(string name, string value)
+        {
+            return Uri.EscapeDataString(name) + "=" + Uri.EscapeDataString(value);
+        }
+
+        private static string Form(params string[] pairs)
+        {
+            StringBuilder form = new StringBuilder();
+            for (int i = 0; i + 1 < pairs.Length; i += 2)
+            {
+                if (form.Length > 0) form.Append('&');
+                form.Append(Uri.EscapeDataString(pairs[i])).Append('=').Append(Uri.EscapeDataString(pairs[i + 1]));
+            }
+            return form.ToString();
+        }
+
+        /// <summary>
+        /// Turns anything that went wrong into a short code for the web UI. The server's own text and
+        /// the exception text are never passed on, so nothing private can reach the screen or a log.
+        /// </summary>
+        private static Dictionary<string, object> Failure(Exception error)
+        {
+            return Failure(error, null);
+        }
+
+        private static Dictionary<string, object> Failure(Exception error, Exception cause)
+        {
+            MangaDexRelayException known = error as MangaDexRelayException;
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            result["ok"] = false;
+            result["code"] = known != null ? known.Code : CodeBadResponse;
+            if (known != null && known.UpstreamStatus > 0) result["upstreamStatus"] = known.UpstreamStatus;
+            if (known != null && known.RetryAtEpochSeconds > 0) result["retryAt"] = known.RetryAtEpochSeconds;
+            return result;
+        }
+
+        // ---- The saved sign-in ---------------------------------------------------------------------
+        // Kept in one small file that Windows encrypts for this Windows user only (the same protection
+        // browsers use for saved passwords). Copying the file to another PC or user makes it unreadable.
+
+        private Dictionary<string, string> LoadSaved()
+        {
+            string text;
+            try
+            {
+                if (!File.Exists(storePath)) return null;
+                text = File.ReadAllText(storePath, Encoding.UTF8).Trim();
+            }
+            catch (Exception)
+            {
+                throw new MangaDexRelayException(CodeStoreFailed, 0, 0);
+            }
+            if (!text.StartsWith(StorePrefix, StringComparison.Ordinal)) return null;
+            try
+            {
+                byte[] sealedBytes = Convert.FromBase64String(text.Substring(StorePrefix.Length));
+                byte[] plain = MangaDexProtection.Unprotect(sealedBytes);
+                Dictionary<string, object> parsed =
+                    serializer.DeserializeObject(Encoding.UTF8.GetString(plain)) as Dictionary<string, object>;
+                Array.Clear(plain, 0, plain.Length);
+                if (parsed == null) return null;
+                Dictionary<string, string> saved = new Dictionary<string, string>();
+                foreach (string key in new string[] { "clientId", "clientSecret", "refreshToken" })
+                {
+                    string value = Str(parsed, key);
+                    if (value.Length > 0) saved[key] = value;
+                }
+                // Without both client values nothing here can be used to sign in.
+                if (Get(saved, "clientId").Length == 0 || Get(saved, "clientSecret").Length == 0) return null;
+                return saved;
+            }
+            catch (Exception)
+            {
+                // Damaged, tampered with, or written for another Windows user: treat as signed out.
+                return null;
+            }
+        }
+
+        private void Save(Dictionary<string, string> saved)
+        {
+            try
+            {
+                Dictionary<string, object> plainObject = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, string> pair in saved) plainObject[pair.Key] = pair.Value;
+                byte[] plain = Encoding.UTF8.GetBytes(serializer.Serialize(plainObject));
+                byte[] sealedBytes = MangaDexProtection.Protect(plain);
+                Array.Clear(plain, 0, plain.Length);
+
+                string dir = Path.GetDirectoryName(storePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string temp = storePath + ".tmp";
+                File.WriteAllText(temp, StorePrefix + Convert.ToBase64String(sealedBytes), new UTF8Encoding(false));
+                if (File.Exists(storePath)) File.Delete(storePath);
+                File.Move(temp, storePath);
+            }
+            catch (Exception)
+            {
+                throw new MangaDexRelayException(CodeStoreFailed, 0, 0);
+            }
+        }
+
+        // ---- The real network connection -----------------------------------------------------------
+
+        /// <summary>
+        /// A plain connection used for nothing else. Redirects are not followed, so the account token
+        /// can never be carried to another address by one.
+        /// </summary>
+        public static MangaDexTransport CreateWebTransport(string userAgent)
+        {
+            return delegate(string method, string url, string bearerToken, string formBody)
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.AllowAutoRedirect = false;
+                req.UserAgent = userAgent;
+                req.Accept = "application/json";
+                req.Timeout = 30000;
+                req.ReadWriteTimeout = 60000;
+                if (!string.IsNullOrEmpty(bearerToken))
+                {
+                    req.Headers["Authorization"] = "Bearer " + bearerToken;
+                }
+                if (formBody != null)
+                {
+                    byte[] formBytes = Encoding.UTF8.GetBytes(formBody);
+                    req.ContentType = "application/x-www-form-urlencoded";
+                    req.ContentLength = formBytes.Length;
+                    using (Stream reqStream = req.GetRequestStream())
+                    {
+                        reqStream.Write(formBytes, 0, formBytes.Length);
+                    }
+                }
+
+                HttpWebResponse resp;
+                try
+                {
+                    resp = (HttpWebResponse)req.GetResponse();
+                }
+                catch (WebException wex)
+                {
+                    resp = wex.Response as HttpWebResponse;
+                    if (resp == null) throw;
+                }
+
+                using (resp)
+                {
+                    MangaDexHttpResult result = new MangaDexHttpResult();
+                    result.Status = (int)resp.StatusCode;
+                    result.RetryAfter = resp.Headers["X-RateLimit-Retry-After"] ?? "";
+                    using (Stream body = resp.GetResponseStream())
+                    {
+                        if (body != null)
+                        {
+                            using (StreamReader reader = new StreamReader(body, Encoding.UTF8))
+                            {
+                                result.Body = reader.ReadToEnd();
+                            }
+                        }
+                    }
+                    return result;
+                }
+            };
+        }
+    }
+
+    /// <summary>
+    /// Windows' own per-user data protection, called directly so the launcher needs no extra library.
+    /// What Protect returns can only be opened again by the same Windows user on the same PC.
+    /// </summary>
+    static class MangaDexProtection
+    {
+        private const int UiForbidden = 0x1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DataBlob
+        {
+            public int Size;
+            public IntPtr Data;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptProtectData(
+            ref DataBlob dataIn,
+            string description,
+            IntPtr optionalEntropy,
+            IntPtr reserved,
+            IntPtr promptStruct,
+            int flags,
+            out DataBlob dataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptUnprotectData(
+            ref DataBlob dataIn,
+            IntPtr description,
+            IntPtr optionalEntropy,
+            IntPtr reserved,
+            IntPtr promptStruct,
+            int flags,
+            out DataBlob dataOut);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static byte[] Protect(byte[] plain)
+        {
+            return Transform(plain, true);
+        }
+
+        public static byte[] Unprotect(byte[] sealedBytes)
+        {
+            return Transform(sealedBytes, false);
+        }
+
+        private static byte[] Transform(byte[] input, bool protect)
+        {
+            if (input == null || input.Length == 0) throw new ArgumentException("Nothing to transform.");
+            DataBlob blobIn = new DataBlob();
+            DataBlob blobOut = new DataBlob();
+            GCHandle pinned = GCHandle.Alloc(input, GCHandleType.Pinned);
+            try
+            {
+                blobIn.Size = input.Length;
+                blobIn.Data = pinned.AddrOfPinnedObject();
+                bool ok = protect
+                    ? CryptProtectData(ref blobIn, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out blobOut)
+                    : CryptUnprotectData(ref blobIn, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out blobOut);
+                if (!ok || blobOut.Data == IntPtr.Zero)
+                {
+                    throw new CryptographicException("Windows could not " + (protect ? "protect" : "open") + " the data.");
+                }
+                byte[] output = new byte[blobOut.Size];
+                Marshal.Copy(blobOut.Data, output, 0, blobOut.Size);
+                return output;
+            }
+            finally
+            {
+                pinned.Free();
+                if (blobOut.Data != IntPtr.Zero)
+                {
+                    LocalFree(blobOut.Data);
+                }
+            }
+        }
+    }
+    // </mangadex-follows>
+
     class SyncHttpServer : IDisposable
     {
         private static readonly string[] AllowedOrigins = new string[]
@@ -7965,6 +8855,7 @@ namespace TachiMeowmiLauncher
         private readonly VaultService vaultService;
         private readonly SynopsisService synopsisService;
         private readonly PanelBookmarkStore bookmarkStore;
+        private readonly MangaDexService mangaDexService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private HttpListener listener;
         private Thread acceptThread;
@@ -7985,6 +8876,11 @@ namespace TachiMeowmiLauncher
             this.vaultService = (syncService != null && syncService.Vault != null) ? syncService.Vault : new VaultService();
             this.synopsisService = new SynopsisService();
             this.bookmarkStore = new PanelBookmarkStore();
+            // MangaDex asks apps to name themselves honestly, so this is not a browser-like identity.
+            this.mangaDexService = new MangaDexService(
+                Path.Combine(BridgeHelper.GetRootDataDir(), "mangadex-account.dat"),
+                MangaDexService.CreateWebTransport("TachiMeowmi/" + Program.AppVersion + " (Windows manga reader)"),
+                MangaDexService.DefaultRequestGapMs);
             this.serializer.MaxJsonLength = 8 * 1024 * 1024;
         }
 
@@ -8330,11 +9226,21 @@ namespace TachiMeowmiLauncher
                 return;
             }
 
+            // ACCT-003 MangaDex Follows. Reached only after the origin and token checks above.
+            if (path.StartsWith("/mangadex/", StringComparison.Ordinal))
+            {
+                HandleMangaDex(req, resp, method, path);
+                return;
+            }
+
             if (method == "GET" && path == "/vault/status")
             {
                 Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["ok"] = true;
-                payload["vault"] = vaultService.GetStatus();
+                Dictionary<string, object> status = vaultService.GetStatus();
+                bool verified = (bool)status["visibilityVerified"];
+                payload["ok"] = verified;
+                if (verified) payload["vault"] = status;
+                else payload["error"] = "Could not verify Vault visibility. Retry after sync.";
                 WriteJson(resp, 200, payload);
                 return;
             }
@@ -8877,6 +9783,55 @@ namespace TachiMeowmiLauncher
             }
 
             WriteError(resp, 404, "NOT_FOUND", "Endpoint not found.");
+        }
+
+        /// <summary>
+        /// The four MangaDex Follows routes. Every reply is a short fixed shape: on failure a code and
+        /// at most two numbers, never MangaDex's own text, a token, or anything the user typed.
+        /// </summary>
+        private void HandleMangaDex(HttpListenerRequest req, HttpListenerResponse resp, string method, string path)
+        {
+            Dictionary<string, object> payload;
+            if (method == "GET" && path == "/mangadex/status")
+            {
+                payload = mangaDexService.GetStatus();
+            }
+            else if (method == "GET" && path == "/mangadex/library")
+            {
+                payload = mangaDexService.FetchLibrary();
+            }
+            else if (method == "POST" && path == "/mangadex/sign-out")
+            {
+                payload = mangaDexService.SignOut();
+            }
+            else if (method == "POST" && path == "/mangadex/sign-in")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                payload = mangaDexService.SignIn(
+                    MangaDexBodyText(body, "username"),
+                    MangaDexBodyText(body, "password"),
+                    MangaDexBodyText(body, "clientId"),
+                    MangaDexBodyText(body, "clientSecret"));
+            }
+            else
+            {
+                WriteError(resp, 404, "NOT_FOUND", "Endpoint not found.");
+                return;
+            }
+            WriteJson(resp, 200, payload);
+        }
+
+        private static string MangaDexBodyText(Dictionary<string, object> body, string key)
+        {
+            object value;
+            if (body == null || !body.TryGetValue(key, out value)) return "";
+            string text = value as string;
+            return text ?? "";
         }
 
         private static Dictionary<string, string> ParseQueryString(string query)

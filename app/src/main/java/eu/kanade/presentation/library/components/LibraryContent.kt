@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
@@ -23,7 +24,9 @@ import kotlinx.coroutines.launch
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.model.LibraryDisplayMode
 import tachiyomi.domain.library.model.LibraryManga
+import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.PullRefresh
+import tachiyomi.presentation.core.screens.EmptyScreen
 import kotlin.time.Duration.Companion.seconds
 
 @Composable
@@ -56,6 +59,18 @@ fun LibraryContent(
             end = contentPadding.calculateEndPadding(LocalLayoutDirection.current),
         ),
     ) {
+        headerContent?.invoke()
+        if (categories.isEmpty()) {
+            if (!searchQuery.isNullOrBlank()) {
+                GlobalSearchItem(searchQuery, onGlobalSearchClicked, Modifier.fillMaxWidth())
+            }
+            EmptyScreen(
+                stringRes = MR.strings.no_results_found,
+                modifier = Modifier.weight(1f).padding(bottom = contentPadding.calculateBottomPadding()),
+            )
+            return@Column
+        }
+
         val pagerState = rememberPagerState(currentPage) { categories.size }
 
         val scope = rememberCoroutineScope()
@@ -63,7 +78,7 @@ fun LibraryContent(
 
         var lastSyncedPage by remember { mutableIntStateOf(currentPage) }
         LaunchedEffect(currentPage, categories.size) {
-            if (categories.isNotEmpty() && currentPage != lastSyncedPage) {
+            if (currentPage != lastSyncedPage) {
                 val target = currentPage.coerceIn(0, categories.lastIndex)
                 lastSyncedPage = target
                 if (pagerState.currentPage != target) {
@@ -72,9 +87,7 @@ fun LibraryContent(
             }
         }
 
-        headerContent?.invoke()
-
-        if (showPageTabs && categories.isNotEmpty() && (categories.size > 1 || !categories.first().isSystemCategory)) {
+        if (showPageTabs && (categories.size > 1 || !categories.first().isSystemCategory)) {
             LaunchedEffect(categories) {
                 if (categories.size <= pagerState.currentPage) {
                     pagerState.scrollToPage(categories.size - 1)

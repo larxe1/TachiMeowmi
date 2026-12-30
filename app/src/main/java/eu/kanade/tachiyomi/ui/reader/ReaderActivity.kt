@@ -34,6 +34,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -54,8 +55,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import app.tachimeowmi.ui.reader.MeowmiAutoScrollBar
 import app.tachimeowmi.ui.reader.MeowmiChapterDrawer
+import app.tachimeowmi.ui.reader.MeowmiPagePicker
 import app.tachimeowmi.ui.reader.MeowmiPanelBookmarksSheet
 import app.tachimeowmi.ui.reader.MeowmiQuickControlsSheet
+import app.tachimeowmi.ui.reader.ReaderBoundaryButton
+import app.tachimeowmi.ui.reader.ReaderPosition
+import app.tachimeowmi.ui.reader.ReaderVision
+import app.tachimeowmi.ui.reader.VisionReturn
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.google.android.material.transition.platform.MaterialContainerTransform
 import com.hippo.unifile.UniFile
@@ -309,6 +315,8 @@ class ReaderActivity : BaseActivity() {
         val navigationModeWebtoon by readerPreferences.navigationModeWebtoon.collectAsState()
         val fullscreen by readerPreferences.fullscreen.collectAsState()
         val drawUnderCutout by readerPreferences.drawUnderCutout.collectAsState()
+        val globalIncognito by preferences.incognitoMode.collectAsState()
+        val incognito = globalIncognito || viewModel.isIncognito
         val density = LocalDensity.current
 
         val isPagerMode = ReadingMode.isPagerType(viewModel.getMangaReadingMode())
@@ -316,6 +324,11 @@ class ReaderActivity : BaseActivity() {
         val dualPageSplit = if (isPagerMode) dualPageSplitPaged else dualPageSplitWebtoon
         val navigationMode = if (isPagerMode) navigationModePager else navigationModeWebtoon
         val showCutoutToggle = remember(fullscreen) { hasDisplayCutout() && fullscreen }
+        val page = state.currentChapter?.pages?.getOrNull(state.currentPage - 1)
+        val webtoon = state.viewer as? WebtoonViewer
+        val vision = remember(viewModel.mangaId, incognito) { ReaderVision() }
+        val (adaptiveProfile, skip) = vision.observe(state.viewerChapters, page, state.menuVisible, webtoon != null)
+        SideEffect { webtoon?.setAdaptiveProfile(page, adaptiveProfile) }
 
         val settingsviewModel = remember {
             ReaderSettingsViewModel(
@@ -357,7 +370,7 @@ class ReaderActivity : BaseActivity() {
                 }
                 val deltaSec = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
                 lastFrameNanos = frameNanos
-                fractionalPx += basePxPerSecond * state.autoScrollSpeed * deltaSec
+                fractionalPx += basePxPerSecond * state.autoScrollSpeed * webtoonViewer.adaptiveSpeed() * deltaSec
                 val wholePx = fractionalPx.toInt()
                 if (wholePx <= 0) {
                     continue
@@ -397,10 +410,43 @@ class ReaderActivity : BaseActivity() {
 
             AppBars(state = state)
 
+            if (state.menuVisible && page != null && !state.isLoadingAdjacentChapter) {
+                val currentId = page.chapter.chapter.id
+                val origin = vision.returnTo?.originAt(currentId, page.index)
+                ReaderBoundaryButton(
+                    skip = skip,
+                    origin = origin,
+                    modifier = Modifier.align(Alignment.Center),
+                    onJump = jump@{
+                        val active = viewModel.state.value
+                        if (active.currentChapter !== page.chapter || active.currentPage != page.number) return@jump
+                        if (active.viewer == null) return@jump
+                        val targetId = origin?.chapterId ?: skip?.chapterId ?: return@jump
+                        val targetPage = origin?.page ?: skip?.page ?: return@jump
+                        val position = webtoon?.readingPosition()?.takeIf {
+                            it.page == page.index && it.matches(currentId, active.totalPages)
+                        } ?: ReaderPosition(currentId, page.index, active.totalPages)
+                        viewModel.setAutoScrollPaused(true)
+                        val nextReturn = if (origin == null) VisionReturn(targetId, targetPage, position) else null
+                        val accepted = viewModel.loadChapterById(
+                            chapterId = targetId,
+                            initialPageIndex = targetPage,
+                            originalPageCount = origin?.pageCount ?: -1,
+                            originalFraction = origin?.fraction ?: 0f,
+                            onPositioned = { vision.returnTo = nextReturn },
+                        )
+                        if (accepted) hideMenu()
+                    },
+                )
+            }
+
             if (state.isAutoScrollActive) {
                 MeowmiAutoScrollBar(
                     isPaused = state.isAutoScrollPaused,
                     speedMultiplier = state.autoScrollSpeed,
+                    sleepMinutes = state.sleepMinutes,
+                    sleepRemaining = state.sleepRemaining,
+                    onSleepChange = viewModel::setSleepTimer,
                     onTogglePause = {
                         val willResume = state.isAutoScrollPaused
                         viewModel.setAutoScrollPaused(!state.isAutoScrollPaused)
@@ -413,7 +459,7 @@ class ReaderActivity : BaseActivity() {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(bottom = if (state.menuVisible) 136.dp else 26.dp),
+                        .padding(bottom = if (state.menuVisible) 144.dp else 26.dp),
                 )
             }
 
@@ -462,6 +508,13 @@ class ReaderActivity : BaseActivity() {
                     readerPreferences.drawUnderCutout.set(enabled)
                 },
                 navigationMode = navigationMode,
+                manga = state.manga,
+                chapter = state.currentChapter?.chapter,
+                incognito = incognito,
+                page = page,
+                vision = vision,
+                webtoon = webtoon != null,
+                rtl = state.viewer is R2LPagerViewer,
                 onNavigationModeChange = { mode ->
                     if (isPagerMode) {
                         readerPreferences.navigationModePager.set(mode)
@@ -491,6 +544,21 @@ class ReaderActivity : BaseActivity() {
 
         val onDismissRequest = viewModel::closeDialog
         when (val dialog = state.dialog) {
+            is ReaderViewModel.Dialog.PagePicker -> {
+                val pages = state.currentChapter?.pages.orEmpty()
+                if (pages.isNotEmpty()) {
+                    MeowmiPagePicker(
+                        pages = pages,
+                        currentIndex = state.currentPage - 1,
+                        returnIndex = dialog.returnPage,
+                        onJump = { index, returning ->
+                            viewModel.jumpToPage(dialog.chapterId, index, returning)
+                            hideMenu()
+                        },
+                        onDismiss = onDismissRequest,
+                    )
+                }
+            }
             is ReaderViewModel.Dialog.Loading -> {
                 AlertDialog(
                     onDismissRequest = {},
@@ -560,8 +628,14 @@ class ReaderActivity : BaseActivity() {
         readingModeToast?.cancel()
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        viewModel.onReadingInteraction()
+    }
+
     override fun onPause() {
         viewModel.setAutoScrollPaused(true)
+        viewModel.saveReadingAnchor()
         viewModel.saveHistory()
         super.onPause()
     }
@@ -572,6 +646,7 @@ class ReaderActivity : BaseActivity() {
      */
     override fun onResume() {
         super.onResume()
+        viewModel.refreshSleepTimer()
         viewModel.restartReadTimer()
         setMenuVisibility(viewModel.state.value.menuVisible)
     }
@@ -597,6 +672,7 @@ class ReaderActivity : BaseActivity() {
      * delegated to the presenter.
      */
     override fun finish() {
+        viewModel.saveReadingAnchor()
         viewModel.onActivityFinish()
         super.finish()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -730,6 +806,8 @@ class ReaderActivity : BaseActivity() {
             currentPage = state.currentPage,
             totalPages = state.totalPages,
             onPageIndexChange = {
+                viewModel.setAutoScrollPaused(true)
+                if (!isScrollingThroughPages) viewModel.rememberJumpOrigin()
                 isScrollingThroughPages = true
                 moveToPageIndex(it)
             },
@@ -757,6 +835,7 @@ class ReaderActivity : BaseActivity() {
             isAutoScrollActive = state.isAutoScrollActive,
             onClickSnapshotPanel = { viewModel.savePanelBookmark() },
             onClickOpenChapterDrawer = { viewModel.setDrawerVisible(true) },
+            onClickOpenPages = viewModel::openPagePicker,
             onClickToggleAutoScroll = {
                 if (!state.isAutoScrollActive && state.viewer !is WebtoonViewer) {
                     toast("Auto-scroll is available in Webtoon mode")
@@ -949,8 +1028,8 @@ class ReaderActivity : BaseActivity() {
      * Called from the viewer whenever a [page] is marked as active. It updates the values of the
      * bottom menu and delegates the change to the presenter.
      */
-    fun onPageSelected(page: ReaderPage) {
-        viewModel.onPageSelected(page)
+    fun onPageSelected(page: ReaderPage, allowCompletion: Boolean = true) {
+        viewModel.onPageSelected(page, allowCompletion)
     }
 
     /**

@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.data.UnifiedChapter
+import app.tachimeowmi.ui.discover.RelatedWorksScreen
 import app.tachimeowmi.ui.manga.MeowmiChapterGroupDialog
 import app.tachimeowmi.ui.manga.MeowmiChapterSourceSwitcherSheet
 import app.tachimeowmi.ui.manga.MeowmiChapterUploadsDialog
@@ -200,6 +201,7 @@ class MangaScreen(
                 navigator.push(MigrationConfigScreen(successState.manga.id))
             }.takeIf { successState.manga.favorite },
             onEditNotesClicked = { navigator.push(MangaNotesScreen(manga = successState.manga)) },
+            onRelatedClicked = { navigator.push(RelatedWorksScreen(successState.manga.id)) }.takeIf { isHttpSource },
             onMultiBookmarkClicked = viewModel::bookmarkChapters,
             onMultiMarkAsReadClicked = viewModel::markChaptersRead,
             onMarkPreviousAsReadClicked = viewModel::markPreviousChapterRead,

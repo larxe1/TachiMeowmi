@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -28,6 +29,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import app.tachimeowmi.accounts.MeowmiMangaDexFollows
+import app.tachimeowmi.ui.accounts.MeowmiMangaDexFollowsScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
@@ -152,6 +155,11 @@ data class BrowseSourceScreen(
                             .padding(horizontal = MaterialTheme.padding.small),
                         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                     ) {
+                        if (MeowmiMangaDexFollows.isMangaDexSource(source::class.java.name)) {
+                            TextButton(onClick = { navigator.push(MeowmiMangaDexFollowsScreen) }) {
+                                Text(text = stringResource(MR.strings.meowmi_import_follows))
+                            }
+                        }
                         FilterChip(
                             colors = meowmiFilterChipColors(),
                             selected = state.listing == Listing.Popular,

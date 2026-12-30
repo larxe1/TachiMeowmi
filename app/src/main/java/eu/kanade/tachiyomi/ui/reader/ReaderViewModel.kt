@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.ui.reader
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.IntRange
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
@@ -15,6 +16,12 @@ import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.PanelBookmarkRecord
+import app.tachimeowmi.sync.MeowmiReadingActivity
+import app.tachimeowmi.sync.MeowmiReadingAnchor
+import app.tachimeowmi.ui.reader.MeowmiReaderTools
+import app.tachimeowmi.ui.reader.ReaderPosition
+import app.tachimeowmi.ui.stats.ReadingSession
+import app.tachimeowmi.ui.stats.ReadingTotals
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
@@ -54,6 +61,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
+import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
 import eu.kanade.tachiyomi.util.chapter.filterDownloaded
 import eu.kanade.tachiyomi.util.chapter.removeDuplicates
 import eu.kanade.tachiyomi.util.editCover
@@ -88,6 +96,7 @@ import mihon.core.metro.AppCoroutineScope
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.GetCategories
+import tachiyomi.domain.chapter.interactor.GetChapter
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.Chapter
@@ -103,9 +112,9 @@ import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.source.local.image.LocalCoverManager
 import tachiyomi.source.local.isLocal
+import java.time.LocalDate
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 /**
  * Presenter used by the activity to perform background operations.
@@ -125,6 +134,7 @@ class ReaderViewModel(
     private val trackPreferences: TrackPreferences,
     private val trackChapter: TrackChapter,
     private val getManga: GetManga,
+    private val getChapter: GetChapter,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val getNextChapters: GetNextChapters,
     private val upsertHistory: UpsertHistory,
@@ -205,10 +215,9 @@ class ReaderViewModel(
      */
     private var loader: ChapterLoader? = null
 
-    /**
-     * The time the chapter was started reading
-     */
-    private var chapterReadStartTime: Instant? = null
+    private val readingSession = ReadingSession()
+    private var activityPageJob: Job? = null
+    private var pendingActivityCompletion: Page? = null
 
     // Serializes the progress writes, which outlive the reader, so they are applied in order
     private val progressWrites = Mutex()
@@ -329,7 +338,13 @@ class ReaderViewModel(
     }
 
     private var incognitoMode: Boolean = false
+    internal val isIncognito: Boolean
+        get() = incognitoMode || basePreferences.incognitoMode.get()
     private var isVaultManga: Boolean = false
+    private var resumePosition: ReaderPosition? = null
+    private var returnPosition: ReaderPosition? = null
+    private var sleepTimer: Job? = null
+    private var sleepDeadline: Long? = null
     private val downloadAheadAmount = downloadPreferences.autoDownloadWhileReading.get()
 
     init {
@@ -338,12 +353,6 @@ class ReaderViewModel(
             .distinctUntilChanged()
             .filterNotNull()
             .onEach { currentChapter ->
-                if (chapterPageIndex >= 0) {
-                    // Restore from SavedState
-                    currentChapter.requestedPage = chapterPageIndex
-                } else if (!currentChapter.chapter.read) {
-                    currentChapter.requestedPage = currentChapter.chapter.lastPageRead
-                }
                 chapterId = currentChapter.chapter.id
             }
             .launchIn(viewModelScope)
@@ -459,6 +468,30 @@ class ReaderViewModel(
     ): ViewerChapters {
         loader.loadChapter(chapter)
 
+        // Resolve SavedState before publishing the chapter. Either viewer can lay it out immediately.
+        val initialOpen = state.value.viewerChapters == null
+        val count = chapter.pages.orEmpty().size
+        if (initialOpen) {
+            chapter.requestedPage = MeowmiReaderTools.initialPage(chapterPageIndex, chapter.requestedPage, count)
+        }
+
+        // Read only for the initial open, never on adjacent chapter loads or deliberate jumps.
+        if (
+            initialOpen &&
+            !ReadingMode.isPagerType(getMangaReadingMode()) &&
+            !incognitoMode &&
+            !basePreferences.incognitoMode.get()
+        ) {
+            val current = chapter.chapter
+            val page = chapter.requestedPage
+            if (page in 0 until count && page == current.lastPageRead) {
+                val fraction = MeowmiReadingAnchor.restore(context, mangaId, current.url, page, count)
+                if (fraction != null && fraction > 0f) {
+                    resumePosition = ReaderPosition(current.id, page, count, fraction)
+                }
+            }
+        }
+
         val chapterPos = chapterList.indexOf(chapter)
         val newChapters = ViewerChapters(
             chapter,
@@ -469,6 +502,7 @@ class ReaderViewModel(
 
         withContext(Dispatchers.Main) {
             val toDownload = cancelQueuedDownloads(newChapters.currChapter)
+            if (state.value.currentChapter != chapter) returnPosition = null
             mutableState.update {
                 // Add new references first to avoid unnecessary recycling
                 newChapters.ref()
@@ -478,6 +512,9 @@ class ReaderViewModel(
                 it.copy(
                     viewerChapters = newChapters,
                     bookmarked = newChapters.currChapter.chapter.bookmark,
+                    dialog = it.dialog.takeUnless { dialog ->
+                        dialog is Dialog.PagePicker && dialog.chapterId != chapter.chapter.id
+                    },
                 )
             }
         }
@@ -495,7 +532,6 @@ class ReaderViewModel(
             logcat { "Loading ${chapter.chapter.url}" }
 
             updateHistory()
-            restartReadTimer()
 
             try {
                 loadChapter(loader, chapter)
@@ -602,9 +638,84 @@ class ReaderViewModel(
     }
 
     fun onViewerLoaded(viewer: Viewer?) {
+        if (viewer !is WebtoonViewer) resumePosition = null
         mutableState.update {
             it.copy(viewer = viewer)
         }
+    }
+
+    internal fun takeResumeFraction(page: ReaderPage): Float? {
+        val position = resumePosition ?: return null
+        resumePosition = null
+        val chapter = page.chapter
+        if (incognitoMode || basePreferences.incognitoMode.get()) return null
+        return position.takeIf {
+            it.page == page.index && it.matches(chapter.chapter.id, chapter.pages.orEmpty().size)
+        }?.fraction
+    }
+
+    fun saveReadingAnchor() {
+        if (incognitoMode || basePreferences.incognitoMode.get()) return
+        val current = state.value
+        val chapter = current.currentChapter?.chapter ?: return
+        val position = (current.viewer as? WebtoonViewer)?.readingPosition() ?: return
+        if (!position.matches(chapter.id, current.totalPages) || position.page != chapter.lastPageRead) return
+        if (resumePosition == position) return
+        // Retain a synchronous copy for activity recreation, even if the IO write hasn't run yet.
+        resumePosition = position
+        appScope.launch(Dispatchers.Main.immediate) {
+            progressWrites.withLock {
+                withContext(Dispatchers.IO) {
+                    MeowmiReadingAnchor.save(
+                        context,
+                        mangaId,
+                        chapter.url,
+                        position.page,
+                        position.pageCount,
+                        position.fraction,
+                    )
+                }
+            }
+        }
+    }
+
+    fun rememberJumpOrigin() {
+        val current = state.value
+        val chapter = current.currentChapter ?: return
+        val page = current.currentPage - 1
+        if (page !in 0 until current.totalPages) return
+        returnPosition = (current.viewer as? WebtoonViewer)?.readingPosition()?.takeIf {
+            it.page == page && it.matches(chapter.chapter.id, current.totalPages)
+        } ?: ReaderPosition(chapter.chapter.id, page, current.totalPages)
+    }
+
+    fun openPagePicker() {
+        val current = state.value
+        val id = current.currentChapter?.chapter?.id ?: return
+        if (current.totalPages <= 0) return
+        val origin = returnPosition?.takeIf { it.matches(id, current.totalPages) }
+        mutableState.update { it.copy(dialog = Dialog.PagePicker(id, origin?.page)) }
+    }
+
+    fun jumpToPage(chapterId: Long, index: Int, returning: Boolean) {
+        closeDialog()
+        val current = state.value
+        val chapter = current.currentChapter ?: return
+        if (chapter.chapter.id != chapterId) return
+        val page = chapter.pages?.getOrNull(index) ?: return
+        val viewer = current.viewer ?: return
+        val fraction = if (returning) {
+            val origin = returnPosition ?: return
+            if (!origin.matches(chapterId, current.totalPages) || origin.page != index) return
+            returnPosition = null
+            origin.fraction
+        } else {
+            if (index == current.currentPage - 1) return
+            rememberJumpOrigin()
+            0f
+        }
+        setAutoScrollPaused(true)
+        if (viewer is WebtoonViewer) viewer.moveToPosition(page, fraction) else viewer.moveToPage(page)
     }
 
     /**
@@ -612,17 +723,18 @@ class ReaderViewModel(
      * read, update tracking services, enqueue downloaded chapter deletion, and updating the active chapter if this
      * [page]'s chapter is different from the currently active.
      */
-    fun onPageSelected(page: ReaderPage) {
+    fun onPageSelected(page: ReaderPage, allowCompletion: Boolean = true) {
         // InsertPage doesn't change page progress
         if (page is InsertPage) {
+            observeActivityPage(null)
             return
         }
 
         val selectedChapter = page.chapter
-        val pages = selectedChapter.pages ?: return
+        val pages = selectedChapter.pages ?: return observeActivityPage(null)
 
         // Save last page read and mark as read if needed
-        updateChapterProgress(selectedChapter, page)
+        updateChapterProgress(selectedChapter, page, allowCompletion)
 
         if (selectedChapter != getCurrentChapter()) {
             logcat { "Setting ${selectedChapter.chapter.url} as active" }
@@ -722,7 +834,7 @@ class ReaderViewModel(
      * Completing a chapter is saved right away. Other page changes are saved once the reader settles on a page, or
      * when [saveChapterProgress] is called, so flipping through pages doesn't write to the database on every page.
      */
-    private fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
+    private fun updateChapterProgress(readerChapter: ReaderChapter, page: ReaderPage, allowCompletion: Boolean) {
         val pageIndex = page.index
 
         mutableState.update {
@@ -731,15 +843,17 @@ class ReaderViewModel(
         readerChapter.requestedPage = pageIndex
         chapterPageIndex = pageIndex
 
-        if (incognitoMode || page.status is Page.State.Error) return
+        if (incognitoMode || page.status is Page.State.Error) return observeActivityPage(page)
 
-        val read = readerChapter.chapter.read || readerChapter.pages?.lastIndex == pageIndex
+        val complete = allowCompletion && readerChapter.pages?.lastIndex == pageIndex
+        val newlyRead = complete && !readerChapter.chapter.read
+        val read = readerChapter.chapter.read || complete
         // A page change in another chapter would replace that chapter's pending save
         if (pendingProgressChapter != readerChapter) saveChapterProgress()
         readerChapter.update { it.copy(lastPageRead = pageIndex, read = read) }
         pendingProgressSave?.cancel()
 
-        if (readerChapter.pages?.lastIndex == pageIndex) {
+        if (complete) {
             pendingProgressChapter = null
             writeChapterProgress(readerChapter, onComplete = true)
         } else {
@@ -749,6 +863,16 @@ class ReaderViewModel(
                 saveChapterProgress()
             }
         }
+        // Enqueue the chapter write before checking whether a completion may be credited.
+        observeActivityPage(page, completed = newlyRead)
+    }
+
+    // The final image may have been selected before its bottom was visible. Finish just once,
+    // without replaying page selection, chapter loading, or display-refresh events.
+    internal fun onWebtoonEndReached(page: ReaderPage) {
+        if (page.chapter.chapter.read || page.chapter.pages?.lastOrNull() !== page) return
+        if (page.chapter.requestedPage != page.index || state.value.currentPage != page.number) return
+        updateChapterProgress(page.chapter, page, allowCompletion = true)
     }
 
     /**
@@ -820,7 +944,63 @@ class ReaderViewModel(
     }
 
     fun restartReadTimer() {
-        chapterReadStartTime = Clock.System.now()
+        readingSession.resume(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+    }
+
+    fun onReadingInteraction() {
+        readingSession.interaction(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+    }
+
+    // Selection often precedes download. Only the selected page can start or stop timing, including
+    // a retry that becomes ready without another selection. Re-selecting it must not lose a pending finish.
+    private fun observeActivityPage(page: ReaderPage?, completed: Boolean = false) {
+        activityPageJob?.cancel()
+        if (page == null || isVaultManga || incognitoMode || basePreferences.incognitoMode.get()) {
+            pendingActivityCompletion = null
+            readingSession.page(SystemClock.elapsedRealtime(), System.currentTimeMillis(), ready = false)
+            return
+        }
+        pendingActivityCompletion = page.takeIf { completed || pendingActivityCompletion === it }
+        activityPageJob = viewModelScope.launch(Dispatchers.Main.immediate) {
+            page.statusFlow.collect { status ->
+                val ready = status == Page.State.Ready && !basePreferences.incognitoMode.get()
+                val finishDay = readingSession.page(
+                    elapsed = SystemClock.elapsedRealtime(),
+                    wallMs = System.currentTimeMillis(),
+                    ready = ready,
+                    completed = pendingActivityCompletion === page,
+                )
+                if (ready) pendingActivityCompletion = null
+                if (finishDay != null) {
+                    recordActivity(mapOf(finishDay to ReadingTotals(completed = 1)), page.chapter.chapter.id)
+                }
+            }
+        }
+    }
+
+    private fun recordActivity(activity: Map<LocalDate, ReadingTotals>, completedChapterId: Long? = null) {
+        if (isVaultManga || activity.isEmpty()) return
+        appScope.launch(Dispatchers.IO) {
+            // UpdateChapter.await logs failures instead of returning a result. Wait behind its write,
+            // then verify the exact chapter, not a duplicate upload or a linked mirror.
+            if (completedChapterId != null) {
+                val saved = progressWrites.withLock { getChapter.await(completedChapterId)?.read == true }
+                if (!saved) return@launch
+            }
+            val sourceManga = manga ?: return@launch
+            val work = meowmiMultiSourceRepository.getWorkForManga(sourceManga.id)
+            val primaryId = work?.primaryMangaId ?: sourceManga.id
+            val primary = if (primaryId == sourceManga.id) sourceManga else getManga.await(primaryId)
+            if (primary?.favorite != true || getIncognitoState.await(sourceManga.source)) return@launch
+            val hidden = meowmiShelfRepository.hiddenCategoryIds()
+            if (hidden.isNotEmpty()) {
+                val ids = setOf(primaryId, sourceManga.id)
+                if (ids.any { id -> getCategories.await(id).any { it.id in hidden } }) return@launch
+            }
+            activity.forEach { (day, delta) ->
+                MeowmiReadingActivity.record(context, primaryId, day.toString(), delta.activeMs, delta.completed)
+            }
+        }
     }
 
     /**
@@ -828,34 +1008,35 @@ class ReaderViewModel(
      */
     fun saveHistory() {
         // Immediate so the read time is taken when the reader pauses
-        appScope.launch(Dispatchers.Main.immediate) { updateHistory() }
+        appScope.launch(Dispatchers.Main.immediate) { updateHistory(pause = true) }
     }
 
     /**
      * Saves the chapter last read history if incognito mode isn't on.
      */
-    private suspend fun updateHistory() {
+    private suspend fun updateHistory(pause: Boolean = false) {
+        val activity = readingSession.drain(SystemClock.elapsedRealtime(), pause)
         saveChapterProgress()
+        if (incognitoMode || basePreferences.incognitoMode.get()) return
+        if (activity.isEmpty() && !isVaultManga) return
         getCurrentChapter()?.let { readerChapter ->
-            if (incognitoMode) return@let
-
-            val chapterId = readerChapter.chapter.id
-            val endTime = Clock.System.now()
-            val sessionReadDuration = chapterReadStartTime?.let { (endTime - it).inWholeMilliseconds } ?: 0
-            chapterReadStartTime = null
-
-            upsertHistory.await(HistoryUpdate(chapterId, endTime, sessionReadDuration))
-
             val chapter = readerChapter.chapter
+            val endTime = Clock.System.now()
+            val work = meowmiMultiSourceRepository.getWorkForManga(chapter.mangaId)
+            recordActivity(activity)
+
+            val sessionReadDuration = activity.values.sumOf { it.activeMs }
+            upsertHistory.await(HistoryUpdate(chapter.id, endTime, sessionReadDuration))
+
             if (chapter.isRecognizedNumber) {
-                val work = meowmiMultiSourceRepository.getWorkForManga(chapter.mangaId)
                 if (work != null && work.primaryMangaId != chapter.mangaId) {
                     val primaryChapter = getChaptersByMangaId.await(work.primaryMangaId)
                         .firstOrNull {
                             it.isRecognizedNumber && it.chapterNumber == chapter.chapterNumber
                         }
                     if (primaryChapter != null) {
-                        upsertHistory.await(HistoryUpdate(primaryChapter.id, endTime, sessionReadDuration))
+                        // Mirror recency, not duration: this interval was already counted above.
+                        upsertHistory.await(HistoryUpdate(primaryChapter.id, endTime, 0L))
                     }
                 }
             }
@@ -883,11 +1064,32 @@ class ReaderViewModel(
      *
      * @return `true` if the chapter was found in the loaded chapter list, `false` otherwise.
      */
-    fun loadChapterById(chapterId: Long, initialPageIndex: Int = 0): Boolean {
+    fun loadChapterById(
+        chapterId: Long,
+        initialPageIndex: Int = 0,
+        originalPageCount: Int = -1,
+        originalFraction: Float = 0f,
+        onPositioned: (() -> Unit)? = null,
+    ): Boolean {
         if (!::chapterList.isInitialized) return false
         val targetChapter = chapterList.firstOrNull { it.chapter.id == chapterId } ?: return false
         val targetPageIndex = initialPageIndex.coerceAtLeast(0)
         val currentChapter = state.value.currentChapter
+
+        fun position(page: ReaderPage, count: Int) {
+            val viewer = state.value.viewer ?: return
+            if (
+                viewer is WebtoonViewer &&
+                page.index == initialPageIndex &&
+                count == originalPageCount &&
+                originalFraction > 0f && originalFraction <= 1f
+            ) {
+                viewer.moveToPosition(page, originalFraction)
+            } else {
+                viewer.moveToPage(page)
+            }
+            onPositioned?.invoke()
+        }
 
         mutableState.update {
             it.copy(
@@ -902,14 +1104,13 @@ class ReaderViewModel(
             val page = pages.getOrNull(safeIndex) ?: return true
             chapterPageIndex = safeIndex
             currentChapter.requestedPage = safeIndex
-            state.value.viewer?.moveToPage(page)
+            position(page, pages.size)
             return true
         }
 
         viewModelScope.launch {
             saveChapterProgress()
             updateHistory()
-            restartReadTimer()
             chapterPageIndex = targetPageIndex
             targetChapter.requestedPage = targetPageIndex
             loadAdjacent(targetChapter)
@@ -921,7 +1122,7 @@ class ReaderViewModel(
             current.requestedPage = safeIndex
             chapterPageIndex = safeIndex
             loadedPages.getOrNull(safeIndex)?.let { page ->
-                state.value.viewer?.moveToPage(page)
+                position(page, loadedPages.size)
             }
         }
         return true
@@ -987,20 +1188,43 @@ class ReaderViewModel(
     }
 
     fun toggleAutoScroll() {
+        if (state.value.isAutoScrollActive) {
+            closeAutoScroll()
+            return
+        }
         mutableState.update { current ->
-            if (!current.isAutoScrollActive) {
-                current.copy(
-                    isAutoScrollActive = true,
-                    isAutoScrollPaused = false,
-                    drawerVisible = false,
-                    quickControlsVisible = false,
-                    bookmarksSheetVisible = false,
-                )
-            } else {
-                current.copy(
-                    isAutoScrollActive = false,
-                    isAutoScrollPaused = false,
-                )
+            current.copy(
+                isAutoScrollActive = true,
+                isAutoScrollPaused = false,
+                drawerVisible = false,
+                quickControlsVisible = false,
+                bookmarksSheetVisible = false,
+            )
+        }
+    }
+
+    fun setSleepTimer(minutes: Int) {
+        if (!state.value.isAutoScrollActive || minutes !in MeowmiReaderTools.sleepMinutes) return
+        sleepTimer?.cancel()
+        sleepDeadline = MeowmiReaderTools.sleepDeadline(minutes, SystemClock.elapsedRealtime())
+        mutableState.update { it.copy(sleepMinutes = minutes, sleepRemaining = minutes) }
+        refreshSleepTimer()
+    }
+
+    // elapsedRealtime includes device sleep, unlike delay. Recheck on resume as well as each tick.
+    fun refreshSleepTimer() {
+        val deadline = sleepDeadline ?: return
+        sleepTimer?.cancel()
+        sleepTimer = viewModelScope.launch {
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                val remaining = MeowmiReaderTools.minutesLeft(deadline, now)
+                if (remaining == 0) {
+                    closeAutoScroll()
+                    break
+                }
+                mutableState.update { it.copy(sleepRemaining = remaining) }
+                delay(deadline - now - (remaining - 1) * 60_000L)
             }
         }
     }
@@ -1016,10 +1240,15 @@ class ReaderViewModel(
     }
 
     fun closeAutoScroll() {
+        sleepTimer?.cancel()
+        sleepTimer = null
+        sleepDeadline = null
         mutableState.update {
             it.copy(
                 isAutoScrollActive = false,
                 isAutoScrollPaused = false,
+                sleepMinutes = 0,
+                sleepRemaining = 0,
             )
         }
     }
@@ -1423,6 +1652,8 @@ class ReaderViewModel(
         val isAutoScrollActive: Boolean = false,
         val isAutoScrollPaused: Boolean = false,
         val autoScrollSpeed: Float = 1.5f,
+        val sleepMinutes: Int = 0,
+        val sleepRemaining: Int = 0,
         val nightPaperTint: Int = 0,
         val drawerVisible: Boolean = false,
         val quickControlsVisible: Boolean = false,
@@ -1437,6 +1668,7 @@ class ReaderViewModel(
     }
 
     sealed interface Dialog {
+        data class PagePicker(val chapterId: Long, val returnPage: Int?) : Dialog
         data object Loading : Dialog
         data object Settings : Dialog
         data object ReadingModeSelect : Dialog

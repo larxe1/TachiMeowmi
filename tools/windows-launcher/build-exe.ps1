@@ -27,6 +27,16 @@ $VersionJsonPath = Join-Path $RepoRoot "version.json"
 $IconIco = Join-Path $ScriptDir "tachimeowmi.ico"
 $CscExe = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
+# Framework csc needs the unified Windows metadata for the WinRT async extensions.
+# Use an existing SDK at build time only. OCR itself runs with the installed Windows language packs.
+$KitsRoot = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots" -ErrorAction SilentlyContinue).KitsRoot10
+if (!$KitsRoot) { $KitsRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10" }
+$WindowsMetadata = Get-ChildItem (Join-Path $KitsRoot "UnionMetadata\10.*\Windows.winmd") -File -ErrorAction SilentlyContinue |
+    Sort-Object { [version]$_.Directory.Name } -Descending | Select-Object -First 1
+if (!$WindowsMetadata) {
+    throw "Windows SDK 10 UnionMetadata\10.*\Windows.winmd is required to build Windows OCR."
+}
+
 if (-not (Test-Path $CscExe)) {
     throw "csc.exe not found at $CscExe"
 }
@@ -37,7 +47,7 @@ if (-not (Test-Path $WebUiDir)) {
     throw "WebUI directory not found at $WebUiDir"
 }
 
-foreach ($reqFile in @("index.html", "styles.css", "js\app.js")) {
+foreach ($reqFile in @("index.html", "styles.css", "js\app.js", "js\text-lens.js")) {
     $reqPath = Join-Path $WebUiDir $reqFile
     if (-not (Test-Path $reqPath)) {
         throw "Required WebUI file missing: $reqPath"
@@ -308,6 +318,10 @@ namespace TachiMeowmiLauncher
         if ($name -like "Microsoft.Web.WebView2.*.dll") { $CscArgs += "/r:$lib" }
         $CscArgs += "/resource:$lib,Desktop.$name"
     }
+    $CscArgs += "/r:System.Runtime.dll"
+    $CscArgs += "/r:System.Runtime.WindowsRuntime.dll"
+    $CscArgs += "/r:$($WindowsMetadata.FullName)"
+    $CscArgs += Join-Path $ScriptDir "ReaderOcr.cs"
     $CscArgs += Join-Path $ScriptDir "DesktopReaderHost.cs"
     if ($DesktopTest) {
         $CscArgs += "/d:DESKTOP_TEST"

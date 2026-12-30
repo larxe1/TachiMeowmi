@@ -6,6 +6,14 @@ import {
     vaultBridge,
 } from '../graphql.js';
 import { store } from '../state.js';
+import {
+    compileShelfQuery,
+    isDownloaded,
+    PROGRESS_SHELVES,
+    readSmartShelves,
+    toEpochMs,
+    writeSmartShelves,
+} from '../smart-shelves.js';
 
 const CAT_BOOK_IMG = `
 <img src="/icons/icon-192.png" width="84" height="84" style="border-radius:18px;margin-bottom:8px;object-fit:cover;" alt="" aria-hidden="true">`;
@@ -42,14 +50,6 @@ function renderDensityControls(selected) {
         </button>`;
     });
     return `<div class="cover-density" role="group" aria-label="Cover size">${buttons.join('')}</div>`;
-}
-
-function toEpochMs(value) {
-    if (!value) return 0;
-    const n = Number(value);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    // Suwayomi returns unix seconds on some timestamps and ms on others.
-    return n < 1e12 ? n * 1000 : n;
 }
 
 function getContinueReadingManga(mangas) {
@@ -133,8 +133,9 @@ function renderMangaCard(manga, settings) {
     const title = store.escapeHtml(manga.title || 'Untitled');
     const unread = Number(manga.unreadCount) || 0;
     const downloaded = Number(manga.downloadCount) || 0;
+    const downloadLabel = downloaded > 0 ? `${downloaded} downloaded` : 'Local';
     const showUnread = settings.showUnreadBadge && unread > 0;
-    const showDownload = settings.showDownloadBadge && downloaded > 0;
+    const showDownload = settings.showDownloadBadge && isDownloaded(manga);
 
     return `
     <a class="manga-card" href="#manga/${encodeURIComponent(manga.id)}" data-manga-id="${manga.id}" title="${title}" style="text-decoration:none;color:inherit;min-width:0;">
@@ -146,7 +147,7 @@ function renderMangaCard(manga, settings) {
             ? `<span class="badge-unread tnum" title="${unread} unread">${unread}</span>`
             : ''}
         ${showDownload
-            ? `<span class="badge-downloaded" title="${downloaded} downloaded" aria-label="${downloaded} downloaded">${DL_CHECK_ICON}</span>`
+            ? `<span class="badge-downloaded" title="${downloadLabel}" aria-label="${downloadLabel}">${DL_CHECK_ICON}</span>`
             : ''}
       </div>
       <div class="manga-title">${title}</div>
@@ -168,10 +169,14 @@ export async function renderHomeView(container) {
     let appSettings = readSettings();
     let activeCategoryId = 'all';
     let searchQuery = '';
+    let smart = readSmartShelves();
+    let activeShelf = null;
+    let editorOpen = false;
     let sortBy = appSettings.libraryDefaultSort;
     let mangas = [];
     let categories = [];
     let vaultAvailable = false;
+    let vaultRevision = 0;
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -182,12 +187,17 @@ export async function renderHomeView(container) {
     };
 
     function dispatchVaultChanged(nextVault) {
-        if (nextVault && typeof nextVault === 'object') {
-            vaultState = nextVault;
-        }
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-            window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: vaultState }));
+            window.dispatchEvent(new CustomEvent('tachimeowmi:vault-changed', { detail: nextVault }));
         }
+    }
+
+    function verifiedVaultStatus(res) {
+        const v = res?.vault;
+        return res?.ok === true && !res.offline && res.visibilityVerified !== false
+            && v?.visibilityVerified !== false && typeof v?.isUnlocked === 'boolean'
+            && typeof v.enabled === 'boolean' && Array.isArray(v.hiddenCategoryNames)
+            && Array.isArray(v.hiddenMangaKeys);
     }
 
     function openHomeVaultUnlockModal() {
@@ -246,30 +256,29 @@ export async function renderHomeView(container) {
         renderFull();
     }
 
-    function onVaultChanged(event) {
-        if (destroyed) return;
-        if (event?.detail && typeof event.detail === 'object') {
-            vaultState = event.detail;
-            const visibleCatIds = new Set(
-                filterCategoriesByVault(categories, vaultState).map((c) => String(c.id)),
-            );
-            if (activeCategoryId !== 'all' && !visibleCatIds.has(String(activeCategoryId))) {
-                activeCategoryId = 'all';
-            }
-            renderFull();
-        } else {
-            void vaultBridge.getStatus().then((res) => {
-                if (destroyed) return;
-                vaultState = res.vault;
-                const visibleCatIds = new Set(
-                    filterCategoriesByVault(categories, vaultState).map((c) => String(c.id)),
-                );
-                if (activeCategoryId !== 'all' && !visibleCatIds.has(String(activeCategoryId))) {
-                    activeCategoryId = 'all';
-                }
-                renderFull();
-            });
+    function refreshVaultView(next, available) {
+        // Never carry an unlocked session's search or draft into a locked view.
+        searchQuery = '';
+        activeShelf = null;
+        editorOpen = false;
+        vaultState = next;
+        vaultAvailable = available;
+        const visibleCats = filterCategoriesByVault(categories, vaultState);
+        if (!visibleCats.some((category) => String(category.id) === String(activeCategoryId))) {
+            activeCategoryId = 'all';
         }
+        renderFull();
+    }
+
+    function onVaultChanged() {
+        if (destroyed) return;
+        const revision = ++vaultRevision;
+        // A lock event may carry an offline fallback with empty exclusions, not a verified snapshot.
+        refreshVaultView({ ...vaultState, isUnlocked: false }, false);
+        void vaultBridge.getStatus().then((res) => {
+            if (destroyed || revision !== vaultRevision || !verifiedVaultStatus(res)) return;
+            refreshVaultView(res.vault, true);
+        }).catch(() => { /* Keep the last known exclusions. */ });
     }
 
     container.innerHTML = `
@@ -288,8 +297,8 @@ export async function renderHomeView(container) {
         if (destroyed) return () => {};
         mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
-        if (vaultRes?.vault) vaultState = vaultRes.vault;
-        vaultAvailable = vaultRes?.ok === true;
+        vaultAvailable = verifiedVaultStatus(vaultRes);
+        if (vaultAvailable) vaultState = vaultRes.vault;
     } catch (err) {
         if (destroyed) return () => {};
         container.innerHTML = `
@@ -314,7 +323,7 @@ export async function renderHomeView(container) {
     function getBaseLibrary() {
         const visible = getVisibleLibrary();
         if (appSettings.downloadedOnly) {
-            return visible.filter((m) => (Number(m.downloadCount) || 0) > 0);
+            return visible.filter(isDownloaded);
         }
         return visible;
     }
@@ -329,7 +338,7 @@ export async function renderHomeView(container) {
     }
 
     function getFilteredAndSorted() {
-        const q = searchQuery.trim().toLowerCase();
+        const { matches } = compileShelfQuery(searchQuery);
         const baseList = getBaseLibrary();
         const filtered = baseList.filter((m) => {
             if (activeCategoryId !== 'all') {
@@ -338,14 +347,7 @@ export async function renderHomeView(container) {
                 const inCat = nodes.some((c) => String(c.id) === String(activeCategoryId));
                 if (!inDefault && !inCat) return false;
             }
-            if (q) {
-                const hay = [m.title, m.author, m.artist, m.source?.displayName]
-                    .filter(Boolean)
-                    .join(' ')
-                    .toLowerCase();
-                if (!hay.includes(q)) return false;
-            }
-            return true;
+            return matches(m);
         });
 
         filtered.sort((a, b) => {
@@ -372,8 +374,13 @@ export async function renderHomeView(container) {
 
     // The search box filters the library as it is typed in. The same words can be sent to the sources,
     // which is how a title that is not in the library yet is found and added.
-    function searchSources() {
+    function sourceQuery() {
         const q = searchQuery.trim();
+        return activeShelf || compileShelfQuery(q).structured ? '' : q;
+    }
+
+    function searchSources() {
+        const q = sourceQuery();
         if (!q) return;
         store.navigate(`#browse?q=${encodeURIComponent(q)}`);
     }
@@ -381,7 +388,7 @@ export async function renderHomeView(container) {
     function updateFindRow() {
         const row = container.querySelector('#home-find-row');
         if (!row) return;
-        const q = searchQuery.trim();
+        const q = sourceQuery();
         if (!q) {
             row.innerHTML = '';
             return;
@@ -399,10 +406,12 @@ export async function renderHomeView(container) {
         const gridEl = container.querySelector('#home-grid-container');
         if (!gridEl) return;
         const list = getFilteredAndSorted();
+        const random = container.querySelector('#smart-shelf-random');
+        if (random) random.disabled = !vaultAvailable || list.length === 0;
         if (list.length === 0) {
             const visibleCount = getVisibleLibrary().length;
             const downloadedEmpty = appSettings.downloadedOnly && getBaseLibrary().length === 0;
-            const q = searchQuery.trim();
+            const q = sourceQuery();
             gridEl.innerHTML = downloadedEmpty
                 ? `
                   <div class="empty-state" style="padding:48px 16px;">
@@ -427,12 +436,7 @@ export async function renderHomeView(container) {
             gridEl.querySelector('#home-grid-find')?.addEventListener('click', searchSources);
             gridEl.querySelector('#home-reset-filters')?.addEventListener('click', () => {
                 activeCategoryId = 'all';
-                searchQuery = '';
-                const input = container.querySelector('#home-search');
-                if (input) input.value = '';
-                updateChips();
-                updateFindRow();
-                updateGrid();
+                applyShelf(null);
             });
             return;
         }
@@ -447,6 +451,155 @@ export async function renderHomeView(container) {
             const selected = btn.dataset.catId === String(activeCategoryId);
             btn.classList.toggle('active', selected);
             btn.setAttribute('aria-pressed', String(selected));
+        });
+    }
+
+    function applyShelf(shelf) {
+        activeShelf = shelf;
+        if (shelf) activeCategoryId = 'all';
+        searchQuery = shelf?.query ?? '';
+        const input = container.querySelector('#home-search');
+        if (input) input.value = searchQuery;
+        updateChips();
+        updateSmartShelves();
+        updateFindRow();
+        updateGrid();
+    }
+
+    function canSaveShelves() {
+        return vaultAvailable && !vaultState.isUnlocked;
+    }
+
+    function persistShelves(next) {
+        if (destroyed || !canSaveShelves()) return false;
+        if (!writeSmartShelves(next)) {
+            store.showToast('Could not save smart shelves on this PC.', 'error');
+            return false;
+        }
+        smart = next;
+        return true;
+    }
+
+    function updateSmartShelves() {
+        updateShelfChips();
+        updateShelfEditor();
+    }
+
+    function updateShelfChips() {
+        const row = container.querySelector('#smart-shelf-row');
+        if (!row) return;
+        if (!vaultAvailable) {
+            row.innerHTML = '';
+            row.hidden = true;
+            return;
+        }
+        const base = getBaseLibrary();
+        const shelves = smart.autoOrganize ? [...PROGRESS_SHELVES, ...smart.shelves] : smart.shelves;
+        row.hidden = shelves.length === 0;
+        row.innerHTML = shelves.map((shelf, i) => {
+            const name = store.escapeHtml(shelf.name);
+            const pressed = activeShelf === shelf;
+            const count = base.filter(compileShelfQuery(shelf.query).matches).length;
+            return `<button type="button" class="chip${pressed ? ' active' : ''}" data-smart-index="${i}"
+                aria-pressed="${pressed}" title="${name}: ${store.escapeHtml(shelf.query)}">
+                <span class="smart-shelf-name">${name}</span><span class="tnum">${count}</span></button>`;
+        }).join('');
+        row.querySelectorAll('[data-smart-index]').forEach((chip) => {
+            chip.addEventListener('click', () => {
+                if (destroyed || !vaultAvailable) return;
+                const index = chip.dataset.smartIndex;
+                const shelf = shelves[index];
+                applyShelf(activeShelf === shelf ? null : shelf);
+                row.querySelector(`[data-smart-index="${index}"]`)?.focus({ preventScroll: true });
+            });
+        });
+    }
+
+    function updateShelfEditor() {
+        const panel = container.querySelector('#smart-shelf-editor');
+        if (!panel) return;
+        const toggle = container.querySelector('#smart-shelf-toggle');
+        toggle?.setAttribute('aria-expanded', String(editorOpen));
+        panel.hidden = !editorOpen;
+        if (!editorOpen) {
+            panel.innerHTML = '';
+            return;
+        }
+        if (!canSaveShelves()) {
+            panel.textContent = vaultAvailable ? 'Lock Vault to save shelves.' : 'Vault unavailable. Saving paused.';
+            return;
+        }
+        const editing = smart.shelves.includes(activeShelf);
+        panel.innerHTML = `
+          <div class="smart-shelf-controls">
+            <label class="smart-shelf-switch">
+              <input type="checkbox" class="switch" role="switch" id="smart-shelf-auto"${smart.autoOrganize ? ' checked' : ''}/>
+              Auto-organize
+            </label>
+            <span>On this PC only</span>
+            ${activeShelf ? '<button type="button" class="btn-ghost" id="smart-shelf-clear">Clear shelf</button>' : ''}
+          </div>
+          <form class="smart-shelf-controls" id="smart-shelf-form" autocomplete="off">
+            <input class="input-field" id="smart-shelf-name" aria-label="Shelf name" placeholder="Shelf name"
+                required maxlength="80" value="${editing ? store.escapeHtml(activeShelf.name) : ''}"/>
+            <input class="input-field" id="smart-shelf-query" aria-label="Shelf query" placeholder="genre:fantasy unread:>=10"
+                required value="${store.escapeHtml(searchQuery)}"/>
+            <button class="btn-primary" type="submit">${editing ? 'Save changes' : 'Save shelf'}</button>
+            ${editing ? '<button type="button" class="btn-ghost" id="smart-shelf-delete">Delete</button>' : ''}
+          </form>
+          <details class="smart-shelf-help">
+            <summary>Query examples</summary>
+            <p>title:"Blue Sky" author:"A. Lee" -genre:horror artist:Kim source:Local</p>
+            <p>status:completed unread:&gt;=10 downloaded:true bookmarked:false added:7d</p>
+            <p>progress:planned, progress:reading, progress:caughtup, progress:completed</p>
+          </details>`;
+        panel.querySelector('#smart-shelf-auto')?.addEventListener('change', (event) => {
+            if (!persistShelves({ ...smart, autoOrganize: event.target.checked })) {
+                event.target.checked = smart.autoOrganize;
+                return;
+            }
+            if (!smart.autoOrganize && PROGRESS_SHELVES.includes(activeShelf)) applyShelf(null);
+            else updateShelfChips();
+            panel.querySelector('#smart-shelf-auto')?.focus();
+        });
+        panel.querySelector('#smart-shelf-clear')?.addEventListener('click', () => {
+            applyShelf(null);
+            panel.querySelector('#smart-shelf-name')?.focus();
+        });
+        panel.querySelector('#smart-shelf-form')?.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const name = panel.querySelector('#smart-shelf-name').value.trim();
+            const query = panel.querySelector('#smart-shelf-query').value.trim();
+            if (!name || !query) {
+                store.showToast('Enter a shelf name and query.', 'error');
+                return;
+            }
+            const taken = smart.shelves.some((s) =>
+                s !== activeShelf && s.name.toLowerCase() === name.toLowerCase());
+            if (taken) {
+                store.showToast('Choose another shelf name.', 'error');
+                return;
+            }
+            const shelf = { name, query };
+            const shelves = smart.shelves.filter((s) => s !== activeShelf);
+            shelves.push(shelf);
+            shelves.sort((a, b) => a.name.localeCompare(b.name));
+            if (!persistShelves({ ...smart, shelves })) return;
+            editorOpen = false;
+            applyShelf(shelf);
+            toggle?.focus();
+        });
+        panel.querySelector('#smart-shelf-delete')?.addEventListener('click', (event) => {
+            const button = event.currentTarget;
+            if (!button.dataset.confirm) {
+                button.dataset.confirm = 'yes';
+                button.textContent = 'Confirm delete';
+                return;
+            }
+            const shelves = smart.shelves.filter((s) => s !== activeShelf);
+            if (!persistShelves({ ...smart, shelves })) return;
+            applyShelf(null);
+            panel.querySelector('#smart-shelf-name')?.focus();
         });
     }
 
@@ -490,7 +643,7 @@ export async function renderHomeView(container) {
               <h1>Home</h1>
               <label class="library-search">
                 ${SEARCH_ICON}
-                <input id="home-search" class="search-input" type="search" placeholder="Search library or find new manga" value="${store.escapeHtml(searchQuery)}" aria-label="Search library. Press Enter to search your sources for new manga." aria-keyshortcuts="Control+k Meta+k /"/>
+                <input id="home-search" class="search-input" type="search" autocomplete="off" placeholder="Search library or find new manga" value="${store.escapeHtml(searchQuery)}" aria-label="Search library. Enter searches sources for plain text." aria-keyshortcuts="Control+k Meta+k /"/>
                 <kbd aria-hidden="true">Ctrl K</kbd>
               </label>
               <select id="home-sort" class="settings-select" aria-label="Sort library">
@@ -508,8 +661,15 @@ export async function renderHomeView(container) {
 
           <div class="library-options">
             <div class="chip-row" id="home-chip-row" role="group" aria-label="Shelves">${chipsHtml}</div>
+            <div class="smart-shelf-actions">
+              <button type="button" class="btn-ghost" id="smart-shelf-toggle"
+                  aria-controls="smart-shelf-editor" aria-expanded="false">Smart shelves</button>
+              <button type="button" class="btn-ghost" id="smart-shelf-random">Random</button>
+            </div>
             ${renderDensityControls(appSettings.libraryGridColumns)}
           </div>
+          <div class="chip-row smart-shelf-row" id="smart-shelf-row" role="group" aria-label="Smart shelves" hidden></div>
+          <div class="smart-shelf-editor" id="smart-shelf-editor" hidden></div>
 
           ${dlOnlyNote}
 
@@ -523,8 +683,27 @@ export async function renderHomeView(container) {
 
         container.querySelector('#home-search')?.addEventListener('input', (e) => {
             searchQuery = e.target.value || '';
+            if (activeShelf || editorOpen) {
+                activeShelf = null;
+                editorOpen = false;
+                updateSmartShelves();
+            }
             updateFindRow();
             updateGrid();
+        });
+        const shelfToggle = container.querySelector('#smart-shelf-toggle');
+        if (shelfToggle) shelfToggle.disabled = !vaultAvailable;
+        shelfToggle?.addEventListener('click', () => {
+            if (destroyed || !vaultAvailable) return;
+            editorOpen = !editorOpen;
+            updateShelfEditor();
+        });
+        container.querySelector('#smart-shelf-random')?.addEventListener('click', () => {
+            if (destroyed || !vaultAvailable) return;
+            const list = getFilteredAndSorted();
+            if (!list.length) return;
+            const pick = list[Math.floor(Math.random() * list.length)];
+            store.navigate(`#manga/${encodeURIComponent(pick.id)}`);
         });
         container.querySelector('#home-search')?.addEventListener('keydown', (e) => {
             if (e.key !== 'Enter' || e.isComposing) return;
@@ -541,6 +720,10 @@ export async function renderHomeView(container) {
             const chip = e.target.closest('.chip');
             if (!chip) return;
             activeCategoryId = chip.dataset.catId || 'all';
+            if (activeShelf) {
+                applyShelf(null);
+                return;
+            }
             updateChips();
             updateGrid();
         });
@@ -553,6 +736,7 @@ export async function renderHomeView(container) {
         });
         bindHomeVaultButton();
         updateChips();
+        updateSmartShelves();
         updateFindRow();
         updateGrid();
     }

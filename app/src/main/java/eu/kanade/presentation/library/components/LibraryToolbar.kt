@@ -41,6 +41,8 @@ fun LibraryToolbar(
     onClickRefresh: () -> Unit,
     onClickGlobalUpdate: () -> Unit,
     onClickOpenRandomManga: () -> Unit,
+    onClickSmartShelves: () -> Unit,
+    hasSmartShelf: Boolean,
     searchQuery: String?,
     onSearchQueryChange: (String?) -> Unit,
     scrollBehavior: TopAppBarScrollBehavior?,
@@ -63,6 +65,8 @@ fun LibraryToolbar(
         onClickRefresh = onClickRefresh,
         onClickGlobalUpdate = onClickGlobalUpdate,
         onClickOpenRandomManga = onClickOpenRandomManga,
+        onClickSmartShelves = onClickSmartShelves,
+        hasSmartShelf = hasSmartShelf,
         scrollBehavior = scrollBehavior,
         isVaultUnlocked = isVaultUnlocked,
         onClickVault = onClickVault,
@@ -80,6 +84,8 @@ private fun LibraryRegularToolbar(
     onClickRefresh: () -> Unit,
     onClickGlobalUpdate: () -> Unit,
     onClickOpenRandomManga: () -> Unit,
+    onClickSmartShelves: () -> Unit,
+    hasSmartShelf: Boolean,
     scrollBehavior: TopAppBarScrollBehavior?,
     isVaultUnlocked: Boolean,
     onClickVault: (() -> Unit)?,
@@ -141,24 +147,34 @@ private fun LibraryRegularToolbar(
                             onClick = onClickFilter,
                         ),
                     )
+                    if (!isVaultUnlocked) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(MR.strings.meowmi_shelf_tools_title),
+                                onClick = onClickSmartShelves,
+                            ),
+                        )
+                    }
+                    add(
+                        AppBar.OverflowAction(
+                            title = stringResource(MR.strings.meowmi_shelf_tools_random),
+                            onClick = onClickOpenRandomManga,
+                        ),
+                    )
                     add(
                         AppBar.OverflowAction(
                             title = stringResource(MR.strings.action_update_library),
                             onClick = onClickGlobalUpdate,
                         ),
                     )
-                    add(
-                        AppBar.OverflowAction(
-                            title = stringResource(MR.strings.action_update_category),
-                            onClick = onClickRefresh,
-                        ),
-                    )
-                    add(
-                        AppBar.OverflowAction(
-                            title = stringResource(MR.strings.action_open_random_manga),
-                            onClick = onClickOpenRandomManga,
-                        ),
-                    )
+                    if (!hasSmartShelf) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(MR.strings.action_update_category),
+                                onClick = onClickRefresh,
+                            ),
+                        )
+                    }
                     if (onClickFixCovers != null) {
                         add(
                             AppBar.OverflowAction(

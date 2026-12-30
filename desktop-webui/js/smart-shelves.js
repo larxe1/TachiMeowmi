@@ -1,0 +1,181 @@
+// Rules, not title lists: never send these to Suwayomi, source search or sync.
+const STORAGE_KEY = 'tachimeowmi.smartShelves.v1';
+export const PROGRESS_SHELVES = [
+    { name: 'Plan to read', query: 'progress:planned' },
+    { name: 'Reading', query: 'progress:reading' },
+    { name: 'Caught up', query: 'progress:caughtup' },
+    { name: 'Completed', query: 'progress:completed' },
+];
+
+export function readSmartShelves() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+        const shelves = Array.isArray(saved?.shelves) ? saved.shelves : [];
+        return {
+            autoOrganize: saved?.autoOrganize === true,
+            shelves: shelves.filter((s) => typeof s?.name === 'string' && s.name.trim()
+                && typeof s.query === 'string' && s.query.trim())
+                .map(({ name, query }) => ({ name: name.trim(), query: query.trim() })),
+        };
+    } catch {
+        return { autoOrganize: false, shelves: [] };
+    }
+}
+
+export function writeSmartShelves(settings) {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function toEpochMs(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    // Suwayomi returns unix seconds on some timestamps and ms on others.
+    return n < 1e12 ? n * 1000 : n;
+}
+
+const lower = (value) => String(value ?? '').toLowerCase();
+const sourceId = (m) => String(m.sourceId ?? m.source?.id ?? '');
+const sourceMatches = (m, value) => lower(m.source?.displayName ?? m.source?.name).includes(value)
+    || (value === 'local' && sourceId(m) === '0');
+const genreMatches = (m, value) => Array.isArray(m.genre)
+    ? m.genre.some((genre) => lower(genre).includes(value)) : lower(m.genre).includes(value);
+
+export function isDownloaded(manga) {
+    return manga.downloadCount > 0 || sourceId(manga) === '0';
+}
+
+export function readingProgress(manga) {
+    // Compare raw totals to raw unread uploads, not to the folded chapter count.
+    const unread = Number(manga.unreadCount) || 0;
+    const started = manga.lastReadChapter?.lastReadAt > 0
+        || manga.libraryChapters?.totalCount > Number(manga.uploadUnreadCount ?? unread);
+    if (!started) return 'planned';
+    if (unread > 0) return 'reading';
+    return lower(manga.status) === 'completed' ? 'completed' : 'caughtup';
+}
+
+function unreadTest(value) {
+    const match = /^(>=|<=|>|<|=)?(\d+)$/.exec(value);
+    if (!match) return () => false;
+    const n = Number(match[2]);
+    return (m) => {
+        const count = Number(m.unreadCount) || 0;
+        switch (match[1]) {
+            case '>=': return count >= n;
+            case '<=': return count <= n;
+            case '>': return count > n;
+            case '<': return count < n;
+            default: return count === n;
+        }
+    };
+}
+
+function fieldTest(field, value, now) {
+    if (!value) return () => false;
+    switch (field) {
+        case 'unread': return unreadTest(value);
+        case 'progress': return (m) => readingProgress(m) === value;
+        case 'status': return (m) => lower(m.status) === value;
+        case 'downloaded': return (m) => String(isDownloaded(m)) === value;
+        case 'bookmarked': return (m) => String(m.bookmarkCount > 0) === value;
+        case 'added': {
+            if (!/^[1-9]\d*d$/.test(value)) return () => false;
+            const earliest = now - Number(value.slice(0, -1)) * 86400000;
+            return (m) => {
+                const added = toEpochMs(m.inLibraryAt);
+                return added > 0 && added >= earliest && added <= now;
+            };
+        }
+        case 'src':
+        case 'source': return (m) => sourceMatches(m, value);
+        case 'srcid':
+        case 'src_id':
+        case 'sourceid':
+        case 'source_id': return (m) => sourceId(m) === value;
+        case 'lang':
+        case 'language': return (m) => lower(m.source?.lang).includes(value);
+        case 'desc':
+        case 'description': return (m) => lower(m.description).includes(value);
+        case 'tag':
+        case 'genre': return (m) => genreMatches(m, value);
+        case 'artist':
+        case 'title':
+        case 'author': return (m) => lower(m[field]).includes(value);
+        default: {
+            const text = field ? field + ':' + value : value;
+            return (m) => [m.title, m.author, m.artist, m.description].some((v) => lower(v).includes(text))
+                || sourceMatches(m, text) || genreMatches(m, text);
+        }
+    }
+}
+
+// Match the Android library grammar. Keep incomplete, unsupported and over-limit queries local.
+const INVALID_QUERY = { structured: true, matches: () => false };
+
+export function compileShelfQuery(query, now = Date.now()) {
+    if (query.length > 4096) return INVALID_QUERY;
+    const input = lower(query);
+    const tokens = [];
+    let structured = false;
+    // Sticky matching consumes the input once. A quote only starts a phrase at a value boundary,
+    // so ordinary titles containing an apostrophe still go to source search on Enter.
+    const lexer = /([\s,]+)|(\(|\)|-(?![\s,])|\|\||&&)|(?:([a-z_][a-z_0-9]*)(:|>=|<=|=|>|<))?("[^"]*"?|'[^']*'?|(?:(?!\|\||&&)[^\s,()])*)/y;
+    while (lexer.lastIndex < input.length) {
+        if (tokens.length >= 256) return INVALID_QUERY;
+        const match = lexer.exec(input);
+        if (!match?.[0]) return INVALID_QUERY;
+        const [, separator, operator, field, comparator, raw] = match;
+        if (separator) {
+            if (separator.includes(',')) structured = true;
+        } else if (operator) {
+            structured = true;
+            tokens.push(operator);
+        } else {
+            const quoted = raw.startsWith('"') || raw.startsWith("'");
+            if (field || quoted) structured = true;
+            const value = quoted ? raw.slice(1, raw.endsWith(raw[0]) ? -1 : undefined) : raw;
+            if (!comparator || comparator === ':') tokens.push(fieldTest(field, value, now));
+            else if (field === 'unread') tokens.push(unreadTest(comparator + value));
+            else tokens.push(fieldTest(null, field + comparator + value, now));
+        }
+    }
+
+    let index = 0;
+    function parseGroup(depth) {
+        if (depth > 16) return null;
+        const alternatives = [];
+        let terms = [];
+        while (index < tokens.length && tokens[index] !== ')') {
+            if (tokens[index] === '||' || tokens[index] === '&&') {
+                if (!terms.length) return null;
+                if (tokens[index++] === '||') {
+                    alternatives.push(terms);
+                    terms = [];
+                }
+            }
+            let negate = false;
+            while (tokens[index] === '-') {
+                index++;
+                negate = !negate;
+            }
+            let test = tokens[index++];
+            if (test === '(') {
+                test = parseGroup(depth + 1);
+                if (tokens[index++] !== ')') return null;
+            }
+            if (typeof test !== 'function') return null;
+            terms.push(negate ? (m) => !test(m) : test);
+        }
+        if (!terms.length) return null;
+        alternatives.push(terms);
+        return (m) => alternatives.some((group) => group.every((test) => test(m)));
+    }
+    if (!tokens.length) return { structured, matches: () => true };
+    const matches = parseGroup(0);
+    return matches && index === tokens.length ? { structured, matches } : INVALID_QUERY;
+}

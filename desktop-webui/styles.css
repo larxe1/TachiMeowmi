@@ -1,5 +1,65 @@
 /* TachiMeowmi Desktop v2 — Editorial Design System (DESIGN.md) */
 
+/* Home: local smart shelves */
+.smart-shelf-actions,
+.smart-shelf-controls,
+.smart-shelf-switch {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: 8px;
+}
+
+.smart-shelf-actions .btn-ghost {
+    padding-inline: 8px;
+    min-height: 48px;
+}
+
+.smart-shelf-actions [aria-expanded="true"] {
+    background: var(--surface-high);
+    color: var(--ink);
+}
+
+.smart-shelf-row .chip {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 48px;
+}
+
+.smart-shelf-name {
+    max-width: 22ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.smart-shelf-editor {
+    font-size: 13px;
+    color: var(--ink-muted);
+    margin-bottom: 16px;
+    overflow-wrap: anywhere;
+}
+
+.smart-shelf-switch,
+.smart-shelf-editor button,
+.smart-shelf-editor .input-field {
+    color: var(--ink);
+    min-height: 48px;
+}
+
+.smart-shelf-switch {
+    margin-inline-end: 8px;
+    cursor: pointer;
+}
+
+.smart-shelf-editor .btn-primary { color: var(--on-primary); }
+.smart-shelf-editor #smart-shelf-delete { color: var(--error); }
+.smart-shelf-controls #smart-shelf-name { flex: 1 1 12rem; }
+.smart-shelf-controls #smart-shelf-query { flex: 3 1 18rem; }
+.smart-shelf-controls .input-field::placeholder { color: var(--ink-muted); }
+.smart-shelf-help summary { cursor: pointer; padding-block: 12px; }
+.smart-shelf-help p { margin: 0 0 8px; }
+
 /* Charcoal Dark (Default) */
 :root,
 html[data-theme="charcoal"] {
@@ -3482,15 +3542,34 @@ img {
     border-top: 1px solid var(--outline-variant);
 }
 
+.browse-accounts {
+    max-width: 920px;
+    margin: 16px 0 20px;
+}
+
+.browse-accounts .browse-row,
+.browse-import {
+    text-decoration: none;
+}
+
+.browse-import {
+    min-height: 48px;
+    display: inline-flex;
+    align-items: center;
+}
+
+.browse-accounts .browse-row,
 button.browse-row {
     cursor: pointer;
     transition: background var(--dur-micro) var(--ease-out);
 }
 
+.browse-accounts .browse-row:hover,
 button.browse-row:hover {
     background: var(--surface-high);
 }
 
+.browse-accounts .browse-row:focus-visible,
 button.browse-row:focus-visible {
     outline: 2px solid var(--primary);
     outline-offset: -2px;
@@ -4228,4 +4307,71 @@ a.browse-row-title:hover {
     border: 1px solid var(--outline-variant);
     border-radius: 8px;
     background: #fff;
+}
+
+.reader-tools-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(84px, 100%), 1fr));
+    gap: 12px 8px;
+    padding: 3px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.reader-tools-page {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+    padding: 4px 4px 6px;
+    border-radius: 8px;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.reader-tools-page img {
+    width: 100%;
+    aspect-ratio: 2 / 3;
+    object-fit: cover;
+    object-position: top;
+    background: var(--surface-lowest);
+    border-radius: 4px;
+}
+
+.reader-tools-page:hover {
+    background: var(--surface-highest);
+}
+
+.reader-tools-page[aria-current] {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+}
+
+.reader-tools-page:focus-visible,
+.reader-tools-counter:focus-visible {
+    outline: 2px solid var(--primary);
+}
+
+.reader-tools-timer {
+    flex-wrap: wrap;
+}
+
+.reader-tools-timer button {
+    flex-basis: 64px;
+}
+
+.reader-tools-timer button,
+.reader-tools-counter,
+.reader-tools-return,
+.reader-tools-close {
+    min-height: 48px;
+    min-width: 48px;
+}
+
+.reader-tools-return[hidden] {
+    display: none;
+}
+
+.reader-tools-awaiting {
+    min-height: min(100vh, 960px);
 }

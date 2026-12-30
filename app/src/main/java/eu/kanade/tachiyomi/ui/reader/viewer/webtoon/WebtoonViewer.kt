@@ -7,10 +7,16 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.core.app.ActivityCompat
+import androidx.core.view.doOnNextLayout
+import androidx.core.view.doOnPreDraw
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.WebtoonLayoutManager
+import app.tachimeowmi.ui.reader.MeowmiReaderTools
+import app.tachimeowmi.ui.reader.PageProfile
+import app.tachimeowmi.ui.reader.ReaderPosition
+import app.tachimeowmi.ui.reader.ReaderVision
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.model.ChapterTransition
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
@@ -70,6 +76,31 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     private var currentPage: Any? = null
 
+    private class PendingOffset(val page: ReaderPage, val fraction: Float)
+    private var pendingOffset: PendingOffset? = null
+    private var deferredLastPage: ReaderPage? = null
+    private var adaptivePage: ReaderPage? = null
+    private var adaptiveProfile: PageProfile? = null
+
+    internal fun setAdaptiveProfile(page: ReaderPage?, profile: PageProfile?) {
+        adaptivePage = page.takeIf { profile != null }
+        adaptiveProfile = profile
+    }
+
+    internal fun adaptiveSpeed(): Float {
+        val profile = adaptiveProfile ?: return 1f
+        return if (currentPage === adaptivePage) ReaderVision.speed(profile.density) else 1f
+    }
+
+    private fun stepDistance(forward: Boolean): Int {
+        val profile = adaptiveProfile
+        val page = adaptivePage
+        if (page != null && page === currentPage && profile != null) {
+            decodedHolder(page)?.adaptiveDistance(profile, forward)?.let { return it }
+        }
+        return if (forward) scrollDistance else -scrollDistance
+    }
+
     /**
      * Callback invoked whenever the user touches or drags the webtoon so auto-scroll pauses cleanly.
      */
@@ -90,11 +121,15 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         recycler.layoutManager = layoutManager
         recycler.adapter = adapter
         recycler.onUserTouchListener = { onAutoScrollUserTouch?.invoke() }
-        frame.onUserTouchListener = { onAutoScrollUserTouch?.invoke() }
+        frame.onUserTouchListener = {
+            pendingOffset = null
+            onAutoScrollUserTouch?.invoke()
+        }
         recycler.addOnScrollListener(
             object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        pendingOffset = null
                         onAutoScrollUserTouch?.invoke()
                     }
                 }
@@ -217,6 +252,9 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     override fun destroy() {
         super.destroy()
+        setAdaptiveProfile(null, null)
+        pendingOffset = null
+        deferredLastPage = null
         onAutoScrollUserTouch = null
         frame.onUserTouchListener = null
         recycler.onUserTouchListener = null
@@ -230,7 +268,9 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
     private fun onPageSelected(page: ReaderPage, allowPreload: Boolean) {
         val pages = page.chapter.pages ?: return
         logcat { "onPageSelected: ${page.number}/${pages.size}" }
-        activity.onPageSelected(page)
+        val unreadLast = page === pages.lastOrNull() && !page.chapter.chapter.read
+        deferredLastPage = page.takeIf { unreadLast && !endVisible(page) }
+        activity.onPageSelected(page, allowCompletion = deferredLastPage == null)
 
         // Preload next chapter once we're within the last 5 pages of the current chapter
         val inPreloadRange = pages.size - page.number < 5
@@ -264,11 +304,13 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
     override fun setChapters(chapters: ViewerChapters) {
         val forceTransition = config.alwaysShowChapterTransition || currentPage is ChapterTransition
         adapter.setChapters(chapters, forceTransition)
+        if (pendingOffset?.page?.chapter != chapters.currChapter) pendingOffset = null
 
         if (recycler.isGone) {
             logcat { "Recycler first layout" }
             val pages = chapters.currChapter.pages ?: return
-            moveToPage(pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
+            val page = pages[chapters.currChapter.requestedPage.coerceIn(pages.indices)]
+            moveToPosition(page, activity.viewModel.takeResumeFraction(page) ?: 0f)
             recycler.isVisible = true
         }
     }
@@ -277,22 +319,103 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Tells this viewer to move to the given [page].
      */
     override fun moveToPage(page: ReaderPage) {
+        moveToPosition(page, 0f)
+    }
+
+    internal fun moveToPosition(page: ReaderPage, fraction: Float) {
+        pendingOffset = null
         val position = adapter.items.indexOf(page)
         if (position != -1) {
+            recycler.stopScroll()
+            if (fraction > 0f && fraction <= 1f) pendingOffset = PendingOffset(page, fraction)
             layoutManager.scrollToPositionWithOffset(position, 0)
-            if (layoutManager.findLastEndVisibleItemPosition() == -1) {
+            if (pendingOffset != null || layoutManager.findLastEndVisibleItemPosition() == -1) {
                 onScrolled(pos = position)
             }
+            // A return jump can land on an already decoded, cached holder.
+            scheduleOffset(page, waitForDecode = true)
         } else {
             logcat { "Page $page not found in adapter" }
         }
     }
 
+    internal fun readingPosition(): ReaderPosition? {
+        if (pendingOffset != null || recycler.isLayoutRequested || recycler.hasPendingAdapterUpdates()) return null
+        val page = currentPage as? ReaderPage ?: return null
+        val holder = decodedHolder(page) ?: return null
+        val view = holder.itemView
+        val fraction = MeowmiReaderTools.imageFraction(view.top - recycler.paddingTop, view.height) ?: return null
+        return ReaderPosition(page.chapter.chapter.id, page.index, page.chapter.pages?.size ?: return null, fraction)
+    }
+
+    private fun pageHolder(page: ReaderPage): WebtoonPageHolder? {
+        val position = adapter.items.indexOf(page)
+        if (position == RecyclerView.NO_POSITION) return null
+        return recycler.findViewHolderForAdapterPosition(position) as? WebtoonPageHolder
+    }
+
+    private fun decodedHolder(page: ReaderPage): WebtoonPageHolder? = pageHolder(page)?.takeIf { it.isDecoded(page) }
+
+    private fun endVisible(page: ReaderPage): Boolean {
+        val view = decodedHolder(page)?.itemView ?: return false
+        if (view.height <= 0 || view.isLayoutRequested || pendingOffset != null) return false
+        return MeowmiReaderTools.endVisible(
+            view.bottom - recycler.paddingTop,
+            recycler.height - recycler.paddingTop - recycler.paddingBottom,
+        )
+    }
+
+    private fun checkLastPage() {
+        val page = deferredLastPage ?: return
+        if (currentPage !== page || !endVisible(page)) return
+        deferredLastPage = null
+        activity.viewModel.onWebtoonEndReached(page)
+    }
+
+    internal fun onPageDecodeFailed(page: ReaderPage) {
+        if (pendingOffset?.page === page) pendingOffset = null
+    }
+
+    internal fun onPageDecoded(page: ReaderPage) {
+        if (deferredLastPage === page) recycler.doOnPreDraw { checkLastPage() }
+        scheduleOffset(page, waitForDecode = false)
+    }
+
+    private fun scheduleOffset(page: ReaderPage, waitForDecode: Boolean) {
+        val pending = pendingOffset?.takeIf { it.page === page } ?: return
+        // The placeholder has viewport height. Only the post-decode layout has the actual strip height.
+        recycler.doOnPreDraw {
+            if (pendingOffset !== pending) return@doOnPreDraw
+            val holder = pageHolder(page)
+            val position = holder?.bindingAdapterPosition ?: RecyclerView.NO_POSITION
+            if (holder == null || position == RecyclerView.NO_POSITION || adapter.items.getOrNull(position) !== page) {
+                pendingOffset = null
+                return@doOnPreDraw
+            }
+            if (waitForDecode && holder.awaitingDecode(page)) return@doOnPreDraw
+            val offset = MeowmiReaderTools.imageOffset(pending.fraction, holder.itemView.height)
+            if (!holder.isDecoded(page) || offset == null) {
+                pendingOffset = null
+                return@doOnPreDraw
+            }
+            layoutManager.scrollToPositionWithOffset(position, offset)
+            recycler.doOnNextLayout {
+                if (pendingOffset === pending) {
+                    pendingOffset = null
+                    checkLastPage()
+                }
+            }
+        }
+    }
+
     fun onScrolled(pos: Int? = null) {
-        val position = pos ?: layoutManager.findLastEndVisibleItemPosition()
+        if (pos == null && pendingOffset != null) return
+        checkLastPage()
+        val position = pos ?: activePosition()
         val item = adapter.items.getOrNull(position)
         val allowPreload = checkAllowPreload(item as? ReaderPage)
         if (item != null && currentPage != item) {
+            deferredLastPage = null
             currentPage = item
             when (item) {
                 is ReaderPage -> onPageSelected(item, allowPreload)
@@ -301,11 +424,21 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         }
     }
 
+    private fun activePosition(): Int {
+        val position = layoutManager.findLastEndVisibleItemPosition()
+        val child = layoutManager.findViewByPosition(position)
+        if (child != null && child.bottom > recycler.paddingTop) return position
+        // A tall strip positioned exactly at y=0 has neither edge inside the end-visible test.
+        // Don't report the offscreen preceding page or its transition after a deliberate jump.
+        return layoutManager.findFirstVisibleItemPosition()
+    }
+
     /**
      * Programmatically scrolls down by [deltaPx] pixels for auto-scroll.
      * Returns true if the recycler actually moved, or false if unavailable or at the bottom.
      */
     fun scrollByAutoScroll(deltaPx: Int): Boolean {
+        if (pendingOffset != null) return false
         if (deltaPx <= 0 || !recycler.isAttachedToWindow || !recycler.isVisible) {
             return false
         }
@@ -326,10 +459,12 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Scrolls up by [scrollDistance].
      */
     private fun scrollUp() {
+        pendingOffset = null
+        val distance = stepDistance(forward = false)
         if (config.usePageTransitions) {
-            recycler.smoothScrollBy(0, -scrollDistance)
+            recycler.smoothScrollBy(0, distance)
         } else {
-            recycler.scrollBy(0, -scrollDistance)
+            recycler.scrollBy(0, distance)
         }
     }
 
@@ -337,10 +472,12 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Scrolls down by [scrollDistance].
      */
     private fun scrollDown() {
+        pendingOffset = null
+        val distance = stepDistance(forward = true)
         if (config.usePageTransitions) {
-            recycler.smoothScrollBy(0, scrollDistance)
+            recycler.smoothScrollBy(0, distance)
         } else {
-            recycler.scrollBy(0, scrollDistance)
+            recycler.scrollBy(0, distance)
         }
     }
 

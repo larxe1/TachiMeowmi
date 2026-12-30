@@ -61,13 +61,23 @@ jobs:
           node-version: '20'
 
       - name: Test Desktop WebUI
-        run: node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs desktop-webui/tests/test_tracker_oauth.mjs desktop-webui/tests/test_nhentai_favorites.mjs desktop-webui/tests/test_chapter_groups.mjs
+        run: node --test desktop-webui/tests/test_webui.mjs desktop-webui/tests/test_reader_progress.mjs desktop-webui/tests/test_tracker_oauth.mjs desktop-webui/tests/test_nhentai_favorites.mjs desktop-webui/tests/test_chapter_groups.mjs desktop-webui/tests/test_mangadex_follows.mjs desktop-webui/tests/test_mangadex_view.mjs
 
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
           java-version-file: .github/.java-version
           distribution: temurin
+
+      - name: Test Reader and Smart Shelves
+        run: node --test desktop-webui/tests/test_reader_tools.mjs desktop-webui/tests/test_smart_shelves.mjs
+
+      - name: Test Discovery, Statistics and Reader Tools
+        run: >-
+          node --test desktop-webui/tests/test_discover.mjs
+          desktop-webui/tests/test_reading_activity.mjs desktop-webui/tests/test_notebook.mjs
+          desktop-webui/tests/test_reader_vision.mjs desktop-webui/tests/test_page_analysis.mjs
+          desktop-webui/tests/test_text_lens.mjs
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

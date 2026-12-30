@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import app.tachimeowmi.sync.CloudSyncUiState
 import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import app.tachimeowmi.sync.SyncPhase
+import app.tachimeowmi.ui.accounts.MeowmiMangaDexFollowsScreen
 import app.tachimeowmi.ui.bookmarks.MeowmiPanelBookmarksScreen
 import app.tachimeowmi.ui.importwizard.MeowmiImportWizardScreen
 import app.tachimeowmi.ui.sync.MeowmiCloudSyncScreen
@@ -97,6 +98,7 @@ data object MoreTab : Tab {
             onClickDownloadQueue = { navigator.push(DownloadQueueScreen) },
             onClickCategories = { navigator.push(CategoryScreen()) },
             onClickPanelBookmarks = { navigator.push(MeowmiPanelBookmarksScreen) },
+            onClickMangaDexFollows = { navigator.push(MeowmiMangaDexFollowsScreen) },
             onClickCloudSync = { navigator.push(MeowmiCloudSyncScreen) },
             onClickImportWizard = { navigator.push(MeowmiImportWizardScreen) },
             onClickStats = { navigator.push(StatsScreen()) },

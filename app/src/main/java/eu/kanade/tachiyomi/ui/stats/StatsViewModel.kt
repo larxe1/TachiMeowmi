@@ -1,9 +1,14 @@
 package eu.kanade.tachiyomi.ui.stats
 
+import android.content.Context
 import androidx.compose.ui.util.fastDistinctBy
 import androidx.compose.ui.util.fastFilter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.data.MeowmiShelfRepository
+import app.tachimeowmi.sync.MeowmiReadingActivity
+import app.tachimeowmi.ui.stats.ReadingActivityStats
+import app.tachimeowmi.ui.stats.ReadingTotals
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -15,11 +20,14 @@ import eu.kanade.presentation.more.stats.data.StatsData
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.source.model.SManga
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import mihon.core.metro.AppCoroutineScope
+import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.domain.history.interactor.GetTotalReadDuration
 import tachiyomi.domain.library.model.LibraryManga
 import tachiyomi.domain.library.service.LibraryPreferences
@@ -30,11 +38,16 @@ import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.track.interactor.GetTracksPerManga
 import tachiyomi.domain.track.model.Track
 import tachiyomi.source.local.isLocal
+import java.time.LocalDate
 
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 class StatsViewModel(
+    private val context: Context,
+    @AppCoroutineScope private val appScope: CoroutineScope,
+    private val shelves: MeowmiShelfRepository,
+    preferenceStore: PreferenceStore,
     private val downloadManager: DownloadManager,
     private val getLibraryManga: GetLibraryManga,
     private val getTotalReadDuration: GetTotalReadDuration,
@@ -47,6 +60,8 @@ class StatsViewModel(
         field = MutableStateFlow<StatsScreenState>(StatsScreenState.Loading)
 
     private val loggedInTrackers by lazy { trackerManager.loggedInTrackers() }
+    private val goal = preferenceStore.getInt("meowmi_activity_goal_minutes", ReadingActivityStats.DEFAULT_GOAL)
+    private val goalWrites = Dispatchers.IO.limitedParallelism(1)
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -85,8 +100,12 @@ class StatsViewModel(
                 trackerCount = loggedInTrackers.size,
             )
 
+            val activity = readingActivity(libraryManga)
+            val goalMinutes = goal.get().coerceIn(0, ReadingActivityStats.MAX_GOAL)
             state.update {
                 StatsScreenState.Success(
+                    activity = activity,
+                    goalMinutes = goalMinutes,
                     overview = overviewStatData,
                     titles = titlesStatData,
                     chapters = chaptersStatData,
@@ -94,6 +113,29 @@ class StatsViewModel(
                 )
             }
         }
+    }
+
+    fun setDailyGoal(minutes: Int) {
+        val value = minutes.coerceIn(0, ReadingActivityStats.MAX_GOAL)
+        state.update { if (it is StatsScreenState.Success) it.copy(goalMinutes = value) else it }
+        appScope.launch(goalWrites) { goal.set(value) }
+    }
+
+    private fun readingActivity(library: List<LibraryManga>): ReadingActivityStats {
+        // Exclude the entire title if even one of its categories is private, including while unlocked.
+        val hidden = shelves.hiddenCategoryIds()
+        val privateIds = library.filter { item -> item.categories.any { it in hidden } }.mapTo(hashSetOf()) { it.id }
+        val entries = library.fastDistinctBy { it.id }.filterNot { it.id in privateIds }.flatMap { item ->
+            MeowmiReadingActivity.read(context, item.id).map { day ->
+                ReadingActivityStats.Entry(
+                    date = LocalDate.parse(day.day),
+                    title = item.manga.title,
+                    genres = item.manga.genre.orEmpty(),
+                    totals = ReadingTotals(day.activeMs, day.completed),
+                )
+            }
+        }
+        return ReadingActivityStats.from(entries, LocalDate.now())
     }
 
     private fun getGlobalUpdateItemCount(libraryManga: List<LibraryManga>): Int {

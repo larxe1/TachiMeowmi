@@ -11,6 +11,7 @@ import { renderMangaView } from './views/manga.js';
 import { renderReaderView } from './views/reader.js';
 import { renderMoreView } from './views/more.js';
 import { renderNhentaiFavoritesView } from './views/nhentai.js';
+import { renderMangaDexFollowsView } from './views/mangadex.js';
 
 let currentCleanup = null;
 let renderToken = 0;
@@ -47,6 +48,9 @@ function parseRoute(rawHash) {
         return { name: 'updates', nav: 'updates', params: {} };
     }
     if (segments[0] === 'browse') {
+        if (segments[1] === 'mangadex') {
+            return { name: 'mangadex', nav: 'browse', params: { fromBrowse: true, sourceId: segments[2] } };
+        }
         if (segments[1] === 'extensions') {
             return { name: 'browse', nav: 'browse', params: { tab: 'extensions' } };
         }
@@ -107,6 +111,9 @@ function parseRoute(rawHash) {
         if (segments[1] === 'vault' && segments[2] === 'nhentai') {
             // Lives inside the Vault, so the Vault entry stays highlighted.
             return { name: 'nhentai', nav: 'more', params: { section: 'vault' } };
+        }
+        if (segments[1] === 'mangadex') {
+            return { name: 'mangadex', nav: 'more', params: { section: '' } };
         }
         return { name: 'more', nav: 'more', params: { section: segments[1] || '' } };
     }
@@ -201,6 +208,9 @@ async function handleRoute() {
                 break;
             case 'nhentai':
                 cleanup = await renderNhentaiFavoritesView(target, route.params);
+                break;
+            case 'mangadex':
+                cleanup = await renderMangaDexFollowsView(target, route.params);
                 break;
             case 'home':
             default:

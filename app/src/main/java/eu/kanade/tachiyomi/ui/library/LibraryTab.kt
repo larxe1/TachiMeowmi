@@ -12,6 +12,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -27,9 +28,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tachimeowmi.covers.MeowmiCoverWorker
 import app.tachimeowmi.ui.accounts.MeowmiNhentaiFavoritesScreen
 import app.tachimeowmi.ui.home.MeowmiEmptyLibraryContent
+import app.tachimeowmi.ui.home.MeowmiShelfBar
+import app.tachimeowmi.ui.home.MeowmiShelfTools
 import app.tachimeowmi.ui.home.MeowmiSmartHomeHeader
 import app.tachimeowmi.ui.home.MeowmiVaultNavigator
 import app.tachimeowmi.ui.home.MeowmiVaultSheet
+import app.tachimeowmi.ui.home.globalLibraryQuery
 import app.tachimeowmi.ui.importwizard.MeowmiImportWizardScreen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
@@ -97,6 +101,11 @@ data object LibraryTab : Tab {
 
         val snackbarHostState = remember { SnackbarHostState() }
         var showVaultSheet by rememberSaveable { mutableStateOf(false) }
+        var showShelfTools by remember { mutableStateOf(false) }
+        val shelfSettings by viewModel.shelfSettings.collectAsStateWithLifecycle()
+        val shelf = state.libraryData.activeShelf
+        val globalQuery = remember(state.searchQuery) { globalLibraryQuery(state.searchQuery) }
+        val localSearch = !state.searchQuery.isNullOrBlank() && globalQuery == null
         val defaultCategoryTitle = stringResource(MR.strings.label_default)
         val homeTitle = androidStringResource(R.string.meowmi_home_tab)
         val customCollections = remember(
@@ -107,7 +116,7 @@ data object LibraryTab : Tab {
         ) {
             state.getCustomCollections(defaultCategoryTitle)
         }
-        val showSmartHeader = !state.selectionMode &&
+        val showSmartHeader = shelf == null && !state.selectionMode &&
             state.searchQuery.isNullOrEmpty() &&
             (
                 state.hasSampleManga ||
@@ -146,6 +155,8 @@ data object LibraryTab : Tab {
                     onClickFilter = viewModel::showSettingsDialog,
                     onClickRefresh = { scope.launch { onClickRefresh(state.activeCategory) } },
                     onClickGlobalUpdate = { scope.launch { onClickRefresh(null) } },
+                    onClickSmartShelves = { showShelfTools = true },
+                    hasSmartShelf = shelf != null,
                     onClickOpenRandomManga = {
                         scope.launch {
                             val randomItem = viewModel.getRandomLibraryItemForCurrentCategory()
@@ -196,7 +207,8 @@ data object LibraryTab : Tab {
                 state.isLoading -> {
                     LoadingScreen(Modifier.padding(contentPadding))
                 }
-                state.searchQuery.isNullOrEmpty() && !state.hasActiveFilters && state.isLibraryEmpty -> {
+                shelf == null && state.searchQuery.isNullOrEmpty() && !state.hasActiveFilters &&
+                    state.isLibraryEmpty -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -233,17 +245,21 @@ data object LibraryTab : Tab {
                         )
                     }
                 }
-                else -> {
+                else -> key(shelf) {
                     LibraryContent(
-                        categories = state.displayedCategories,
-                        searchQuery = state.searchQuery,
+                        categories = if (shelf == null) {
+                            state.displayedCategories
+                        } else {
+                            listOfNotNull(state.activeCategory)
+                        },
+                        searchQuery = globalQuery,
                         selection = state.selection,
                         contentPadding = contentPadding,
-                        currentPage = state.coercedActiveCategoryIndex,
-                        hasActiveFilters = state.hasActiveFilters,
-                        showPageTabs = (state.showCategoryTabs && !showSmartHeader) ||
-                            !state.searchQuery.isNullOrEmpty(),
-                        onChangeCurrentPage = viewModel::updateActiveCategoryIndex,
+                        currentPage = if (shelf == null) state.coercedActiveCategoryIndex else 0,
+                        hasActiveFilters = state.hasActiveFilters || shelf != null || localSearch,
+                        showPageTabs = shelf == null &&
+                            ((state.showCategoryTabs && !showSmartHeader) || !state.searchQuery.isNullOrEmpty()),
+                        onChangeCurrentPage = { if (shelf == null) viewModel.updateActiveCategoryIndex(it) },
                         onClickManga = { navigator.push(MangaScreen(it)) },
                         onContinueReadingClicked = { it: LibraryManga ->
                             scope.launch {
@@ -263,15 +279,23 @@ data object LibraryTab : Tab {
                             viewModel.toggleRangeSelection(category, manga)
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         },
-                        onRefresh = { onClickRefresh(state.activeCategory) },
+                        onRefresh = { onClickRefresh(state.activeCategory.takeIf { shelf == null }) },
                         onGlobalSearchClicked = {
-                            navigator.push(GlobalSearchScreen(viewModel.state.value.searchQuery ?: ""))
+                            globalQuery?.let { navigator.push(GlobalSearchScreen(it)) }
                         },
                         getItemCountForCategory = { state.getItemCountForCategory(it) },
                         getDisplayMode = { viewModel.getDisplayMode() },
                         getColumnsForOrientation = { viewModel.getColumnsForOrientation(it) },
                         getItemsForCategory = { state.getItemsForCategory(it) },
-                        headerContent = if (showSmartHeader) {
+                        headerContent = if (shelf != null && !state.selectionMode) {
+                            {
+                                MeowmiShelfBar(
+                                    shelf = shelf,
+                                    onOpen = { showShelfTools = true },
+                                    onClear = { viewModel.applySmartShelf(null) },
+                                )
+                            }
+                        } else if (showSmartHeader) {
                             {
                                 MeowmiSmartHomeHeader(
                                     continueReading = state.continueReading,
@@ -354,10 +378,28 @@ data object LibraryTab : Tab {
             )
         }
 
-        BackHandler(enabled = state.selectionMode || state.searchQuery != null) {
+        if (showShelfTools && !state.isVaultUnlocked) {
+            shelfSettings?.let { settings ->
+                MeowmiShelfTools(
+                    settings = settings,
+                    searchQuery = state.searchQuery.orEmpty(),
+                    activeShelf = shelf,
+                    onChange = viewModel::changeSmartShelves,
+                    onApply = viewModel::applySmartShelf,
+                    onDismiss = { showShelfTools = false },
+                )
+            }
+        }
+
+        LaunchedEffect(state.isVaultUnlocked) {
+            if (state.isVaultUnlocked) showShelfTools = false
+        }
+
+        BackHandler(enabled = state.selectionMode || state.searchQuery != null || shelf != null) {
             when {
                 state.selectionMode -> viewModel.clearSelection()
                 state.searchQuery != null -> viewModel.search(null)
+                shelf != null -> viewModel.applySmartShelf(null)
             }
         }
 

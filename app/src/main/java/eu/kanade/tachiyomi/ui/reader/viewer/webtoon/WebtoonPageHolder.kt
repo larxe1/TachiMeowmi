@@ -8,6 +8,7 @@ import android.widget.FrameLayout
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updateMargins
+import app.tachimeowmi.ui.reader.PageProfile
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.databinding.ReaderErrorBinding
@@ -31,6 +32,7 @@ import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
+import kotlin.math.roundToInt
 
 /**
  * Holder of the webtoon reader for a single page of a chapter.
@@ -70,6 +72,23 @@ class WebtoonPageHolder(
      * Page of a chapter.
      */
     private var page: ReaderPage? = null
+    private var decoded = false
+
+    internal fun isDecoded(target: ReaderPage): Boolean = decoded && page === target
+
+    internal fun adaptiveDistance(profile: PageProfile, forward: Boolean): Int? {
+        if (!decoded || frame.height <= 0 || frame.isLayoutRequested) return null
+        val recycler = viewer.recycler
+        val viewport = recycler.height - recycler.paddingTop - recycler.paddingBottom
+        if (viewport <= 0 || frame.top > recycler.paddingTop || frame.bottom <= recycler.paddingTop) return null
+        val height = frame.height.toFloat()
+        val from = (recycler.paddingTop - frame.top) / height
+        val target = profile.step(from, viewport / height, forward)
+        return ((target - from) * height).roundToInt().takeIf { it != 0 }
+    }
+
+    internal fun awaitingDecode(target: ReaderPage): Boolean =
+        !decoded && page === target && errorLayout == null && target.status !is Page.State.Error
 
     private val scope = MainScope()
 
@@ -90,6 +109,7 @@ class WebtoonPageHolder(
      * Binds the given [page] with this view holder, subscribing to its state.
      */
     fun bind(page: ReaderPage) {
+        decoded = false
         this.page = page
         loadJob?.cancel()
         loadJob = scope.launch { loadPageAndProcessStatus() }
@@ -111,6 +131,9 @@ class WebtoonPageHolder(
      * Called when the view is recycled and added to the view pool.
      */
     override fun recycle() {
+        decoded = false
+        page?.let(viewer::onPageDecodeFailed)
+        page = null
         loadJob?.cancel()
         loadJob = null
 
@@ -129,7 +152,7 @@ class WebtoonPageHolder(
      */
     private suspend fun loadPageAndProcessStatus() {
         val page = page ?: return
-        val loader = page.chapter.pageLoader ?: return
+        val loader = page.chapter.pageLoader ?: return setError(null)
         supervisorScope {
             launch(Dispatchers.IO) {
                 loader.loadPage(page)
@@ -184,7 +207,7 @@ class WebtoonPageHolder(
     private suspend fun setImage() {
         progressIndicator.setProgress(0)
 
-        val streamFn = page?.stream ?: return
+        val streamFn = page?.stream ?: return setError(null)
 
         try {
             val buffer = withContext(Dispatchers.IO) { streamFn().use { Buffer().readFrom(it) } }
@@ -244,6 +267,8 @@ class WebtoonPageHolder(
      * Called when the page has an error.
      */
     private fun setError(error: Throwable?) {
+        decoded = false
+        page?.let(viewer::onPageDecodeFailed)
         progressContainer.isVisible = false
         initErrorLayout(error)
     }
@@ -254,6 +279,8 @@ class WebtoonPageHolder(
     private fun onImageDecoded() {
         progressContainer.isVisible = false
         removeErrorLayout()
+        decoded = true
+        page?.let(viewer::onPageDecoded)
     }
 
     /**

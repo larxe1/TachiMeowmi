@@ -1,7 +1,16 @@
 package app.tachimeowmi.sync
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -83,7 +92,41 @@ data class SyncMangaV1(
     // name. It has a time of its own, so that choosing a group never competes with the fields above.
     val chapterGroupChoice: String? = null,
     val chapterGroupChoiceUpdatedAt: Long = 0L,
+    // Precise scroll/page resume position JSON text (`{chapterUrl,page,pageCount,offsetPpm,updatedAt}`),
+    // carrying its own `updatedAt` clock independently of manga metadata and chapter flags.
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @Serializable(with = TolerantNullableStringSerializer::class)
+    val readingAnchor: String? = null,
+    // Independent per-day, per-install counters. Old clients may omit the entire field.
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @Serializable(with = TolerantNullableStringSerializer::class)
+    val activityV1: String? = null,
 )
+
+/**
+ * Field-level tolerant nullable string serializer for [SyncMangaV1.readingAnchor] and [SyncMangaV1.activityV1].
+ * Decodes non-string JSON values (objects, numbers, booleans, arrays, null) as `null`
+ * so a wrong-type optional field never fails envelope deserialization.
+ */
+object TolerantNullableStringSerializer : KSerializer<String?> {
+    override val descriptor: SerialDescriptor = String.serializer().nullable.descriptor
+
+    override fun serialize(encoder: Encoder, value: String?) {
+        if (value == null) {
+            encoder.encodeNull()
+        } else {
+            encoder.encodeString(value)
+        }
+    }
+
+    override fun deserialize(decoder: Decoder): String? {
+        if (decoder is JsonDecoder) {
+            val element = decoder.decodeJsonElement()
+            return (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+        }
+        return if (decoder.decodeNotNullMark()) decoder.decodeString() else decoder.decodeNull()
+    }
+}
 
 @Serializable
 data class SyncMangaTombstoneV1(

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+from datetime import date
 import gzip
 import json
+import re
 import time
 from typing import Any
 
@@ -18,6 +20,12 @@ SCHEMA_VERSION = 1
 SYNC_FILENAME = "tachimeowmi_sync_v1.json.gz"
 DEVICE_SYNC_PREFIX = "tachimeowmi_device_"
 DEVICE_SYNC_SUFFIX = ".json.gz"
+READING_ANCHOR_MAX_LENGTH = 8192
+READING_ANCHOR_OFFSET_PPM_MAX = 1_000_000
+READING_ANCHOR_PAGE_COUNT_MAX = 2_147_483_647  # Kotlin Int.MAX_VALUE
+READING_ANCHOR_UPDATED_AT_MAX = 9_007_199_254_740_991  # JS Number.MAX_SAFE_INTEGER
+ACTIVITY_MAX_BYTES = 262_144
+ACTIVITY_MAX_KEYS = 2_048
 
 
 class UnsupportedSchemaVersionError(ValueError):
@@ -241,6 +249,164 @@ def _as_str_list(value: Any) -> list[str]:
     return [str(item) for item in value if item is not None]
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {token}")
+
+
+def merge_activity(*raw_values: Any) -> str | None:
+    """Normalize and join per-day, per-device counters without consulting any clocks."""
+    counters: dict[tuple[str, str], tuple[int, int]] = {}
+    for raw in raw_values:
+        if not isinstance(raw, str) or not raw or len(raw) > ACTIVITY_MAX_BYTES:
+            continue
+        try:
+            if len(raw.encode("utf-8")) > ACTIVITY_MAX_BYTES:
+                continue
+            rows = json.loads(raw, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 4:
+                continue
+            day, device, active_ms, completed = row
+            if (
+                not isinstance(day, str) or len(day) != 10
+                or not isinstance(device, str) or not re.fullmatch("[0-9a-f]{32}", device)
+                or not _is_strict_int(active_ms) or not 0 <= active_ms <= 86_400_000
+                or not _is_strict_int(completed) or not 0 <= completed <= 100_000
+            ):
+                continue
+            try:
+                if date.fromisoformat(day).isoformat() != day:  # Reject ISO week dates too.
+                    continue
+            except ValueError:
+                continue
+            key = (day, device)
+            prior_ms, prior_completed = counters.get(key, (0, 0))
+            counters[key] = (max(active_ms, prior_ms), max(completed, prior_completed))
+    if not counters:
+        return None
+    retained = sorted(counters)[-ACTIVITY_MAX_KEYS:]
+    return json.dumps([[*key, *counters[key]] for key in retained], separators=(",", ":"))
+
+
+def compare_reading_anchor_raw(a: str, b: str) -> int:
+    """Compare two raw ``readingAnchor`` strings in UTF-16 code-unit order (matching Kotlin/JS)."""
+    a_bytes = a.encode("utf-16-be", errors="surrogatepass")
+    b_bytes = b.encode("utf-16-be", errors="surrogatepass")
+    if a_bytes < b_bytes:
+        return -1
+    if a_bytes > b_bytes:
+        return 1
+    return 0
+
+
+def parse_reading_anchor(raw: Any) -> dict[str, Any] | None:
+    """Validate and parse a ``readingAnchor`` JSON string.
+
+    Returns the decoded dict when valid, or ``None`` when ``raw`` is not a
+    non-blank JSON object string within ``READING_ANCHOR_MAX_LENGTH`` characters
+    and UTF-8 bytes containing:
+    - ``chapterUrl``: non-blank ``str``
+    - ``page``: strict ``int`` with ``0 <= page < pageCount``
+    - ``pageCount``: strict ``int`` with ``1 <= pageCount <= Int.MAX_VALUE``
+    - ``offsetPpm``: strict ``int`` in ``0..1_000_000``
+    - ``updatedAt``: strict ``int`` in ``1..9_007_199_254_740_991`` (epoch ms)
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if len(raw) > READING_ANCHOR_MAX_LENGTH:
+        return None
+    try:
+        if len(raw.encode("utf-8")) > READING_ANCHOR_MAX_LENGTH:
+            return None
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    chapter_url = parsed.get("chapterUrl")
+    page = parsed.get("page")
+    page_count = parsed.get("pageCount")
+    offset_ppm = parsed.get("offsetPpm")
+    updated_at = parsed.get("updatedAt")
+    if not isinstance(chapter_url, str) or not chapter_url.strip():
+        return None
+    if not _is_strict_int(page_count) or page_count <= 0 or page_count > READING_ANCHOR_PAGE_COUNT_MAX:
+        return None
+    if not _is_strict_int(page) or page < 0 or page >= page_count:
+        return None
+    if not _is_strict_int(offset_ppm) or offset_ppm < 0 or offset_ppm > READING_ANCHOR_OFFSET_PPM_MAX:
+        return None
+    if not _is_strict_int(updated_at) or updated_at <= 0 or updated_at > READING_ANCHOR_UPDATED_AT_MAX:
+        return None
+    return parsed
+
+
+def validate_reading_anchor(raw: Any) -> str | None:
+    """Return ``raw`` verbatim if it is a valid readingAnchor JSON string, else ``None``."""
+    if parse_reading_anchor(raw) is None:
+        return None
+    return raw
+
+
+def reading_anchor_updated_at(raw: Any) -> int | None:
+    """Return the validated positive ``updatedAt`` epoch ms from ``raw``, or ``None``."""
+    parsed = parse_reading_anchor(raw)
+    if parsed is None:
+        return None
+    return int(parsed["updatedAt"])
+
+
+def is_reading_anchor_newer(candidate_raw: Any, current_raw: Any) -> bool:
+    """Return True iff validated ``candidate_raw`` strictly beats ``current_raw``.
+
+    Invalid or missing ``current_raw`` loses to any valid candidate. Between two
+    valid anchors, higher ``updatedAt`` wins; equal ``updatedAt`` ties break on
+    UTF-16-BE code-unit order matching Kotlin ``String.compareTo`` and JS.
+    """
+    candidate_ts = reading_anchor_updated_at(candidate_raw)
+    if candidate_ts is None:
+        return False
+    current_ts = reading_anchor_updated_at(current_raw)
+    if current_ts is None:
+        return True
+    if candidate_ts != current_ts:
+        return candidate_ts > current_ts
+    assert isinstance(candidate_raw, str) and isinstance(current_raw, str)
+    return compare_reading_anchor_raw(candidate_raw, current_raw) > 0
+
+
+def merge_reading_anchor(local_raw: str | None, remote_raw: str | None) -> str | None:
+    """Symmetrically merge two ``readingAnchor`` JSON strings.
+
+    Valid anchors beat invalid/missing/oversized ones. Between two valid anchors,
+    the higher ``updatedAt`` wins (preserving the raw string verbatim); equal
+    ``updatedAt`` ties break on the lexicographically greater raw string in
+    UTF-16-BE code-unit order (matching Kotlin ``String.compareTo`` and JS).
+    """
+    local_ts = reading_anchor_updated_at(local_raw)
+    remote_ts = reading_anchor_updated_at(remote_raw)
+    if local_ts is None and remote_ts is None:
+        return None
+    if local_ts is None:
+        return remote_raw
+    if remote_ts is None:
+        return local_raw
+    if local_ts > remote_ts:
+        return local_raw
+    if remote_ts > local_ts:
+        return remote_raw
+    assert local_raw is not None and remote_raw is not None
+    return local_raw if compare_reading_anchor_raw(local_raw, remote_raw) >= 0 else remote_raw
+
+
 def _pick_non_blank(primary: str | None, secondary: str | None) -> str | None:
     if primary is not None and primary.strip() != "":
         return primary
@@ -322,6 +488,8 @@ _MANGA_KEYS = frozenset(
         "initialized",
         "chapterGroupChoice",
         "chapterGroupChoiceUpdatedAt",
+        "readingAnchor",
+        "activityV1",
     }
 )
 _SOURCE_KEYS = frozenset({"sourceId", "name"})
@@ -742,6 +910,10 @@ class SyncMangaV1:
     # group's name. It carries a time of its own, so choosing a group never competes with updatedAt.
     chapterGroupChoice: str | None = None
     chapterGroupChoiceUpdatedAt: int = 0
+    # Optional JSON string carrying exact reading position:
+    # {chapterUrl, page, pageCount, offsetPpm, updatedAt}. Merges independently of manga/chapter clocks.
+    readingAnchor: str | None = None
+    activityV1: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -792,39 +964,45 @@ class SyncMangaV1:
             initialized=_as_bool(data.get("initialized"), False),
             chapterGroupChoice=_as_opt_str(data.get("chapterGroupChoice")),
             chapterGroupChoiceUpdatedAt=_as_int(data.get("chapterGroupChoiceUpdatedAt"), 0),
+            readingAnchor=validate_reading_anchor(data.get("readingAnchor")),
+            activityV1=merge_activity(data.get("activityV1")),
             extra=_extract_extra(data, _MANGA_KEYS),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return _apply_extra(
-            {
-                "source": self.source,
-                "url": self.url,
-                "title": self.title,
-                "artist": self.artist,
-                "author": self.author,
-                "description": self.description,
-                "genre": list(self.genre),
-                "status": self.status,
-                "thumbnailUrl": self.thumbnailUrl,
-                "favorite": self.favorite,
-                "dateAdded": self.dateAdded,
-                "viewerFlags": self.viewerFlags,
-                "chapterFlags": self.chapterFlags,
-                "categories": list(self.categories),
-                "updatedAt": self.updatedAt,
-                "chapters": [c.to_dict() for c in self.chapters],
-                "history": [h.to_dict() for h in self.history],
-                "tracks": [t.to_dict() for t in self.tracks],
-                "notes": self.notes,
-                "excludedScanlators": list(self.excludedScanlators),
-                "updateStrategy": self.updateStrategy,
-                "initialized": self.initialized,
-                "chapterGroupChoice": self.chapterGroupChoice,
-                "chapterGroupChoiceUpdatedAt": self.chapterGroupChoiceUpdatedAt,
-            },
-            self.extra,
-        )
+        payload = {
+            "source": self.source,
+            "url": self.url,
+            "title": self.title,
+            "artist": self.artist,
+            "author": self.author,
+            "description": self.description,
+            "genre": list(self.genre),
+            "status": self.status,
+            "thumbnailUrl": self.thumbnailUrl,
+            "favorite": self.favorite,
+            "dateAdded": self.dateAdded,
+            "viewerFlags": self.viewerFlags,
+            "chapterFlags": self.chapterFlags,
+            "categories": list(self.categories),
+            "updatedAt": self.updatedAt,
+            "chapters": [c.to_dict() for c in self.chapters],
+            "history": [h.to_dict() for h in self.history],
+            "tracks": [t.to_dict() for t in self.tracks],
+            "notes": self.notes,
+            "excludedScanlators": list(self.excludedScanlators),
+            "updateStrategy": self.updateStrategy,
+            "initialized": self.initialized,
+            "chapterGroupChoice": self.chapterGroupChoice,
+            "chapterGroupChoiceUpdatedAt": self.chapterGroupChoiceUpdatedAt,
+        }
+        valid_anchor = validate_reading_anchor(self.readingAnchor)
+        if valid_anchor is not None:
+            payload["readingAnchor"] = valid_anchor
+        activity = merge_activity(self.activityV1)
+        if activity is not None:
+            payload["activityV1"] = activity
+        return _apply_extra(payload, self.extra)
 
 
 @dataclass
@@ -1470,6 +1648,9 @@ def merge_manga(
         existing = track_map.get(t.trackerId)
         track_map[t.trackerId] = merge_track(existing, t) if existing else SyncTrackV1.from_dict(t.to_dict())
 
+    # Exact reading position merges symmetrically and independently of manga.updatedAt and chapter clocks.
+    reading_anchor = merge_reading_anchor(local.readingAnchor, remote.readingAnchor)
+
     return SyncMangaV1(
         source=remote.source,
         url=remote.url,
@@ -1495,6 +1676,8 @@ def merge_manga(
         initialized=initialized,
         chapterGroupChoice=chapter_group_choice,
         chapterGroupChoiceUpdatedAt=max(local.chapterGroupChoiceUpdatedAt, remote.chapterGroupChoiceUpdatedAt),
+        readingAnchor=reading_anchor,
+        activityV1=merge_activity(local.activityV1, remote.activityV1),
         extra=merged_extra,
     )
 
@@ -2061,12 +2244,73 @@ def reduce_envelopes(
     return canonicalize_envelope(acc)
 
 
+def manga_key_str(source: int, url: str) -> str:
+    return f"{source}|{url}"
+
+
+def classify_vault_entities(
+    merged: SyncEnvelopeV1,
+    prior_vault: dict[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Classify Vault categories and Vault/mixed-privacy/ambiguous manga keys under privacy-wins.
+
+    - ANY category with ``isHiddenVault == True`` is a Vault category.
+    - ANY category previously recorded as hidden whose ``isHiddenVault`` is ``None`` (ambiguous)
+      remains hidden.
+    - ANY manga belonging to >= 1 Vault category (including mixed public + Vault) OR flagged
+      ambiguous/hidden is treated as Vault.
+    """
+    prior_hidden_cats = {
+        str(c).strip()
+        for c in ((prior_vault or {}).get("hiddenCategoryNames") or [])
+        if isinstance(c, str) and str(c).strip()
+    }
+    prior_hidden_manga = {
+        str(k).strip()
+        for k in ((prior_vault or {}).get("hiddenMangaKeys") or [])
+        if isinstance(k, str) and str(k).strip()
+    }
+
+    cats_by_name = {c.name: c for c in merged.categories if c.name}
+    hidden_categories: set[str] = set()
+    for cat in merged.categories:
+        if not cat.name:
+            continue
+        if cat.isHiddenVault is True:
+            hidden_categories.add(cat.name)
+        elif cat.isHiddenVault is None and cat.name in prior_hidden_cats:
+            hidden_categories.add(cat.name)
+
+    hidden_manga_keys: set[str] = set()
+    for m in merged.manga:
+        mkey = manga_key_str(m.source, m.url)
+        extra = m.extra or {}
+        flagged_ambiguous = bool(
+            extra.get("isHiddenVault") is True
+            or extra.get("vaultAmbiguous") is True
+            or extra.get("isVault") is True
+        )
+        in_vault_cat = any(cat_name in hidden_categories for cat_name in m.categories)
+        has_unknown_cat_and_was_hidden = (
+            mkey in prior_hidden_manga
+            and any(
+                (cat_name not in cats_by_name) or (cats_by_name[cat_name].isHiddenVault is None)
+                for cat_name in m.categories
+            )
+        )
+        if flagged_ambiguous or in_vault_cat or has_unknown_cat_and_was_hidden:
+            hidden_manga_keys.add(mkey)
+
+    return hidden_categories, hidden_manga_keys
+
+
 def merge_windows_with_remote(
     local: SyncEnvelopeV1,
     remote: SyncEnvelopeV1,
     *,
     now_ms: int | None = None,
     device_id: str | None = None,
+    prior_vault: dict[str, Any] | None = None,
 ) -> SyncEnvelopeV1:
     """Merge a Suwayomi-derived Windows envelope with a Drive envelope.
 
@@ -2077,7 +2321,7 @@ def merge_windows_with_remote(
     Linked sources (unifiedWorks, deletedUnifiedWorks) are merged, not copied: the desktop app links
     sources too, and reports its own links and removals in ``local``.
     """
-    return merge_envelopes(
+    merged = merge_envelopes(
         local,
         remote,
         now_ms=now_ms,
@@ -2086,6 +2330,13 @@ def merge_windows_with_remote(
         preserve_remote_android_only=True,
         merge_unified_works=True,
     )
+    # Remote activity can reappear even when local export omitted it. Strip only
+    # the ledger after resolving membership and Vault flags, before Drive upload.
+    _, hidden_manga = classify_vault_entities(merged, prior_vault)
+    for manga in merged.manga:
+        if not manga.favorite or manga_key_str(manga.source, manga.url) in hidden_manga:
+            manga.activityV1 = None
+    return merged
 
 
 def envelopes_content_equal(a: SyncEnvelopeV1, b: SyncEnvelopeV1) -> bool:

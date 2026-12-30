@@ -6,6 +6,7 @@ import {
     resolveAssetUrl,
     vaultBridge,
 } from '../graphql.js';
+import { MANGADEX_PACKAGE } from '../mangadex-follows.js';
 import {
     ALL_LANGUAGES,
     filterSourcesByLanguage,
@@ -15,6 +16,7 @@ import {
     sourceLanguageChoices,
 } from '../source-languages.js';
 import { store } from '../state.js';
+import { renderDiscover } from '../discover.js';
 
 const KEIYOUSHI_STORE_URL = 'https://github.com/keiyoushi/extensions/raw/repo/index.pb';
 
@@ -90,9 +92,38 @@ function renderSourceMangaCard(manga) {
 
 export async function renderBrowseView(container, params = {}) {
     let destroyed = false;
-    let activeTab = (params?.tab === 'extensions' || params?.tab === 'migrate' || params?.tab === 'sources')
+    let activeTab = ['extensions', 'migrate', 'sources', 'discover'].includes(params?.tab)
         ? params.tab
         : 'sources';
+    let discoverController = null;
+    let libraryReady = false;
+    // Keep Discover's verified status separate from legacy Browse's offline fallback and events.
+    let verifiedVault = null;
+    let vaultRevision = 0;
+
+    async function renderDiscoverTab(contextId = '') {
+        discoverController?.abort();
+        discoverController = new AbortController();
+        const { signal } = discoverController;
+        const body = getSubContainer();
+        if (!body || destroyed) return;
+        if (libraryReady && vaultRevision > 0) {
+            body.textContent = 'Checking library privacy…';
+            const result = await vaultBridge.getStatus().catch(() => null);
+            if (signal.aborted) return;
+            verifiedVault = result?.ok === true && !result.offline ? result.vault : null;
+        }
+        void renderDiscover(body, {
+            contextId, library, vaultState: libraryReady ? verifiedVault : null,
+            renderCard: renderSourceMangaCard, signal,
+        });
+    }
+
+    function invalidateDiscover() {
+        if (activeTab !== 'discover') return;
+        discoverController?.abort();
+        getSubContainer().textContent = 'Settings changed. Reopen Discover.';
+    }
 
     // Shared data caches
     let sources = [];
@@ -142,6 +173,9 @@ export async function renderBrowseView(container, params = {}) {
 
     function onVaultChanged(event) {
         if (destroyed) return;
+        verifiedVault = null;
+        vaultRevision++;
+        invalidateDiscover();
         const apply = (nextVault) => {
             vaultState = nextVault;
             if (migrateManga && isMangaHiddenByVault(migrateManga, vaultState)) {
@@ -215,6 +249,7 @@ export async function renderBrowseView(container, params = {}) {
 
     function onSettingsChanged() {
         if (destroyed) return;
+        invalidateDiscover();
         const next = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
         contentFilterMode = ['safe', 'mixed', 'all'].includes(next?.contentFilterMode)
             ? next.contentFilterMode
@@ -267,9 +302,10 @@ export async function renderBrowseView(container, params = {}) {
         if (sources.length === 0) {
             try {
                 const res = await api.getSources();
-                if (destroyed) return;
+                if (destroyed || activeTab !== 'sources') return;
                 sources = Array.isArray(res) ? res : (res?.nodes || []);
             } catch (err) {
+                if (destroyed || activeTab !== 'sources') return;
                 body.innerHTML = `<div class="empty-state"><p style="color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Could not load sources.')}</p></div>`;
                 return;
             }
@@ -318,6 +354,18 @@ export async function renderBrowseView(container, params = {}) {
             <button type="submit" class="btn-primary"${globalSearching ? ' disabled' : ''}>${globalSearching ? 'Searching...' : 'Search All'}</button>
             <button type="button" class="btn-ghost" id="global-search-clear"${globalResults.length > 0 ? '' : ' hidden'}>Clear</button>
           </form>
+          <section class="browse-group browse-accounts" aria-labelledby="browse-accounts-heading">
+            <h2 id="browse-accounts-heading" class="more-group-label">Connected accounts</h2>
+            <div class="settings-group">
+              <a class="browse-row" href="#browse/mangadex">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 21 3.6 12.5C-2 6.5 6 0 12 6.5 18 0 26 6.5 20.4 12.5Z"/>
+                </svg>
+                <span class="browse-row-text"><span class="browse-row-title">Import MangaDex follows</span></span>
+                <span class="browse-row-chevron">${CHEVRON_ICON}</span>
+              </a>
+            </div>
+          </section>
           <div id="global-search-results" class="browse-global-results">${renderGlobalResultsHtml()}</div>
 
           ${showSourceFilter || showLanguagePicker ? `
@@ -523,6 +571,9 @@ export async function renderBrowseView(container, params = {}) {
               </button>
               <h2 style="margin:0;font-size:18px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${srcName}</h2>
             </div>
+            ${src.extension?.pkgName === MANGADEX_PACKAGE
+                ? `<a class="btn-secondary browse-import" href="#browse/mangadex/${encodeURIComponent(src.id)}">Import follows</a>`
+                : ''}
             <div class="pill-tabs" role="tablist">
               <button type="button" class="pill-tab${sourceMode === 'POPULAR' ? ' active' : ''}" data-smode="POPULAR">Popular</button>
               ${src.supportsLatest ? `<button type="button" class="pill-tab${sourceMode === 'LATEST' ? ' active' : ''}" data-smode="LATEST">Latest</button>` : ''}
@@ -632,14 +683,15 @@ export async function renderBrowseView(container, params = {}) {
 
     async function renderExtensionsTab(forceReload = false) {
         const body = getSubContainer();
-        if (!body || destroyed) return;
+        if (!body || destroyed || activeTab !== 'extensions') return;
 
         if (forceReload || (extensions.length === 0 && stores.length === 0)) {
             body.innerHTML = `<div class="browse-loading">Loading extensions...</div>`;
             try {
                 await loadExtensionsData(false);
-                if (destroyed) return;
+                if (destroyed || activeTab !== 'extensions') return;
             } catch (err) {
+                if (destroyed || activeTab !== 'extensions') return;
                 body.innerHTML = `<div class="empty-state"><p style="color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Could not load extensions.')}</p></div>`;
                 return;
             }
@@ -811,7 +863,7 @@ export async function renderBrowseView(container, params = {}) {
     // --- MIGRATE TAB ---
     async function renderMigrateTab() {
         const body = getSubContainer();
-        if (!body || destroyed) return;
+        if (!body || destroyed || activeTab !== 'migrate') return;
 
         if (library.length === 0 || sources.length === 0) {
             body.innerHTML = `<div class="browse-loading">Loading library sources...</div>`;
@@ -820,11 +872,12 @@ export async function renderBrowseView(container, params = {}) {
                     api.getLibrary(),
                     api.getSources(),
                 ]);
-                if (destroyed) return;
+                if (destroyed || activeTab !== 'migrate') return;
                 library = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
                 indexLibrary(library);
                 sources = Array.isArray(srcRes) ? srcRes : (srcRes?.nodes || []);
             } catch (err) {
+                if (destroyed || activeTab !== 'migrate') return;
                 body.innerHTML = `<div class="empty-state"><p style="color:var(--ink-muted);">${store.escapeHtml(err?.message || 'Could not load migrate data.')}</p></div>`;
                 return;
             }
@@ -993,6 +1046,7 @@ export async function renderBrowseView(container, params = {}) {
           <button type="button" class="pill-tab${activeTab === 'sources' ? ' active' : ''}" data-tab="sources">Sources</button>
           <button type="button" class="pill-tab${activeTab === 'extensions' ? ' active' : ''}" data-tab="extensions">Extensions</button>
           <button type="button" class="pill-tab${activeTab === 'migrate' ? ' active' : ''}" data-tab="migrate">Migrate</button>
+          <button type="button" class="pill-tab${activeTab === 'discover' ? ' active' : ''}" data-tab="discover">Discover</button>
         </div>
       </div>
       <div id="browse-tab-body"></div>
@@ -1001,27 +1055,36 @@ export async function renderBrowseView(container, params = {}) {
     container.querySelector('#browse-main-tabs')?.addEventListener('click', (e) => {
         const btn = e.target.closest('.pill-tab');
         if (!btn) return;
+        discoverController?.abort();
         activeTab = btn.dataset.tab || 'sources';
         selectedSource = null;
         setActiveTabUI();
         if (activeTab === 'sources') renderSourcesTab();
         else if (activeTab === 'extensions') renderExtensionsTab();
+        else if (activeTab === 'discover') renderDiscoverTab();
         else renderMigrateTab();
     });
 
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
+    }
     const [initVaultRes, initLibRes] = await Promise.all([
         vaultBridge.getStatus().catch(() => ({ vault: vaultState })),
-        api.getLibrary().catch(() => []),
+        api.getLibrary().catch(() => null),
     ]);
     if (destroyed) return () => {};
-    if (initVaultRes?.vault) vaultState = initVaultRes.vault;
+    if (vaultRevision === 0 && initVaultRes?.vault) vaultState = initVaultRes.vault;
+    libraryReady = Array.isArray(initLibRes) || Array.isArray(initLibRes?.nodes);
+    if (vaultRevision === 0 && initVaultRes?.ok === true && !initVaultRes.offline) verifiedVault = initVaultRes.vault;
     const initLib = Array.isArray(initLibRes) ? initLibRes : (initLibRes?.nodes || []);
     if (initLib.length > 0) {
         library = initLib;
         indexLibrary(library);
     }
 
-    if (activeTab === 'extensions') {
+    if (activeTab === 'discover') {
+        if (vaultRevision === 0) renderDiscoverTab(params.tab === 'discover' ? params.query : '');
+    } else if (activeTab === 'extensions') {
         await renderExtensionsTab(true);
     } else if (activeTab === 'migrate') {
         await renderMigrateTab();
@@ -1049,11 +1112,11 @@ export async function renderBrowseView(container, params = {}) {
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('tachimeowmi:settings-changed', onSettingsChanged);
-        window.addEventListener('tachimeowmi:vault-changed', onVaultChanged);
     }
 
     return () => {
         destroyed = true;
+        discoverController?.abort();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('tachimeowmi:settings-changed', onSettingsChanged);
             window.removeEventListener('tachimeowmi:vault-changed', onVaultChanged);

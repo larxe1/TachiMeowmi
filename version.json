@@ -1,7 +1,7 @@
 {
-  "version": "1.0.20",
-  "build": 25,
+  "version": "1.0.21",
+  "build": 26,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.20: PC Browse now defaults to English sources with a language picker (multi-language and local sources stay shown) and places tabs beside the title. Pressing Enter or choosing Search Sources from Home searches listed sources. Chapter rows replace the Read from Drive button with local check and Google Drive icons. Linked sources now work on the PC title page and reader (add, reorder, promote, unlink, migrate, merged chapter list, progress mirroring, and Vault guard), with two-way sync across Windows and Android. Update both Android and Windows together so linked-source edits stay in step."
+  "releaseNotes": "TachiMeowmi v1.0.21: Adds MangaDex Follows import across More, Browse, and the MangaDex source screen, keeping sign-in credentials encrypted and Vault titles private. Adds reader and library Phases 1-5 across Android and Windows: exact webtoon position sync, thumbnail page scrubber with return jump, sleep timer, smart shelves with advanced search, automatic organization and random picker, Discovery recommendations, unified feed, saved searches and related works, reading activity calendar with stats, bookmark collections and chapter notes, reversible recap and credit skipping, adaptive scrolling, offline on-device OCR Text Lens, and Guided Panel View."
 }

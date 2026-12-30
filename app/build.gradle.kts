@@ -59,8 +59,8 @@ android {
         val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
             .orNull?.takeIf { it.isNotBlank() }
 
-        versionCode = testVersionCodeOverride ?: 25
-        versionName = testVersionNameOverride ?: "1.0.20"
+        versionCode = testVersionCodeOverride ?: 26
+        versionName = testVersionNameOverride ?: "1.0.21"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
@@ -284,6 +284,10 @@ dependencies {
 
     // Google Sign-In / Drive AppData authorization
     implementation("com.google.android.gms:play-services-auth:21.5.1")
+
+    // Offline Text Lens: ship the recognizers, not Play Services download stubs.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
 
     // RxJava
     implementation(libs.rxJava)

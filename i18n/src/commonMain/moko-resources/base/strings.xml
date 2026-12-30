@@ -1,6 +1,126 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="meowmi_notebook_chapter">Chapter note</string>
+    <string name="meowmi_notebook_private">Private note</string>
+    <string name="meowmi_notebook_scope">On this device only. Not encrypted.</string>
+    <string name="meowmi_notebook_delete_note">Delete chapter note?</string>
+    <string name="meowmi_notebook_collection">Collection</string>
+    <string name="meowmi_notebook_all">All bookmarks</string>
+    <string name="meowmi_notebook_add">Add to collection</string>
+    <string name="meowmi_notebook_new">New collection</string>
+    <string name="meowmi_notebook_name">Collection name</string>
+    <string name="meowmi_notebook_duplicate">Name already in use</string>
+    <string name="meowmi_notebook_remove">Remove from collection</string>
+    <string name="meowmi_notebook_rename">Rename collection</string>
+    <string name="meowmi_notebook_delete_collection">Delete collection?</string>
+    <string name="meowmi_notebook_keep">Bookmarks will be kept.</string>
+    <string name="meowmi_notebook_limit">%1$d / %2$d</string>
+
+    <string name="meowmi_reader_tools_pages">Pages</string>
+    <string name="meowmi_reader_tools_page">Page %1$d</string>
+    <string name="meowmi_reader_tools_return">Return to page %1$d</string>
+    <string name="meowmi_reader_tools_sleep">Sleep timer</string>
+    <string name="meowmi_reader_tools_minutes">%1$d min</string>
+    <string name="meowmi_reader_tools_timer_set">Sleep timer: %1$d min</string>
+
+    <string name="meowmi_shelf_tools_title">Smart shelves</string>
+    <string name="meowmi_shelf_tools_random">Random</string>
+    <string name="meowmi_shelf_tools_auto">Auto-organize</string>
+    <string name="meowmi_shelf_tools_planned">Plan to read</string>
+    <string name="meowmi_shelf_tools_reading">Reading</string>
+    <string name="meowmi_shelf_tools_caughtup">Caught up</string>
+    <string name="meowmi_shelf_tools_completed">Completed</string>
+    <string name="meowmi_shelf_tools_new">New shelf</string>
+    <string name="meowmi_shelf_tools_edit">Edit shelf</string>
+    <string name="meowmi_shelf_tools_delete">Delete shelf?</string>
+    <string name="meowmi_shelf_tools_name">Shelf name</string>
+    <string name="meowmi_shelf_tools_duplicate">Name already in use</string>
+    <string name="meowmi_shelf_tools_query">Rules</string>
+    <string name="meowmi_shelf_tools_example">author:\"Junji Ito\" -genre:romance</string>
+    <string name="meowmi_shelf_tools_save">Save and apply</string>
+    <string name="meowmi_shelf_tools_clear">Clear shelf</string>
+
+    <string name="meowmi_activity_title">Library reading activity</string>
+    <string name="meowmi_activity_empty">No recorded reading time yet</string>
+    <string name="meowmi_activity_today">Today</string>
+    <string name="meowmi_activity_week">Week</string>
+    <string name="meowmi_activity_month">Month</string>
+    <string name="meowmi_activity_streak">Current streak</string>
+    <string name="meowmi_activity_goal">Daily goal</string>
+    <string name="meowmi_activity_goal_less">Reduce daily goal by 5 minutes</string>
+    <string name="meowmi_activity_goal_more">Increase daily goal by 5 minutes</string>
+    <string name="meowmi_activity_off">Off</string>
+    <string name="meowmi_activity_minutes">%1$d min</string>
+    <string name="meowmi_activity_brief">&lt;1 min</string>
+    <string name="meowmi_activity_hour_minute">%1$d h %2$d min</string>
+    <string name="meowmi_activity_review">%1$d in review</string>
+    <string name="meowmi_activity_time">Active reading time</string>
+    <string name="meowmi_activity_days">Reading days</string>
+    <string name="meowmi_activity_best">Longest streak</string>
+    <string name="meowmi_activity_speed">Reading speed</string>
+    <string name="meowmi_activity_rate">%1$s ch/h</string>
+    <string name="meowmi_activity_completed">Chapters finished</string>
+    <string name="meowmi_activity_series">Top series</string>
+    <string name="meowmi_activity_genres">Top genres</string>
+    <string name="meowmi_activity_previous_day">Previous day</string>
+    <string name="meowmi_activity_next_day">Next day</string>
+    <string name="meowmi_activity_day_info">%1$s · %2$s · %3$d ch</string>
+    <string name="meowmi_activity_day">1 day</string>
+    <string name="meowmi_activity_day_count">%1$d days</string>
+
+    <string name="meowmi_vision_guided">Guided view</string>
+    <string name="meowmi_vision_lens">Text lens</string>
+    <string name="meowmi_vision_adaptive">Adaptive scrolling</string>
+    <string name="meowmi_vision_recap">Skip recap</string>
+    <string name="meowmi_vision_repeat">Skip repeated page</string>
+    <string name="meowmi_vision_return">Return to page %1$d</string>
+    <string name="meowmi_vision_panel">Panel %1$d of %2$d</string>
+    <string name="meowmi_vision_page">Full page</string>
+    <string name="meowmi_vision_area">Selected area</string>
+    <string name="meowmi_vision_next">Next panel</string>
+    <string name="meowmi_vision_previous">Previous panel</string>
+    <string name="meowmi_vision_select">Drag to zoom in on an area</string>
+    <string name="meowmi_vision_unavailable">Page unavailable. Open it in the reader and try again.</string>
+    <string name="meowmi_vision_empty">No text found. Try a different area or script.</string>
+    <string name="meowmi_vision_error">Text recognition unavailable</string>
+    <string name="meowmi_vision_latin">Latin</string>
+    <string name="meowmi_vision_japanese">Japanese</string>
+    <string name="meowmi_vision_copy">Copy text</string>
+    <string name="meowmi_vision_copied">Copied</string>
+    <string name="meowmi_vision_close">Close</string>
+
     <string name="app_name" translatable="false">TachiMeowmi</string>
+
+    <string name="meowmi_discover_title">Discover</string>
+    <string name="meowmi_discover_related">Related works</string>
+    <string name="meowmi_discover_personal">For you</string>
+    <string name="meowmi_discover_similar">Find similar</string>
+    <string name="meowmi_discover_saved">Saved searches</string>
+    <string name="meowmi_discover_saved_short">Saved</string>
+    <string name="meowmi_discover_new">New search</string>
+    <string name="meowmi_discover_edit">Edit search</string>
+    <string name="meowmi_discover_duplicate">Name already in use</string>
+    <string name="meowmi_discover_delete">Delete saved search?</string>
+    <string name="meowmi_discover_selected">Sources (%1$d)</string>
+    <string name="meowmi_discover_limit">Sources: %1$d of %2$d</string>
+    <string name="meowmi_discover_no_saved">No saved searches yet</string>
+    <string name="meowmi_discover_no_sources">No eligible sources enabled</string>
+    <string name="meowmi_discover_no_matches">No matching authors or genres</string>
+    <string name="meowmi_discover_no_local">No similar titles in your library</string>
+    <string name="meowmi_discover_failed">Could not complete this request. Try again.</string>
+    <string name="meowmi_discover_partial">Some sources or details were unavailable.</string>
+    <string name="meowmi_discover_unavailable">Unavailable for these sources</string>
+    <string name="meowmi_discover_private">Discover is paused in incognito mode</string>
+    <string name="meowmi_discover_anilist">Find on AniList</string>
+    <string name="meowmi_discover_provider">AniList</string>
+    <string name="meowmi_discover_anime">Anime on AniList</string>
+    <string name="meowmi_discover_no_relations">No related works found on AniList</string>
+    <string name="meowmi_discover_prequel">Prequel</string>
+    <string name="meowmi_discover_sequel">Sequel</string>
+    <string name="meowmi_discover_side">Side story</string>
+    <string name="meowmi_discover_adaptation">Adaptation</string>
+    <string name="meowmi_discover_parent">Parent story</string>
+    <string name="meowmi_discover_recommended">Recommended</string>
 
     <!-- Generic strings -->
     <string name="on">On</string>
@@ -1191,4 +1311,7 @@
     <string name="meowmi_setup_action_change">Change</string>
     <string name="meowmi_setup_action_choose_folder">Choose storage folder</string>
     <string name="meowmi_setup_action_start">Start reading</string>
+    <string name="meowmi_connected_accounts">Connected accounts</string>
+    <string name="meowmi_import_mangadex_follows">Import MangaDex follows</string>
+    <string name="meowmi_import_follows">Import follows</string>
 </resources>

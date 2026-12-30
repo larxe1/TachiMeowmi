@@ -1,5 +1,6 @@
 package app.tachimeowmi.ui.bookmarks
 
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -27,8 +29,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,10 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
-import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
-import app.tachimeowmi.data.MeowmiShelfRepository
-import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.PanelBookmarkRecord
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
@@ -64,16 +65,14 @@ import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Delete
 import mihon.icons.materialsymbols.rounded.Image
-import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.screens.EmptyScreen
 import java.io.File
@@ -82,11 +81,28 @@ object MeowmiPanelBookmarksScreen : Screen() {
 
     @Composable
     override fun Content() {
+        val viewModel = metroViewModel<MeowmiPanelBookmarksViewModel>()
+        val access = viewModel.visibility.access()
+        // Drop the previous filter, dialogs and gallery immediately when the Vault changes.
+        key(access) {
+            Gallery(viewModel, access)
+        }
+    }
+
+    @Composable
+    private fun Gallery(viewModel: MeowmiPanelBookmarksViewModel, access: NotebookAccess) {
         val navigator = LocalNavigator.currentOrThrow
         val context = LocalContext.current
-        val viewModel = metroViewModel<MeowmiPanelBookmarksViewModel>()
-        val items by viewModel.items.collectAsStateWithLifecycle()
-        var pendingDelete by remember { mutableStateOf<PanelBookmarkRecord?>(null) }
+        val scope = rememberCoroutineScope()
+        val gallery by remember(viewModel, access) { viewModel.gallery(access) }
+            .collectAsStateWithLifecycle(initialValue = BookmarkGallery())
+        val collections = gallery.collections
+        var filter by remember { mutableStateOf<String?>(null) }
+        val selected = filter?.takeIf { it in collections.names }
+        val items = remember(gallery, selected) { gallery.filtered(selected) }
+        var pendingDelete by remember(gallery.items) { mutableStateOf<PanelBookmarkRecord?>(null) }
+        var assigning by remember(gallery.items) { mutableStateOf<String?>(null) }
+        var renaming by remember(gallery.items) { mutableStateOf(false) }
 
         Scaffold(
             topBar = { scrollBehavior ->
@@ -115,19 +131,40 @@ object MeowmiPanelBookmarksScreen : Screen() {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (collections.names.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            CollectionFilters(
+                                names = collections.names,
+                                selected = selected,
+                                onSelect = { filter = it },
+                                onEdit = { renaming = true },
+                            )
+                        }
+                    }
                     items(
                         items = items,
                         key = { it.bookmark.bookmarkId },
                     ) { item ->
                         PanelBookmarkGridCard(
                             item = item,
+                            collection = collections.labels[item.bookmark.collectionKey],
+                            onCollect = {
+                                scope.launch {
+                                    if (viewModel.visibility.visible(item.bookmark.mangaId, access)) {
+                                        assigning = item.bookmark.collectionKey
+                                    }
+                                }
+                            },
                             onClick = {
-                                val intent = ReaderActivity.newIntent(
-                                    context,
-                                    item.bookmark.mangaId,
-                                    item.bookmark.chapterId,
-                                )
-                                context.startActivity(intent)
+                                scope.launch {
+                                    if (!viewModel.visibility.visible(item.bookmark.mangaId, access)) return@launch
+                                    val intent = ReaderActivity.newIntent(
+                                        context,
+                                        item.bookmark.mangaId,
+                                        item.bookmark.chapterId,
+                                    )
+                                    context.startActivity(intent)
+                                }
                             },
                             onDeleteClick = { pendingDelete = item.bookmark },
                         )
@@ -136,7 +173,31 @@ object MeowmiPanelBookmarksScreen : Screen() {
             }
         }
 
-        val targetToDelete = pendingDelete
+        val target = assigning
+        if (target != null && gallery.items.any { it.bookmark.collectionKey == target }) {
+            CollectionPicker(
+                collections = collections,
+                target = target,
+                onAssign = { name ->
+                    viewModel.update(access, collections, collections.assign(target, name))
+                    assigning = null
+                },
+                onDismiss = { assigning = null },
+            )
+        }
+        if (renaming && selected != null) {
+            RenameCollection(
+                collections = collections,
+                selected = selected,
+                onChange = { name ->
+                    viewModel.update(access, collections, collections.rename(selected, name))
+                    filter = name
+                    renaming = false
+                },
+                onDismiss = { renaming = false },
+            )
+        }
+        val targetToDelete = pendingDelete?.takeIf { panel -> items.any { it.bookmark == panel } }
         if (targetToDelete != null) {
             AlertDialog(
                 onDismissRequest = { pendingDelete = null },
@@ -149,7 +210,7 @@ object MeowmiPanelBookmarksScreen : Screen() {
                 confirmButton = {
                     TextButton(
                         onClick = {
-                            viewModel.deleteBookmark(targetToDelete.bookmarkId)
+                            viewModel.deleteBookmark(access, targetToDelete, collections)
                             pendingDelete = null
                         },
                     ) {
@@ -172,6 +233,8 @@ object MeowmiPanelBookmarksScreen : Screen() {
 @Composable
 private fun PanelBookmarkGridCard(
     item: PanelBookmarkUiItem,
+    collection: String?,
+    onCollect: () -> Unit,
     onClick: () -> Unit,
     onDeleteClick: () -> Unit,
 ) {
@@ -281,6 +344,7 @@ private fun PanelBookmarkGridCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                CollectionButton(collection, onCollect)
             }
         }
     }
@@ -292,27 +356,37 @@ data class PanelBookmarkUiItem(
     val snapshotFile: File?,
 )
 
+internal data class BookmarkGallery(
+    val items: List<PanelBookmarkUiItem> = emptyList(),
+    val collections: BookmarkCollections = BookmarkCollections(emptyMap()),
+) {
+    fun filtered(name: String?) = if (name == null || name !in collections.names) {
+        items
+    } else {
+        items.filter { collections.labels[it.bookmark.collectionKey] == name }
+    }
+}
+
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 class MeowmiPanelBookmarksViewModel(
     private val panelBookmarkRepository: MeowmiPanelBookmarkRepository,
-    vaultController: MeowmiVaultController,
-    shelfRepository: MeowmiShelfRepository,
-    private val multiSourceRepository: MeowmiMultiSourceRepository,
-    private val getCategories: GetCategories,
+    context: Context,
 ) : ViewModel() {
 
-    val items: StateFlow<List<PanelBookmarkUiItem>> = combine(
-        panelBookmarkRepository.bookmarksFlow,
-        vaultController.isUnlocked,
-        shelfRepository.hiddenCategoryIdsFlow,
-    ) { bookmarks, isUnlocked, hiddenCategoryIds ->
-        val effectiveHiddenIds = if (isUnlocked) emptySet() else hiddenCategoryIds
-        val hiddenCache = HashMap<Long, Boolean>()
+    internal val visibility = NotebookVisibility(context)
+    private val notebook = ReaderNotebook.local(context)
+    private val revision = MutableStateFlow(0)
 
-        bookmarks.mapNotNull { record ->
-            if (effectiveHiddenIds.isNotEmpty() && isMangaHidden(record.mangaId, effectiveHiddenIds, hiddenCache)) {
+    internal fun gallery(access: NotebookAccess) = combine(
+        panelBookmarkRepository.bookmarksFlow,
+        revision,
+        visibility.changes(access, panelBookmarkRepository.bookmarksFlow.value.firstOrNull()?.mangaId ?: 0L),
+    ) { bookmarks, _, _ ->
+        val visible = HashMap<Long, Boolean>()
+        val items = bookmarks.mapNotNull { record ->
+            if (!visible.getOrPut(record.mangaId) { visibility.visible(record.mangaId, access) }) {
                 return@mapNotNull null
             }
             val file = record.snapshotPath
@@ -324,31 +398,31 @@ class MeowmiPanelBookmarksViewModel(
                 snapshotFile = file,
             )
         }
-    }
-        .flowOn(Dispatchers.IO)
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = emptyList(),
-        )
+        val collections = notebook.collections(items.map { it.bookmark.collectionKey })
+        if (visibility.current(access)) BookmarkGallery(items, collections) else BookmarkGallery()
+    }.flowOn(Dispatchers.IO)
 
-    fun deleteBookmark(bookmarkId: Long) {
-        viewModelScope.launch {
-            panelBookmarkRepository.deleteBookmark(bookmarkId)
+    internal fun update(access: NotebookAccess, before: BookmarkCollections, after: BookmarkCollections) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val changed = before.changesTo(after)
+            val targets = panelBookmarkRepository.bookmarksFlow.value.filter { it.collectionKey in changed }
+            if (targets.size != changed.size) return@launch
+            if (targets.distinctBy { it.mangaId }.any { !visibility.visible(it.mangaId, access) }) return@launch
+            if (!visibility.current(access)) return@launch
+            notebook.update(before, after)
+            revision.update { it + 1 }
         }
     }
 
-    private suspend fun isMangaHidden(
-        mangaId: Long,
-        hiddenCategoryIds: Set<Long>,
-        cache: MutableMap<Long, Boolean>,
-    ): Boolean {
-        return cache.getOrPut(mangaId) {
-            val work = multiSourceRepository.getWorkForManga(mangaId)
-            val primaryMangaId = work?.primaryMangaId ?: mangaId
-            val primaryHidden = getCategories.await(primaryMangaId).any { it.id in hiddenCategoryIds }
-            primaryHidden ||
-                (primaryMangaId != mangaId && getCategories.await(mangaId).any { it.id in hiddenCategoryIds })
+    internal fun deleteBookmark(
+        access: NotebookAccess,
+        bookmark: PanelBookmarkRecord,
+        collections: BookmarkCollections,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!visibility.visible(bookmark.mangaId, access)) return@launch
+            panelBookmarkRepository.deleteBookmark(bookmark.bookmarkId)
+            notebook.update(collections, collections.assign(bookmark.collectionKey, null))
         }
     }
 }

@@ -970,6 +970,7 @@ def run_sync_once(
                 base_remote,
                 now_ms=resolved_now,
                 device_id=device_id,
+                prior_vault=prior_vault,
             )
 
         result = drive.sync_per_device_with_retry(

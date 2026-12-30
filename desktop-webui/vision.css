@@ -1,0 +1,145 @@
+/* Reader tools inherit the active paper, charcoal or OLED palette. */
+.vision-actions,
+.vision-nav,
+.vision-view header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.vision-actions > *,
+.vision-view button,
+#reader-vision-skip {
+    min-width: 48px;
+    min-height: 48px;
+    max-width: 100%;
+    white-space: normal;
+}
+
+.reader-drawer .vision-actions > * {
+    flex: 1 0 auto;
+    padding-inline: 8px;
+}
+
+/* Let the drawer scroll instead of shrinking the clipped slider group. */
+.reader-drawer > .settings-group {
+    flex-shrink: 0;
+}
+
+#reader-vision-skip {
+    position: fixed;
+    z-index: 71;
+    bottom: 80px;
+    right: 20px;
+    background: var(--surface-high);
+    color: var(--ink);
+    border: 1px solid var(--outline);
+}
+
+#reader-vision-skip:hover {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+}
+
+.reader-shell.hud-hidden #reader-vision-skip,
+#reader-vision-skip[hidden],
+.vision-view [hidden] {
+    display: none;
+}
+
+.vision-view {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    padding: 8px 16px;
+    margin: 0;
+    border: 0;
+    background: var(--surface-lowest);
+    color: var(--ink);
+    overflow: auto;
+    overscroll-behavior: contain;
+    font: inherit;
+}
+
+.vision-view[open] {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+}
+
+.vision-view header {
+    justify-content: space-between;
+}
+
+.vision-view h2 {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 600;
+}
+
+.vision-view p,
+.vision-view [data-counter] {
+    color: var(--ink-muted);
+    font-size: .875rem;
+    overflow-wrap: anywhere;
+}
+
+.vision-view p {
+    margin: 0;
+    text-align: center;
+}
+
+.vision-view p:empty {
+    display: none;
+}
+
+.vision-art {
+    container-type: size;
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    place-items: center;
+    min-height: 160px;
+    flex: 1 0 0;
+}
+
+.vision-art canvas {
+    display: block;
+    width: min(100cqw, calc(100cqh * var(--page-ratio)));
+    height: auto;
+}
+
+.vision-art .can-crop {
+    cursor: crosshair;
+    touch-action: none;
+}
+
+.vision-nav,
+.vision-view .vision-actions {
+    justify-content: center;
+}
+
+.vision-lens {
+    width: min(100%, 720px);
+    align-self: center;
+}
+
+.vision-view textarea {
+    margin-top: 8px;
+    width: 100%;
+    min-height: 88px;
+    font: inherit;
+    line-height: 1.5;
+    user-select: text;
+    resize: vertical;
+}
+
+.vision-view :focus-visible,
+.vision-actions button:focus-visible,
+#reader-vision-skip:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}

@@ -10,7 +10,7 @@ Uses only the Python 3.12 standard library.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import gzip
 import json
@@ -38,8 +38,15 @@ from sync_merger import (
     SyncUnifiedWorkV1,
     SyncWorkSourceV1,
     SyncWorkTombstoneV1,
+    classify_vault_entities,
+    compare_reading_anchor_raw,
+    is_reading_anchor_newer,
+    manga_key_str as _manga_key_str,
+    merge_activity,
     normalize_pkg_name,
     normalize_repo_url,
+    reading_anchor_updated_at,
+    validate_reading_anchor,
 )
 
 UPDATE_STRATEGY_STR_TO_INT = {
@@ -522,6 +529,13 @@ class SuwayomiManga:
     linked_sources: LinkedSourcesNote | None = None
     # False when the engine did not report the entry's notes, so the links are unknown, not absent.
     linked_sources_known: bool = False
+    # Exact reading position JSON string from manga meta 'tachimeowmi.readingAnchor'.
+    reading_anchor: str | None = None
+    reading_anchor_updated_at_ms: int = 0
+    # False when the engine did not report the entry's meta list, so the anchor is unknown, not absent.
+    reading_anchor_known: bool = False
+    activity: str | None = None
+    activity_known: bool = False
 
 
 class MangaPresenceStatus(str, Enum):
@@ -573,15 +587,14 @@ class SuwayomiApplyPlan:
     missing_manga_to_import: list[SyncMangaV1] = field(default_factory=list)
     manga_ids_needing_chapter_fetch: list[int] = field(default_factory=list)
     track_updates: list[tuple[int, SyncTrackV1]] = field(default_factory=list)
+    reading_anchor_updates: list[tuple[int, str]] = field(default_factory=list)
+    activity_updates: list[tuple[int, str]] = field(default_factory=list)
+    activity_withheld_categories: set[str] = field(default_factory=set)
 
 
 GraphQLCaller = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 MultipartCaller = Callable[[str, dict[str, str], bytes, int], tuple[int, bytes]]
 BinaryGetCaller = Callable[[str, dict[str, str], int], tuple[int, bytes]]
-
-
-def _manga_key_str(source: int, url: str) -> str:
-    return f"{source}|{url}"
 
 
 def _chapter_sig(read: bool, bookmark: bool, last_page_read: int) -> list[Any]:
@@ -664,6 +677,110 @@ def _comparable_meta_sig(sig: Any) -> Any:
             sig = dict(sig)
             sig["thumbnailUrl"] = cleaned
     return sig
+
+
+# Where the desktop reader and sync bridge store exact reading position on Suwayomi manga meta.
+READING_ANCHOR_META_KEY = "tachimeowmi.readingAnchor"
+ACTIVITY_META_KEY = "tachimeowmi.activityV1"
+
+
+def parse_activity_meta(node: dict[str, Any]) -> tuple[str | None, bool]:
+    """Distinguish known-empty metadata from an incomplete engine response."""
+    meta = node.get("meta")
+    if not isinstance(meta, list):
+        return None, False
+    values: list[str] = []
+    for item in meta:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            return None, False
+        if item["key"] == ACTIVITY_META_KEY:
+            if not isinstance(item.get("value"), str):
+                return None, False
+            values.append(item["value"])
+    return merge_activity(*values), True
+
+
+def parse_reading_anchor_meta(node: dict[str, Any]) -> tuple[str | None, int, bool]:
+    """Read ``(raw_json, updated_at_ms, known)`` from a manga node's ``meta`` list.
+
+    Returns ``(None, 0, False)`` when ``meta`` is absent/malformed so callers do
+    not blindly overwrite an unknown local anchor. Invalid or oversized values
+    are ignored while keeping ``known=True`` so valid remote anchors can repair them.
+    """
+    raw_meta = node.get("meta")
+    if not isinstance(raw_meta, list):
+        return None, 0, False
+    best_raw: str | None = None
+    best_ts = 0
+    for item in raw_meta:
+        if (
+            isinstance(item, dict)
+            and item.get("key") == READING_ANCHOR_META_KEY
+            and isinstance(item.get("value"), str)
+        ):
+            candidate_raw = item["value"]
+            candidate_ts = reading_anchor_updated_at(candidate_raw)
+            if candidate_ts is None:
+                continue
+            if best_raw is None or candidate_ts > best_ts or (
+                candidate_ts == best_ts and compare_reading_anchor_raw(candidate_raw, best_raw) > 0
+            ):
+                best_raw = candidate_raw
+                best_ts = candidate_ts
+    return best_raw, best_ts, True
+
+
+def plan_reading_anchor_updates(
+    library: SuwayomiLibraryData,
+    merged: SyncEnvelopeV1,
+    *,
+    windows_vault_enabled: bool = False,
+    hidden_category_names: set[str] | None = None,
+    hidden_manga_keys: set[str] | None = None,
+) -> list[tuple[int, str]]:
+    """List ``(manga_id, raw_anchor_json)`` updates where the merged anchor is strictly newer.
+
+    Tie-breaks on lexicographically greater raw string when ``updatedAt`` matches.
+    Skips invalid/oversized anchors, deleted or non-library manga, titles whose
+    ``meta`` list was not reported, and withheld Vault titles.
+    """
+    if hidden_category_names is None or hidden_manga_keys is None:
+        derived_cats, derived_manga = classify_vault_entities(merged)
+        vault_cats = derived_cats if hidden_category_names is None else set(hidden_category_names)
+        vault_manga_keys = derived_manga if hidden_manga_keys is None else set(hidden_manga_keys)
+    else:
+        vault_cats = set(hidden_category_names)
+        vault_manga_keys = set(hidden_manga_keys)
+    withhold_vault = not bool(windows_vault_enabled)
+    deleted_manga_keys = {(tb.source, tb.url) for tb in merged.deletedManga}
+
+    local_by_key = {(m.source_id, m.url): m for m in library.mangas}
+    updates: list[tuple[int, str]] = []
+    for sm in merged.manga:
+        key = (sm.source, sm.url)
+        if key in deleted_manga_keys:
+            continue
+        remote_raw = validate_reading_anchor(sm.readingAnchor)
+        if remote_raw is None:
+            continue
+        remote_ts = reading_anchor_updated_at(remote_raw)
+        if remote_ts is None:
+            continue
+        lm = local_by_key.get(key)
+        if lm is None or not lm.in_library or not lm.reading_anchor_known:
+            continue
+        mkey_str = _manga_key_str(sm.source, sm.url)
+        is_vault_manga = (
+            mkey_str in vault_manga_keys
+            or any(c in vault_cats for c in sm.categories)
+            or any(c in vault_cats for c in lm.category_names)
+        )
+        if withhold_vault and is_vault_manga:
+            continue
+
+        if is_reading_anchor_newer(remote_raw, lm.reading_anchor):
+            updates.append((lm.id, remote_raw))
+    return updates
 
 
 # Where the desktop app keeps a title's translation group choice on the manga engine (see
@@ -1038,62 +1155,6 @@ def _parse_extensions(ext_nodes: list[dict[str, Any]] | None) -> list[SuwayomiEx
     return result
 
 
-def classify_vault_entities(
-    merged: SyncEnvelopeV1,
-    prior_vault: dict[str, Any] | None = None,
-) -> tuple[set[str], set[str]]:
-    """Classify Vault categories and Vault/mixed-privacy/ambiguous manga keys under privacy-wins.
-
-    - ANY category with ``isHiddenVault == True`` is a Vault category.
-    - ANY category previously recorded as hidden whose ``isHiddenVault`` is ``None`` (ambiguous)
-      remains hidden.
-    - ANY manga belonging to >= 1 Vault category (including mixed public + Vault) OR flagged
-      ambiguous/hidden is treated as Vault.
-    """
-    prior_hidden_cats = {
-        str(c).strip()
-        for c in ((prior_vault or {}).get("hiddenCategoryNames") or [])
-        if isinstance(c, str) and str(c).strip()
-    }
-    prior_hidden_manga = {
-        str(k).strip()
-        for k in ((prior_vault or {}).get("hiddenMangaKeys") or [])
-        if isinstance(k, str) and str(k).strip()
-    }
-
-    cats_by_name = {c.name: c for c in merged.categories if c.name}
-    hidden_categories: set[str] = set()
-    for cat in merged.categories:
-        if not cat.name:
-            continue
-        if cat.isHiddenVault is True:
-            hidden_categories.add(cat.name)
-        elif cat.isHiddenVault is None and cat.name in prior_hidden_cats:
-            hidden_categories.add(cat.name)
-
-    hidden_manga_keys: set[str] = set()
-    for m in merged.manga:
-        mkey = _manga_key_str(m.source, m.url)
-        extra = m.extra or {}
-        flagged_ambiguous = bool(
-            extra.get("isHiddenVault") is True
-            or extra.get("vaultAmbiguous") is True
-            or extra.get("isVault") is True
-        )
-        in_vault_cat = any(cat_name in hidden_categories for cat_name in m.categories)
-        has_unknown_cat_and_was_hidden = (
-            mkey in prior_hidden_manga
-            and any(
-                (cat_name not in cats_by_name) or (cats_by_name[cat_name].isHiddenVault is None)
-                for cat_name in m.categories
-            )
-        )
-        if flagged_ambiguous or in_vault_cat or has_unknown_cat_and_was_hidden:
-            hidden_manga_keys.add(mkey)
-
-    return hidden_categories, hidden_manga_keys
-
-
 def parse_library_response(
     categories_nodes: list[dict[str, Any]] | None,
     mangas_nodes: list[dict[str, Any]] | None,
@@ -1288,6 +1349,8 @@ def parse_library_response(
             source_name = str(source_obj.get("name") or "")
             group_choice, group_choice_at_ms, group_choice_known = parse_chapter_group_choice(node)
             linked_sources, linked_sources_known = parse_linked_sources(node)
+            reading_anchor, reading_anchor_at_ms, reading_anchor_known = parse_reading_anchor_meta(node)
+            activity, activity_known = parse_activity_meta(node)
 
             mangas.append(
                 SuwayomiManga(
@@ -1314,6 +1377,11 @@ def parse_library_response(
                     chapter_group_choice_known=group_choice_known,
                     linked_sources=linked_sources,
                     linked_sources_known=linked_sources_known,
+                    reading_anchor=reading_anchor,
+                    reading_anchor_updated_at_ms=reading_anchor_at_ms,
+                    reading_anchor_known=reading_anchor_known,
+                    activity=activity,
+                    activity_known=activity_known,
                 )
             )
 
@@ -1364,8 +1432,11 @@ def build_local_envelope(
     prev_exts = (snapshot or {}).get("extensions") or {}
     prev_cats = (snapshot or {}).get("categories") or {}
     prev_manga = (snapshot or {}).get("manga") or {}
-    withheld_cats = set() if windows_vault_enabled else set(hidden_category_names or set())
-    withheld_manga = set() if windows_vault_enabled else set(hidden_manga_keys or set())
+    # Activity is always public-library-only, even when ordinary Vault sync is enabled.
+    vault_cats = set(hidden_category_names or ())
+    vault_manga = set(hidden_manga_keys or ())
+    withheld_cats = set() if windows_vault_enabled else vault_cats
+    withheld_manga = set() if windows_vault_enabled else vault_manga
 
     # Extension repos
     sync_repos: list[SyncExtensionRepoV1] = []
@@ -1571,6 +1642,13 @@ def build_local_envelope(
             initialized=m.initialized,
             chapterGroupChoice=m.chapter_group_choice,
             chapterGroupChoiceUpdatedAt=m.chapter_group_choice_at_ms,
+            readingAnchor=validate_reading_anchor(m.reading_anchor),
+            activityV1=(
+                m.activity
+                if m.activity_known and m.in_library and mkey not in vault_manga
+                and vault_cats.isdisjoint(m.category_names)
+                else None
+            ),
         )
         cur_meta_sig = _manga_meta_sig(candidate)
         if prev_entry is not None and _comparable_meta_sig(prev_entry.get("metaSig")) == cur_meta_sig:
@@ -1940,6 +2018,7 @@ def plan_suwayomi_updates(
     # Manga, chapters, tracks
     local_manga_by_key = {(m.source_id, m.url): m for m in library.mangas}
     deleted_manga_keys = {(tb.source, tb.url) for tb in merged.deletedManga}
+    plan.activity_withheld_categories = vault_cats
 
     for key, lm in local_manga_by_key.items():
         mkey_str = _manga_key_str(key[0], key[1])
@@ -1964,11 +2043,19 @@ def plan_suwayomi_updates(
 
         if lm is None:
             if sm.favorite and key not in deleted_manga_keys and key not in suppressed_imports:
-                plan.missing_manga_to_import.append(sm)
+                plan.missing_manga_to_import.append(replace(sm, activityV1=None) if is_vault_manga else sm)
             continue
 
         if bool(sm.favorite) != bool(lm.in_library):
             plan.manga_in_library_updates.append((lm.id, bool(sm.favorite)))
+
+        if (
+            sm.activityV1 and not is_vault_manga and sm.favorite and lm.in_library
+            and lm.activity_known and key not in deleted_manga_keys
+        ):
+            activity = merge_activity(lm.activity, sm.activityV1)
+            if activity is not None and activity != lm.activity:
+                plan.activity_updates.append((lm.id, activity))
 
         local_cat_set = set(lm.category_names)
         merged_cat_set = {c for c in sm.categories if c not in deleted_cat_names}
@@ -2018,6 +2105,13 @@ def plan_suwayomi_updates(
             ):
                 plan.track_updates.append((lm.id, st))
 
+    plan.reading_anchor_updates = plan_reading_anchor_updates(
+        library,
+        merged,
+        windows_vault_enabled=windows_vault_enabled,
+        hidden_category_names=vault_cats,
+        hidden_manga_keys=vault_manga_keys,
+    )
     return plan
 
 
@@ -2959,6 +3053,99 @@ class SuwayomiClient:
             and entry.status in {MangaPresenceStatus.EXPLICIT_FALSE, MangaPresenceStatus.IN_LIBRARY_TRUE}
         }
 
+    def _apply_activity(self, manga_id: int, planned: str, withheld_categories: set[str]) -> bool:
+        """Recheck membership and join live reader counters immediately before setMangaMeta."""
+        if merge_activity(planned) is None:
+            raise ValueError("Invalid activityV1 ledger.")
+        query = """
+        query TachiMeowmiMangaActivity($id: Int!) {
+          manga(id: $id) {
+            id
+            inLibrary
+            categories { nodes { name } }
+            meta { key value }
+          }
+        }
+        """
+        data = self._post_graphql(query, {"id": manga_id})
+        node = data.get("manga") if isinstance(data, dict) else None
+        if (
+            not isinstance(node, dict)
+            or _parse_strict_int64(node.get("id")) != manga_id
+            or node.get("inLibrary") is not True
+        ):
+            return False
+        if withheld_categories:
+            categories = node.get("categories")
+            nodes = categories.get("nodes") if isinstance(categories, dict) else None
+            if not isinstance(nodes, list) or any(
+                not isinstance(cat, dict) or not isinstance(cat.get("name"), str)
+                or not cat["name"].strip() or cat["name"].strip() in withheld_categories
+                for cat in nodes
+            ):
+                return False
+        fresh, known = parse_activity_meta(node)
+        if not known:
+            return False
+        activity = merge_activity(fresh, planned)
+        if activity is None or activity == fresh:
+            return False
+        mutation = """
+        mutation SetReadingActivity($input: SetMangaMetaInput!) {
+          setMangaMeta(input: $input) { meta { key } }
+        }
+        """
+        self._post_graphql(
+            mutation,
+            {"input": {"meta": {"mangaId": manga_id, "key": ACTIVITY_META_KEY, "value": activity}}},
+        )
+        return True
+
+    def fetch_manga_reading_anchor(self, manga_id: int) -> tuple[str | None, int, bool]:
+        """Re-read a single manga's ``readingAnchor`` metadata just before writeback.
+
+        Returns ``(None, 0, False)`` when the manga or its ``meta`` list is absent or malformed.
+        """
+        self._ensure_ui_login()
+        query = """
+        query TachiMeowmiMangaReadingAnchor($id: Int!) {
+          manga(id: $id) {
+            id
+            meta {
+              key
+              value
+            }
+          }
+        }
+        """
+        data = self._post_graphql(query, {"id": manga_id})
+        if not isinstance(data, dict):
+            return None, 0, False
+        node = data.get("manga")
+        if not isinstance(node, dict):
+            return None, 0, False
+        return parse_reading_anchor_meta(node)
+
+    def set_reading_anchor(self, manga_id: int, anchor: str) -> None:
+        """Store a validated readingAnchor JSON string on a manga via setMangaMeta."""
+        valid_anchor = validate_reading_anchor(anchor)
+        if valid_anchor is None:
+            raise ValueError("Invalid readingAnchor JSON payload (must be a valid JSON object <= 8192 chars/bytes).")
+        self._ensure_ui_login()
+        mutation = """
+        mutation SetReadingAnchor($input: SetMangaMetaInput!) {
+          setMangaMeta(input: $input) {
+            meta {
+              key
+            }
+          }
+        }
+        """
+        self._post_graphql(
+            mutation,
+            {"input": {"meta": {"mangaId": manga_id, "key": READING_ANCHOR_META_KEY, "value": valid_anchor}}},
+        )
+
     def set_chapter_group_choice(self, manga_id: int, choice: str, chosen_at_ms: int) -> None:
         """Store a title's translation group choice and when it was made in the entry's notes."""
         self._ensure_ui_login()
@@ -3267,6 +3454,12 @@ class SuwayomiClient:
             "mangaUpdated": 0,
             "mangaCategoriesUpdated": 0,
             "chaptersUpdated": 0,
+            "readingAnchorsUpdated": 0,
+            "readingAnchorsSkipped": 0,
+            "readingAnchorsFailed": 0,
+            "activityUpdated": 0,
+            "activitySkipped": 0,
+            "activityFailed": 0,
         }
 
         cat_name_to_id = {c.name: c.id for c in library.categories}
@@ -3369,5 +3562,26 @@ class SuwayomiClient:
             """
             self._post_graphql(mutation, {"input": {"categoryId": cat_id}})
             counts["categoriesDeleted"] += 1
+
+        for manga_id, anchor_json in plan.reading_anchor_updates:
+            try:
+                if validate_reading_anchor(anchor_json) is None:
+                    counts["readingAnchorsFailed"] += 1
+                    continue
+                fresh_raw, _fresh_ts, fresh_known = self.fetch_manga_reading_anchor(manga_id)
+                if not fresh_known or not is_reading_anchor_newer(anchor_json, fresh_raw):
+                    counts["readingAnchorsSkipped"] += 1
+                    continue
+                self.set_reading_anchor(manga_id, anchor_json)
+                counts["readingAnchorsUpdated"] += 1
+            except (SuwayomiError, ValueError):
+                counts["readingAnchorsFailed"] += 1
+
+        for manga_id, activity in plan.activity_updates:
+            try:
+                changed = self._apply_activity(manga_id, activity, plan.activity_withheld_categories)
+                counts["activityUpdated" if changed else "activitySkipped"] += 1
+            except (SuwayomiError, ValueError):
+                counts["activityFailed"] += 1
 
         return counts

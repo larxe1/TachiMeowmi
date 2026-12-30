@@ -1,6 +1,7 @@
 package eu.kanade.presentation.more.stats
 
 import androidx.compose.runtime.Immutable
+import app.tachimeowmi.ui.stats.ReadingActivityStats
 import eu.kanade.presentation.more.stats.data.StatsData
 
 sealed interface StatsScreenState {
@@ -9,6 +10,8 @@ sealed interface StatsScreenState {
 
     @Immutable
     data class Success(
+        val activity: ReadingActivityStats,
+        val goalMinutes: Int,
         val overview: StatsData.Overview,
         val titles: StatsData.Titles,
         val chapters: StatsData.Chapters,

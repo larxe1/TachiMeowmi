@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -43,39 +44,56 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.tachimeowmi.ui.bookmarks.ChapterNoteButton
 import coil3.compose.AsyncImage
+import eu.kanade.presentation.components.DropdownMenu
 import eu.kanade.presentation.components.MeowmiRowDivider
+import eu.kanade.presentation.components.RadioMenuItem
 import eu.kanade.presentation.components.meowmiFilterChipColors
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
+import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Bookmark
@@ -83,19 +101,191 @@ import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Delete
 import mihon.icons.materialsymbols.rounded.Image
 import mihon.icons.materialsymbols.rounded.KeyboardArrowRight
+import mihon.icons.materialsymbols.rounded.Schedule
 import mihon.icons.materialsymbols.rounded.Settings
 import mihon.icons.materialsymbols.roundedfilled.Bookmark
 import mihon.icons.materialsymbols.roundedfilled.Pause
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.manga.model.Manga
+import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Slider
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import androidx.compose.foundation.Image as ComposeImage
+import tachiyomi.presentation.core.i18n.stringResource as mokoStringResource
+
+@Composable
+private fun SleepTimerMenu(minutes: Int, remaining: Int, onSelect: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val title = mokoStringResource(MR.strings.meowmi_reader_tools_sleep)
+    Box {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) {
+            if (remaining == 0) {
+                Icon(MaterialSymbols.Rounded.Schedule, contentDescription = title, modifier = Modifier.size(20.dp))
+            } else {
+                val description = mokoStringResource(MR.strings.meowmi_reader_tools_timer_set, remaining)
+                Text(
+                    text = mokoStringResource(MR.strings.meowmi_reader_tools_minutes, remaining),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = description },
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                )
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            MeowmiReaderTools.sleepMinutes.forEach { value ->
+                RadioMenuItem(
+                    text = {
+                        Text(
+                            if (value == 0) {
+                                mokoStringResource(MR.strings.off)
+                            } else {
+                                mokoStringResource(MR.strings.meowmi_reader_tools_minutes, value)
+                            },
+                        )
+                    },
+                    isChecked = minutes == value,
+                    onClick = {
+                        expanded = false
+                        onSelect(value)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MeowmiPagePicker(
+    pages: List<ReaderPage>,
+    currentIndex: Int,
+    returnIndex: Int?,
+    onJump: (Int, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val grid = rememberLazyGridState(initialFirstVisibleItemIndex = currentIndex.coerceIn(pages.indices))
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    ) {
+        Column(modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = mokoStringResource(MR.strings.meowmi_reader_tools_pages),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (returnIndex != null && returnIndex in pages.indices) {
+                    TextButton(
+                        onClick = { onJump(returnIndex, true) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = mokoStringResource(MR.strings.meowmi_reader_tools_return, returnIndex + 1),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        MaterialSymbols.Rounded.Close,
+                        contentDescription = stringResource(R.string.meowmi_reader_close),
+                    )
+                }
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(76.dp),
+                state = grid,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(count = pages.size) { index ->
+                    PagePreview(pages[index], index + 1, index == currentIndex) { onJump(index, false) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PagePreview(page: ReaderPage, number: Int, active: Boolean, onClick: () -> Unit) {
+    val status by page.statusFlow.collectAsState()
+    val bitmap by produceState<ImageBitmap?>(null, page, status) {
+        value = if (status == Page.State.Ready) page.localPreview()?.asImageBitmap() else null
+    }
+    val colors = MaterialTheme.colorScheme
+    val label = mokoStringResource(MR.strings.meowmi_reader_tools_page, number)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (active) colors.primaryContainer else colors.surfaceContainer,
+        border = if (active) BorderStroke(2.dp, colors.primary) else null,
+        modifier = Modifier.semantics {
+            selected = active
+            contentDescription = label
+        },
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                modifier = Modifier.fillMaxWidth().height(96.dp).background(colors.surfaceContainerHighest),
+                contentAlignment = Alignment.Center,
+            ) {
+                val image = bitmap
+                if (image != null) {
+                    ComposeImage(
+                        bitmap = image,
+                        contentDescription = null,
+                        alignment = Alignment.TopCenter,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(MaterialSymbols.Rounded.Image, contentDescription = null, tint = colors.onSurfaceVariant)
+                }
+            }
+            Text(
+                text = number.toString(),
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = if (active) colors.onPrimaryContainer else colors.onSurface,
+                modifier = Modifier.padding(vertical = 4.dp).clearAndSetSemantics {},
+                maxLines = 1,
+            )
+        }
+    }
+}
 
 @Composable
 fun MeowmiAutoScrollBar(
     isPaused: Boolean,
     speedMultiplier: Float,
+    sleepMinutes: Int,
+    sleepRemaining: Int,
+    onSleepChange: (Int) -> Unit,
     onTogglePause: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onClose: () -> Unit,
@@ -106,7 +296,7 @@ fun MeowmiAutoScrollBar(
     Surface(
         modifier = modifier
             .padding(horizontal = 14.dp)
-            .widthIn(max = 320.dp)
+            .widthIn(max = 392.dp)
             .fillMaxWidth(),
         shape = RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -116,12 +306,12 @@ fun MeowmiAutoScrollBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Surface(
-                modifier = Modifier.size(34.dp),
+                modifier = Modifier.size(48.dp),
                 shape = CircleShape,
                 color = if (!isPaused) {
                     MaterialTheme.colorScheme.primaryContainer
@@ -174,9 +364,11 @@ fun MeowmiAutoScrollBar(
                 modifier = Modifier.widthIn(min = 34.dp),
             )
 
+            SleepTimerMenu(sleepMinutes, sleepRemaining, onSleepChange)
+
             IconButton(
                 onClick = onClose,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     imageVector = MaterialSymbols.Rounded.Close,
@@ -397,9 +589,27 @@ fun MeowmiChapterDrawer(
     }
 }
 
+@Composable
+internal fun ReaderBoundaryButton(
+    skip: BoundarySkip?,
+    origin: ReaderPosition?,
+    onJump: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = when {
+        origin != null -> mokoStringResource(MR.strings.meowmi_vision_return, origin.page + 1)
+        skip == null -> return
+        skip.recap -> mokoStringResource(MR.strings.meowmi_vision_recap)
+        else -> mokoStringResource(MR.strings.meowmi_vision_repeat)
+    }
+    FilledTonalButton(onClick = onJump, modifier = modifier.heightIn(min = 48.dp)) {
+        Text(label)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun MeowmiQuickControlsSheet(
+internal fun MeowmiQuickControlsSheet(
     brightnessValue: Int,
     onBrightnessChange: (Int) -> Unit,
     nightPaperTint: Int,
@@ -413,12 +623,20 @@ fun MeowmiQuickControlsSheet(
     onDrawUnderCutoutChange: (Boolean) -> Unit,
     navigationMode: Int,
     onNavigationModeChange: (Int) -> Unit,
+    manga: Manga?,
+    chapter: Chapter?,
+    incognito: Boolean,
+    page: ReaderPage?,
+    vision: ReaderVision,
+    webtoon: Boolean,
+    rtl: Boolean,
     onOpenAdvancedSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clampedBrightness = brightnessValue.coerceIn(-75, 100)
     val clampedTint = nightPaperTint.coerceIn(0, 55)
+    var tool by remember(page) { mutableStateOf<VisionTool?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -458,6 +676,41 @@ fun MeowmiQuickControlsSheet(
                         contentDescription = stringResource(R.string.meowmi_reader_close),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Column {
+                Row(Modifier.fillMaxWidth()) {
+                    VisionTool.entries.forEach { entry ->
+                        TextButton(
+                            onClick = { tool = entry },
+                            enabled = page != null,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            val label = when (entry) {
+                                VisionTool.Guided -> MR.strings.meowmi_vision_guided
+                                VisionTool.Lens -> MR.strings.meowmi_vision_lens
+                            }
+                            Text(mokoStringResource(label))
+                        }
+                    }
+                }
+                MeowmiRowDivider()
+                ChapterNoteButton(
+                    mangaId = manga?.id ?: -1L,
+                    chapterId = chapter?.id ?: -1L,
+                    sourceId = manga?.source ?: 0L,
+                    mangaUrl = manga?.url.orEmpty(),
+                    chapterUrl = chapter?.url.orEmpty(),
+                    enabled = !incognito && manga != null && chapter?.mangaId == manga.id,
+                )
+                if (webtoon) {
+                    MeowmiRowDivider()
+                    QuickToggleRow(
+                        label = mokoStringResource(MR.strings.meowmi_vision_adaptive),
+                        checked = vision.adaptive,
+                        onCheckedChange = { vision.adaptive = it },
                     )
                 }
             }
@@ -622,6 +875,10 @@ fun MeowmiQuickControlsSheet(
                 }
             }
         }
+    }
+    val selected = tool
+    if (page != null && selected != null) {
+        ReaderVisionSheet(page, selected, rtl, onDismiss = { tool = null })
     }
 }
 

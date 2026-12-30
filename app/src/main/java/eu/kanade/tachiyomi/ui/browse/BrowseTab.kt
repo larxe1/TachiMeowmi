@@ -8,6 +8,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tachimeowmi.ui.discover.discoverTab
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
@@ -66,6 +67,7 @@ data object BrowseTab : Tab {
             sourcesTab(),
             extensionsTab(extensionsViewModel),
             migrateSourceTab(),
+            discoverTab(),
         )
 
         val state = rememberPagerState { tabs.size }
