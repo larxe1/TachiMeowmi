@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { api, mangaDexBridge, vaultBridge } from '../js/graphql.js';
-import { MANGADEX_PACKAGE, MANGADEX_ROUTE } from '../js/mangadex-follows.js';
+import { api, mangaDexBridge, syncBridge, vaultBridge } from '../js/graphql.js';
+import { MANGADEX_BROWSER_EXPORT_SCRIPT, MANGADEX_PACKAGE, MANGADEX_ROUTE } from '../js/mangadex-follows.js';
 import { store } from '../js/state.js';
 import { renderBrowseView } from '../js/views/browse.js';
 import { renderMangaDexFollowsView } from '../js/views/mangadex.js';
@@ -377,7 +377,8 @@ test('a refused sign-in shows fixed words, never the reply text, and asks for le
 
         assert.deepEqual(calls.signIn, [{ username: 'someone', password: 'made-up-password', clientId: '', clientSecret: '' }]);
         assert.ok(stage.innerHTML.includes('MangaDex did not accept these details.'));
-        assert.equal(stage.innerHTML.includes('script'), false);
+        assert.equal(stage.innerHTML.includes('<script>'), false);
+        assert.equal(stage.innerHTML.includes('alert(1)'), false);
         assert.equal(stage.innerHTML.includes('made-up-password'), false);
         assert.equal(calls.library, 0);
     } finally { cleanup(); }
@@ -391,7 +392,7 @@ test('the page explains an offline app, a missing extension, an ended session an
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SIGN_IN_REQUIRED' })), 'id="md-signin-form"', 'data-md-id'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'RATE_LIMITED', retryAt: 1 })), 'MangaDex asked the app to slow down.', 'data-md-id'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SERVER_ERROR', upstreamStatus: 503, error: 'raw <i>text</i>' })), 'MangaDex returned an error (503).', 'raw'],
-        [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SERVER_ERROR', upstreamStatus: 400, upstreamDetail: 'Invalid token sub format', error: 'secret' })), 'known MangaDex issue with newly created personal clients', 'secret'],
+        [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'SERVER_ERROR', upstreamStatus: 400, upstreamDetail: 'Invalid token sub format', error: 'secret' })), 'Dec 4, 2026', 'secret'],
         [() => mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({ ok: false, code: 'NOT_FOUND' })), 'too old for MangaDex Follows', 'data-md-id'],
         [() => vaultBridge.getStatus.mock.mockImplementation(async () => ({ ok: false })), 'Could not read your library on this PC.', 'data-md-id'],
         [() => api.getLibrary.mock.mockImplementation(async () => { throw new Error('engine down'); }), 'Could not read your library on this PC.', 'engine down'],
@@ -520,4 +521,159 @@ test('the More page links to MangaDex Follows and the route is wired', async (t)
     assert.match(app, /segments\[1\] === 'mangadex'/);
     assert.match(app, /case 'mangadex':\s+cleanup = await renderMangaDexFollowsView\(/);
     assert.equal(MANGADEX_ROUTE, '#more/mangadex');
+});
+
+test('public MDList import card appears on Sign-In, Error, and List screens and preserves Vault privacy', async (t) => {
+    const calls = mockAll(t);
+    mangaDexBridge.getStatus.mock.mockImplementation(async () => ({ ok: true, signedIn: false, clientSaved: false }));
+    t.mock.method(mangaDexBridge, 'fetchPublicList', async (listId) => ({
+        ok: true,
+        listId,
+        listName: 'Top <Sci-Fi> Picks',
+        titles: [title(ID_A, 'Alpha'), title(ID_C, 'Gamma'), title(ID_D, 'Delta')],
+    }));
+
+    const stage = makeStage();
+    const cleanup = await renderMangaDexFollowsView(stage);
+    try {
+        await settle();
+        // Import card appears on Sign-In screen with collapsible guide.
+        assert.ok(stage.innerHTML.includes('Import without API login (recommended while MangaDex fixes new personal clients)'));
+        assert.ok(stage.innerHTML.includes('Where do I get this JSON file?'));
+        assert.ok(stage.innerHTML.includes('id="md-copy-script-btn"'));
+
+        // Invalid URL is caught locally without hitting the backend.
+        stage.querySelector('#md-public-list-input').value = 'https://evil.example/list/nope';
+        stage.querySelector('#md-public-list-form').fire('submit');
+        await settle();
+        assert.equal(mangaDexBridge.fetchPublicList.mock.callCount(), 0);
+        assert.ok(stage.innerHTML.includes('Enter a valid MangaDex list URL or list ID.'));
+
+        // Valid URL calls fetchPublicList, escapes banner, hides saved (Gamma) and Vault (Delta).
+        stage.querySelector('#md-public-list-input').value = `https://mangadex.org/list/${ID_B}/sci-fi`;
+        stage.querySelector('#md-public-list-form').fire('submit');
+        await settle();
+        assert.equal(mangaDexBridge.fetchPublicList.mock.callCount(), 1);
+        assert.equal(mangaDexBridge.fetchPublicList.mock.calls[0].arguments[0], ID_B);
+        assert.ok(stage.innerHTML.includes('Public list: Top &lt;Sci-Fi&gt; Picks'));
+        assert.equal(stage.innerHTML.includes('<Sci-Fi>'), false);
+        assert.deepEqual(stage.cardIds(), [ID_A]);
+        assert.equal(stage.innerHTML.includes('Delta'), false);
+        assert.ok(stage.innerHTML.includes('id="md-open-import"'));
+
+        // Toggle Import List / JSON panel on loaded List screen.
+        stage.querySelector('#md-open-import').fire('click');
+        assert.ok(stage.innerHTML.includes('id="md-import-card"'));
+    } finally { cleanup(); }
+
+    // Error screen also shows the import card.
+    mangaDexBridge.getStatus.mock.mockImplementation(async () => ({ ok: true, signedIn: true, clientSaved: true }));
+    mangaDexBridge.getLibrary.mock.mockImplementation(async () => ({
+        ok: false, code: 'SERVER_ERROR', upstreamStatus: 400, upstreamDetail: 'Invalid token sub format',
+    }));
+    const errStage = makeStage();
+    const errCleanup = await renderMangaDexFollowsView(errStage);
+    try {
+        await settle();
+        assert.ok(errStage.innerHTML.includes('Import without API login'));
+        assert.ok(errStage.innerHTML.includes('id="md-public-list-form"'));
+        assert.ok(errStage.innerHTML.includes('id="md-json-file-input"'));
+    } finally { errCleanup(); }
+    assert.equal(mangaDexBridge.getLibrary.mock.callCount(), 1);
+});
+
+test('JSON file import fetches missing details, enforces Vault privacy, and copies export script', async (t) => {
+    const calls = mockAll(t);
+    mangaDexBridge.getStatus.mock.mockImplementation(async () => ({ ok: true, signedIn: false, clientSaved: false }));
+    t.mock.method(mangaDexBridge, 'fetchPublicDetails', async (ids) => ({
+        ok: true,
+        titles: [
+            title(ID_A, 'Alpha'),
+            title(ID_D, 'Delta'),
+        ].filter((item) => ids.includes(item.id)),
+    }));
+    const realNavigator = globalThis.navigator;
+    let copiedText = null;
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+            clipboard: {
+                writeText: async (text) => { copiedText = text; },
+            },
+        },
+    });
+    t.after(() => {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, value: realNavigator });
+    });
+
+    const stage = makeStage();
+    const cleanup = await renderMangaDexFollowsView(stage);
+    try {
+        await settle();
+        stage.querySelector('#md-copy-script-btn').fire('click');
+        await settle();
+        assert.equal(copiedText, MANGADEX_BROWSER_EXPORT_SCRIPT);
+        assert.deepEqual(calls.toasts.at(-1), ['Export script copied.', 'success']);
+
+        // Invalid JSON shows clean error.
+        stage.querySelector('#md-json-file-input').fire('change', {
+            target: { files: [{ name: 'bad.json', size: 10, text: async () => '{oops' }] },
+        });
+        await settle();
+        assert.ok(stage.innerHTML.includes('Could not read JSON file.'));
+
+        // Format 4 custom list triggers fetchPublicDetails, escapes filename/label, hides Vault (Delta).
+        const customListJson = JSON.stringify({
+            data: {
+                type: 'custom_list',
+                attributes: { name: 'My <List>' },
+                relationships: [{ id: ID_A, type: 'manga' }, { id: ID_D, type: 'manga' }],
+            },
+        });
+        stage.querySelector('#md-json-file-input').fire('change', {
+            target: { files: [{ name: 'export<b>.json', size: customListJson.length, text: async () => customListJson }] },
+        });
+        await settle();
+        assert.equal(mangaDexBridge.fetchPublicDetails.mock.callCount(), 1);
+        assert.deepEqual(mangaDexBridge.fetchPublicDetails.mock.calls[0].arguments[0], [ID_A, ID_D]);
+        assert.ok(stage.innerHTML.includes('Imported file: export&lt;b&gt;.json (My &lt;List&gt;)'));
+        assert.deepEqual(stage.cardIds(), [ID_A]);
+        assert.equal(stage.innerHTML.includes('Delta'), false);
+    } finally { cleanup(); }
+});
+
+test('mangaDexBridge public endpoints post without Authorization header', async () => {
+    const calls = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        calls.push({ url, init });
+        if (url.startsWith('/sync-config.json')) {
+            return new Response(JSON.stringify({
+                apiBase: 'http://127.0.0.1:4568',
+                token: 'bridge-tok-md',
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true, titles: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    };
+    try {
+        await syncBridge.loadConfig(true);
+        calls.length = 0;
+        await mangaDexBridge.fetchPublicList(`https://mangadex.org/list/${ID_A}`);
+        await mangaDexBridge.fetchPublicDetails([ID_A, ID_B]);
+        assert.equal(calls.length, 2);
+        assert.equal(calls[0].url, 'http://127.0.0.1:4568/mangadex/public-list');
+        assert.equal(calls[0].init.method, 'POST');
+        assert.equal(calls[0].init.headers.Authorization, undefined);
+        assert.deepEqual(JSON.parse(calls[0].init.body), { listIdOrUrl: `https://mangadex.org/list/${ID_A}` });
+
+        assert.equal(calls[1].url, 'http://127.0.0.1:4568/mangadex/public-details');
+        assert.equal(calls[1].init.method, 'POST');
+        assert.equal(calls[1].init.headers.Authorization, undefined);
+        assert.deepEqual(JSON.parse(calls[1].init.body), { ids: [ID_A, ID_B] });
+    } finally {
+        globalThis.fetch = realFetch;
+    }
 });

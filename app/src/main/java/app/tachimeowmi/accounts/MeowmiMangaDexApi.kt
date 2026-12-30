@@ -73,10 +73,18 @@ class MeowmiMangaDexApi(
         override fun toString(): String = "Response($code)"
     }
 
+    /** Result of loading a public MangaDex custom list without authentication. */
+    data class PublicListResult(
+        val listId: String,
+        val listName: String,
+        val titles: List<RemoteTitle>,
+    )
+
     /** Messages are fixed text: no reply body, address, token or password is ever placed in them. */
     sealed class MangaDexException(message: String) : Exception(message) {
         class SignInRequired : MangaDexException("Sign in to MangaDex again.")
         class InvalidCredentials : MangaDexException("MangaDex did not accept these sign-in details.")
+        class ListNotFound : MangaDexException("That MangaDex list was not found or is private.")
         class RateLimited(val retryAtEpochSeconds: Long?) : MangaDexException("MangaDex asked the app to slow down.")
         class ServerError(val code: Int, val detail: String? = null) :
             MangaDexException(
@@ -177,15 +185,56 @@ class MeowmiMangaDexApi(
 
     /** Name and cover for [ids], at most [PAGE_SIZE] per request. IDs that look wrong are skipped. */
     suspend fun fetchDetails(ids: List<String>): List<RemoteTitle> {
+        return fetchDetailsBatched(ids, ::authorizedGet)
+    }
+
+    /**
+     * Loads a public MangaDex custom list without sending any `Authorization` header. Validates
+     * [listIdOrUrl] with [MeowmiMangaDexFollows.parseListId] before making any network request.
+     */
+    suspend fun fetchPublicList(listIdOrUrl: String): PublicListResult {
+        val listId = MeowmiMangaDexFollows.parseListId(listIdOrUrl)
+            ?: throw IllegalArgumentException("Enter a valid MangaDex list link or ID.")
+        val reply = parseObject(publicGet("$API_URL/list/$listId", notFoundOn403Or404 = true))
+        val data = reply["data"] as? JsonObject ?: throw MangaDexException.BadResponse()
+        val listName = (data["attributes"] as? JsonObject)?.string("name")?.trim().orEmpty()
+        val mangaIds = data.array("relationships")
+            .mapNotNull { it as? JsonObject }
+            .filter { it.string("type") == "manga" }
+            .mapNotNull { MeowmiMangaDexFollows.normalizeId(it.string("id")) }
+            .distinct()
+        val titles = if (mangaIds.isEmpty()) emptyList() else fetchPublicDetails(mangaIds)
+        return PublicListResult(
+            listId = listId,
+            listName = listName,
+            titles = titles,
+        )
+    }
+
+    /**
+     * Name and cover for [ids] using unauthenticated public requests only. Never attaches an
+     * `Authorization` header. Same batching and 400 split fallback as [fetchDetails].
+     */
+    suspend fun fetchPublicDetails(ids: List<String>): List<RemoteTitle> {
+        return fetchDetailsBatched(ids) { url -> publicGet(url) }
+    }
+
+    private suspend fun fetchDetailsBatched(
+        ids: List<String>,
+        fetch: suspend (String) -> String,
+    ): List<RemoteTitle> {
         val clean = ids.mapNotNull(MeowmiMangaDexFollows::normalizeId).distinct()
         val results = mutableListOf<RemoteTitle>()
         for (batch in MeowmiMangaDexFollows.chunkIds(clean)) {
-            results += fetchDetailsBatchWithRetry(batch)
+            results += fetchDetailsBatchWithRetry(batch, fetch)
         }
         return results
     }
 
-    private suspend fun fetchDetailsBatchWithRetry(batch: List<String>): List<RemoteTitle> {
+    private suspend fun fetchDetailsBatchWithRetry(
+        batch: List<String>,
+        fetch: suspend (String) -> String,
+    ): List<RemoteTitle> {
         if (batch.isEmpty()) return emptyList()
         val query = buildList {
             add("limit=$PAGE_SIZE")
@@ -195,7 +244,7 @@ class MeowmiMangaDexApi(
             batch.forEach { add(param("ids[]", it)) }
         }.joinToString("&")
         return try {
-            parseObject(authorizedGet("$API_URL/manga?$query")).array("data").mapNotNull(::parseTitle)
+            parseObject(fetch("$API_URL/manga?$query")).array("data").mapNotNull(::parseTitle)
         } catch (e: MangaDexException.ServerError) {
             if (e.code != 400) throw e
             if (batch.size <= MIN_DETAIL_RETRY_CHUNK_SIZE) {
@@ -203,9 +252,18 @@ class MeowmiMangaDexApi(
                 return emptyList()
             }
             val mid = batch.size / 2
-            fetchDetailsBatchWithRetry(batch.subList(0, mid)) +
-                fetchDetailsBatchWithRetry(batch.subList(mid, batch.size))
+            fetchDetailsBatchWithRetry(batch.subList(0, mid), fetch) +
+                fetchDetailsBatchWithRetry(batch.subList(mid, batch.size), fetch)
         }
+    }
+
+    private suspend fun publicGet(url: String, notFoundOn403Or404: Boolean = false): String {
+        val response = send(Request("GET", url, mapOf(HEADER_USER_AGENT to userAgent)))
+        if (notFoundOn403Or404 && (response.code == 403 || response.code == 404)) {
+            throw MangaDexException.ListNotFound()
+        }
+        if (response.code !in 200..299) throw errorFor(response)
+        return response.body
     }
 
     private suspend fun authorizedGet(url: String): String {
@@ -308,29 +366,7 @@ class MeowmiMangaDexApi(
         return MangaDexException.RateLimited(retryAt)
     }
 
-    private fun parseTitle(element: JsonElement): RemoteTitle? {
-        val item = element as? JsonObject ?: return null
-        val id = MeowmiMangaDexFollows.normalizeId(item.string("id")) ?: return null
-        val attributes = item["attributes"] as? JsonObject
-        val titles = attributes?.get("title") as? JsonObject
-        val title = titles?.string("en")
-            ?: titles?.values?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.contentOrNull }
-            ?: ""
-        val coverFileName = item.array("relationships")
-            .mapNotNull { it as? JsonObject }
-            .firstOrNull { it.string("type") == COVER_ART }
-            ?.let { it["attributes"] as? JsonObject }
-            ?.string("fileName")
-        val languages = attributes?.array("availableTranslatedLanguages").orEmpty()
-            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-        return RemoteTitle(
-            id = id,
-            title = title,
-            coverFileName = coverFileName,
-            contentRating = attributes?.string("contentRating"),
-            languages = languages,
-        )
-    }
+    private fun parseTitle(element: JsonElement): RemoteTitle? = MeowmiMangaDexFollows.parseMangaDexTitle(element)
 
     private fun parseObject(body: String): JsonObject {
         return try {

@@ -300,6 +300,54 @@ export function resolveAssetUrl(url) {
 }
 
 /**
+ * Strips GraphQL wrappers, Java/Kotlin exception class names, and stack trace lines from source
+ * errors and maps known failure classes to concise plain-English messages.
+ */
+export function formatSourceError(err) {
+    const raw = typeof err === 'string' ? err : String(err?.message ?? err ?? '');
+    const trimmed = raw.trim();
+    if (!trimmed) return 'Failed to load from source.';
+
+    if (/cloudflare bypass currently disabled|cloudflare/i.test(trimmed)) {
+        return 'Blocked by Cloudflare protection on PC (try another source or open on Android).';
+    }
+    if (/HTTP error 403|\b403\b/i.test(trimmed)) {
+        return 'Access blocked by source (HTTP 403).';
+    }
+    if (/HTTP error 404|\b404\b/i.test(trimmed)) {
+        return 'Source page not found (HTTP 404).';
+    }
+    if (/HTTP error 429|Too Many Requests/i.test(trimmed)) {
+        return 'Rate limited by source (HTTP 429). Try again shortly.';
+    }
+    const serverErr = /HTTP error (5\d\d)/i.exec(trimmed);
+    if (serverErr) {
+        return `Source server error (HTTP ${serverErr[1]}).`;
+    }
+    if (/SocketTimeoutException|timed out|timeout/i.test(trimmed)) {
+        return 'Source timed out.';
+    }
+    if (/UnknownHostException|ConnectException|Unable to resolve host/i.test(trimmed)) {
+        return 'Could not reach source.';
+    }
+
+    const lines = trimmed
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !/^at\s+/.test(line) && !/^\.\.\.\s*\d+\s+more$/i.test(line));
+    const preferred = lines.find((line) => !/^Caused by:/i.test(line)) || lines[0] || '';
+    let clean = preferred
+        .replace(/^Caused by:\s*/i, '')
+        .replace(/^(?:Exception while fetching data \([^)]*\)\s*:\s*)+/i, '');
+    while (/^(?:[a-z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)?\s*:\s*/.test(clean)) {
+        clean = clean.replace(/^(?:[a-z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)?\s*:\s*/, '');
+    }
+    clean = clean.replace(/\s+/g, ' ').trim();
+    if (!clean) return 'Failed to load from source.';
+    return clean.length > 140 ? `${clean.slice(0, 137).trimEnd()}...` : clean;
+}
+
+/**
  * Executes a GraphQL operation against Suwayomi's /api/graphql endpoint.
  */
 export async function gql(query, variables = {}) {
@@ -1973,6 +2021,20 @@ export const mangaDexBridge = {
 
     signOut() {
         return syncRequest('/mangadex/sign-out', { method: 'POST' });
+    },
+
+    fetchPublicList(listIdOrUrl) {
+        return syncRequest('/mangadex/public-list', {
+            method: 'POST',
+            body: { listIdOrUrl: String(listIdOrUrl ?? '') },
+        });
+    },
+
+    fetchPublicDetails(ids) {
+        return syncRequest('/mangadex/public-details', {
+            method: 'POST',
+            body: { ids: Array.isArray(ids) ? ids : [] },
+        });
     },
 };
 

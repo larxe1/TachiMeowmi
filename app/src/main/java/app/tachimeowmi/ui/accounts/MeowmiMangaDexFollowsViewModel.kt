@@ -65,6 +65,7 @@ class MeowmiMangaDexFollowsViewModel(
     /** Everything the account returned, before Vault titles are left out and saved ones are marked. */
     private var accountCards: List<Card> = emptyList()
     private var mangaDexSourceIds: Set<Long> = emptySet()
+    private var lastPublicListId: String? = null
     private var loadJob: Job? = null
 
     init {
@@ -141,6 +142,31 @@ class MeowmiMangaDexFollowsViewModel(
 
     fun reload() {
         if (_state.value.isImporting) return
+        val publicListId = lastPublicListId
+        if (publicListId != null) {
+            loadPublicList(publicListId)
+            return
+        }
+        if (_state.value.importLabel != null) {
+            loadJob?.cancel()
+            loadJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val missing = MeowmiMangaDexFollows.idsNeedingDetails(accountCards)
+                    if (missing.isNotEmpty()) {
+                        accountCards = MeowmiMangaDexFollows.applyDetails(
+                            accountCards,
+                            account.api.fetchPublicDetails(missing),
+                        )
+                    }
+                    showCards()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _state.update { it.copy(phase = Phase.Failed(problemOf(e))) }
+                }
+            }
+            return
+        }
         loadJob?.cancel()
         loadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -151,6 +177,113 @@ class MeowmiMangaDexFollowsViewModel(
                 _state.update { it.copy(phase = Phase.Failed(problemOf(e))) }
             }
         }
+    }
+
+    /**
+     * Loads a public MangaDex list without API login or any `Authorization` header. Preserves
+     * Vault privacy filtering, in-library marking, selection, and Add to Shelf.
+     */
+    fun loadPublicList(listIdOrUrl: String) {
+        if (_state.value.isImporting) return
+        val parsedId = MeowmiMangaDexFollows.parseListId(listIdOrUrl)
+        if (parsedId == null) {
+            _state.update { it.copy(isLoadingImport = false, importProblem = Problem.InvalidListId) }
+            return
+        }
+        loadJob?.cancel()
+        _state.update { it.copy(isLoadingImport = true, importProblem = null) }
+        loadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = account.api.fetchPublicList(parsedId)
+                val cards = result.titles.map { title ->
+                    Card(
+                        id = title.id,
+                        title = title.title,
+                        coverFileName = title.coverFileName,
+                        contentRating = title.contentRating,
+                        languages = title.languages,
+                        followed = false,
+                        status = null,
+                        needsDetails = false,
+                    )
+                }
+                lastPublicListId = result.listId
+                accountCards = cards
+                val displayName = result.listName.ifBlank { result.listId.take(8) }
+                showCards(
+                    importLabel = "Public list: $displayName",
+                    isLoadingImport = false,
+                    clearImportState = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(isLoadingImport = false, importProblem = problemOf(e)) }
+            }
+        }
+    }
+
+    /**
+     * Imports a supported MangaDex JSON export or list without API login. Any titles missing names
+     * or covers are fetched via unauthenticated public endpoints.
+     */
+    fun loadImportedJson(jsonText: String, fileName: String? = null) {
+        if (_state.value.isImporting) return
+        loadJob?.cancel()
+        _state.update { it.copy(isLoadingImport = true, importProblem = null) }
+        loadJob = viewModelScope.launch(Dispatchers.IO) {
+            val payload = try {
+                MeowmiMangaDexFollows.parseImportJson(jsonText)
+            } catch (e: IllegalArgumentException) {
+                _state.update {
+                    it.copy(isLoadingImport = false, importProblem = Problem.InvalidImport(e.message))
+                }
+                return@launch
+            }
+
+            var cards = buildImportCards(payload)
+            val missing = MeowmiMangaDexFollows.idsNeedingDetails(cards)
+            if (missing.isNotEmpty()) {
+                try {
+                    val details = account.api.fetchPublicDetails(missing)
+                    cards = MeowmiMangaDexFollows.applyDetails(cards, details)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (cards.none { !it.needsDetails }) {
+                        _state.update { it.copy(isLoadingImport = false, importProblem = problemOf(e)) }
+                        return@launch
+                    }
+                }
+            }
+
+            lastPublicListId = null
+            accountCards = cards
+            val cleanFileName = fileName?.trim()?.takeIf { it.isNotEmpty() }
+            val label = when {
+                !payload.label.isNullOrBlank() -> "Imported list: ${payload.label}"
+                cleanFileName != null -> "Imported file: $cleanFileName"
+                else -> "Imported JSON"
+            }
+            showCards(
+                importLabel = label,
+                isLoadingImport = false,
+                clearImportState = true,
+            )
+        }
+    }
+
+    fun clearImportProblem() {
+        _state.update { it.copy(importProblem = null) }
+    }
+
+    fun openImportDialog() {
+        if (_state.value.isImporting) return
+        _state.update { it.copy(importProblem = null, dialog = Dialog.ImportOptions) }
+    }
+
+    fun reportImportFileError(message: String) {
+        _state.update { it.copy(isLoadingImport = false, importProblem = Problem.InvalidImport(message)) }
     }
 
     /** Forgets the saved sign-in on this device. Nothing is changed on the MangaDex account. */
@@ -166,6 +299,7 @@ class MeowmiMangaDexFollowsViewModel(
                 // Nothing usable is left to sign in with either way; the form is shown next.
             }
             accountCards = emptyList()
+            lastPublicListId = null
             _state.update {
                 it.copy(
                     phase = Phase.SignedOut(clientSaved = false),
@@ -173,6 +307,9 @@ class MeowmiMangaDexFollowsViewModel(
                     missingDetails = 0,
                     selected = emptySet(),
                     signInProblem = null,
+                    importLabel = null,
+                    isLoadingImport = false,
+                    importProblem = null,
                     dialog = null,
                 )
             }
@@ -308,7 +445,17 @@ class MeowmiMangaDexFollowsViewModel(
     }
 
     private suspend fun loadCards() {
-        _state.update { it.copy(phase = Phase.Loading, selected = emptySet(), dialog = null) }
+        lastPublicListId = null
+        _state.update {
+            it.copy(
+                phase = Phase.Loading,
+                selected = emptySet(),
+                importLabel = null,
+                isLoadingImport = false,
+                importProblem = null,
+                dialog = null,
+            )
+        }
         try {
             val api = account.api
             val follows = api.fetchFollows()
@@ -319,17 +466,43 @@ class MeowmiMangaDexFollowsViewModel(
                 cards = MeowmiMangaDexFollows.applyDetails(cards, api.fetchDetails(missing))
             }
             accountCards = cards
-            showCards()
+            showCards(importLabel = null, clearImportState = true)
         } catch (_: MangaDexException.SignInRequired) {
             showSignedOut()
         }
+    }
+
+    private fun buildImportCards(payload: MeowmiMangaDexFollows.ImportPayload): List<Card> {
+        val merged = MeowmiMangaDexFollows.merge(payload.follows, payload.statuses)
+        val existingIds = merged.mapTo(HashSet()) { it.id }
+        val extras = payload.extraIds.mapNotNull { rawId ->
+            val id = MeowmiMangaDexFollows.normalizeId(rawId) ?: return@mapNotNull null
+            if (!existingIds.add(id)) return@mapNotNull null
+            Card(
+                id = id,
+                title = "",
+                coverFileName = null,
+                contentRating = null,
+                languages = emptyList(),
+                followed = false,
+                status = null,
+                needsDetails = true,
+            )
+        }
+        return merged + extras
     }
 
     /**
      * Puts the loaded cards on screen: titles in a locked Vault shelf are left out, titles already in
      * the library are marked, and ticks on anything no longer shown are dropped.
      */
-    private suspend fun showCards(isImporting: Boolean? = null, importResult: ImportResult? = null) {
+    private suspend fun showCards(
+        isImporting: Boolean? = null,
+        importResult: ImportResult? = null,
+        importLabel: String? = null,
+        isLoadingImport: Boolean? = null,
+        clearImportState: Boolean = false,
+    ) {
         val hiddenCategoryIds = vaultController.effectiveHiddenCategoryIds()
         val saved = getLibraryManga.await().filter { it.manga.source in mangaDexSourceIds }
         val libraryUrls = saved.map { it.manga.url }.toSet()
@@ -348,8 +521,15 @@ class MeowmiMangaDexFollowsViewModel(
                 phase = Phase.Ready,
                 cards = cards,
                 missingDetails = accountCards.size - complete.size,
+                filter = if (clearImportState) Filter() else it.filter,
+                selected = if (clearImportState) emptySet() else it.selected,
                 isImporting = isImporting ?: it.isImporting,
                 importResult = importResult ?: it.importResult,
+                importLabel = if (clearImportState) importLabel else it.importLabel,
+                isLoadingImport = isLoadingImport ?: it.isLoadingImport,
+                importProblem = if (clearImportState) null else it.importProblem,
+                signInProblem = if (clearImportState) null else it.signInProblem,
+                dialog = if (clearImportState) null else it.dialog,
             )
             next.copy(selected = MeowmiMangaDexFollows.pruneSelection(next.selected, next.visibleCards))
         }
@@ -357,6 +537,7 @@ class MeowmiMangaDexFollowsViewModel(
 
     private fun showSignedOut() {
         accountCards = emptyList()
+        lastPublicListId = null
         val clientSaved = try {
             account.api.hasSavedClient()
         } catch (_: Exception) {
@@ -368,6 +549,9 @@ class MeowmiMangaDexFollowsViewModel(
                 cards = emptyList(),
                 missingDetails = 0,
                 selected = emptySet(),
+                importLabel = null,
+                isLoadingImport = false,
+                importProblem = null,
                 dialog = null,
             )
         }
@@ -399,6 +583,7 @@ class MeowmiMangaDexFollowsViewModel(
     private fun problemOf(error: Exception): Problem {
         return when (error) {
             is MangaDexException.InvalidCredentials -> Problem.InvalidCredentials
+            is MangaDexException.ListNotFound -> Problem.ListNotFound
             is MangaDexException.RateLimited -> Problem.RateLimited(error.retryAtEpochSeconds)
             is MangaDexException.ServerError -> Problem.Server(
                 code = error.code,
@@ -407,6 +592,7 @@ class MeowmiMangaDexFollowsViewModel(
             is MangaDexException.BadResponse -> Problem.BadResponse
             is MangaDexException.SignInRequired -> Problem.InvalidCredentials
             is CredentialStoreException -> Problem.SecureStorage
+            is IllegalArgumentException -> Problem.InvalidImport(error.message)
             is IOException -> Problem.Network
             else -> Problem.Unexpected
         }
@@ -427,6 +613,9 @@ class MeowmiMangaDexFollowsViewModel(
         data object BadResponse : Problem
         data object Network : Problem
         data object SecureStorage : Problem
+        data object InvalidListId : Problem
+        data object ListNotFound : Problem
+        data class InvalidImport(val detail: String?) : Problem
         data object Unexpected : Problem
     }
 
@@ -443,6 +632,7 @@ class MeowmiMangaDexFollowsViewModel(
 
     sealed interface Dialog {
         data class ChooseShelf(val shelves: List<Shelf>) : Dialog
+        data object ImportOptions : Dialog
     }
 
     @Immutable
@@ -463,6 +653,9 @@ class MeowmiMangaDexFollowsViewModel(
         val selected: Set<String> = emptySet(),
         val isSigningIn: Boolean = false,
         val signInProblem: Problem? = null,
+        val importLabel: String? = null,
+        val isLoadingImport: Boolean = false,
+        val importProblem: Problem? = null,
         val dialog: Dialog? = null,
         val isImporting: Boolean = false,
         val importResult: ImportResult? = null,

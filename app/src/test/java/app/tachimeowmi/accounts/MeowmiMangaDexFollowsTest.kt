@@ -283,4 +283,250 @@ class MeowmiMangaDexFollowsTest {
         // Unknown is not the same as missing: a title whose details have not arrived is not flagged.
         MeowmiMangaDexFollows.lacksEnglishChapters(statusOnly, "en") shouldBe false
     }
+
+    @Test
+    fun `parseListId accepts bare UUID and mangadex list URLs and rejects everything else`() {
+        MeowmiMangaDexFollows.parseListId(idA) shouldBe idA
+        MeowmiMangaDexFollows.parseListId("  ${idA.uppercase()}  ") shouldBe idA
+        MeowmiMangaDexFollows.parseListId("https://mangadex.org/list/$idA") shouldBe idA
+        MeowmiMangaDexFollows.parseListId("http://mangadex.org/list/$idA/") shouldBe idA
+        MeowmiMangaDexFollows.parseListId(
+            "https://www.mangadex.org/list/${idA.uppercase()}/my-fav-list?tab=titles#top",
+        ) shouldBe idA
+
+        listOf(
+            null,
+            "",
+            "   ",
+            "not-a-uuid",
+            "https://mangadex.org/title/$idA",
+            "https://mangadex.org/list/${idA}extra",
+            "https://mangadex.org/list/$idA/slug/extra",
+            "https://evil.example/list/$idA",
+            "https://mangadex.org@evil.example/list/$idA",
+            "https://mangadex.org:8443/list/$idA",
+            "ftp://mangadex.org/list/$idA",
+            "/list/$idA",
+        ).forEach { bad ->
+            MeowmiMangaDexFollows.parseListId(bad) shouldBe null
+        }
+    }
+
+    @Test
+    fun `parseImportJson accepts TachiMeowmi export format with normalized and raw entries`() {
+        val json = """{
+            "format": "tachimeowmi-mangadex-export-v1",
+            "exportedAt": "2026-12-30T00:00:00.000Z",
+            "follows": [
+                {
+                    "id": "${idA.uppercase()}",
+                    "title": "Alpha",
+                    "coverFileName": "a.jpg",
+                    "contentRating": "safe",
+                    "languages": ["en", "ja"]
+                },
+                {
+                    "id": "$idB",
+                    "type": "manga",
+                    "attributes": {
+                        "title": {"ja-ro": "Beta Raw"},
+                        "contentRating": "suggestive",
+                        "availableTranslatedLanguages": ["en", null]
+                    },
+                    "relationships": [
+                        {"id": "c", "type": "cover_art", "attributes": {"fileName": "b.jpg"}}
+                    ]
+                },
+                {"id": "not-an-id", "title": "Skip Me"},
+                {"id": "$idA", "title": "Duplicate Alpha"},
+                {"id": "$idD", "title": "   "}
+            ],
+            "statuses": {
+                "$idA": "reading",
+                "$idC": "completed",
+                "$idD": "devoured",
+                "bad-id": "reading"
+            }
+        }"""
+
+        val payload = MeowmiMangaDexFollows.parseImportJson(json)
+
+        payload.follows shouldBe listOf(
+            RemoteTitle(
+                id = idA,
+                title = "Alpha",
+                coverFileName = "a.jpg",
+                contentRating = "safe",
+                languages = listOf("en", "ja"),
+            ),
+            RemoteTitle(
+                id = idB,
+                title = "Beta Raw",
+                coverFileName = "b.jpg",
+                contentRating = "suggestive",
+                languages = listOf("en"),
+            ),
+        )
+        payload.statuses shouldBe mapOf(idA to "reading", idC to "completed")
+        payload.extraIds shouldBe listOf(idD)
+        payload.label shouldBe null
+    }
+
+    @Test
+    fun `parseImportJson accepts raw manga status map and drops invalid keys and statuses`() {
+        val json = """{
+            "result": "ok",
+            "statuses": {
+                "${idA.uppercase()}": "on_hold",
+                "$idB": "re_reading",
+                "$idC": "unknown_status",
+                "bogus": "reading",
+                "$idD": 123
+            }
+        }"""
+
+        val payload = MeowmiMangaDexFollows.parseImportJson(json)
+
+        payload.follows shouldBe emptyList()
+        payload.statuses shouldBe mapOf(idA to "on_hold", idB to "re_reading")
+        payload.extraIds shouldBe emptyList()
+    }
+
+    @Test
+    fun `parseImportJson accepts raw follows or manga data array`() {
+        val json = """{
+            "result": "ok",
+            "data": [
+                {
+                    "id": "$idA",
+                    "type": "manga",
+                    "attributes": {
+                        "title": {"en": "Gamma"},
+                        "contentRating": "erotica",
+                        "availableTranslatedLanguages": ["en"]
+                    },
+                    "relationships": [
+                        {"id": "c1", "type": "cover_art", "attributes": {"fileName": "gamma.png"}}
+                    ]
+                },
+                {
+                    "id": "$idB",
+                    "type": "author",
+                    "attributes": {"name": "Ignored"}
+                },
+                {
+                    "id": "$idA",
+                    "type": "manga",
+                    "attributes": {"title": {"en": "Duplicate"}}
+                }
+            ]
+        }"""
+
+        val payload = MeowmiMangaDexFollows.parseImportJson(json)
+
+        payload.follows shouldBe listOf(
+            RemoteTitle(
+                id = idA,
+                title = "Gamma",
+                coverFileName = "gamma.png",
+                contentRating = "erotica",
+                languages = listOf("en"),
+            ),
+        )
+        payload.statuses shouldBe emptyMap()
+        payload.extraIds shouldBe emptyList()
+    }
+
+    @Test
+    fun `parseImportJson accepts raw custom list response and preserves list name`() {
+        val json = """{
+            "result": "ok",
+            "data": {
+                "id": "$idD",
+                "type": "custom_list",
+                "attributes": {"name": "  Weekend Reads  "},
+                "relationships": [
+                    {"id": "${idA.uppercase()}", "type": "manga"},
+                    {"id": "$idA", "type": "manga"},
+                    {"id": "$idB", "type": "user"},
+                    {"id": "bad-id", "type": "manga"},
+                    {"id": "$idC", "type": "manga"}
+                ]
+            }
+        }"""
+
+        val payload = MeowmiMangaDexFollows.parseImportJson(json)
+
+        payload.follows shouldBe emptyList()
+        payload.statuses shouldBe emptyMap()
+        payload.extraIds shouldBe listOf(idA, idC)
+        payload.label shouldBe "Weekend Reads"
+    }
+
+    @Test
+    fun `parseImportJson accepts plain UUID arrays and objects with id, mangaId, or url`() {
+        val uuidArray = MeowmiMangaDexFollows.parseImportJson(
+            """["${idA.uppercase()}", "$idA", "not-a-uuid", "/manga/$idB", "https://mangadex.org/title/$idC/slug"]""",
+        )
+        uuidArray.follows shouldBe emptyList()
+        uuidArray.statuses shouldBe emptyMap()
+        uuidArray.extraIds shouldBe listOf(idA, idB, idC)
+
+        val objectArray = MeowmiMangaDexFollows.parseImportJson(
+            """[
+                {"id": "$idA", "status": "reading"},
+                {"mangaId": "${idB.uppercase()}", "status": "bogus"},
+                {"url": "https://www.mangadex.org/title/$idC/some-title?tab=art#ch", "status": "plan_to_read"},
+                {"url": "/manga/$idD", "title": "Delta", "status": "dropped"},
+                {"url": "https://evil.example/title/$idA"}
+            ]""",
+        )
+        objectArray.follows shouldBe listOf(RemoteTitle(id = idD, title = "Delta"))
+        objectArray.statuses shouldBe mapOf(
+            idA to "reading",
+            idC to "plan_to_read",
+            idD to "dropped",
+        )
+        objectArray.extraIds shouldBe listOf(idA, idB, idC)
+    }
+
+    @Test
+    fun `parseImportJson rejects invalid JSON and inputs with zero valid manga IDs`() {
+        listOf(
+            "",
+            "   ",
+            "{not json",
+            """"just a string"""",
+            "{}",
+            "[]",
+            """{"foo": "bar"}""",
+            """{"format": "tachimeowmi-mangadex-export-v1", "follows": [], "statuses": {}}""",
+            """{"result": "ok", "statuses": {"bad": "reading", "$idA": "unknown"}}""",
+            """{"data": {"type": "custom_list", "attributes": {"name": "Empty"}, "relationships": []}}""",
+        ).forEach { bad ->
+            assertThrows<IllegalArgumentException> {
+                MeowmiMangaDexFollows.parseImportJson(bad)
+            }
+        }
+    }
+
+    @Test
+    fun `BROWSER_EXPORT_SCRIPT searches both storages, paginates safely, and omits credentials from output`() {
+        val script = MeowmiMangaDexFollows.BROWSER_EXPORT_SCRIPT
+
+        (script.contains("localStorage") && script.contains("sessionStorage")) shouldBe true
+        script.contains("oidc.user") shouldBe true
+        script.contains("mangadex") shouldBe true
+        script.contains("/manga/status") shouldBe true
+        script.contains("/user/follows/manga") shouldBe true
+        script.contains("Math.min(100, MAX - offset)") shouldBe true
+        script.contains("sleep(250)") shouldBe true
+        script.contains("tachimeowmi-mangadex-export-v1") shouldBe true
+        script.contains("mangadex-library-export.json") shouldBe true
+        script.contains("setTimeout(() => URL.revokeObjectURL(href), 5000);") shouldBe true
+
+        val payloadSection = script.substringAfter("const payload = {").substringBefore("};")
+        listOf("access_token", "refresh_token", "id_token", "cookie", "email", "token", "Authorization")
+            .none { it in payloadSection } shouldBe true
+    }
 }

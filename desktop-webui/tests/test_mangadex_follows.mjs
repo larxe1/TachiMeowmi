@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    MANGADEX_BROWSER_EXPORT_SCRIPT,
     MANGADEX_PACKAGE,
     MANGADEX_STATUSES,
     applyMangaDexDetails,
@@ -20,6 +21,8 @@ import {
     mangaDexSources,
     markMangaDexInLibrary,
     mergeMangaDexLibrary,
+    parseMangaDexImportJson,
+    parseMangaDexListId,
     pickDestinationShelves,
     pickMangaDexSource,
     pruneSelection,
@@ -353,11 +356,16 @@ test('a missing English translation is flagged only for the English source and l
 
 test('failure codes become plain words and never echo what they were given', () => {
     const codes = [
-        'INVALID_CREDENTIALS', 'RATE_LIMITED', 'SERVER_ERROR', 'BAD_RESPONSE', 'NETWORK', 'STORE_FAILED',
-        'SIGN_IN_REQUIRED',
+        'INVALID_CREDENTIALS', 'INVALID_LIST_ID', 'LIST_NOT_FOUND', 'RATE_LIMITED', 'SERVER_ERROR',
+        'BAD_RESPONSE', 'NETWORK', 'STORE_FAILED', 'SIGN_IN_REQUIRED',
     ];
     const texts = codes.map((code) => mangaDexProblemText(code));
     assert.equal(new Set(texts).size, codes.length);
+    assert.equal(mangaDexProblemText('INVALID_LIST_ID'), 'Enter a valid MangaDex list URL or list ID.');
+    assert.equal(
+        mangaDexProblemText('LIST_NOT_FOUND'),
+        'That MangaDex list was not found or is private. Make sure the list is set to Public on MangaDex.',
+    );
     assert.match(mangaDexProblemText('SERVER_ERROR', 503), /503/);
     assert.doesNotMatch(mangaDexProblemText('SERVER_ERROR', '<b>503</b>'), /</);
     assert.equal(
@@ -366,8 +374,10 @@ test('failure codes become plain words and never echo what they were given', () 
     );
     const tokenSubMsg = mangaDexProblemText('SERVER_ERROR', 400, 'Invalid token sub format');
     assert.match(tokenSubMsg, /^MangaDex returned an error \(400\): Invalid token sub format/);
-    assert.match(tokenSubMsg, /known MangaDex issue with newly created personal clients/);
-    assert.match(tokenSubMsg, /signing out and back in/);
+    assert.match(
+        tokenSubMsg,
+        /MangaDex personal API clients created after Dec 4, 2026 are currently affected by a MangaDex server bug \(missing account ID in token\)\. Use Import Public MDList or Import JSON File below instead\./,
+    );
     assert.equal(
         mangaDexProblemText('SERVER_ERROR', 400, '  Bad\n\tinput  '),
         'MangaDex returned an error (400): Bad input',
@@ -448,4 +458,155 @@ test('import into the Default shelf clears the shelves, and a missing shelf is r
         await importMangaDexTitles([alpha], { id: 3 }, { api: failing, sourceId: '900' }),
         { added: [], alreadyInLibrary: 0, failed: 1 },
     );
+});
+
+test('parseMangaDexListId accepts bare UUIDs and mangadex.org/list URLs only', () => {
+    assert.equal(parseMangaDexListId(ID_A), ID_A);
+    assert.equal(parseMangaDexListId(`  ${ID_A.toUpperCase()}  `), ID_A);
+    assert.equal(parseMangaDexListId(`https://mangadex.org/list/${ID_B}`), ID_B);
+    assert.equal(parseMangaDexListId(`https://www.mangadex.org/list/${ID_B.toUpperCase()}/my-reading-list/`), ID_B);
+    assert.equal(parseMangaDexListId(`http://mangadex.org/list/${ID_C}?tab=titles#top`), ID_C);
+
+    for (const bad of [
+        '',
+        '   ',
+        null,
+        undefined,
+        42,
+        'not-a-uuid',
+        `https://evil.example/list/${ID_A}`,
+        `https://mangadex.org.evil.example/list/${ID_A}`,
+        `https://user:pass@mangadex.org/list/${ID_A}`,
+        `https://mangadex.org:8443/list/${ID_A}`,
+        `https://mangadex.org/title/${ID_A}`,
+        `https://mangadex.org/list/${ID_A}/slug/extra`,
+        'https://mangadex.org/list/not-a-uuid',
+    ]) {
+        assert.equal(parseMangaDexListId(bad), null, `should reject ${JSON.stringify(bad)}`);
+    }
+});
+
+test('parseMangaDexImportJson supports all 5 formats safely and rejects invalid input', () => {
+    // Format 1: TachiMeowmi export (normalized + raw manga object + invalid entries dropped)
+    const fmt1 = parseMangaDexImportJson(JSON.stringify({
+        format: 'tachimeowmi-mangadex-export-v1',
+        exportedAt: '2026-12-30T00:00:00.000Z',
+        follows: [
+            { id: ID_A.toUpperCase(), title: 'Alpha', coverFileName: 'a.jpg', contentRating: 'safe', languages: ['en'] },
+            {
+                id: ID_B,
+                type: 'manga',
+                attributes: {
+                    title: { 'ja-ro': 'Beta Ro', en: 'Beta EN' },
+                    contentRating: 'suggestive',
+                    availableTranslatedLanguages: ['en', 'ja'],
+                },
+                relationships: [{ id: ID_D, type: 'cover_art', attributes: { fileName: 'b.png' } }],
+            },
+            { id: 'bad-id', title: 'Ignored' },
+        ],
+        statuses: { [ID_A]: 'reading', [ID_C]: 'plan_to_read', [ID_D]: 'unknown_status', nope: 'reading' },
+    }));
+    assert.equal(fmt1.follows.length, 2);
+    assert.deepEqual(fmt1.follows[1], {
+        id: ID_B,
+        title: 'Beta EN',
+        coverFileName: 'b.png',
+        contentRating: 'suggestive',
+        languages: ['en', 'ja'],
+    });
+    assert.deepEqual(fmt1.statuses, { [ID_A]: 'reading', [ID_C]: 'plan_to_read' });
+    assert.deepEqual(fmt1.ids.sort(), [ID_A, ID_B, ID_C].sort());
+
+    // Format 2: Raw GET /manga/status
+    const fmt2 = parseMangaDexImportJson(JSON.stringify({
+        result: 'ok',
+        statuses: { [ID_A.toUpperCase()]: 'completed', [ID_B]: 'bogus', bad: 'reading' },
+    }));
+    assert.deepEqual(fmt2.follows, []);
+    assert.deepEqual(fmt2.statuses, { [ID_A]: 'completed' });
+    assert.deepEqual(fmt2.ids, [ID_A]);
+
+    // Format 3: Raw GET /user/follows/manga or GET /manga
+    const fmt3 = parseMangaDexImportJson(JSON.stringify({
+        result: 'ok',
+        data: [
+            {
+                id: ID_C,
+                type: 'manga',
+                attributes: {
+                    title: { ja: 'Gamma JP' },
+                    contentRating: 'erotica',
+                    availableTranslatedLanguages: ['ja'],
+                },
+                relationships: [{ type: 'cover_art', attributes: { fileName: '../bad.jpg' } }],
+            },
+            { id: ID_D, type: 'author', attributes: {} },
+        ],
+    }));
+    assert.equal(fmt3.follows.length, 1);
+    assert.equal(fmt3.follows[0].id, ID_C);
+    assert.equal(fmt3.follows[0].title, 'Gamma JP');
+    assert.equal(fmt3.follows[0].coverFileName, null);
+    assert.deepEqual(fmt3.ids, [ID_C]);
+
+    // Format 4: Raw GET /list/{id}
+    const fmt4 = parseMangaDexImportJson(JSON.stringify({
+        result: 'ok',
+        data: {
+            id: ID_D,
+            type: 'custom_list',
+            attributes: { name: '  Favorites Shelf  ' },
+            relationships: [
+                { id: ID_A, type: 'manga' },
+                { id: ID_A.toUpperCase(), type: 'manga' },
+                { id: ID_B, type: 'user' },
+                { id: 'invalid', type: 'manga' },
+                { id: ID_C, type: 'manga' },
+            ],
+        },
+    }));
+    assert.equal(fmt4.label, 'Favorites Shelf');
+    assert.deepEqual(fmt4.follows, []);
+    assert.deepEqual(fmt4.statuses, {});
+    assert.deepEqual(fmt4.ids, [ID_A, ID_C]);
+
+    // Format 5: Plain array of UUIDs and objects with id, mangaId, or url
+    const fmt5 = parseMangaDexImportJson(JSON.stringify([
+        ID_A.toUpperCase(),
+        { mangaId: ID_B, status: 'on_hold' },
+        { url: `https://mangadex.org/title/${ID_C}/some-slug`, status: 're_reading' },
+        { url: `/manga/${ID_D}`, status: 'invalid' },
+        { url: `https://evil.example/manga/${fakeId(9)}` },
+        { id: 'not-a-uuid' },
+    ]));
+    assert.deepEqual(fmt5.ids, [ID_A, ID_B, ID_C, ID_D]);
+    assert.deepEqual(fmt5.statuses, { [ID_B]: 'on_hold', [ID_C]: 're_reading' });
+
+    // Invalid inputs
+    assert.throws(() => parseMangaDexImportJson(''), /empty/i);
+    assert.throws(() => parseMangaDexImportJson('{bad json'), /valid \.json/i);
+    assert.throws(() => parseMangaDexImportJson('"hello"'), /supported MangaDex format/i);
+    assert.throws(() => parseMangaDexImportJson('{"foo":"bar"}'), /supported MangaDex format/i);
+    assert.throws(() => parseMangaDexImportJson('{"statuses":{"bad":"reading","11111111-1111-4111-8111-111111111111":"nope"}}'), /No valid MangaDex manga IDs/i);
+    assert.throws(() => parseMangaDexImportJson('[]'), /No valid MangaDex manga IDs/i);
+});
+
+test('MANGADEX_BROWSER_EXPORT_SCRIPT is valid JS and exports no credentials in payload', () => {
+    assert.doesNotThrow(() => new Function(MANGADEX_BROWSER_EXPORT_SCRIPT));
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /localStorage/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /sessionStorage/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /oidc\.user/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /mangadex/i);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /access_token/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /api\.mangadex\.org\/manga\/status/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /api\.mangadex\.org\/user\/follows\/manga/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /Math\.min\(100,\s*10000\s*-\s*offset\)/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /wait\(250\)/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /mangadex-library-export\.json/);
+    assert.match(MANGADEX_BROWSER_EXPORT_SCRIPT, /tachimeowmi-mangadex-export-v1/);
+
+    const payloadMatch = MANGADEX_BROWSER_EXPORT_SCRIPT.match(/const payload = \{([\s\S]*?)\};/);
+    assert.ok(payloadMatch, 'export payload object must exist');
+    assert.doesNotMatch(payloadMatch[1], /token|cookie|email|password|secret|authorization/i);
 });

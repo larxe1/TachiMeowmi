@@ -610,6 +610,127 @@ class MeowmiMangaDexApiTest {
         h.gets.size shouldBe 1
     }
 
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchPublicList loads name and titles without Authorization header even when signed in`() = runTest {
+        val listId = fakeId(99)
+        val id1 = fakeId(1)
+        val id2 = fakeId(2)
+        val h = Harness(signedInStore()) { request ->
+            when {
+                request.url == "https://api.mangadex.org/list/$listId" -> Response(
+                    200,
+                    """{
+                        "result": "ok",
+                        "data": {
+                            "id": "$listId",
+                            "type": "custom_list",
+                            "attributes": {"name": "  Top Picks  "},
+                            "relationships": [
+                                {"id": "${id1.uppercase()}", "type": "manga"},
+                                {"id": "$id1", "type": "manga"},
+                                {"id": "$id2", "type": "manga"},
+                                {"id": "${fakeId(3)}", "type": "user"},
+                                {"id": "not-a-uuid", "type": "manga"}
+                            ]
+                        }
+                    }""",
+                )
+                request.url.startsWith("https://api.mangadex.org/manga?") -> pageReply(listOf(id1, id2), total = 2)
+                else -> error("unexpected request: $request")
+            }
+        }
+
+        val result = h.api.fetchPublicList("https://www.mangadex.org/list/${listId.uppercase()}/top-picks?x=1#y")
+
+        result.listId shouldBe listId
+        result.listName shouldBe "Top Picks"
+        result.titles.map { it.id } shouldBe listOf(id1, id2)
+        h.posts.size shouldBe 0
+        h.gets.size shouldBe 2
+        h.gets.forEach { request ->
+            request.headers.containsKey(MeowmiMangaDexApi.HEADER_AUTHORIZATION) shouldBe false
+            request.headers shouldBe mapOf(MeowmiMangaDexApi.HEADER_USER_AGENT to USER_AGENT)
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchPublicList rejects invalid input before sending any request`() = runTest {
+        val h = Harness { error("nothing should be sent") }
+
+        expectFailure<IllegalArgumentException> { h.api.fetchPublicList("https://evil.example/list/${fakeId(1)}") }
+        expectFailure<IllegalArgumentException> { h.api.fetchPublicList("   ") }
+
+        h.transport.requests.size shouldBe 0
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchPublicList maps 404 and 403 to ListNotFound and handles empty lists`() = runTest {
+        val listId = fakeId(42)
+        var code = 404
+        var body = "{}"
+        val h = Harness { Response(code, body) }
+
+        expectFailure<MangaDexException.ListNotFound> { h.api.fetchPublicList(listId) }
+        code = 403
+        expectFailure<MangaDexException.ListNotFound> { h.api.fetchPublicList(listId) }
+
+        code = 200
+        body = """{"data":{"id":"$listId","type":"custom_list","attributes":{"name":"Empty"},"relationships":[]}}"""
+        val empty = h.api.fetchPublicList(listId)
+        empty shouldBe MeowmiMangaDexApi.PublicListResult(listId = listId, listName = "Empty", titles = emptyList())
+        h.gets.size shouldBe 3
+        h.gets.all { !it.headers.containsKey(MeowmiMangaDexApi.HEADER_AUTHORIZATION) } shouldBe true
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchPublicDetails never sends Authorization and splits 400 batches down to 25`() = runTest {
+        val ids = (0 until 100).map(::fakeId)
+        val badId = fakeId(12)
+        val h = Harness(signedInStore()) { request ->
+            val asked = Regex("ids%5B%5D=([0-9a-f-]+)").findAll(request.url).map { it.groupValues[1] }.toList()
+            if (badId in asked) {
+                Response(400, """{"errors":[{"detail":"Invalid ID"}]}""")
+            } else {
+                pageReply(asked, total = asked.size)
+            }
+        }
+
+        val details = h.api.fetchPublicDetails(ids)
+
+        details.size shouldBe 75
+        details.none { it.id == badId } shouldBe true
+        h.posts.size shouldBe 0
+        h.gets.map { Regex("ids%5B%5D=").findAll(it.url).count() } shouldBe listOf(100, 50, 25, 25, 50)
+        h.gets.forEach { request ->
+            request.headers.containsKey(MeowmiMangaDexApi.HEADER_AUTHORIZATION) shouldBe false
+            listOf("safe", "suggestive", "erotica", "pornographic").forEach { rating ->
+                ("contentRating%5B%5D=$rating" in request.url) shouldBe true
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `fetchPublicDetails makes no requests when empty and rethrows non-400 errors`() = runTest {
+        var fail = false
+        val h = Harness {
+            if (fail) Response(500, """{"errors":[{"detail":"Server down"}]}""") else error("nothing expected")
+        }
+
+        h.api.fetchPublicDetails(emptyList()) shouldBe emptyList()
+        h.api.fetchPublicDetails(listOf("not-an-id")) shouldBe emptyList()
+        h.transport.requests.size shouldBe 0
+
+        fail = true
+        val error = expectFailure<MangaDexException.ServerError> { h.api.fetchPublicDetails(listOf(fakeId(1))) }
+        error.code shouldBe 500
+        h.gets.single().headers.containsKey(MeowmiMangaDexApi.HEADER_AUTHORIZATION) shouldBe false
+    }
+
     private companion object {
         const val USER_AGENT = "TachiMeowmi/test (unit test)"
         const val USERNAME = "made-up-user"

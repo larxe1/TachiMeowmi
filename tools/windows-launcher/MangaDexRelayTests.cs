@@ -160,6 +160,9 @@ namespace TachiMeowmiLauncher
                 FollowsLimitClampedAtCollectionWindow(dir);
                 UpstreamDetailSanitizationAndStep(dir);
                 FetchDetailsSplitsAndSkipsBadBatches(dir);
+                ParseListIdCases();
+                PublicListUnauthenticated(dir);
+                PublicDetailsUnauthenticatedDedupCapAndSplit(dir);
             }
             catch (Exception ex)
             {
@@ -707,6 +710,172 @@ namespace TachiMeowmiLauncher
                   detailBatchSizes[3] == 25 &&
                   detailBatchSizes[4] == 50,
                 "batch split sequence was 100 -> 50 -> 25 (skip), 25 (ok), 50 (ok)");
+        }
+
+        static void ParseListIdCases()
+        {
+            Check(MangaDexService.ParseListId(IdA) == IdA, "bare UUID accepted");
+            Check(MangaDexService.ParseListId("  " + IdA.ToUpperInvariant() + "  ") == IdA, "trimmed uppercase bare UUID accepted");
+            Check(MangaDexService.ParseListId("https://mangadex.org/list/" + IdA) == IdA, "https mangadex.org list URL accepted");
+            Check(MangaDexService.ParseListId("http://mangadex.org/list/" + IdA.ToUpperInvariant()) == IdA, "http mangadex.org uppercase list URL accepted");
+            Check(MangaDexService.ParseListId("https://www.mangadex.org/list/" + IdA + "/") == IdA, "www host with trailing slash accepted");
+            Check(MangaDexService.ParseListId("https://mangadex.org/list/" + IdA + "/my-favorite-list") == IdA, "list URL with slug accepted");
+            Check(MangaDexService.ParseListId("https://mangadex.org/list/" + IdA + "/my-slug/?tab=titles#top") == IdA, "list URL with slug, slash, query, and hash accepted");
+            Check(MangaDexService.ParseListId("  https://www.mangadex.org/list/" + IdA + "?tab=feed#1  ") == IdA, "trimmed www list URL with query and hash accepted");
+
+            string[] badInputs = new string[]
+            {
+                null,
+                "",
+                "   ",
+                "not-a-uuid",
+                "https://evil.example/list/" + IdA,
+                "https://mangadex.org.evil.example/list/" + IdA,
+                "https://api.mangadex.org/list/" + IdA,
+                "https://mangadex.org/list/",
+                "https://mangadex.org/list/not-a-uuid",
+                "https://mangadex.org/en/list/" + IdA,
+                "https://mangadex.org/title/" + IdA,
+                "https://mangadex.org/list/" + IdA + "/slug/extra",
+                "ftp://mangadex.org/list/" + IdA,
+                "https://user:pw@mangadex.org/list/" + IdA,
+                "https://mangadex.org:8443/list/" + IdA,
+                "https://mangadex.org\\@evil.example/list/" + IdA,
+            };
+            foreach (string bad in badInputs)
+            {
+                Check(MangaDexService.ParseListId(bad) == null, "invalid list input refused: " + bad);
+            }
+        }
+
+        static void PublicListUnauthenticated(string dir)
+        {
+            FakeMangaDex fake = new FakeMangaDex();
+            // Even when a session is signed in, public list must NEVER attach a bearer token.
+            MangaDexService service = SignedIn(fake, NewStore(dir));
+            fake.Calls.Clear();
+
+            Dictionary<string, object> invalid = service.FetchPublicList("https://evil.example/list/" + IdA);
+            Check(S(invalid, "ok") == "False" && S(invalid, "code") == MangaDexService.CodeInvalidListId, "invalid list returns INVALID_LIST_ID");
+            Check(fake.Calls.Count == 0, "invalid list sends no request");
+
+            foreach (int status in new int[] { 404, 403 })
+            {
+                fake.Calls.Clear();
+                fake.Scripted.Enqueue(Reply(status, "{\"errors\":[{\"detail\":\"SECRET-CANARY\"}]}"));
+                Dictionary<string, object> missing = service.FetchPublicList("https://mangadex.org/list/" + IdA + "/private-list");
+                Check(S(missing, "ok") == "False" &&
+                      S(missing, "code") == MangaDexService.CodeListNotFound &&
+                      S(missing, "upstreamStatus") == status.ToString(CultureInfo.InvariantCulture),
+                    "list " + status + " returns LIST_NOT_FOUND with upstreamStatus");
+                Check(Json.Serialize(missing).IndexOf("CANARY", StringComparison.Ordinal) < 0, "list error leaks no upstream text");
+                Check(fake.Calls.Count == 1 && fake.Calls[0].Bearer == null && fake.Calls[0].Url == MangaDexService.ApiBase + "/list/" + IdA,
+                    "list " + status + " sent unauthenticated GET to /list/<id>");
+            }
+
+            // Empty list returns ok with empty titles and makes only the /list call.
+            fake.Calls.Clear();
+            fake.Scripted.Enqueue(Reply(200, "{\"data\":{\"id\":\"" + IdA + "\",\"type\":\"custom_list\",\"attributes\":{\"name\":\"Empty List\"},\"relationships\":[{\"type\":\"user\",\"id\":\"" + IdB + "\"}]}}"));
+            Dictionary<string, object> emptyList = service.FetchPublicList(IdA);
+            Check(S(emptyList, "ok") == "True" && S(emptyList, "listId") == IdA && S(emptyList, "listName") == "Empty List" &&
+                  ((List<object>)emptyList["titles"]).Count == 0, "empty public list succeeds");
+            Check(fake.Calls.Count == 1 && fake.Calls[0].Bearer == null, "empty public list sends only unauthenticated list call");
+
+            // Valid list deduplicates manga relationships, ignores non-manga and invalid ids, and sends bearerToken == null.
+            fake.Calls.Clear();
+            fake.Handler = delegate(Call call)
+            {
+                if (call.Url == MangaDexService.ApiBase + "/list/" + IdA)
+                {
+                    return Reply(200, "{\"data\":{\"id\":\"" + IdA + "\",\"type\":\"custom_list\",\"attributes\":{\"name\":\"Favorites\"}," +
+                                      "\"relationships\":[{\"type\":\"user\",\"id\":\"" + IdC + "\"}," +
+                                      "{\"type\":\"manga\",\"id\":\"" + IdB.ToUpperInvariant() + "\"}," +
+                                      "{\"type\":\"manga\",\"id\":\"" + IdB + "\"}," +
+                                      "{\"type\":\"manga\",\"id\":\"not-a-uuid\"}," +
+                                      "{\"type\":\"manga\",\"id\":\"" + IdC + "\"}]}}");
+                }
+                if (call.Url.StartsWith(MangaDexService.ApiBase + "/manga?", StringComparison.Ordinal))
+                {
+                    return Reply(200, "{\"data\":[" + Title(IdB, "Beta", "b.jpg") + "," + Title(IdC, "Gamma", "g.jpg") + "]}");
+                }
+                return Reply(404, "{}");
+            };
+
+            Dictionary<string, object> ok = service.FetchPublicList("https://www.mangadex.org/list/" + IdA + "/favorites?tab=titles#list");
+            Check(S(ok, "ok") == "True" && S(ok, "listId") == IdA && S(ok, "listName") == "Favorites", "public list returns listId and listName");
+            List<object> titles = (List<object>)ok["titles"];
+            Check(titles.Count == 2, "public list returns 2 deduplicated titles: " + titles.Count);
+            Check(fake.Calls.Count == 2, "public list makes 2 calls (list + details)");
+            foreach (Call call in fake.Calls)
+            {
+                Check(call.Method == "GET" && call.Bearer == null && call.Form == null, "public list request must have null bearerToken: " + call.Url);
+            }
+            string detailUrl = fake.Calls[1].Url;
+            MatchCollection idMatches = Regex.Matches(detailUrl, @"ids%5B%5D=([0-9a-f-]+)");
+            Check(idMatches.Count == 2, "public list details deduplicated to 2 ids: " + idMatches.Count);
+        }
+
+        static void PublicDetailsUnauthenticatedDedupCapAndSplit(string dir)
+        {
+            FakeMangaDex fake = new FakeMangaDex();
+            // Even when signed in, public details must NEVER send a bearer token.
+            MangaDexService service = SignedIn(fake, NewStore(dir));
+            fake.Calls.Clear();
+
+            // Empty or invalid ids return empty titles with zero network requests.
+            Dictionary<string, object> empty = service.FetchPublicDetails(new List<string> { "", "invalid", null });
+            Check(S(empty, "ok") == "True" && ((List<object>)empty["titles"]).Count == 0, "empty/invalid public details returns empty list");
+            Check(fake.Calls.Count == 0, "empty public details sends no request");
+
+            // 5000 cap + dedup + uppercase normalization.
+            List<string> bigIds = new List<string>();
+            bigIds.Add("bad-id");
+            bigIds.Add(FakeId(0).ToUpperInvariant());
+            for (int i = 0; i < 5015; i++)
+            {
+                bigIds.Add(FakeId(i));
+            }
+            int requestedIdCount = 0;
+            fake.Handler = delegate(Call call)
+            {
+                Check(call.Method == "GET" && call.Bearer == null && call.Form == null, "public details call must have null bearerToken");
+                MatchCollection matches = Regex.Matches(call.Url, @"ids%5B%5D=([0-9a-f-]+)");
+                requestedIdCount += matches.Count;
+                return Reply(200, "{\"data\":[]}");
+            };
+            Dictionary<string, object> capped = service.FetchPublicDetails(bigIds);
+            Check(S(capped, "ok") == "True", "capped public details succeeds");
+            Check(requestedIdCount == 5000, "public details caps deduplicated valid ids at 5000: " + requestedIdCount);
+            Check(fake.Calls.Count == 50, "5000 ids fetched in 50 batches of 100: " + fake.Calls.Count);
+
+            // 400 split fallback down to 25, all unauthenticated.
+            fake.Calls.Clear();
+            List<string> batch100 = new List<string>();
+            for (int i = 0; i < 100; i++) batch100.Add(FakeId(i));
+            string badId = FakeId(12);
+            List<int> sizes = new List<int>();
+            fake.Handler = delegate(Call call)
+            {
+                Check(call.Bearer == null, "split fallback call must have null bearerToken");
+                MatchCollection matches = Regex.Matches(call.Url, @"ids%5B%5D=([0-9a-f-]+)");
+                sizes.Add(matches.Count);
+                if (call.Url.IndexOf("ids%5B%5D=" + badId, StringComparison.Ordinal) >= 0)
+                {
+                    return Reply(400, "{\"errors\":[{\"detail\":\"Bad id\"}]}");
+                }
+                StringBuilder data = new StringBuilder();
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    if (data.Length > 0) data.Append(',');
+                    data.Append(Title(matches[i].Groups[1].Value, "T" + i, "c.jpg"));
+                }
+                return Reply(200, "{\"data\":[" + data + "]}");
+            };
+            Dictionary<string, object> splitResult = service.FetchPublicDetails(batch100);
+            Check(S(splitResult, "ok") == "True", "public details succeeds after 400 split fallback");
+            Check(((List<object>)splitResult["titles"]).Count == 75, "75 healthy titles returned after skipping bad 25 batch");
+            Check(sizes.Count == 5 && sizes[0] == 100 && sizes[1] == 50 && sizes[2] == 25 && sizes[3] == 25 && sizes[4] == 50,
+                "public details split sequence was 100 -> 50 -> 25 (skip), 25 (ok), 50 (ok)");
         }
     }
 }

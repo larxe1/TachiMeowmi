@@ -1,5 +1,11 @@
 package app.tachimeowmi.accounts
 
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 import java.net.URISyntaxException
 
@@ -15,13 +21,116 @@ object MeowmiMangaDexFollows {
 
     const val API_HOST = "api.mangadex.org"
     const val AUTH_HOST = "auth.mangadex.org"
+    const val EXPORT_FORMAT = "tachimeowmi-mangadex-export-v1"
 
     /** MangaDex accepts at most this many titles per request. */
     const val PAGE_SIZE = 100
 
-    private val UUID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    private val UUID_PATTERN = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    private val UUID = Regex("^$UUID_PATTERN$")
+    private val LIST_PATH = Regex("^/list/($UUID_PATTERN)(?:/[^/]*)?/?$")
+    private val MANGA_PATH = Regex("^/(?:manga|title)/($UUID_PATTERN)(?:/.*)?$")
+    private val LOCAL_MANGA_PATH = Regex("^/manga/($UUID_PATTERN)(?:[/?#].*)?$")
     private val COVER_FILE = Regex("^[A-Za-z0-9._-]+$")
     private val AUTH_HOSTS = setOf(API_HOST, AUTH_HOST)
+    private val LIST_HOSTS = setOf("mangadex.org", "www.mangadex.org")
+    private val LIST_SCHEMES = setOf("https", "http")
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /**
+     * Self-contained browser Console snippet that exports the signed-in user's MangaDex reading
+     * statuses and followed titles to `mangadex-library-export.json` without including any tokens,
+     * cookies, email addresses, or credentials. Mirrors desktop-webui/js/mangadex-follows.js.
+     */
+    const val BROWSER_EXPORT_SCRIPT: String = """(async () => {
+  const API = "https://api.mangadex.org";
+  const MAX = 10000;
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const VALID = new Set([
+    "reading", "on_hold", "plan_to_read", "dropped", "re_reading", "completed",
+  ]);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const findToken = () => {
+    for (const store of [localStorage, sessionStorage]) {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i) || "";
+        if (!key.includes("oidc.user") || !key.toLowerCase().includes("mangadex")) continue;
+        try {
+          const data = JSON.parse(store.getItem(key) || "null");
+          if (data && typeof data.access_token === "string" && data.access_token) {
+            return data.access_token;
+          }
+        } catch {}
+      }
+    }
+    return null;
+  };
+  const token = findToken();
+  if (!token) {
+    console.error("Sign in on mangadex.org first, then run this script again.");
+    return;
+  }
+  const headers = { Authorization: "Bearer " + token };
+  const statusRes = await fetch(API + "/manga/status", { headers });
+  if (!statusRes.ok) throw new Error("Status request failed (" + statusRes.status + ")");
+  const statusJson = await statusRes.json();
+  const statuses = {};
+  if (statusJson && statusJson.statuses && typeof statusJson.statuses === "object"
+      && !Array.isArray(statusJson.statuses)) {
+    for (const [id, st] of Object.entries(statusJson.statuses)) {
+      if (UUID.test(id) && VALID.has(st)) statuses[id.toLowerCase()] = st;
+    }
+  }
+  const follows = [];
+  const seen = new Set();
+  for (let offset = 0; offset < MAX; ) {
+    await sleep(250);
+    const limit = Math.min(100, MAX - offset);
+    const url = API + "/user/follows/manga?limit=" + limit
+      + "&offset=" + offset + "&includes[]=cover_art";
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error("Follows request failed (" + res.status + ")");
+    const body = await res.json();
+    const page = Array.isArray(body.data) ? body.data : [];
+    if (page.length === 0) break;
+    for (const item of page) {
+      const id = item && typeof item.id === "string" && UUID.test(item.id)
+        ? item.id.toLowerCase() : null;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const attrs = (item && item.attributes) || {};
+      const t = attrs.title && typeof attrs.title === "object" ? attrs.title : {};
+      const title = typeof t.en === "string"
+        ? t.en : (Object.values(t).find((v) => typeof v === "string") || "");
+      const rels = Array.isArray(item.relationships) ? item.relationships : [];
+      const cover = rels.find((r) => r && r.type === "cover_art");
+      const coverFileName = cover && cover.attributes && typeof cover.attributes.fileName === "string"
+        ? cover.attributes.fileName : null;
+      const contentRating = typeof attrs.contentRating === "string" ? attrs.contentRating : null;
+      const languages = Array.isArray(attrs.availableTranslatedLanguages)
+        ? attrs.availableTranslatedLanguages.filter((l) => typeof l === "string") : [];
+      follows.push({ id, title, coverFileName, contentRating, languages });
+    }
+    offset += page.length;
+    if (typeof body.total !== "number" || offset >= body.total) break;
+  }
+  const payload = {
+    format: "tachimeowmi-mangadex-export-v1",
+    exportedAt: new Date().toISOString(),
+    statuses,
+    follows,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  const href = URL.createObjectURL(blob);
+  a.href = href;
+  a.download = "mangadex-library-export.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 5000);
+  console.log("Exported " + follows.length + " follows and " + Object.keys(statuses).length + " statuses.");
+})();"""
 
     /** The six reading statuses MangaDex documents. Anything else from the server is ignored. */
     enum class ReadingStatus(val apiValue: String) {
@@ -67,9 +176,250 @@ object MeowmiMangaDexFollows {
         val hideInLibrary: Boolean = true,
     )
 
+    /** Parsed result of an imported MangaDex JSON file. */
+    data class ImportPayload(
+        val follows: List<RemoteTitle>,
+        val statuses: Map<String, String>,
+        val extraIds: List<String>,
+        val label: String? = null,
+    )
+
     /** The ID in lower case, or null when [value] is not exactly a MangaDex ID. */
     fun normalizeId(value: String?): String? {
         return value?.takeIf { UUID.matches(it) }?.lowercase()
+    }
+
+    /**
+     * Parses a bare MangaDex list UUID or an http/https `mangadex.org/list/<uuid>` URL into a
+     * lowercase UUID, or returns null when [input] is not a valid list identifier.
+     */
+    fun parseListId(input: String?): String? {
+        val trimmed = input?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        normalizeId(trimmed)?.let { return it }
+        val parsed = try {
+            URI(trimmed)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        val scheme = parsed.scheme?.lowercase() ?: return null
+        val host = parsed.host?.lowercase() ?: return null
+        if (scheme !in LIST_SCHEMES || host !in LIST_HOSTS || parsed.userInfo != null || parsed.port != -1) {
+            return null
+        }
+        val match = LIST_PATH.matchEntire(parsed.path.orEmpty()) ?: return null
+        return match.groupValues[1].lowercase()
+    }
+
+    /**
+     * Safely parses any supported MangaDex JSON export/list format without executing code or
+     * reading credentials. Throws [IllegalArgumentException] with a plain-English message when the
+     * JSON is invalid or yields zero valid MangaDex manga IDs.
+     */
+    fun parseImportJson(text: String): ImportPayload {
+        if (text.isBlank()) {
+            throw IllegalArgumentException("The selected file is empty.")
+        }
+        val root = try {
+            json.parseToJsonElement(text)
+        } catch (_: SerializationException) {
+            throw IllegalArgumentException("That file is not valid JSON.")
+        }
+
+        val payload = when (root) {
+            is JsonArray -> parseArrayImport(root)
+            is JsonObject -> parseObjectImport(root)
+            else -> throw IllegalArgumentException("That JSON file does not match a supported MangaDex format.")
+        }
+
+        if (payload.follows.isEmpty() && payload.statuses.isEmpty() && payload.extraIds.isEmpty()) {
+            throw IllegalArgumentException("No valid MangaDex manga IDs were found in that JSON file.")
+        }
+        return payload
+    }
+
+    private fun parseArrayImport(array: JsonArray): ImportPayload {
+        val follows = LinkedHashMap<String, RemoteTitle>()
+        val statuses = LinkedHashMap<String, String>()
+        val extraIds = LinkedHashSet<String>()
+
+        for (element in array) {
+            when (element) {
+                is JsonPrimitive -> {
+                    val raw = if (element.isString) element.content else continue
+                    val id = normalizeId(raw.trim()) ?: extractMangaIdFromUrl(raw) ?: continue
+                    extraIds += id
+                }
+                is JsonObject -> {
+                    val id = normalizeId(element.stringOrNull("id")?.trim())
+                        ?: normalizeId(element.stringOrNull("mangaId")?.trim())
+                        ?: element.stringOrNull("url")?.let(::extractMangaIdFromUrl)
+                        ?: continue
+                    val rawStatus = element.stringOrNull("status")
+                    if (rawStatus != null && ReadingStatus.fromApi(rawStatus) != null) {
+                        statuses[id] = rawStatus
+                    }
+                    val title = element.stringOrNull("title")
+                    if (!title.isNullOrBlank()) {
+                        follows.putIfAbsent(id, parseNormalizedTitle(element, id))
+                        extraIds.remove(id)
+                    } else if (id !in follows) {
+                        extraIds += id
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        return ImportPayload(
+            follows = follows.values.toList(),
+            statuses = statuses,
+            extraIds = extraIds.toList(),
+        )
+    }
+
+    private fun parseObjectImport(root: JsonObject): ImportPayload {
+        val data = root["data"]
+        if (data is JsonObject && data.stringOrNull("type") == "custom_list") {
+            val label = (data["attributes"] as? JsonObject)?.stringOrNull("name")?.trim()?.takeIf { it.isNotEmpty() }
+            val extraIds = (data["relationships"] as? JsonArray).orEmpty()
+                .mapNotNull { it as? JsonObject }
+                .filter { it.stringOrNull("type") == "manga" }
+                .mapNotNull { normalizeId(it.stringOrNull("id")) }
+                .distinct()
+            return ImportPayload(
+                follows = emptyList(),
+                statuses = emptyMap(),
+                extraIds = extraIds,
+                label = label,
+            )
+        }
+
+        if (data is JsonArray) {
+            val follows = LinkedHashMap<String, RemoteTitle>()
+            for (item in data) {
+                val parsed = parseMangaDexTitle(item) ?: continue
+                follows.putIfAbsent(parsed.id, parsed)
+            }
+            return ImportPayload(
+                follows = follows.values.toList(),
+                statuses = emptyMap(),
+                extraIds = emptyList(),
+            )
+        }
+
+        val format = root.stringOrNull("format")
+        val hasExportShape = format == EXPORT_FORMAT || root.containsKey("follows") || root.containsKey("statuses")
+        if (!hasExportShape) {
+            throw IllegalArgumentException("That JSON file does not match a supported MangaDex format.")
+        }
+
+        val follows = LinkedHashMap<String, RemoteTitle>()
+        val extraIds = LinkedHashSet<String>()
+        for (element in (root["follows"] as? JsonArray).orEmpty()) {
+            val obj = element as? JsonObject ?: continue
+            val parsed = if (obj["attributes"] is JsonObject) {
+                parseMangaDexTitle(obj)
+            } else {
+                val id = normalizeId(obj.stringOrNull("id")) ?: continue
+                parseNormalizedTitle(obj, id)
+            } ?: continue
+            if (parsed.title.isBlank()) {
+                if (parsed.id !in follows) extraIds += parsed.id
+            } else {
+                follows.putIfAbsent(parsed.id, parsed)
+                extraIds.remove(parsed.id)
+            }
+        }
+
+        val statuses = LinkedHashMap<String, String>()
+        val rawStatuses = root["statuses"] as? JsonObject
+        if (rawStatuses != null) {
+            for ((rawId, value) in rawStatuses) {
+                val id = normalizeId(rawId) ?: continue
+                val status = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+                if (ReadingStatus.fromApi(status) != null) {
+                    statuses[id] = status
+                }
+            }
+        }
+
+        return ImportPayload(
+            follows = follows.values.toList(),
+            statuses = statuses,
+            extraIds = extraIds.toList(),
+        )
+    }
+
+    private fun parseNormalizedTitle(item: JsonObject, id: String): RemoteTitle {
+        val title = item.stringOrNull("title").orEmpty()
+        val coverFileName = item.stringOrNull("coverFileName")?.takeIf { it.isNotBlank() }
+        val contentRating = item.stringOrNull("contentRating")?.takeIf { it.isNotBlank() }
+        val languages = (item["languages"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        return RemoteTitle(
+            id = id,
+            title = title,
+            coverFileName = coverFileName,
+            contentRating = contentRating,
+            languages = languages,
+        )
+    }
+
+    internal fun parseMangaDexTitle(element: JsonElement): RemoteTitle? {
+        val item = element as? JsonObject ?: return null
+        val type = item.stringOrNull("type")
+        if (type != null && type != "manga") return null
+        val id = normalizeId(item.stringOrNull("id")) ?: return null
+        val attributes = item["attributes"] as? JsonObject
+        val titles = attributes?.get("title") as? JsonObject
+        val title = titles?.stringOrNull("en")
+            ?: titles?.values?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            ?: ""
+        val coverFileName = (item["relationships"] as? JsonArray).orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull { it.stringOrNull("type") == "cover_art" }
+            ?.let { it["attributes"] as? JsonObject }
+            ?.stringOrNull("fileName")
+        val languages = (attributes?.get("availableTranslatedLanguages") as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        return RemoteTitle(
+            id = id,
+            title = title,
+            coverFileName = coverFileName,
+            contentRating = attributes?.stringOrNull("contentRating"),
+            languages = languages,
+        )
+    }
+
+    private fun extractMangaIdFromUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        LOCAL_MANGA_PATH.matchEntire(trimmed)?.let { return it.groupValues[1].lowercase() }
+        val candidate = if (trimmed.startsWith("mangadex.org/", ignoreCase = true) ||
+            trimmed.startsWith("www.mangadex.org/", ignoreCase = true)
+        ) {
+            "https://$trimmed"
+        } else {
+            trimmed
+        }
+        val parsed = try {
+            URI(candidate)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        val scheme = parsed.scheme?.lowercase() ?: return null
+        val host = parsed.host?.lowercase() ?: return null
+        if (scheme !in LIST_SCHEMES || host !in LIST_HOSTS || parsed.userInfo != null || parsed.port != -1) {
+            return null
+        }
+        val match = MANGA_PATH.matchEntire(parsed.path.orEmpty()) ?: return null
+        return match.groupValues[1].lowercase()
+    }
+
+    private fun JsonObject.stringOrNull(key: String): String? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        return if (primitive.isString) primitive.content else null
     }
 
     /**

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
     TRACKER_TAGS_META_KEY,
     api,
+    formatSourceError,
     getAllMangaTags,
     syncBridge,
     tagsBridge,
@@ -296,4 +297,44 @@ test('styles.css, home.js, and manga.js expose required selectors and zero emoji
     ]) {
         assert.equal(emojiRe.test(src), false, `${name} must not contain emojis`);
     }
+});
+
+test('formatSourceError cleans Java stack traces and maps known source errors', () => {
+    const cloudflareTrace = [
+        'Exception while fetching data (/fetchSourceManga) : java.io.IOException: Cloudflare bypass currently disabled (HTTP error 403)',
+        '\tat eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor.intercept(CloudflareInterceptor.kt:42)',
+        '\tat okhttp3.internal.http.RealInterceptorChain.proceed(RealInterceptorChain.kt:109)',
+    ].join('\n');
+    assert.equal(
+        formatSourceError(new Error(cloudflareTrace)),
+        'Blocked by Cloudflare protection on PC (try another source or open on Android).',
+    );
+    assert.equal(
+        formatSourceError('Exception while fetching data (/fetchSourceManga): eu.kanade.tachiyomi.network.HttpException: HTTP error 403'),
+        'Access blocked by source (HTTP 403).',
+    );
+    assert.equal(formatSourceError('HTTP error 404'), 'Source page not found (HTTP 404).');
+    assert.equal(formatSourceError('Too Many Requests'), 'Rate limited by source (HTTP 429). Try again shortly.');
+    assert.equal(formatSourceError('HTTP error 502'), 'Source server error (HTTP 502).');
+    assert.equal(formatSourceError('java.net.SocketTimeoutException: timeout'), 'Source timed out.');
+    assert.equal(formatSourceError('java.net.UnknownHostException: Unable to resolve host'), 'Could not reach source.');
+    assert.equal(formatSourceError('java.net.ConnectException: Connection refused'), 'Could not reach source.');
+    assert.equal(
+        formatSourceError('Exception while fetching data (/fetchSourceManga): java.lang.IllegalStateException: Selector mismatch\n\tat eu.kanade.tachiyomi.source.Foo.parse(Foo.kt:12)'),
+        'Selector mismatch',
+    );
+    assert.equal(
+        formatSourceError('Caused by: java.io.IOException: Bad JSON payload\n\tat okhttp3.Response.body(Response.kt:55)'),
+        'Bad JSON payload',
+    );
+    const longErr = 'A'.repeat(200);
+    const capped = formatSourceError(longErr);
+    assert.equal(capped.length <= 140, true);
+    assert.equal(capped.endsWith('...'), true);
+    assert.equal(formatSourceError(''), 'Failed to load from source.');
+    assert.equal(formatSourceError(null), 'Failed to load from source.');
+
+    const browseJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'browse.js'), 'utf8');
+    assert.match(browseJs, /formatSourceError/);
+    assert.equal((browseJs.match(/formatSourceError\(err\)/g) || []).length, 3);
 });

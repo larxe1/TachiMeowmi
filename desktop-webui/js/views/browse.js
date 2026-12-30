@@ -1,6 +1,7 @@
 import {
     api,
     filterMangasByVault,
+    formatSourceError,
     getMangaVaultKey,
     isMangaHiddenByVault,
     resolveAssetUrl,
@@ -494,7 +495,7 @@ export async function renderBrowseView(container, params = {}) {
                 const data = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, qVal);
                 entry = { source: s, status: 'done', mangas: (data?.mangas || []).slice(0, 8), error: null };
             } catch (err) {
-                entry = { source: s, status: 'error', mangas: [], error: err?.message || 'Failed' };
+                entry = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
             }
             // A newer search, or a cleared one, owns the results now.
             if (destroyed || seq !== globalSearchSeq) return;
@@ -551,7 +552,7 @@ export async function renderBrowseView(container, params = {}) {
             sourceHasNext = Boolean(res?.hasNextPage);
         } catch (err) {
             if (destroyed) return;
-            store.showToast(err?.message || 'Could not load source entries.', 'error');
+            store.showToast(formatSourceError(err), 'error');
         } finally {
             sourceLoading = false;
             const b = getSubContainer();
@@ -1025,7 +1026,7 @@ export async function renderBrowseView(container, params = {}) {
                 migrateResults[i] = { source: s, status: 'done', mangas: res?.mangas || [], error: null };
             } catch (err) {
                 if (destroyed) return;
-                migrateResults[i] = { source: s, status: 'error', mangas: [], error: err?.message || 'Failed' };
+                migrateResults[i] = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
             }
             const cur = container.querySelector('#migrate-results');
             if (cur && activeTab === 'migrate') cur.innerHTML = renderMigrateResultsHtml();

@@ -8993,11 +8993,14 @@ namespace TachiMeowmiLauncher
         public const string CodeBadResponse = "BAD_RESPONSE";
         public const string CodeNetwork = "NETWORK";
         public const string CodeStoreFailed = "STORE_FAILED";
+        public const string CodeInvalidListId = "INVALID_LIST_ID";
+        public const string CodeListNotFound = "LIST_NOT_FOUND";
 
         public const string StepFollows = "follows";
         public const string StepStatuses = "statuses";
         public const string StepDetails = "details";
         public const int MaxUpstreamDetailLength = 160;
+        public const int MaxPublicDetailIds = 5000;
         private const int MinDetailChunkSize = 25;
 
         private const int PageSize = 100;
@@ -9009,6 +9012,9 @@ namespace TachiMeowmiLauncher
         private static readonly string[] ContentRatings = new string[] { "safe", "suggestive", "erotica", "pornographic" };
         private static readonly Regex IdPattern = new Regex(
             "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            RegexOptions.CultureInvariant);
+        private static readonly Regex ListPathPattern = new Regex(
+            "^/list/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/[^/?#]*)?/?$",
             RegexOptions.CultureInvariant);
         private static readonly Regex BearerTokenPattern = new Regex(
             @"\bBearer\s+\S+",
@@ -9197,6 +9203,106 @@ namespace TachiMeowmiLauncher
             }
         }
 
+        /// <summary>
+        /// Loads a public MangaDex custom list and its title details without any account token.
+        /// Never reads stored credentials and never sends an Authorization header.
+        /// </summary>
+        public Dictionary<string, object> FetchPublicList(string listIdOrUrl)
+        {
+            string listId = ParseListId(listIdOrUrl);
+            if (listId == null)
+            {
+                Dictionary<string, object> invalid = new Dictionary<string, object>();
+                invalid["ok"] = false;
+                invalid["code"] = CodeInvalidListId;
+                return invalid;
+            }
+
+            lock (gate)
+            {
+                try
+                {
+                    MangaDexHttpResult response = Send("GET", ApiBase + "/list/" + listId, null, null);
+                    if (response.Status == 404 || response.Status == 403)
+                    {
+                        Dictionary<string, object> notFound = new Dictionary<string, object>();
+                        notFound["ok"] = false;
+                        notFound["code"] = CodeListNotFound;
+                        notFound["upstreamStatus"] = response.Status;
+                        return notFound;
+                    }
+                    if (response.Status < 200 || response.Status > 299)
+                    {
+                        throw ErrorFor(response);
+                    }
+
+                    Dictionary<string, object> reply = ParseObject(response.Body);
+                    Dictionary<string, object> data = Obj(reply, "data");
+                    if (data == null)
+                    {
+                        throw new MangaDexRelayException(CodeBadResponse, response.Status, 0);
+                    }
+                    Dictionary<string, object> attributes = Obj(data, "attributes");
+                    string listName = attributes == null ? "" : Str(attributes, "name");
+
+                    List<string> rawIds = new List<string>();
+                    foreach (object rel in List(data, "relationships"))
+                    {
+                        Dictionary<string, object> relationship = rel as Dictionary<string, object>;
+                        if (relationship == null || !string.Equals(Str(relationship, "type"), "manga", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        string mangaId = Str(relationship, "id");
+                        if (mangaId.Length > 0) rawIds.Add(mangaId);
+                    }
+
+                    List<string> ids = NormalizePublicIds(rawIds);
+                    List<object> titles = ids.Count == 0
+                        ? new List<object>()
+                        : FetchDetailsWithGetter(ids, delegate(string url, string step) { return PublicGet(url, step); });
+
+                    Dictionary<string, object> result = new Dictionary<string, object>();
+                    result["ok"] = true;
+                    result["listId"] = listId;
+                    result["listName"] = listName;
+                    result["titles"] = titles;
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    return Failure(ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Fetches manga details for up to 5000 unique normalized UUIDs without any account token.
+        /// Never reads stored credentials and never sends an Authorization header.
+        /// </summary>
+        public Dictionary<string, object> FetchPublicDetails(IEnumerable<string> rawIds)
+        {
+            lock (gate)
+            {
+                try
+                {
+                    List<string> ids = NormalizePublicIds(rawIds);
+                    List<object> titles = ids.Count == 0
+                        ? new List<object>()
+                        : FetchDetailsWithGetter(ids, delegate(string url, string step) { return PublicGet(url, step); });
+
+                    Dictionary<string, object> result = new Dictionary<string, object>();
+                    result["ok"] = true;
+                    result["titles"] = titles;
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    return Failure(ex);
+                }
+            }
+        }
+
         // ---- Rules that can be checked without a network ---------------------------------------
 
         /// <summary>The ID in lower case, or null when the value is not exactly a MangaDex ID.</summary>
@@ -9204,6 +9310,57 @@ namespace TachiMeowmiLauncher
         {
             if (value == null || !IdPattern.IsMatch(value)) return null;
             return value.ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// Parses a bare MangaDex list UUID or a mangadex.org/www.mangadex.org /list/&lt;uuid&gt; URL
+        /// (with optional slug, trailing slash, query, or hash). Returns lowercase UUID or null.
+        /// </summary>
+        public static string ParseListId(string input)
+        {
+            if (input == null) return null;
+            string trimmed = input.Trim();
+            if (trimmed.Length == 0) return null;
+
+            string bare = NormalizeId(trimmed);
+            if (bare != null) return bare;
+
+            if (trimmed.IndexOf('\\') >= 0) return null;
+            Uri parsed;
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out parsed)) return null;
+            if (!string.Equals(parsed.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parsed.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            if (!string.IsNullOrEmpty(parsed.UserInfo)) return null;
+            if (!parsed.IsDefaultPort) return null;
+            if (!string.Equals(parsed.Host, "mangadex.org", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parsed.Host, "www.mangadex.org", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            Match match = ListPathPattern.Match(parsed.AbsolutePath);
+            if (!match.Success) return null;
+            return match.Groups[1].Value.ToLowerInvariant();
+        }
+
+        private static List<string> NormalizePublicIds(IEnumerable<string> rawIds)
+        {
+            List<string> result = new List<string>();
+            if (rawIds == null) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string raw in rawIds)
+            {
+                string id = NormalizeId(raw == null ? null : raw.Trim());
+                if (id != null && seen.Add(id))
+                {
+                    result.Add(id);
+                    if (result.Count >= MaxPublicDetailIds) break;
+                }
+            }
+            return result;
         }
 
         /// <summary>
@@ -9341,17 +9498,22 @@ namespace TachiMeowmiLauncher
 
         private List<object> FetchDetails(List<string> ids)
         {
+            return FetchDetailsWithGetter(ids, delegate(string url, string step) { return AuthorizedGet(url, step); });
+        }
+
+        private List<object> FetchDetailsWithGetter(List<string> ids, Func<string, string, string> get)
+        {
             List<object> titles = new List<object>();
             for (int start = 0; start < ids.Count; start += PageSize)
             {
                 int count = Math.Min(PageSize, ids.Count - start);
                 List<string> chunk = ids.GetRange(start, count);
-                FetchDetailsBatch(chunk, titles);
+                FetchDetailsBatch(chunk, titles, get);
             }
             return titles;
         }
 
-        private void FetchDetailsBatch(List<string> batch, List<object> output)
+        private void FetchDetailsBatch(List<string> batch, List<object> output, Func<string, string, string> get)
         {
             if (batch == null || batch.Count == 0) return;
             StringBuilder query = new StringBuilder();
@@ -9369,7 +9531,7 @@ namespace TachiMeowmiLauncher
             string body;
             try
             {
-                body = AuthorizedGet(ApiBase + "/manga?" + query, StepDetails);
+                body = get(ApiBase + "/manga?" + query, StepDetails);
             }
             catch (MangaDexRelayException ex)
             {
@@ -9378,8 +9540,8 @@ namespace TachiMeowmiLauncher
                     if (batch.Count > MinDetailChunkSize)
                     {
                         int mid = batch.Count / 2;
-                        FetchDetailsBatch(batch.GetRange(0, mid), output);
-                        FetchDetailsBatch(batch.GetRange(mid, batch.Count - mid), output);
+                        FetchDetailsBatch(batch.GetRange(0, mid), output, get);
+                        FetchDetailsBatch(batch.GetRange(mid, batch.Count - mid), output, get);
                     }
                     // Skip unresolvable <= 25 batches so follows/statuses still load cleanly.
                     return;
@@ -9392,6 +9554,16 @@ namespace TachiMeowmiLauncher
                 Dictionary<string, object> title = ParseTitle(element);
                 if (title != null) output.Add(title);
             }
+        }
+
+        private string PublicGet(string url, string step)
+        {
+            MangaDexHttpResult response = Send("GET", url, null, null);
+            if (response.Status < 200 || response.Status > 299)
+            {
+                throw ErrorFor(response, NormalizeUpstreamStep(step));
+            }
+            return response.Body;
         }
 
         private string AuthorizedGet(string url, string step)
@@ -10885,7 +11057,7 @@ namespace TachiMeowmiLauncher
         }
 
         /// <summary>
-        /// The four MangaDex Follows routes. Every reply is a short fixed shape: on failure a code and
+        /// The MangaDex Follows routes. Every reply is a short fixed shape: on failure a code and
         /// at most two numbers, never MangaDex's own text, a token, or anything the user typed.
         /// </summary>
         private void HandleMangaDex(HttpListenerRequest req, HttpListenerResponse resp, string method, string path)
@@ -10917,12 +11089,59 @@ namespace TachiMeowmiLauncher
                     MangaDexBodyText(body, "clientId"),
                     MangaDexBodyText(body, "clientSecret"));
             }
+            else if (method == "POST" && path == "/mangadex/public-list")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                payload = mangaDexService.FetchPublicList(MangaDexBodyText(body, "listIdOrUrl"));
+                if (IsFailureCode(payload, MangaDexService.CodeInvalidListId))
+                {
+                    WriteJson(resp, 400, payload);
+                    return;
+                }
+            }
+            else if (method == "POST" && path == "/mangadex/public-details")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                payload = mangaDexService.FetchPublicDetails(MangaDexBodyStringList(body, "ids"));
+            }
             else
             {
                 WriteError(resp, 404, "NOT_FOUND", "Endpoint not found.");
                 return;
             }
             WriteJson(resp, 200, payload);
+        }
+
+        private static bool IsFailureCode(Dictionary<string, object> payload, string expectedCode)
+        {
+            object code;
+            return payload != null && payload.TryGetValue("code", out code) &&
+                   string.Equals(code as string, expectedCode, StringComparison.Ordinal);
+        }
+
+        private static List<string> MangaDexBodyStringList(Dictionary<string, object> body, string key)
+        {
+            List<string> result = new List<string>();
+            object value;
+            if (body == null || !body.TryGetValue(key, out value) || value == null) return result;
+            System.Collections.IEnumerable items = value as System.Collections.IEnumerable;
+            if (items == null || value is string || value is Dictionary<string, object>) return result;
+            foreach (object item in items)
+            {
+                string text = item as string;
+                if (text != null) result.Add(text);
+            }
+            return result;
         }
 
         private static string MangaDexBodyText(Dictionary<string, object> body, string key)

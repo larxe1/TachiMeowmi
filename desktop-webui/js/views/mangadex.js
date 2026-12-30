@@ -5,9 +5,11 @@
 
 import { api, filterCategoriesByVault, filterMangasByVault, mangaDexBridge, vaultBridge } from '../graphql.js';
 import {
+    MANGADEX_BROWSER_EXPORT_SCRIPT,
     MANGADEX_STATUSES,
     applyMangaDexDetails,
     filterMangaDexCards,
+    idsNeedingDetails,
     importMangaDexTitles,
     isAdultRating,
     isSelectable,
@@ -18,6 +20,8 @@ import {
     mangaDexSources,
     markMangaDexInLibrary,
     mergeMangaDexLibrary,
+    parseMangaDexImportJson,
+    parseMangaDexListId,
     pickDestinationShelves,
     pickMangaDexSource,
     pruneSelection,
@@ -67,7 +71,14 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
     let errorText = '';
     let signInError = '';
     let clientSaved = false;
+    let isAccountSignedIn = false;
     let signingIn = false;
+    let publicListInput = '';
+    let importError = '';
+    let loadingImport = false;
+    let showImportPanel = false;
+    let sourceBanner = '';
+    let importedSource = null;
     let source = null;
     let sourceIds = [];
     let vaultState = null;
@@ -129,6 +140,44 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
           </div>`;
     }
 
+    function importCard() {
+        const disabledAttr = loadingImport || adding ? ' disabled' : '';
+        return `
+          <div id="md-import-card" class="section-card" style="padding:22px;max-width:560px;margin-top:16px;display:flex;flex-direction:column;gap:14px;">
+            <div>
+              <h2 style="margin:0 0 6px;font-size:17px;font-weight:600;">Import without API login (recommended while MangaDex fixes new personal clients)</h2>
+              <p style="margin:0;font-size:13px;line-height:1.5;color:var(--ink-muted);">
+                Load a public MangaDex list by link or ID, or import a JSON file exported from your browser. No password or API client is needed.
+              </p>
+            </div>
+            <form id="md-public-list-form" style="display:flex;flex-direction:column;gap:8px;" autocomplete="off">
+              <label for="md-public-list-input" style="font-size:13px;font-weight:500;">Public MDList URL or ID</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input id="md-public-list-input" class="input-field" type="text" placeholder="https://mangadex.org/list/... or list UUID" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(publicListInput)}" style="flex:1;min-width:220px;"${disabledAttr}/>
+                <button type="submit" id="md-public-list-btn" class="btn-primary"${disabledAttr}>${loadingImport ? 'Loading...' : 'Load Public List'}</button>
+              </div>
+            </form>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button type="button" id="md-json-file-btn" class="btn-secondary"${disabledAttr}>Import JSON File</button>
+              <input id="md-json-file-input" type="file" accept=".json,application/json" style="display:none;"${disabledAttr}/>
+              <span style="font-size:12px;color:var(--ink-muted);">Accepts TachiMeowmi exports, MangaDex API JSON, or ID lists.</span>
+            </div>
+            ${importError ? `<p id="md-import-error" role="alert" style="margin:0;font-size:13px;color:var(--error);">${esc(importError)}</p>` : ''}
+            <details id="md-export-guide" style="font-size:13px;color:var(--ink-muted);border-top:1px solid var(--outline-variant);padding-top:10px;">
+              <summary style="cursor:pointer;font-weight:500;color:var(--ink);">Where do I get this JSON file?</summary>
+              <ol style="margin:10px 0;padding-left:20px;line-height:1.55;">
+                <li>Open <strong>https://mangadex.org</strong> in your browser, sign in, and open Developer Tools Console (<strong>F12</strong> or <strong>Ctrl+Shift+J</strong>).</li>
+                <li>Click <strong>Copy Export Script</strong> below, paste it into the Console, and press <strong>Enter</strong>.</li>
+                <li>Your browser will download <strong>mangadex-library-export.json</strong> (no passwords, cookies, or tokens are included). Click <strong>Import JSON File</strong> above and choose that file.</li>
+              </ol>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+                <button type="button" id="md-copy-script-btn" class="btn-secondary"${disabledAttr}>Copy Export Script</button>
+              </div>
+              <textarea id="md-export-script" class="input-field" readonly rows="5" aria-label="Browser export script" style="width:100%;font-family:monospace;font-size:11px;line-height:1.4;resize:vertical;">${esc(MANGADEX_BROWSER_EXPORT_SCRIPT)}</textarea>
+            </details>
+          </div>`;
+    }
+
     function chip(label, isOn, attrs) {
         return `<button type="button" class="${isOn ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${isOn ? 'true' : 'false'}" ${attrs} style="padding:6px 12px;font-size:13px;">${esc(label)}</button>`;
     }
@@ -157,8 +206,12 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
 
     function listScreen() {
         const shown = visibleCards();
+        const reloadVisible = !importedSource || importedSource.type === 'public-list';
+        const exitLabel = importedSource && !isAccountSignedIn ? 'Back to Sign In' : 'Sign Out';
         return `
-          <div class="section-card" style="padding:14px 16px;margin-bottom:14px;display:flex;flex-direction:column;gap:10px;">
+          ${sourceBanner ? `<div id="md-source-banner" role="status" class="section-card" style="padding:10px 14px;margin-bottom:12px;font-size:13px;color:var(--ink-muted);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><span>${esc(sourceBanner)}</span></div>` : ''}
+          ${showImportPanel ? importCard() : ''}
+          <div class="section-card" style="padding:14px 16px;margin-bottom:14px;margin-top:${showImportPanel ? '12px' : '0'};display:flex;flex-direction:column;gap:10px;">
             <input id="md-search" class="input-field" type="search" placeholder="Search titles" autocomplete="off" spellcheck="false" value="${esc(filter.query)}"/>
             <div id="md-chips" style="display:flex;gap:6px;flex-wrap:wrap;">${chips()}</div>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
@@ -170,8 +223,9 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
           <div class="nh-toolbar">
             <div id="md-count" role="status" style="font-size:13px;color:var(--ink-muted);">${esc(countText(shown.length))}</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn-ghost" id="md-signout">Sign Out</button>
-              <button type="button" class="btn-ghost" id="md-reload">Reload</button>
+              <button type="button" class="btn-secondary" id="md-open-import">${showImportPanel ? 'Hide Import' : 'Import List / JSON'}</button>
+              <button type="button" class="btn-ghost" id="md-signout">${exitLabel}</button>
+              ${reloadVisible ? '<button type="button" class="btn-ghost" id="md-reload">Reload</button>' : ''}
               <button type="button" class="btn-secondary" id="md-select-all">Select All Shown</button>
               <button type="button" class="btn-secondary" id="md-clear">Clear</button>
               <button type="button" class="btn-primary" id="md-add">Add to Library</button>
@@ -193,11 +247,11 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
                     '<a class="btn-primary" href="#browse/extensions" style="text-decoration:none;">Open Extensions</a>');
                 break;
             case 'signin':
-                body = signInPanel();
+                body = `${signInPanel()}${importCard()}`;
                 break;
             case 'error':
-                body = message('Could not load your list', errorText || 'Something went wrong. Try again.',
-                    '<button type="button" class="btn-primary" id="md-retry">Try Again</button><button type="button" class="btn-ghost" id="md-signout">Sign Out</button>');
+                body = `${message('Could not load your list', errorText || 'Something went wrong. Try again.',
+                    '<button type="button" class="btn-primary" id="md-retry">Try Again</button><button type="button" class="btn-ghost" id="md-signout">Sign Out</button>')}${importCard()}`;
                 break;
             case 'list':
                 body = listScreen();
@@ -237,6 +291,7 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
         set('#md-clear', adding || count === 0);
         set('#md-reload', adding);
         set('#md-signout', adding);
+        set('#md-open-import', adding);
         const addEl = container.querySelector('#md-add');
         if (addEl) {
             addEl.disabled = adding || count === 0;
@@ -303,10 +358,47 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
             updateListUi(false);
         });
         container.querySelector('#md-add')?.addEventListener('click', () => { void chooseShelf(); });
-        container.querySelector('#md-reload')?.addEventListener('click', () => { void loadList(); });
+        container.querySelector('#md-reload')?.addEventListener('click', () => {
+            if (importedSource?.type === 'public-list') {
+                void loadPublicList(importedSource.listId);
+            } else {
+                void loadList();
+            }
+        });
         container.querySelector('#md-retry')?.addEventListener('click', () => { void start(); });
         container.querySelector('#md-signout')?.addEventListener('click', () => { void signOut(); });
         container.querySelector('#md-forget')?.addEventListener('click', () => { void signOut(); });
+        container.querySelector('#md-open-import')?.addEventListener('click', () => {
+            if (adding) return;
+            showImportPanel = !showImportPanel;
+            importError = '';
+            render();
+        });
+        container.querySelector('#md-public-list-input')?.addEventListener('input', (event) => {
+            publicListInput = String(event.target?.value ?? '');
+        });
+        container.querySelector('#md-public-list-form')?.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const inputEl = container.querySelector('#md-public-list-input');
+            const raw = String(inputEl?.value ?? publicListInput);
+            publicListInput = raw;
+            void loadPublicList(raw);
+        });
+        container.querySelector('#md-json-file-btn')?.addEventListener('click', () => {
+            if (loadingImport || adding) return;
+            container.querySelector('#md-json-file-input')?.click?.();
+        });
+        container.querySelector('#md-json-file-input')?.addEventListener('change', (event) => {
+            const files = event?.target?.files;
+            const file = files && files.length > 0 ? files[0] : null;
+            if (event?.target && 'value' in event.target) {
+                try { event.target.value = ''; } catch { /* ignore */ }
+            }
+            if (file) void loadJsonFile(file);
+        });
+        container.querySelector('#md-copy-script-btn')?.addEventListener('click', () => {
+            void copyExportScript();
+        });
         container.querySelector('#md-signin-form')?.addEventListener('submit', (event) => {
             event.preventDefault();
             const take = (id) => {
@@ -322,6 +414,161 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
             };
             void signIn(details);
         });
+    }
+
+    async function copyExportScript() {
+        const textarea = container.querySelector('#md-export-script');
+        try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(MANGADEX_BROWSER_EXPORT_SCRIPT);
+                store.showToast('Export script copied.', 'success');
+                return;
+            }
+        } catch {
+            // Fall through to manual copy hint.
+        }
+        if (textarea && typeof textarea.focus === 'function') textarea.focus();
+        if (textarea && typeof textarea.select === 'function') textarea.select();
+        store.showToast('Copy the export script manually from the box below.', 'info');
+    }
+
+    async function loadPublicList(rawInput) {
+        if (loadingImport || adding || destroyed) return;
+        const listId = parseMangaDexListId(rawInput);
+        if (!listId) {
+            importError = mangaDexProblemText('INVALID_LIST_ID');
+            render();
+            return;
+        }
+        const request = ++requestId;
+        loadingImport = true;
+        importError = '';
+        render();
+        const result = await mangaDexBridge.fetchPublicList(listId).catch(() => null);
+        if (destroyed || request !== requestId) return;
+        loadingImport = false;
+        if (result?.ok !== true) {
+            importError = failureText(result);
+            render();
+            return;
+        }
+        const titles = Array.isArray(result.titles) ? result.titles : [];
+        const listName = typeof result.listName === 'string' && result.listName.trim()
+            ? result.listName.trim()
+            : (result.listId || listId);
+        accountCards = mergeMangaDexLibrary(titles, {});
+        selected = new Set();
+        filter.status = null;
+        filter.followedOnly = false;
+        filter.query = '';
+        try {
+            await applyLibrary();
+        } catch {
+            if (destroyed || request !== requestId) return;
+            accountCards = [];
+            cards = [];
+            errorText = 'Could not read your library on this PC. Try again.';
+            screen = 'error';
+            render();
+            return;
+        }
+        if (destroyed || request !== requestId) return;
+        sourceBanner = `Public list: ${listName}`;
+        importedSource = { type: 'public-list', listId: result.listId || listId };
+        showImportPanel = false;
+        importError = '';
+        screen = 'list';
+        render();
+    }
+
+    async function loadJsonFile(file) {
+        if (loadingImport || adding || destroyed || !file) return;
+        if (Number(file.size) > 25 * 1024 * 1024) {
+            importError = 'That file is too large to import.';
+            render();
+            return;
+        }
+        const request = ++requestId;
+        loadingImport = true;
+        importError = '';
+        render();
+        let parsed;
+        try {
+            const text = typeof file.text === 'function' ? await file.text() : '';
+            if (destroyed || request !== requestId) return;
+            parsed = parseMangaDexImportJson(text);
+        } catch (err) {
+            if (destroyed || request !== requestId) return;
+            loadingImport = false;
+            importError = err?.message || 'Could not read JSON file.';
+            render();
+            return;
+        }
+
+        const merged = mergeMangaDexLibrary(parsed.follows, parsed.statuses);
+        const seen = new Set(merged.map((c) => c.id));
+        for (const id of parsed.ids) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            merged.push({
+                id,
+                title: '',
+                coverFileName: null,
+                contentRating: null,
+                languages: [],
+                followed: true,
+                status: null,
+                needsDetails: true,
+                inLibrary: false,
+            });
+        }
+
+        const missingIds = idsNeedingDetails(merged);
+        let nextCards = merged;
+        let detailError = null;
+        if (missingIds.length > 0) {
+            const detailRes = await mangaDexBridge.fetchPublicDetails(missingIds).catch(() => null);
+            if (destroyed || request !== requestId) return;
+            if (detailRes?.ok === true && Array.isArray(detailRes.titles)) {
+                nextCards = applyMangaDexDetails(merged, detailRes.titles);
+            } else {
+                detailError = failureText(detailRes);
+            }
+        }
+        loadingImport = false;
+        const hasAnyComplete = nextCards.some((c) => !c.needsDetails);
+        if (!hasAnyComplete && detailError) {
+            importError = detailError;
+            render();
+            return;
+        }
+        accountCards = nextCards;
+        selected = new Set();
+        filter.status = null;
+        filter.followedOnly = false;
+        filter.query = '';
+        try {
+            await applyLibrary();
+        } catch {
+            if (destroyed || request !== requestId) return;
+            accountCards = [];
+            cards = [];
+            errorText = 'Could not read your library on this PC. Try again.';
+            screen = 'error';
+            render();
+            return;
+        }
+        if (destroyed || request !== requestId) return;
+        const fileName = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : 'export.json';
+        sourceBanner = parsed.label ? `Imported file: ${fileName} (${parsed.label})` : `Imported file: ${fileName}`;
+        importedSource = { type: 'json-file', fileName };
+        showImportPanel = false;
+        importError = '';
+        if (detailError) {
+            store.showToast(detailError, 'error');
+        }
+        screen = 'list';
+        render();
     }
 
     function failureText(result) {
@@ -343,6 +590,7 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
         if (destroyed || request !== requestId) return;
         signingIn = false;
         if (result?.ok === true) {
+            isAccountSignedIn = true;
             await loadList();
             return;
         }
@@ -353,15 +601,24 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
     async function signOut() {
         if (adding || destroyed) return;
         const request = ++requestId;
+        const hadImportedWithoutSession = Boolean(importedSource && !isAccountSignedIn);
         screen = 'loading';
         render();
-        await mangaDexBridge.signOut().catch(() => null);
-        if (destroyed || request !== requestId) return;
+        if (!hadImportedWithoutSession) {
+            await mangaDexBridge.signOut().catch(() => null);
+            if (destroyed || request !== requestId) return;
+        }
         accountCards = [];
         cards = [];
         selected = new Set();
         clientSaved = false;
+        isAccountSignedIn = false;
         signInError = '';
+        importError = '';
+        sourceBanner = '';
+        importedSource = null;
+        showImportPanel = false;
+        loadingImport = false;
         screen = 'signin';
         render();
     }
@@ -416,6 +673,11 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
             return;
         }
         if (destroyed || request !== requestId) return;
+        sourceBanner = '';
+        importedSource = null;
+        showImportPanel = false;
+        importError = '';
+        isAccountSignedIn = true;
         screen = 'list';
         render();
     }
@@ -530,12 +792,14 @@ export async function renderMangaDexFollowsView(container, { fromBrowse = false,
             return;
         }
         if (status.signedIn !== true) {
+            isAccountSignedIn = false;
             clientSaved = status.clientSaved === true;
             signInError = '';
             screen = 'signin';
             render();
             return;
         }
+        isAccountSignedIn = true;
         await loadList();
     }
 

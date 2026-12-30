@@ -20,8 +20,121 @@ export const MANGADEX_STATUSES = Object.freeze([
 ]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LIST_PATH_RE = /^\/list\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/[^/]*)?\/?$/i;
+const REL_MANGA_PATH_RE = /^\/manga\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+const ABS_TITLE_PATH_RE = /^\/(?:title|manga)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
 const COVER_FILE = /^[A-Za-z0-9._-]+$/;
 const AUTH_HOSTS = new Set([MANGADEX_API_HOST, MANGADEX_AUTH_HOST]);
+const PUBLIC_HOSTS = new Set(['mangadex.org', 'www.mangadex.org']);
+
+export const MANGADEX_BROWSER_EXPORT_SCRIPT = `(async () => {
+    if (location.hostname !== 'mangadex.org' && location.hostname !== 'www.mangadex.org') {
+        throw new Error('Open https://mangadex.org and sign in before running this export script.');
+    }
+    const readToken = (store) => {
+        if (!store) return null;
+        for (let i = 0; i < store.length; i += 1) {
+            const key = store.key(i);
+            if (!key || !key.startsWith('oidc.user') || !key.toLowerCase().includes('mangadex')) continue;
+            try {
+                const parsed = JSON.parse(store.getItem(key) || 'null');
+                if (parsed && typeof parsed.access_token === 'string' && parsed.access_token) {
+                    return parsed.access_token;
+                }
+            } catch {
+                // Ignore unreadable storage entries.
+            }
+        }
+        return null;
+    };
+    const token = readToken(window.localStorage) || readToken(window.sessionStorage);
+    if (!token) {
+        throw new Error('Could not find a MangaDex sign-in session. Make sure you are logged in on https://mangadex.org.');
+    }
+    const headers = { Authorization: 'Bearer ' + token };
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const pickTitle = (attrs) => {
+        const title = attrs && attrs.title && typeof attrs.title === 'object' ? attrs.title : {};
+        if (typeof title.en === 'string' && title.en.trim()) return title.en.trim();
+        for (const val of Object.values(title)) {
+            if (typeof val === 'string' && val.trim()) return val.trim();
+        }
+        const alts = Array.isArray(attrs && attrs.altTitles) ? attrs.altTitles : [];
+        for (const alt of alts) {
+            if (alt && typeof alt.en === 'string' && alt.en.trim()) return alt.en.trim();
+        }
+        for (const alt of alts) {
+            if (alt && typeof alt === 'object') {
+                for (const val of Object.values(alt)) {
+                    if (typeof val === 'string' && val.trim()) return val.trim();
+                }
+            }
+        }
+        return '';
+    };
+    const normalizeManga = (item) => {
+        if (!item || typeof item.id !== 'string') return null;
+        const attrs = item.attributes && typeof item.attributes === 'object' ? item.attributes : {};
+        const rels = Array.isArray(item.relationships) ? item.relationships : [];
+        const cover = rels.find((r) => r && r.type === 'cover_art' && r.attributes && typeof r.attributes.fileName === 'string');
+        return {
+            id: item.id.toLowerCase(),
+            title: pickTitle(attrs),
+            coverFileName: cover ? cover.attributes.fileName : null,
+            contentRating: typeof attrs.contentRating === 'string' ? attrs.contentRating : null,
+            languages: Array.isArray(attrs.availableTranslatedLanguages)
+                ? attrs.availableTranslatedLanguages.filter((l) => typeof l === 'string' && l)
+                : [],
+        };
+    };
+
+    const statusRes = await fetch('https://api.mangadex.org/manga/status', { headers });
+    if (!statusRes.ok) {
+        throw new Error('Could not read MangaDex reading statuses (HTTP ' + statusRes.status + ').');
+    }
+    const statusJson = await statusRes.json();
+    const statuses = statusJson && statusJson.statuses && typeof statusJson.statuses === 'object'
+        ? statusJson.statuses
+        : {};
+
+    const follows = [];
+    let offset = 0;
+    while (offset < 10000) {
+        const limit = Math.min(100, 10000 - offset);
+        if (limit <= 0) break;
+        if (offset > 0) await wait(250);
+        const url = 'https://api.mangadex.org/user/follows/manga?limit=' + limit + '&offset=' + offset + '&includes[]=cover_art';
+        const res = await fetch(url, { headers });
+        if (!res.ok) {
+            throw new Error('Could not read MangaDex follows (HTTP ' + res.status + ').');
+        }
+        const page = await res.json();
+        const items = Array.isArray(page && page.data) ? page.data : [];
+        for (const item of items) {
+            const normalized = normalizeManga(item);
+            if (normalized) follows.push(normalized);
+        }
+        const total = Number(page && page.total) || 0;
+        offset += items.length;
+        if (items.length === 0 || items.length < limit || (total > 0 && offset >= total)) break;
+    }
+
+    const payload = {
+        format: 'tachimeowmi-mangadex-export-v1',
+        exportedAt: new Date().toISOString(),
+        statuses,
+        follows,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'mangadex-library-export.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    console.log('Exported ' + follows.length + ' follows and ' + Object.keys(statuses).length + ' statuses.');
+})();`;
 
 function validId(value) {
     return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : null;
@@ -29,6 +142,225 @@ function validId(value) {
 
 function validStatus(value) {
     return typeof value === 'string' && MANGADEX_STATUSES.includes(value) ? value : null;
+}
+
+function validCoverFileName(value) {
+    return typeof value === 'string' && COVER_FILE.test(value) && !value.includes('..') ? value : null;
+}
+
+/**
+ * Parses a bare MangaDex list UUID or an http(s) mangadex.org/list/<uuid> URL into a lowercase
+ * UUID, or returns null when invalid.
+ */
+export function parseMangaDexListId(input) {
+    if (typeof input !== 'string') return null;
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    const bare = validId(trimmed);
+    if (bare) return bare;
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return null;
+    if (!PUBLIC_HOSTS.has(parsed.hostname)) return null;
+    const match = LIST_PATH_RE.exec(parsed.pathname);
+    return match ? match[1].toLowerCase() : null;
+}
+
+function extractMangaIdFromUrl(value) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const rel = REL_MANGA_PATH_RE.exec(trimmed);
+    if (rel) return rel[1].toLowerCase();
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return null;
+    if (!PUBLIC_HOSTS.has(parsed.hostname)) return null;
+    const abs = ABS_TITLE_PATH_RE.exec(parsed.pathname);
+    return abs ? abs[1].toLowerCase() : null;
+}
+
+function pickLocalizedTitle(titleObj, altTitles) {
+    if (titleObj && typeof titleObj === 'object' && !Array.isArray(titleObj)) {
+        if (typeof titleObj.en === 'string' && titleObj.en.trim()) return titleObj.en.trim();
+        for (const value of Object.values(titleObj)) {
+            if (typeof value === 'string' && value.trim()) return value.trim();
+        }
+    }
+    if (Array.isArray(altTitles)) {
+        for (const alt of altTitles) {
+            if (alt && typeof alt.en === 'string' && alt.en.trim()) return alt.en.trim();
+        }
+        for (const alt of altTitles) {
+            if (alt && typeof alt === 'object' && !Array.isArray(alt)) {
+                for (const value of Object.values(alt)) {
+                    if (typeof value === 'string' && value.trim()) return value.trim();
+                }
+            }
+        }
+    }
+    return '';
+}
+
+function normalizeImportMangaObject(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (typeof item.type === 'string' && item.type !== 'manga') return null;
+    const id = validId(item.id) || validId(item.mangaId) || extractMangaIdFromUrl(item.url);
+    if (!id) return null;
+
+    if (item.attributes && typeof item.attributes === 'object' && !Array.isArray(item.attributes)) {
+        const attrs = item.attributes;
+        const title = pickLocalizedTitle(attrs.title, attrs.altTitles);
+        const rels = Array.isArray(item.relationships) ? item.relationships : [];
+        const coverRel = rels.find((r) => r && r.type === 'cover_art' && validCoverFileName(r?.attributes?.fileName));
+        const languages = Array.isArray(attrs.availableTranslatedLanguages)
+            ? attrs.availableTranslatedLanguages.filter((l) => typeof l === 'string' && l.length > 0).map(String)
+            : [];
+        return {
+            id,
+            title,
+            coverFileName: coverRel ? coverRel.attributes.fileName : null,
+            contentRating: typeof attrs.contentRating === 'string' ? attrs.contentRating : null,
+            languages,
+            status: validStatus(item.status),
+        };
+    }
+
+    const title = typeof item.title === 'string'
+        ? item.title.trim()
+        : pickLocalizedTitle(item.title, item.altTitles);
+    const languages = Array.isArray(item.languages)
+        ? item.languages.filter((l) => typeof l === 'string' && l.length > 0).map(String)
+        : [];
+    return {
+        id,
+        title,
+        coverFileName: validCoverFileName(item.coverFileName),
+        contentRating: typeof item.contentRating === 'string' ? item.contentRating : null,
+        languages,
+        status: validStatus(item.status),
+    };
+}
+
+/**
+ * Parses an imported MangaDex JSON file across all 5 supported formats without running arbitrary
+ * code or reading tokens. Throws a plain-English Error on invalid JSON or when zero valid IDs are
+ * found.
+ */
+export function parseMangaDexImportJson(text) {
+    if (typeof text !== 'string' || !text.trim()) {
+        throw new Error('The selected file is empty.');
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        throw new Error('Could not read JSON file. Make sure it is a valid .json file.');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+        throw new Error('This JSON file does not match any supported MangaDex format.');
+    }
+
+    const followsById = new Map();
+    const statuses = {};
+    const idSet = new Set();
+    let label = null;
+
+    const addFollow = (normalized) => {
+        if (!normalized) return;
+        idSet.add(normalized.id);
+        if (normalized.status) {
+            statuses[normalized.id] = normalized.status;
+        }
+        if (normalized.title && !followsById.has(normalized.id)) {
+            followsById.set(normalized.id, {
+                id: normalized.id,
+                title: normalized.title,
+                coverFileName: normalized.coverFileName,
+                contentRating: normalized.contentRating,
+                languages: normalized.languages,
+            });
+        }
+    };
+
+    const addStatusesMap = (map) => {
+        if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+        for (const [rawId, rawStatus] of Object.entries(map)) {
+            const id = validId(rawId);
+            const status = validStatus(rawStatus);
+            if (!id || !status) continue;
+            statuses[id] = status;
+            idSet.add(id);
+        }
+    };
+
+    if (Array.isArray(parsed)) {
+        // Format 5: Plain array of UUID strings or objects with id / mangaId / url.
+        for (const entry of parsed) {
+            if (typeof entry === 'string') {
+                const id = validId(entry.trim()) || extractMangaIdFromUrl(entry);
+                if (id) idSet.add(id);
+            } else {
+                addFollow(normalizeImportMangaObject(entry));
+            }
+        }
+    } else if (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data) && parsed.data.type === 'custom_list') {
+        // Format 4: Raw GET /list/{id}
+        if (typeof parsed.data.attributes?.name === 'string') {
+            label = parsed.data.attributes.name.trim() || null;
+        }
+        const rels = Array.isArray(parsed.data.relationships) ? parsed.data.relationships : [];
+        for (const rel of rels) {
+            if (rel && rel.type === 'manga') {
+                const id = validId(rel.id);
+                if (id) idSet.add(id);
+            }
+        }
+    } else if (Array.isArray(parsed.data)) {
+        // Format 3: Raw GET /user/follows/manga or GET /manga
+        for (const entry of parsed.data) {
+            addFollow(normalizeImportMangaObject(entry));
+        }
+    } else if (
+        parsed.format === 'tachimeowmi-mangadex-export-v1'
+        || Array.isArray(parsed.follows)
+        || (parsed.statuses && typeof parsed.statuses === 'object' && !Array.isArray(parsed.statuses))
+    ) {
+        // Format 1 (TachiMeowmi export) and Format 2 (raw GET /manga/status)
+        if (typeof parsed.label === 'string' && parsed.label.trim()) {
+            label = parsed.label.trim();
+        }
+        if (Array.isArray(parsed.follows)) {
+            for (const entry of parsed.follows) {
+                addFollow(normalizeImportMangaObject(entry));
+            }
+        }
+        addStatusesMap(parsed.statuses);
+    } else {
+        throw new Error('This JSON file does not match any supported MangaDex format.');
+    }
+
+    const ids = [...idSet];
+    if (ids.length === 0) {
+        throw new Error('No valid MangaDex manga IDs were found in this JSON file.');
+    }
+
+    return {
+        follows: [...followsById.values()],
+        statuses,
+        ids,
+        label,
+    };
 }
 
 /**
@@ -290,6 +622,10 @@ export function mangaDexProblemText(code, upstreamStatus, upstreamDetail = '') {
     switch (code) {
         case 'INVALID_CREDENTIALS':
             return 'MangaDex did not accept these details. Check every field. A new API client may still be waiting for approval.';
+        case 'INVALID_LIST_ID':
+            return 'Enter a valid MangaDex list URL or list ID.';
+        case 'LIST_NOT_FOUND':
+            return 'That MangaDex list was not found or is private. Make sure the list is set to Public on MangaDex.';
         case 'RATE_LIMITED':
             return 'MangaDex asked the app to slow down. Wait a minute, then try again.';
         case 'SERVER_ERROR': {
@@ -300,7 +636,7 @@ export function mangaDexProblemText(code, upstreamStatus, upstreamDetail = '') {
             if (!detail) return `MangaDex returned an error (${upstreamStatus}).`;
             const base = `MangaDex returned an error (${upstreamStatus}): ${detail}`;
             if (/invalid token sub format|token sub/i.test(detail)) {
-                return `${base} This is a known MangaDex issue with newly created personal clients. Try signing out and back in, waiting a few minutes, or creating a fresh personal client on MangaDex.`;
+                return `${base} MangaDex personal API clients created after Dec 4, 2026 are currently affected by a MangaDex server bug (missing account ID in token). Use Import Public MDList or Import JSON File below instead.`;
             }
             return base;
         }

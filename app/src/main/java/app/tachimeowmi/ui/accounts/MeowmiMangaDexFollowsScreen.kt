@@ -1,6 +1,14 @@
 package app.tachimeowmi.ui.accounts
 
+import android.content.ClipData
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,12 +16,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -30,9 +41,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
@@ -46,11 +60,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
@@ -79,8 +96,15 @@ import eu.kanade.presentation.library.components.CommonMangaItemDefaults
 import eu.kanade.presentation.library.components.MangaCompactGridItem
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Close
+import mihon.icons.materialsymbols.rounded.ContentCopy
+import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
+import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import mihon.icons.materialsymbols.rounded.RadioButtonChecked
 import mihon.icons.materialsymbols.rounded.RadioButtonUnchecked
 import mihon.icons.materialsymbols.rounded.Refresh
@@ -91,6 +115,8 @@ import tachiyomi.presentation.core.components.Badge
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.util.plus
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 
 /**
  * What the user's MangaDex account follows or has a reading status for. Nothing is ticked to begin
@@ -103,10 +129,61 @@ object MeowmiMangaDexFollowsScreen : Screen() {
     override fun Content() {
         val navigator = LocalNavigator.currentOrThrow
         val context = LocalContext.current
+        val clipboard = LocalClipboard.current
+        val scope = rememberCoroutineScope()
         val viewModel = metroViewModel<MeowmiMangaDexFollowsViewModel>()
         val state by viewModel.state.collectAsStateWithLifecycle()
         val snackbarHostState = remember { SnackbarHostState() }
         var query by rememberSaveable { mutableStateOf(state.filter.query) }
+        LaunchedEffect(state.filter.query) {
+            if (query != state.filter.query) query = state.filter.query
+        }
+        var listInput by rememberSaveable { mutableStateOf("") }
+        val scriptCopiedMessage = stringResource(R.string.meowmi_mangadex_follows_import_script_copied)
+        val fileReadErrorMessage = stringResource(R.string.meowmi_mangadex_follows_import_file_error)
+        val fileTooLargeMessage = stringResource(R.string.meowmi_mangadex_follows_import_file_too_large)
+        val scriptLabel = stringResource(R.string.meowmi_mangadex_follows_import_copy_script)
+
+        val jsonPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            scope.launch {
+                val readResult = try {
+                    withContext(Dispatchers.IO) {
+                        readPickedJson(context, uri)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: FileTooLargeException) {
+                    viewModel.reportImportFileError(fileTooLargeMessage)
+                    return@launch
+                } catch (_: IOException) {
+                    viewModel.reportImportFileError(fileReadErrorMessage)
+                    return@launch
+                } catch (_: SecurityException) {
+                    viewModel.reportImportFileError(fileReadErrorMessage)
+                    return@launch
+                }
+                viewModel.loadImportedJson(readResult.text, readResult.fileName)
+            }
+        }
+
+        val onCopyExportScript: () -> Unit = {
+            scope.launch {
+                clipboard.setClipEntry(
+                    ClipData.newPlainText(scriptLabel, MeowmiMangaDexFollows.BROWSER_EXPORT_SCRIPT).toClipEntry(),
+                )
+                snackbarHostState.showSnackbar(scriptCopiedMessage)
+            }
+        }
+        val onPickJson: () -> Unit = {
+            viewModel.clearImportProblem()
+            jsonPicker.launch(arrayOf("application/json", "*/*"))
+        }
+        val onLoadPublicList: () -> Unit = {
+            viewModel.loadPublicList(listInput)
+        }
 
         val importResult = state.importResult
         LaunchedEffect(importResult) {
@@ -128,6 +205,10 @@ object MeowmiMangaDexFollowsScreen : Screen() {
             icon = MaterialSymbols.Rounded.SelectAll,
             onClick = viewModel::selectAllShown,
         )
+        val importOther = AppBar.OverflowAction(
+            title = stringResource(R.string.meowmi_mangadex_follows_import_open_dialog),
+            onClick = viewModel::openImportDialog,
+        )
         val signOut = AppBar.OverflowAction(
             title = stringResource(R.string.meowmi_mangadex_follows_action_sign_out),
             onClick = viewModel::signOut,
@@ -137,8 +218,10 @@ object MeowmiMangaDexFollowsScreen : Screen() {
             topBar = { scrollBehavior ->
                 AppBar(
                     title = stringResource(R.string.meowmi_mangadex_follows_title),
-                    subtitle = state.source?.takeIf { phase is Phase.Ready }?.let {
-                        "${it.name} (${it.lang.uppercase()})"
+                    subtitle = when {
+                        phase is Phase.Ready && !state.importLabel.isNullOrBlank() -> state.importLabel
+                        phase is Phase.Ready -> state.source?.let { "${it.name} (${it.lang.uppercase()})" }
+                        else -> null
                     },
                     navigateUp = navigator::pop,
                     actions = {
@@ -151,6 +234,7 @@ object MeowmiMangaDexFollowsScreen : Screen() {
                                         icon = MaterialSymbols.Rounded.Refresh,
                                         onClick = viewModel::reload,
                                     ),
+                                    importOther,
                                     signOut,
                                 ),
                             )
@@ -191,6 +275,13 @@ object MeowmiMangaDexFollowsScreen : Screen() {
                     isBusy = state.isSigningIn,
                     problem = state.signInProblem,
                     onSignIn = viewModel::signIn,
+                    listInput = listInput,
+                    onListInputChange = { listInput = it },
+                    isLoadingImport = state.isLoadingImport,
+                    importProblem = state.importProblem,
+                    onLoadPublicList = onLoadPublicList,
+                    onPickJson = onPickJson,
+                    onCopyExportScript = onCopyExportScript,
                     contentPadding = contentPadding,
                 )
 
@@ -200,6 +291,17 @@ object MeowmiMangaDexFollowsScreen : Screen() {
                     primaryLabel = stringResource(R.string.meowmi_mangadex_follows_action_try_again),
                     onPrimary = viewModel::start,
                     contentPadding = contentPadding,
+                    extraContent = {
+                        ImportWithoutLoginCard(
+                            listInput = listInput,
+                            onListInputChange = { listInput = it },
+                            isBusy = state.isLoadingImport,
+                            problem = state.importProblem,
+                            onLoadPublicList = onLoadPublicList,
+                            onPickJson = onPickJson,
+                            onCopyExportScript = onCopyExportScript,
+                        )
+                    },
                 )
 
                 is Phase.Ready -> {
@@ -223,6 +325,8 @@ object MeowmiMangaDexFollowsScreen : Screen() {
                                 filter = state.filter,
                                 shownCount = visible.size,
                                 missingDetails = state.missingDetails,
+                                importLabel = state.importLabel,
+                                onImportOther = viewModel::openImportDialog,
                                 onShowAll = viewModel::showAll,
                                 onShowFollowed = viewModel::showFollowed,
                                 onShowStatus = viewModel::showStatus,
@@ -254,6 +358,16 @@ object MeowmiMangaDexFollowsScreen : Screen() {
             is Dialog.ChooseShelf -> ChooseShelfDialog(
                 shelves = dialog.shelves,
                 onConfirm = viewModel::importSelected,
+                onDismiss = viewModel::dismissDialog,
+            )
+            Dialog.ImportOptions -> ImportOptionsDialog(
+                listInput = listInput,
+                onListInputChange = { listInput = it },
+                isBusy = state.isLoadingImport,
+                problem = state.importProblem,
+                onLoadPublicList = onLoadPublicList,
+                onPickJson = onPickJson,
+                onCopyExportScript = onCopyExportScript,
                 onDismiss = viewModel::dismissDialog,
             )
             null -> {}
@@ -301,6 +415,16 @@ private fun problemText(problem: Problem): String {
         Problem.BadResponse -> stringResource(R.string.meowmi_mangadex_follows_problem_bad_response)
         Problem.Network -> stringResource(R.string.meowmi_mangadex_follows_problem_network)
         Problem.SecureStorage -> stringResource(R.string.meowmi_mangadex_follows_problem_secure_storage)
+        Problem.InvalidListId -> stringResource(R.string.meowmi_mangadex_follows_problem_invalid_list_id)
+        Problem.ListNotFound -> stringResource(R.string.meowmi_mangadex_follows_problem_list_not_found)
+        is Problem.InvalidImport -> {
+            val detail = problem.detail?.takeIf { it.isNotBlank() }
+            if (detail == null) {
+                stringResource(R.string.meowmi_mangadex_follows_problem_invalid_import)
+            } else {
+                stringResource(R.string.meowmi_mangadex_follows_problem_invalid_import_detail, detail)
+            }
+        }
         Problem.Unexpected -> stringResource(R.string.meowmi_mangadex_follows_problem_unexpected)
     }
 }
@@ -329,6 +453,13 @@ private fun SignInForm(
     isBusy: Boolean,
     problem: Problem?,
     onSignIn: (username: String, password: String, clientId: String, clientSecret: String) -> Unit,
+    listInput: String,
+    onListInputChange: (String) -> Unit,
+    isLoadingImport: Boolean,
+    importProblem: Problem?,
+    onLoadPublicList: () -> Unit,
+    onPickJson: () -> Unit,
+    onCopyExportScript: () -> Unit,
     contentPadding: PaddingValues,
 ) {
     // Plain remember on purpose: rememberTextFieldState would keep the text across a restart.
@@ -446,6 +577,174 @@ private fun SignInForm(
                     ),
                 )
             }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            ImportWithoutLoginCard(
+                listInput = listInput,
+                onListInputChange = onListInputChange,
+                isBusy = isLoadingImport,
+                problem = importProblem,
+                onLoadPublicList = onLoadPublicList,
+                onPickJson = onPickJson,
+                onCopyExportScript = onCopyExportScript,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ImportWithoutLoginCard(
+    listInput: String,
+    onListInputChange: (String) -> Unit,
+    isBusy: Boolean,
+    problem: Problem?,
+    onLoadPublicList: () -> Unit,
+    onPickJson: () -> Unit,
+    onCopyExportScript: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showGuide by rememberSaveable { mutableStateOf(false) }
+
+    OutlinedCard(
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.meowmi_mangadex_follows_import_card_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = stringResource(R.string.meowmi_mangadex_follows_import_card_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = listInput,
+                onValueChange = onListInputChange,
+                enabled = !isBusy,
+                label = { Text(text = stringResource(R.string.meowmi_mangadex_follows_import_list_label)) },
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.meowmi_mangadex_follows_import_list_placeholder),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.None,
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (problem != null) {
+                Text(
+                    text = problemText(problem),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Button(
+                onClick = onLoadPublicList,
+                enabled = !isBusy && listInput.isNotBlank(),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        if (isBusy) {
+                            R.string.meowmi_mangadex_follows_import_loading
+                        } else {
+                            R.string.meowmi_mangadex_follows_import_list_action
+                        },
+                    ),
+                )
+            }
+
+            OutlinedButton(
+                onClick = onPickJson,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(text = stringResource(R.string.meowmi_mangadex_follows_import_json_action))
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showGuide = !showGuide }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.meowmi_mangadex_follows_import_guide_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (showGuide) {
+                        MaterialSymbols.Rounded.KeyboardArrowUp
+                    } else {
+                        MaterialSymbols.Rounded.KeyboardArrowDown
+                    },
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            AnimatedVisibility(visible = showGuide) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.meowmi_mangadex_follows_import_guide_step1),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.meowmi_mangadex_follows_import_guide_step2),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.meowmi_mangadex_follows_import_guide_step3),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = onCopyExportScript,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = stringResource(R.string.meowmi_mangadex_follows_import_copy_script))
+                    }
+                }
+            }
         }
     }
 }
@@ -496,6 +795,8 @@ private fun ListControls(
     filter: Filter,
     shownCount: Int,
     missingDetails: Int,
+    importLabel: String?,
+    onImportOther: () -> Unit,
     onShowAll: () -> Unit,
     onShowFollowed: () -> Unit,
     onShowStatus: (ReadingStatus) -> Unit,
@@ -507,6 +808,33 @@ private fun ListControls(
             .padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (!importLabel.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = importLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onImportOther) {
+                        Text(text = stringResource(R.string.meowmi_mangadex_follows_import_open_dialog))
+                    }
+                }
+            }
+        }
         OutlinedTextField(
             value = query,
             onValueChange = onQueryChange,
@@ -694,13 +1022,16 @@ private fun StatusPanel(
     primaryLabel: String,
     onPrimary: () -> Unit,
     contentPadding: PaddingValues,
+    extraContent: (@Composable () -> Unit)? = null,
 ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
             .padding(contentPadding)
-            .padding(horizontal = 32.dp),
-        contentAlignment = Alignment.Center,
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 24.dp),
+        contentAlignment = if (extraContent == null) Alignment.Center else Alignment.TopCenter,
     ) {
         Column(
             modifier = Modifier.widthIn(max = 420.dp),
@@ -726,8 +1057,47 @@ private fun StatusPanel(
             ) {
                 Text(text = primaryLabel)
             }
+            if (extraContent != null) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                extraContent()
+            }
         }
     }
+}
+
+@Composable
+private fun ImportOptionsDialog(
+    listInput: String,
+    onListInputChange: (String) -> Unit,
+    isBusy: Boolean,
+    problem: Problem?,
+    onLoadPublicList: () -> Unit,
+    onPickJson: () -> Unit,
+    onCopyExportScript: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = stringResource(R.string.meowmi_mangadex_follows_import_card_title)) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                ImportWithoutLoginCard(
+                    listInput = listInput,
+                    onListInputChange = onListInputChange,
+                    isBusy = isBusy,
+                    problem = problem,
+                    onLoadPublicList = onLoadPublicList,
+                    onPickJson = onPickJson,
+                    onCopyExportScript = onCopyExportScript,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = stringResource(R.string.meowmi_mangadex_follows_import_close))
+            }
+        },
+    )
 }
 
 @Composable
@@ -840,3 +1210,31 @@ private fun ChooseShelfDialog(
 private val ADULT_RATINGS = setOf("erotica", "pornographic")
 
 private val TOKEN_SUB_ERROR_REGEX = Regex("invalid token sub format|token sub", RegexOption.IGNORE_CASE)
+
+private const val MAX_IMPORT_JSON_BYTES = 15L * 1024L * 1024L
+
+private class FileTooLargeException : IOException()
+
+private data class PickedJson(val text: String, val fileName: String?)
+
+private fun readPickedJson(context: Context, uri: Uri): PickedJson {
+    val resolver = context.contentResolver
+    val fileName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }
+    val stream = resolver.openInputStream(uri) ?: throw IOException("Unable to open selected file.")
+    val text = stream.use { input ->
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > MAX_IMPORT_JSON_BYTES) throw FileTooLargeException()
+            out.write(buffer, 0, read)
+        }
+        out.toString(Charsets.UTF_8.name())
+    }
+    return PickedJson(text = text, fileName = fileName)
+}
