@@ -142,6 +142,102 @@ function dispatchSettingsChanged(next) {
 }
 
 let activeModalCleanup = null;
+let navigationHistoryController = null;
+
+function normalizeRouteHash(hash) {
+    const raw = String(hash ?? '').trim();
+    if (!raw || raw === '#' || raw === '#/') return '#home';
+    return raw.startsWith('#') ? raw : `#${raw}`;
+}
+
+export function routeLabelForHash(hash) {
+    const normalized = normalizeRouteHash(hash);
+    const cleaned = normalized.replace(/^#\/?/, '').split('?')[0].trim().toLowerCase();
+    const segments = cleaned.split('/').filter(Boolean);
+    if (segments.length === 0 || segments[0] === 'home') return 'Home';
+    if (segments[0] === 'browse') {
+        if (segments[1] === 'mangadex') return 'MangaDex Follows';
+        return 'Browse';
+    }
+    if (segments[0] === 'updates') return 'Updates';
+    if (segments[0] === 'manga') return 'Series';
+    if (segments[0] === 'reader') return 'Reader';
+    if (segments[0] === 'drive') {
+        return segments[1] === 'read' ? 'Reader' : 'Drive';
+    }
+    if (segments[0] === 'more') {
+        if (segments[1] === 'bookmarks') return 'Bookmarks';
+        if (segments[1] === 'stats') return 'Stats';
+        if (segments[1] === 'vault') {
+            return segments[2] === 'nhentai' ? 'NHentai' : 'Vault';
+        }
+        if (segments[1] === 'settings') return 'Settings';
+        if (segments[1] === 'mangadex') return 'MangaDex Follows';
+        return 'More';
+    }
+    if (segments[0] === 'mangadex') return 'MangaDex Follows';
+    return 'Home';
+}
+
+export function createNavigationHistory(maxEntries = 80) {
+    const cap = Math.max(1, Math.trunc(Number(maxEntries) || 80));
+    const stack = [];
+    return {
+        push(hash, scrollY = 0) {
+            const normalized = normalizeRouteHash(hash);
+            const safeScroll = Number.isFinite(Number(scrollY))
+                ? Math.max(0, Math.round(Number(scrollY)))
+                : 0;
+            if (stack.length > 0 && stack[stack.length - 1].hash === normalized) {
+                return stack[stack.length - 1];
+            }
+            if (stack.length > 0) {
+                stack[stack.length - 1].scrollY = safeScroll;
+            }
+            const entry = { hash: normalized, scrollY: 0 };
+            stack.push(entry);
+            if (stack.length > cap) {
+                stack.splice(0, stack.length - cap);
+            }
+            return entry;
+        },
+        back() {
+            if (stack.length <= 1) return null;
+            stack.pop();
+            const target = stack[stack.length - 1];
+            return { hash: target.hash, scrollY: target.scrollY };
+        },
+        peekBack() {
+            if (stack.length <= 1) return null;
+            const target = stack[stack.length - 2];
+            return { hash: target.hash, scrollY: target.scrollY };
+        },
+        canGoBack() {
+            return stack.length > 1;
+        },
+        current() {
+            if (stack.length === 0) return null;
+            const top = stack[stack.length - 1];
+            return { hash: top.hash, scrollY: top.scrollY };
+        },
+        reset() {
+            stack.length = 0;
+        },
+        prune(predicate) {
+            if (typeof predicate !== 'function') return;
+            const next = [];
+            for (const entry of stack) {
+                if (predicate(entry.hash)) continue;
+                if (next.length > 0 && next[next.length - 1].hash === entry.hash) {
+                    continue;
+                }
+                next.push(entry);
+            }
+            stack.length = 0;
+            stack.push(...next);
+        },
+    };
+}
 
 export const store = {
     getTheme() {
@@ -298,6 +394,32 @@ export const store = {
         if (typeof window === 'undefined' || !window.location) return;
         const target = String(hash ?? 'home').trim();
         window.location.hash = target.startsWith('#') ? target : `#${target}`;
+    },
+
+    bindNavigationHistory(controller) {
+        navigationHistoryController = controller || null;
+    },
+
+    canGoBack() {
+        return Boolean(navigationHistoryController?.canGoBack?.());
+    },
+
+    previousRouteLabel() {
+        const prev = navigationHistoryController?.peekBack?.();
+        return prev?.hash ? routeLabelForHash(prev.hash) : '';
+    },
+
+    goBack(fallbackHash = '#home') {
+        if (typeof navigationHistoryController?.goBack === 'function') {
+            return navigationHistoryController.goBack(fallbackHash);
+        }
+        const prev = navigationHistoryController?.back?.();
+        if (prev?.hash) {
+            this.navigate(prev.hash);
+            return prev;
+        }
+        this.navigate(fallbackHash);
+        return null;
     },
 
     // Fills the track of a themed range input up to its current value.

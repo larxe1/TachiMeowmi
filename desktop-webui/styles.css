@@ -57,7 +57,68 @@
 .smart-shelf-controls #smart-shelf-name { flex: 1 1 12rem; }
 .smart-shelf-controls #smart-shelf-query { flex: 3 1 18rem; }
 .smart-shelf-controls .input-field::placeholder { color: var(--ink-muted); }
-.smart-shelf-help summary { cursor: pointer; padding-block: 12px; }
+.smart-shelf-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 8px;
+    padding: 14px;
+    border-radius: var(--radius-md);
+    background: var(--surface-low);
+    border: 1px solid var(--outline-variant);
+}
+.smart-shelf-preview {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--surface);
+    border: 1px solid var(--outline-variant);
+    border-radius: var(--radius-pill);
+    padding: 6px 12px;
+    white-space: nowrap;
+}
+.smart-shelf-builder-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+}
+.smart-shelf-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--ink-muted);
+    min-width: 0;
+}
+.smart-shelf-field .settings-select {
+    width: 100%;
+    min-height: 40px;
+    color: var(--ink);
+}
+.smart-shelf-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: center;
+}
+.smart-shelf-checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--ink);
+    font-size: 13px;
+    cursor: pointer;
+    min-height: 36px;
+}
+.smart-shelf-advanced {
+    border-top: 1px solid var(--outline-variant);
+    padding-top: 6px;
+}
+.smart-shelf-advanced #smart-shelf-query {
+    width: 100%;
+    margin-bottom: 10px;
+}
+.smart-shelf-help summary { cursor: pointer; padding-block: 10px; color: var(--ink-muted); }
 .smart-shelf-help p { margin: 0 0 8px; }
 
 /* Charcoal Dark (Default) */
@@ -293,6 +354,8 @@ img {
 
 .app-shell.is-reading .nav-rail,
 .app-shell.is-reading .nav-bottom,
+.app-shell.is-reading .nav-back-btn,
+.app-shell.is-reading .nav-bottom-back-btn,
 .app-shell.is-reading .mode-banner-root,
 .app-shell.is-reading .view-root {
     display: none;
@@ -456,6 +519,39 @@ img {
 }
 
 /* Mobile Bottom Nav (Hidden on Desktop) */
+.nav-back-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 36px;
+    padding: 0 12px;
+    margin-top: -8px;
+    border-radius: 8px;
+    border: 1px solid var(--outline-variant);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 500;
+    transition: background var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), opacity var(--dur-micro) var(--ease-out);
+}
+
+.nav-back-btn:hover:not(:disabled) {
+    background: var(--surface-high);
+    border-color: var(--outline);
+}
+
+.nav-back-btn:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: var(--ink-muted);
+    opacity: 0.45;
+}
+
+.nav-bottom-back-btn {
+    display: none;
+}
+
 .nav-bottom {
     display: none;
 }
@@ -1535,6 +1631,28 @@ img {
 
 /* Manga Detail View */
 /* The series header sits straight on the canvas; only lists below it are cards. */
+.manga-back-bar {
+    margin-bottom: 14px;
+}
+
+.manga-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 12px 0 8px;
+    border-radius: 8px;
+    color: var(--ink-muted);
+    font-size: 13px;
+    font-weight: 500;
+    transition: background var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+}
+
+.manga-back-btn:hover {
+    background: var(--surface);
+    color: var(--ink);
+}
+
 .detail-hero {
     display: grid;
     grid-template-columns: 200px minmax(0, 1fr);
@@ -2014,6 +2132,29 @@ img {
     }
 
     .nav-rail {
+        display: none;
+    }
+
+    .nav-bottom-back-btn {
+        position: fixed;
+        left: 12px;
+        bottom: calc(var(--bottom-bar-height) + 12px);
+        z-index: 29;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 36px;
+        padding: 0 14px;
+        border-radius: var(--radius-pill);
+        border: 1px solid var(--outline-variant);
+        background: var(--surface-high);
+        color: var(--ink);
+        font-size: 13px;
+        font-weight: 500;
+        box-shadow: var(--shadow-cover);
+    }
+
+    .nav-bottom-back-btn:disabled {
         display: none;
     }
 

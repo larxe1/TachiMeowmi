@@ -1374,7 +1374,11 @@ export const api = {
             `mutation TriggerLibraryUpdate {
                 updateLibrary(input: {}) {
                     updateStatus {
-                        isRunning
+                        jobsInfo {
+                            isRunning
+                            totalJobs
+                            finishedJobs
+                        }
                     }
                 }
             }`,

@@ -1,6 +1,6 @@
 // TachiMeowmi Desktop v2 — Hash Router & App Shell Lifecycle
 
-import { store } from './state.js';
+import { createNavigationHistory, routeLabelForHash, store } from './state.js';
 import { api, vaultBridge } from './graphql.js';
 import { completeTrackerOAuthCallback, parseTrackerOAuthCallback } from './tracker-oauth.js';
 import { renderHomeView } from './views/home.js';
@@ -15,6 +15,10 @@ import { renderMangaDexFollowsView } from './views/mangadex.js';
 
 let currentCleanup = null;
 let renderToken = 0;
+const navHistory = createNavigationHistory(80);
+let navigatingBack = false;
+let pendingRestoreScrollY = null;
+let lastWasReader = false;
 let currentVaultState = {
     enabled: false,
     hasPin: false,
@@ -150,6 +154,77 @@ function renderFatalError(container, error) {
     });
 }
 
+function isVaultOnlyHash(hash) {
+    const cleaned = String(hash || '').trim().toLowerCase().replace(/^#\/?/, '').split('?')[0];
+    return cleaned === 'more/vault/nhentai' || cleaned.startsWith('more/vault/nhentai/');
+}
+
+function isVaultUnlocked() {
+    return Boolean(currentVaultState?.enabled && currentVaultState?.isUnlocked);
+}
+
+function pruneLockedVaultHistory() {
+    if (!isVaultUnlocked()) {
+        navHistory.prune(isVaultOnlyHash);
+    }
+    updateBackButtons();
+}
+
+function peekSafeBack() {
+    if (!isVaultUnlocked()) {
+        navHistory.prune(isVaultOnlyHash);
+    }
+    const prev = navHistory.peekBack();
+    if (prev && isVaultOnlyHash(prev.hash) && !isVaultUnlocked()) {
+        return null;
+    }
+    return prev;
+}
+
+function canSafelyGoBack() {
+    return Boolean(peekSafeBack());
+}
+
+function updateBackButtons() {
+    if (!isVaultUnlocked()) {
+        navHistory.prune(isVaultOnlyHash);
+    }
+    const prev = navHistory.peekBack();
+    const canBack = Boolean(prev && (!isVaultOnlyHash(prev.hash) || isVaultUnlocked()));
+    const label = canBack && prev ? `Back to ${routeLabelForHash(prev.hash)}` : 'Back';
+    for (const id of ['nav-back-btn', 'nav-bottom-back-btn']) {
+        const btn = document.getElementById(id);
+        if (!btn) continue;
+        btn.disabled = !canBack;
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+    }
+}
+
+function performGoBack(fallbackHash = '#home') {
+    if (!isVaultUnlocked()) {
+        navHistory.prune(isVaultOnlyHash);
+    }
+    let target = navHistory.back();
+    while (target && isVaultOnlyHash(target.hash) && !isVaultUnlocked()) {
+        target = navHistory.back();
+    }
+    updateBackButtons();
+    if (!target) {
+        store.navigate(fallbackHash);
+        return null;
+    }
+    const currentHash = window.location.hash || '#home';
+    pendingRestoreScrollY = target.scrollY;
+    navigatingBack = true;
+    if (target.hash === currentHash) {
+        void handleRoute();
+    } else {
+        store.navigate(target.hash);
+    }
+    return target;
+}
+
 async function handleRoute() {
     const shell = document.getElementById('app-shell');
     const viewRoot = document.getElementById('view-root');
@@ -157,6 +232,18 @@ async function handleRoute() {
     if (!shell || !viewRoot || !readerRoot) return;
 
     const token = ++renderToken;
+    const isBackNav = navigatingBack;
+    const restoreScrollY = isBackNav ? pendingRestoreScrollY : null;
+    navigatingBack = false;
+    pendingRestoreScrollY = null;
+
+    const outgoingScrollY = lastWasReader ? 0 : (Number(window.scrollY) || 0);
+    const rawHash = window.location.hash || '#home';
+    if (!isBackNav && (!isVaultOnlyHash(rawHash) || isVaultUnlocked())) {
+        navHistory.push(rawHash, outgoingScrollY);
+    }
+    updateBackButtons();
+
     store.closeModal();
 
     if (typeof currentCleanup === 'function') {
@@ -168,8 +255,9 @@ async function handleRoute() {
         currentCleanup = null;
     }
 
-    const route = parseRoute(window.location.hash);
+    const route = parseRoute(rawHash);
     const isReader = route.name === 'reader';
+    lastWasReader = isReader;
 
     shell.classList.toggle('is-reading', isReader);
     readerRoot.hidden = !isReader;
@@ -180,7 +268,9 @@ async function handleRoute() {
         readerRoot.innerHTML = '';
         updateActiveNav(route.nav, route.params.section?.toLowerCase());
         viewRoot.innerHTML = '';
-        window.scrollTo(0, 0);
+        if (!isBackNav) {
+            window.scrollTo(0, 0);
+        }
     }
 
     const target = isReader ? readerRoot : viewRoot;
@@ -225,9 +315,56 @@ async function handleRoute() {
         if (typeof cleanup === 'function') {
             currentCleanup = cleanup;
         }
+        if (!isReader && isBackNav && restoreScrollY !== null) {
+            requestAnimationFrame(() => {
+                if (token === renderToken) {
+                    window.scrollTo(0, restoreScrollY);
+                }
+            });
+        }
     } catch (error) {
         if (token !== renderToken) return;
         renderFatalError(target, error);
+    }
+}
+
+function isBackNavigationBlocked(target) {
+    const shell = document.getElementById('app-shell');
+    if (!shell || shell.classList.contains('is-reading')) return true;
+    if (document.querySelector('.modal-backdrop')) return true;
+    if (
+        target &&
+        (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function handleGlobalBackShortcut(event) {
+    if (event.key !== 'ArrowLeft' || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (isBackNavigationBlocked(event.target)) return;
+    event.preventDefault();
+    if (canSafelyGoBack()) {
+        store.goBack('#home');
+    }
+}
+
+function handleMouseBackPrevent(event) {
+    if (event.button !== 3) return;
+    if (isBackNavigationBlocked(event.target)) return;
+    event.preventDefault();
+}
+
+function handleMouseBackButton(event) {
+    if (event.button !== 3) return;
+    if (isBackNavigationBlocked(event.target)) return;
+    event.preventDefault();
+    if (canSafelyGoBack()) {
+        store.goBack('#home');
     }
 }
 
@@ -359,6 +496,7 @@ async function refreshVaultStatus() {
             hiddenMangaKeys: [],
         };
     }
+    pruneLockedVaultHistory();
     renderModeBanner();
 }
 
@@ -366,6 +504,7 @@ function handleVaultChanged(event) {
     if (event?.detail && typeof event.detail === 'object') {
         vaultRevision++;
         currentVaultState = event.detail;
+        pruneLockedVaultHistory();
         renderModeBanner();
     } else {
         void refreshVaultStatus();
@@ -410,6 +549,17 @@ function bootstrap() {
         return;
     }
     store.setTheme(store.getTheme());
+    store.bindNavigationHistory({
+        canGoBack: () => canSafelyGoBack(),
+        peekBack: () => peekSafeBack(),
+        goBack: (fallbackHash = '#home') => performGoBack(fallbackHash),
+    });
+    for (const id of ['nav-back-btn', 'nav-bottom-back-btn']) {
+        document.getElementById(id)?.addEventListener('click', () => {
+            store.goBack('#home');
+        });
+    }
+    updateBackButtons();
     renderModeBanner();
     window.addEventListener('tachimeowmi:settings-changed', renderModeBanner);
     window.addEventListener('tachimeowmi:vault-changed', handleVaultChanged);
@@ -421,6 +571,10 @@ function bootstrap() {
         void handleRoute();
     });
     document.addEventListener('keydown', handleGlobalSearchShortcut);
+    document.addEventListener('keydown', handleGlobalBackShortcut);
+    document.addEventListener('mousedown', handleMouseBackPrevent);
+    document.addEventListener('auxclick', handleMouseBackPrevent);
+    document.addEventListener('mouseup', handleMouseBackButton);
     void handleRoute();
 }
 

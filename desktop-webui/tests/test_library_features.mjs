@@ -283,6 +283,7 @@ test('styles.css, home.js, and manga.js expose required selectors and zero emoji
     assert.match(homeJs, /Remove from library/);
 
     assert.match(mangaJs, /id="tags-fetch-btn"/);
+    assert.match(mangaJs, /id="manga-back-btn"/);
     assert.match(mangaJs, /#home\?tag=/);
     assert.match(mangaJs, /is-tracker-tag/);
 
@@ -337,4 +338,27 @@ test('formatSourceError cleans Java stack traces and maps known source errors', 
     const browseJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'browse.js'), 'utf8');
     assert.match(browseJs, /formatSourceError/);
     assert.equal((browseJs.match(/formatSourceError\(err\)/g) || []).length, 3);
+});
+
+test('api.triggerLibraryUpdate queries updateStatus.jobsInfo and returns updateStatus', async () => {
+    const calls = [];
+    const expectedStatus = { jobsInfo: { isRunning: true, totalJobs: 12, finishedJobs: 3 } };
+    await withMockFetch(
+        async (_url, init) => {
+            calls.push(JSON.parse(init.body));
+            return new Response(JSON.stringify({
+                data: { updateLibrary: { updateStatus: expectedStatus } },
+            }), { status: 200 });
+        },
+        async () => {
+            const result = await api.triggerLibraryUpdate();
+            assert.deepEqual(result, expectedStatus);
+            assert.equal(calls.length, 1);
+            assert.match(
+                calls[0].query,
+                /updateStatus\s*\{\s*jobsInfo\s*\{\s*isRunning\s+totalJobs\s+finishedJobs\s*\}\s*\}/,
+            );
+            assert.doesNotMatch(calls[0].query, /updateStatus\s*\{\s*isRunning\s*\}/);
+        },
+    );
 });

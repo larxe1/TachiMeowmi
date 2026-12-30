@@ -2,6 +2,44 @@ import { trackerTagsFromMeta } from './graphql.js';
 
 // Rules, not title lists: never send these to Suwayomi, source search or sync.
 const STORAGE_KEY = 'tachimeowmi.smartShelves.v1';
+export const KNOWN_SHELF_FIELDS = new Set([
+    'unread',
+    'progress',
+    'status',
+    'downloaded',
+    'bookmarked',
+    'added',
+    'src',
+    'source',
+    'srcid',
+    'src_id',
+    'sourceid',
+    'source_id',
+    'lang',
+    'language',
+    'desc',
+    'description',
+    'tag',
+    'genre',
+    'artist',
+    'title',
+    'author',
+]);
+
+export function isSourceSearchableQuery(query) {
+    const trimmed = String(query ?? '').trim();
+    if (!trimmed || trimmed.length > 4096) return false;
+    if (trimmed.includes('||') || trimmed.includes('&&')) return false;
+    const fieldOpRe = /(?:^|[\s,(])-*([a-z_][a-z_0-9]*)(?::|>=|<=|=|>|<)/gi;
+    let match;
+    while ((match = fieldOpRe.exec(trimmed)) !== null) {
+        if (KNOWN_SHELF_FIELDS.has(match[1].toLowerCase())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export const PROGRESS_SHELVES = [
     { name: 'Plan to read', query: 'progress:planned' },
     { name: 'Reading', query: 'progress:reading' },
@@ -186,4 +224,105 @@ export function compileShelfQuery(query, now = Date.now()) {
     if (!tokens.length) return { structured, matches: () => true };
     const matches = parseGroup(0);
     return matches && index === tokens.length ? { structured, matches } : INVALID_QUERY;
+}
+
+const VALID_PROGRESS_VALUES = new Set(['planned', 'reading', 'caughtup', 'completed']);
+const VALID_STATUS_VALUES = new Set(['ongoing', 'completed', 'on_hiatus']);
+const VALID_UNREAD_VALUES = new Set(['>=1', '>=5', '>=10', '=0']);
+const VALID_ADDED_VALUES = new Set(['7d', '30d']);
+
+function formatShelfTagValue(raw) {
+    const cleaned = String(raw ?? '').trim().toLowerCase();
+    if (!cleaned) return '';
+    if (/[\s,():"'|&<>=]/.test(cleaned) || cleaned.startsWith('-')) {
+        if (!cleaned.includes('"')) return `"${cleaned}"`;
+        if (!cleaned.includes("'")) return `'${cleaned}'`;
+        return `"${cleaned.replace(/"/g, '')}"`;
+    }
+    return cleaned;
+}
+
+export function buildSmartShelfQuery(rules = {}) {
+    const src = rules && typeof rules === 'object' ? rules : {};
+    const parts = [];
+    const progress = String(src.progress ?? '').trim().toLowerCase();
+    if (VALID_PROGRESS_VALUES.has(progress)) parts.push(`progress:${progress}`);
+    const status = String(src.status ?? '').trim().toLowerCase();
+    if (VALID_STATUS_VALUES.has(status)) parts.push(`status:${status}`);
+    const unread = String(src.unread ?? '').trim();
+    if (VALID_UNREAD_VALUES.has(unread)) parts.push(`unread:${unread}`);
+    const includeTag = formatShelfTagValue(src.includeTag);
+    if (includeTag) parts.push(`tag:${includeTag}`);
+    const excludeTag = formatShelfTagValue(src.excludeTag);
+    if (excludeTag) parts.push(`-tag:${excludeTag}`);
+    if (src.downloaded === true) parts.push('downloaded:true');
+    if (src.bookmarked === true) parts.push('bookmarked:true');
+    const added = String(src.added ?? '').trim().toLowerCase();
+    if (VALID_ADDED_VALUES.has(added)) parts.push(`added:${added}`);
+    return parts.join(' ');
+}
+
+export function parseSmartShelfRules(query = '') {
+    const rules = {
+        progress: '',
+        status: '',
+        unread: '',
+        includeTag: '',
+        excludeTag: '',
+        downloaded: false,
+        bookmarked: false,
+        added: '',
+    };
+    const trimmed = String(query ?? '').trim();
+    if (!trimmed) return { rules, hasCustomText: false };
+    let hasCustomText = false;
+    const tokenRe = /(-?)([a-z_][a-z_0-9]*)(:|>=|<=|=|>|<)("[^"]*"|'[^']*'|[^\s,()]+)|(\|\||&&|\(|\)|[^\s,()]+)/gi;
+    let match;
+    while ((match = tokenRe.exec(trimmed)) !== null) {
+        const [, neg, rawField, rawOp, rawVal, bare] = match;
+        if (bare !== undefined) {
+            hasCustomText = true;
+            continue;
+        }
+        const field = rawField.toLowerCase();
+        const op = rawOp;
+        const isNegated = neg === '-';
+        const unquoted = (rawVal.startsWith('"') && rawVal.endsWith('"'))
+            || (rawVal.startsWith("'") && rawVal.endsWith("'"))
+            ? rawVal.slice(1, -1)
+            : rawVal;
+        const value = unquoted.trim().toLowerCase();
+        if (!value) {
+            hasCustomText = true;
+            continue;
+        }
+        if (field === 'progress' && op === ':' && !isNegated && VALID_PROGRESS_VALUES.has(value) && !rules.progress) {
+            rules.progress = value;
+        } else if (field === 'status' && op === ':' && !isNegated && VALID_STATUS_VALUES.has(value) && !rules.status) {
+            rules.status = value;
+        } else if (field === 'unread' && !isNegated && !rules.unread) {
+            const expr = op === ':' ? value : `${op}${value}`;
+            if (expr === '0' || expr === '=0') rules.unread = '=0';
+            else if (VALID_UNREAD_VALUES.has(expr)) rules.unread = expr;
+            else hasCustomText = true;
+        } else if ((field === 'tag' || field === 'genre') && op === ':') {
+            if (isNegated) {
+                if (!rules.excludeTag) rules.excludeTag = value;
+                else hasCustomText = true;
+            } else if (!rules.includeTag) {
+                rules.includeTag = value;
+            } else {
+                hasCustomText = true;
+            }
+        } else if (field === 'downloaded' && op === ':' && !isNegated && value === 'true') {
+            rules.downloaded = true;
+        } else if (field === 'bookmarked' && op === ':' && !isNegated && value === 'true') {
+            rules.bookmarked = true;
+        } else if (field === 'added' && op === ':' && !isNegated && VALID_ADDED_VALUES.has(value) && !rules.added) {
+            rules.added = value;
+        } else {
+            hasCustomText = true;
+        }
+    }
+    return { rules, hasCustomText };
 }

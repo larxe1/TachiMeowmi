@@ -12,8 +12,11 @@ import {
 } from '../graphql.js';
 import { store } from '../state.js';
 import {
+    buildSmartShelfQuery,
     compileShelfQuery,
     isDownloaded,
+    isSourceSearchableQuery,
+    parseSmartShelfRules,
     PROGRESS_SHELVES,
     readSmartShelves,
     toEpochMs,
@@ -588,7 +591,8 @@ export async function renderHomeView(container, params = {}) {
     // which is how a title that is not in the library yet is found and added.
     function sourceQuery() {
         const q = searchQuery.trim();
-        return activeShelf || compileShelfQuery(q).structured ? '' : q;
+        if (!q || activeShelf) return '';
+        return isSourceSearchableQuery(q) ? q : '';
     }
 
     function searchSources() {
@@ -1329,6 +1333,33 @@ export async function renderHomeView(container, params = {}) {
             return;
         }
         const editing = smart.shelves.includes(activeShelf);
+        const initialQuery = editing ? activeShelf.query : searchQuery;
+        const { rules, hasCustomText } = parseSmartShelfRules(initialQuery);
+        const baseLibrary = getBaseLibrary();
+        const tagOptions = getTagCounts(baseLibrary);
+        const renderTagOptions = (selectedKey, defaultLabel) => {
+            const seen = new Set();
+            const items = [`<option value="">${store.escapeHtml(defaultLabel)}</option>`];
+            for (const entry of tagOptions) {
+                const key = String(entry.key || '').toLowerCase();
+                if (!key || seen.has(key)) continue;
+                seen.add(key);
+                const selected = key === selectedKey ? ' selected' : '';
+                items.push(`<option value="${store.escapeHtml(key)}"${selected}>${store.escapeHtml(entry.label)} (${entry.count})</option>`);
+            }
+            if (selectedKey && !seen.has(selectedKey)) {
+                items.push(`<option value="${store.escapeHtml(selectedKey)}" selected>${store.escapeHtml(selectedKey)}</option>`);
+            }
+            return items.join('');
+        };
+        const previewCount = (q) => {
+            const trimmed = String(q || '').trim();
+            if (!trimmed) return baseLibrary.length;
+            const { matches } = compileShelfQuery(trimmed);
+            return baseLibrary.filter(matches).length;
+        };
+        const initialPreviewText = `Matches ${previewCount(initialQuery)} series in your library`;
+
         panel.innerHTML = `
           <div class="smart-shelf-controls">
             <label class="smart-shelf-switch">
@@ -1338,20 +1369,121 @@ export async function renderHomeView(container, params = {}) {
             <span>On this PC only</span>
             ${activeShelf ? '<button type="button" class="btn-ghost" id="smart-shelf-clear">Clear shelf</button>' : ''}
           </div>
-          <form class="smart-shelf-controls" id="smart-shelf-form" autocomplete="off">
-            <input class="input-field" id="smart-shelf-name" aria-label="Shelf name" placeholder="Shelf name"
-                required maxlength="80" value="${editing ? store.escapeHtml(activeShelf.name) : ''}"/>
-            <input class="input-field" id="smart-shelf-query" aria-label="Shelf query" placeholder="genre:fantasy unread:>=10"
-                required value="${store.escapeHtml(searchQuery)}"/>
-            <button class="btn-primary" type="submit">${editing ? 'Save changes' : 'Save shelf'}</button>
-            ${editing ? '<button type="button" class="btn-ghost" id="smart-shelf-delete">Delete</button>' : ''}
-          </form>
-          <details class="smart-shelf-help">
-            <summary>Query examples</summary>
-            <p>title:"Blue Sky" author:"A. Lee" -genre:horror artist:Kim source:Local</p>
-            <p>status:completed unread:&gt;=10 downloaded:true bookmarked:false added:7d</p>
-            <p>progress:planned, progress:reading, progress:caughtup, progress:completed</p>
-          </details>`;
+          <form class="smart-shelf-form" id="smart-shelf-form" autocomplete="off">
+            <div class="smart-shelf-controls">
+              <input class="input-field" id="smart-shelf-name" aria-label="Shelf name" placeholder="e.g. Binge Fantasy"
+                  required maxlength="80" value="${editing ? store.escapeHtml(activeShelf.name) : ''}"/>
+              <span class="smart-shelf-preview tnum" id="smart-shelf-preview" aria-live="polite">${store.escapeHtml(initialPreviewText)}</span>
+              <button class="btn-primary" type="submit">${editing ? 'Save changes' : 'Save shelf'}</button>
+              ${editing ? '<button type="button" class="btn-ghost" id="smart-shelf-delete">Delete</button>' : ''}
+            </div>
+            <div class="smart-shelf-builder-grid">
+              <label class="smart-shelf-field">
+                <span>Progress</span>
+                <select class="settings-select" id="smart-shelf-progress">
+                  <option value="">Any</option>
+                  <option value="planned"${rules.progress === 'planned' ? ' selected' : ''}>Plan to read</option>
+                  <option value="reading"${rules.progress === 'reading' ? ' selected' : ''}>Reading</option>
+                  <option value="caughtup"${rules.progress === 'caughtup' ? ' selected' : ''}>Caught up</option>
+                  <option value="completed"${rules.progress === 'completed' ? ' selected' : ''}>Completed</option>
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Series status</span>
+                <select class="settings-select" id="smart-shelf-status">
+                  <option value="">Any</option>
+                  <option value="ongoing"${rules.status === 'ongoing' ? ' selected' : ''}>Ongoing</option>
+                  <option value="completed"${rules.status === 'completed' ? ' selected' : ''}>Completed</option>
+                  <option value="on_hiatus"${rules.status === 'on_hiatus' ? ' selected' : ''}>On Hiatus</option>
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Unread</span>
+                <select class="settings-select" id="smart-shelf-unread">
+                  <option value="">Any</option>
+                  <option value=">=1"${rules.unread === '>=1' ? ' selected' : ''}>Has unread (1+)</option>
+                  <option value=">=5"${rules.unread === '>=5' ? ' selected' : ''}>5+ unread</option>
+                  <option value=">=10"${rules.unread === '>=10' ? ' selected' : ''}>10+ unread</option>
+                  <option value="=0"${rules.unread === '=0' ? ' selected' : ''}>All read (0)</option>
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Has tag / genre</span>
+                <select class="settings-select" id="smart-shelf-include-tag">
+                  ${renderTagOptions(rules.includeTag, 'Any')}
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Exclude tag</span>
+                <select class="settings-select" id="smart-shelf-exclude-tag">
+                  ${renderTagOptions(rules.excludeTag, 'None')}
+                </select>
+              </label>
+              <label class="smart-shelf-field">
+                <span>Added</span>
+                <select class="settings-select" id="smart-shelf-added">
+                  <option value="">Any time</option>
+                  <option value="7d"${rules.added === '7d' ? ' selected' : ''}>Last 7 days</option>
+                  <option value="30d"${rules.added === '30d' ? ' selected' : ''}>Last 30 days</option>
+                </select>
+              </label>
+            </div>
+            <div class="smart-shelf-toggles">
+              <label class="smart-shelf-checkbox">
+                <input type="checkbox" id="smart-shelf-downloaded"${rules.downloaded ? ' checked' : ''}/>
+                <span>Downloaded only</span>
+              </label>
+              <label class="smart-shelf-checkbox">
+                <input type="checkbox" id="smart-shelf-bookmarked"${rules.bookmarked ? ' checked' : ''}/>
+                <span>Bookmarked only</span>
+              </label>
+            </div>
+            <details class="smart-shelf-advanced smart-shelf-help"${hasCustomText ? ' open' : ''}>
+              <summary>Advanced rule (optional)</summary>
+              <input class="input-field" id="smart-shelf-query" aria-label="Shelf query" placeholder="genre:fantasy unread:>=10"
+                  value="${store.escapeHtml(initialQuery)}"/>
+              <p>title:"Blue Sky" author:"A. Lee" -genre:horror artist:Kim source:Local</p>
+              <p>status:completed unread:&gt;=10 downloaded:true bookmarked:false added:7d</p>
+              <p>progress:planned, progress:reading, progress:caughtup, progress:completed</p>
+            </details>
+          </form>`;
+
+        const updatePreview = (q) => {
+            const previewEl = panel.querySelector('#smart-shelf-preview');
+            if (previewEl) {
+                previewEl.textContent = `Matches ${previewCount(q)} series in your library`;
+            }
+        };
+        const syncQueryFromControls = () => {
+            const nextQuery = buildSmartShelfQuery({
+                progress: panel.querySelector('#smart-shelf-progress')?.value || '',
+                status: panel.querySelector('#smart-shelf-status')?.value || '',
+                unread: panel.querySelector('#smart-shelf-unread')?.value || '',
+                includeTag: panel.querySelector('#smart-shelf-include-tag')?.value || '',
+                excludeTag: panel.querySelector('#smart-shelf-exclude-tag')?.value || '',
+                added: panel.querySelector('#smart-shelf-added')?.value || '',
+                downloaded: Boolean(panel.querySelector('#smart-shelf-downloaded')?.checked),
+                bookmarked: Boolean(panel.querySelector('#smart-shelf-bookmarked')?.checked),
+            });
+            const queryInput = panel.querySelector('#smart-shelf-query');
+            if (queryInput) queryInput.value = nextQuery;
+            updatePreview(nextQuery);
+        };
+        for (const controlId of [
+            '#smart-shelf-progress',
+            '#smart-shelf-status',
+            '#smart-shelf-unread',
+            '#smart-shelf-include-tag',
+            '#smart-shelf-exclude-tag',
+            '#smart-shelf-added',
+            '#smart-shelf-downloaded',
+            '#smart-shelf-bookmarked',
+        ]) {
+            panel.querySelector(controlId)?.addEventListener('change', syncQueryFromControls);
+        }
+        panel.querySelector('#smart-shelf-query')?.addEventListener('input', (event) => {
+            updatePreview(event.target?.value || '');
+        });
         panel.querySelector('#smart-shelf-auto')?.addEventListener('change', (event) => {
             if (!persistShelves({ ...smart, autoOrganize: event.target.checked })) {
                 event.target.checked = smart.autoOrganize;
@@ -1369,8 +1501,12 @@ export async function renderHomeView(container, params = {}) {
             event.preventDefault();
             const name = panel.querySelector('#smart-shelf-name').value.trim();
             const query = panel.querySelector('#smart-shelf-query').value.trim();
-            if (!name || !query) {
-                store.showToast('Enter a shelf name and query.', 'error');
+            if (!name) {
+                store.showToast('Enter a shelf name.', 'error');
+                return;
+            }
+            if (!query) {
+                store.showToast('Pick at least one filter for this shelf.', 'error');
                 return;
             }
             const taken = smart.shelves.some((s) =>

@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TRACKER_TAGS_META_KEY, api, vaultBridge } from '../js/graphql.js';
 import { store } from '../js/state.js';
-import { compileShelfQuery, readingProgress, readSmartShelves } from '../js/smart-shelves.js';
+import {
+    buildSmartShelfQuery,
+    compileShelfQuery,
+    isSourceSearchableQuery,
+    KNOWN_SHELF_FIELDS,
+    parseSmartShelfRules,
+    readingProgress,
+    readSmartShelves,
+} from '../js/smart-shelves.js';
 import { renderHomeView } from '../js/views/home.js';
 
 const key = 'tachimeowmi.smartShelves.v1';
@@ -176,7 +184,137 @@ async function stage(t, { saved, downloadedOnly = false, unlocked = false, failW
     return { el, fire, type, submit, ids, routes, backing, errors, vault };
 }
 
-test('Home keeps structured expressions local, including empty results, and plain Enter still browses', async (t) => {
+test('isSourceSearchableQuery allows real manga titles and blocks smart-shelf syntax', () => {
+    for (const field of [
+        'unread', 'progress', 'status', 'downloaded', 'bookmarked', 'added',
+        'src', 'source', 'srcid', 'src_id', 'sourceid', 'source_id',
+        'lang', 'language', 'desc', 'description', 'tag', 'genre',
+        'artist', 'title', 'author',
+    ]) {
+        assert.ok(KNOWN_SHELF_FIELDS.has(field), field);
+    }
+    for (const title of [
+        'Re:Zero',
+        'Solo Leveling: Ragnarok',
+        '86 -Eighty Six-',
+        "So I'm a Spider, So What?",
+        'Oshi no Ko (Manga)',
+        '\'Tis Time for "Torture," Princess',
+    ]) {
+        assert.equal(isSourceSearchableQuery(title), true, title);
+    }
+    for (const query of [
+        'genre:fantasy',
+        '-genre:horror',
+        '--genre:horror',
+        'unread:>=10',
+        'progress:reading',
+        'status:completed',
+        'downloaded:true',
+        'bookmarked:false',
+        'added:7d',
+        'source:Local',
+        'a || b',
+        'a && b',
+        '',
+        '   ',
+        'a'.repeat(4097),
+    ]) {
+        assert.equal(isSourceSearchableQuery(query), false, query);
+    }
+});
+
+test('buildSmartShelfQuery and parseSmartShelfRules handle visual controls, quoting, and custom rules', () => {
+    assert.equal(buildSmartShelfQuery({}), '');
+    assert.equal(buildSmartShelfQuery({
+        progress: '',
+        status: '',
+        unread: '',
+        includeTag: '   ',
+        excludeTag: '',
+        downloaded: false,
+        bookmarked: false,
+        added: '',
+    }), '');
+
+    const fullRules = {
+        progress: 'reading',
+        status: 'ongoing',
+        unread: '>=10',
+        includeTag: 'Slice of Life',
+        excludeTag: 'Horror',
+        downloaded: true,
+        bookmarked: true,
+        added: '30d',
+    };
+    const built = buildSmartShelfQuery(fullRules);
+    assert.equal(
+        built,
+        'progress:reading status:ongoing unread:>=10 tag:"slice of life" -tag:horror downloaded:true bookmarked:true added:30d',
+    );
+    assert.deepEqual(parseSmartShelfRules(built), {
+        rules: {
+            progress: 'reading',
+            status: 'ongoing',
+            unread: '>=10',
+            includeTag: 'slice of life',
+            excludeTag: 'horror',
+            downloaded: true,
+            bookmarked: true,
+            added: '30d',
+        },
+        hasCustomText: false,
+    });
+
+    assert.equal(buildSmartShelfQuery({ unread: '=0', includeTag: 'Fantasy', excludeTag: 'Slice of Life' }), 'unread:=0 tag:fantasy -tag:"slice of life"');
+    assert.deepEqual(parseSmartShelfRules('genre:fantasy -genre:horror unread:0'), {
+        rules: {
+            progress: '',
+            status: '',
+            unread: '=0',
+            includeTag: 'fantasy',
+            excludeTag: 'horror',
+            downloaded: false,
+            bookmarked: false,
+            added: '',
+        },
+        hasCustomText: false,
+    });
+    assert.equal(parseSmartShelfRules('genre:fantasy author:oda').hasCustomText, true);
+    assert.equal(parseSmartShelfRules('title:"Blue Sky"').hasCustomText, true);
+    assert.equal(parseSmartShelfRules('genre:fantasy || genre:action').hasCustomText, true);
+    assert.equal(parseSmartShelfRules('tag:a tag:b').hasCustomText, true);
+    assert.equal(parseSmartShelfRules('').hasCustomText, false);
+});
+
+test('visual smart shelf builder updates query, preview count, and guards empty filters', async (t) => {
+    const { el, fire, ids, errors } = await stage(t);
+    fire('#smart-shelf-toggle');
+    assert.match(el('#smart-shelf-editor').innerHTML, /class="smart-shelf-builder-grid"/);
+    assert.match(el('#smart-shelf-editor').innerHTML, /<details class="smart-shelf-advanced smart-shelf-help">/);
+    assert.match(el('#smart-shelf-preview').textContent || '', /^$/);
+    assert.match(el('#smart-shelf-editor').innerHTML, /Matches 3 series in your library/);
+
+    el('#smart-shelf-name').value = 'Empty Test';
+    el('#smart-shelf-query').value = '';
+    fire('#smart-shelf-form', 'submit');
+    assert.match(errors.at(-1), /Pick at least one filter for this shelf\./);
+
+    el('#smart-shelf-downloaded').checked = true;
+    fire('#smart-shelf-downloaded', 'change');
+    assert.equal(el('#smart-shelf-query').value, 'downloaded:true');
+    assert.equal(el('#smart-shelf-preview').textContent, 'Matches 2 series in your library');
+
+    el('#smart-shelf-include-tag').value = 'fantasy';
+    fire('#smart-shelf-include-tag', 'change');
+    assert.equal(el('#smart-shelf-query').value, 'tag:fantasy downloaded:true');
+
+    el('#smart-shelf-name').value = 'Offline Fantasy';
+    fire('#smart-shelf-form', 'submit');
+    assert.deepEqual(ids(), ['1', '3']);
+});
+
+test('Home keeps structured expressions local, allows titled punctuation to browse, and hides search on active shelves', async (t) => {
     const { el, fire, type, ids, routes } = await stage(t);
     type('author:"Aya Lee" -title:red');
     assert.deepEqual(ids(), ['1', '3']);
@@ -186,15 +324,26 @@ test('Home keeps structured expressions local, including empty results, and plai
     assert.equal(el('#smart-shelf-random').disabled, true);
     fire('#smart-shelf-random');
     fire('#home-search', 'keydown', { key: 'Enter' });
-    for (const local of ['note:private', 'nextupdate>=2026-03-01', 'unknown:private', 'author:Lee ||', 'red,sky']) {
+    for (const local of ['genre:fantasy', '-genre:horror', 'unread:>=10', 'author:Lee ||', 'a && b']) {
         type(local);
         fire('#home-search', 'keydown', { key: 'Enter' });
-        assert.equal(el('#home-find-row').innerHTML, '');
+        assert.equal(el('#home-find-row').innerHTML, '', local);
+        assert.doesNotMatch(el('#home-grid-container').innerHTML, /home-grid-find/, local);
     }
     assert.deepEqual(routes, []);
+    for (const title of ['Re:Zero', 'Solo Leveling: Ragnarok']) {
+        type(title);
+        assert.match(el('#home-find-row').innerHTML, /Search sources for/, title);
+        assert.match(el('#home-grid-container').innerHTML, /id="home-grid-find"/, title);
+        fire('#home-search', 'keydown', { key: 'Enter' });
+    }
     type('Blue Sky');
     fire('#home-search', 'keydown', { key: 'Enter' });
-    assert.deepEqual(routes, ['#browse?q=Blue%20Sky']);
+    assert.deepEqual(routes, [
+        '#browse?q=Re%3AZero',
+        '#browse?q=Solo%20Leveling%3A%20Ragnarok',
+        '#browse?q=Blue%20Sky',
+    ]);
 });
 
 test('a smart shelf spans all categories and a physical category clears the active shelf', async (t) => {
