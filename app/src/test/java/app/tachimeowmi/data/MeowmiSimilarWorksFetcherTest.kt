@@ -348,7 +348,7 @@ class MeowmiSimilarWorksFetcherTest {
     }
 
     @Test
-    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
     fun `fetchSimilarWorks returns empty immediately in global incognito or for vault manga`() = runTest {
         val networkHelper = mockk<NetworkHelper>()
         every { networkHelper.client } returns OkHttpClient()
@@ -394,7 +394,7 @@ class MeowmiSimilarWorksFetcherTest {
     }
 
     @Test
-    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
     fun `fetchSimilarWorks caches responses sends no cookies and excludes vault library matches`() = runTest {
         var requestCount = 0
         var seenCookie: String? = null

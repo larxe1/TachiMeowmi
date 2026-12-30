@@ -57,6 +57,7 @@ import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
+import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.workManager
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
@@ -184,6 +185,12 @@ data object LibraryTab : Tab {
                     },
                     isVaultUnlocked = state.isVaultUnlocked,
                     onClickVault = { showVaultSheet = true },
+                    isCloudSyncing = state.isCloudSyncing,
+                    onClickSync = {
+                        viewModel.syncCloudNow { _, message ->
+                            context.toast(message)
+                        }
+                    },
                     onClickFixCovers = {
                         MeowmiCoverWorker.enqueue(context, manual = true)
                         scope.launch {

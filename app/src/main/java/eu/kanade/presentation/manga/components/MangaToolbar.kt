@@ -38,7 +38,6 @@ fun MangaToolbar(
     onClickManageSources: (() -> Unit)? = null,
     onClickMigrate: (() -> Unit)?,
     onClickEditNotes: () -> Unit,
-    onClickRelated: (() -> Unit)? = null,
 
     // For action mode
     actionModeCounter: Int,
@@ -131,14 +130,6 @@ fun MangaToolbar(
                             AppBar.OverflowAction(
                                 title = androidStringResource(R.string.meowmi_manga_manage_sources_menu),
                                 onClick = onClickManageSources,
-                            ),
-                        )
-                    }
-                    if (onClickRelated != null) {
-                        add(
-                            AppBar.OverflowAction(
-                                title = stringResource(MR.strings.meowmi_discover_related),
-                                onClick = onClickRelated,
                             ),
                         )
                     }

@@ -6,6 +6,7 @@ import {
     getAllMangaTags,
     hasRequiredCategorySelection,
     resolveAssetUrl,
+    syncBridge,
     tagsBridge,
     trackerTagsFromMeta,
     vaultBridge,
@@ -41,6 +42,35 @@ const SEARCH_ICON = `
   <circle cx="9" cy="9" r="5.5"/>
   <path d="M13.2 13.2L17 17"/>
 </svg>`;
+
+const SYNC_ICON = `
+<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+  <path d="M3 3v5h5"/>
+  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+  <path d="M16 16h5v5"/>
+</svg>`;
+
+function formatSyncRelativeTime(rawValue) {
+    if (!rawValue) return '';
+    if (typeof rawValue === 'number') {
+        return store.formatRelativeTime(rawValue);
+    }
+    const asNum = Number(rawValue);
+    if (Number.isFinite(asNum) && asNum > 0) {
+        return store.formatRelativeTime(asNum);
+    }
+    const parsed = Date.parse(String(rawValue));
+    return Number.isFinite(parsed) && parsed > 0 ? store.formatRelativeTime(parsed) : '';
+}
+
+function getSyncTooltip(status) {
+    if (!status?.available) return 'Desktop sync bridge offline';
+    if (!status?.isSignedIn) return 'Set up Google Drive Sync';
+    const rel = formatSyncRelativeTime(status.lastSyncedAt);
+    if (rel) return `Sync with Android via Google Drive (last synced ${rel})`;
+    return 'Sync with Android via Google Drive';
+}
 
 const VALID_DENSITIES = new Set(['compact', 'comfortable', 'spacious']);
 const VALID_SORTS = new Set(['lastRead', 'title', 'unread', 'added']);
@@ -256,6 +286,9 @@ export async function renderHomeView(container, params = {}) {
     let categories = [];
     let vaultAvailable = false;
     let vaultRevision = 0;
+    let syncStatus = null;
+    let syncing = false;
+    let syncChecking = false;
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -364,6 +397,31 @@ export async function renderHomeView(container, params = {}) {
         });
     }
 
+    function renderHomeSyncButton() {
+        const tooltip = store.escapeHtml(getSyncTooltip(syncStatus));
+        const label = syncing ? 'Syncing...' : 'Sync';
+        const cls = syncing ? 'btn-secondary is-syncing' : 'btn-secondary';
+        return `<button type="button" class="${cls}" id="home-sync-btn" title="${tooltip}" aria-label="${tooltip}"${syncing ? ' disabled aria-busy="true"' : ''}>${SYNC_ICON}<span class="home-sync-label">${label}</span></button>`;
+    }
+
+    function updateSyncButton() {
+        const btn = container.querySelector('#home-sync-btn');
+        if (!btn) return;
+        const tooltip = getSyncTooltip(syncStatus);
+        btn.disabled = syncing;
+        btn.classList?.toggle?.('is-syncing', syncing);
+        btn.setAttribute?.('title', tooltip);
+        btn.setAttribute?.('aria-label', tooltip);
+        if (syncing) btn.setAttribute?.('aria-busy', 'true');
+        else btn.removeAttribute?.('aria-busy');
+        const labelEl = btn.querySelector?.('.home-sync-label') || null;
+        if (labelEl) {
+            labelEl.textContent = syncing ? 'Syncing...' : 'Sync';
+        } else {
+            btn.innerHTML = `${SYNC_ICON}<span class="home-sync-label">${syncing ? 'Syncing...' : 'Sync'}</span>`;
+        }
+    }
+
     function renderHomeVaultButton() {
         const enabled = vaultAvailable && vaultState?.enabled;
         const unlocked = enabled && vaultState?.isUnlocked;
@@ -450,6 +508,14 @@ export async function renderHomeView(container, params = {}) {
       </div>
       <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading library...</div>
     `;
+
+    // Non-blocking sync status check alongside library load so Home never delays or fails if bridge is offline.
+    const syncStatusPromise = syncBridge.getStatus().catch(() => null);
+    void syncStatusPromise.then((status) => {
+        if (destroyed || syncStatus !== null || syncing || syncChecking) return;
+        syncStatus = status;
+        updateSyncButton();
+    });
 
     try {
         const [libRes, catRes, vaultRes] = await Promise.all([
@@ -1548,9 +1614,13 @@ export async function renderHomeView(container, params = {}) {
             container.innerHTML = `
               <div class="page-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <h1 style="margin:0;">Home</h1>
-                ${homeVaultBtnHtml}
+                <div class="home-toolbar-actions">
+                  ${renderHomeSyncButton()}
+                  ${homeVaultBtnHtml}
+                </div>
               </div>
               ${renderEmptyLibrary()}`;
+            bindHomeSyncButton();
             bindHomeVaultButton();
             return;
         }
@@ -1591,6 +1661,7 @@ export async function renderHomeView(container, params = {}) {
               <div class="home-toolbar-actions">
                 <button type="button" class="btn-secondary" id="home-tags-toggle" aria-controls="home-tag-panel" aria-expanded="${tagPanelOpen}">Tags</button>
                 <button type="button" class="btn-secondary" id="home-select-toggle" aria-pressed="${selectionMode}">${selectionMode ? 'Done' : 'Select'}</button>
+                ${renderHomeSyncButton()}
                 ${homeVaultBtnHtml}
               </div>
           </div>
@@ -1732,6 +1803,7 @@ export async function renderHomeView(container, params = {}) {
             store.setAppSettings({ libraryGridColumns: density });
             container.querySelector(`[data-density="${density}"]`)?.focus({ preventScroll: true });
         });
+        bindHomeSyncButton();
         bindHomeVaultButton();
         updateToolbarToggles();
         updateChips();
@@ -1741,6 +1813,98 @@ export async function renderHomeView(container, params = {}) {
         updateSelectionBar();
         updateFindRow();
         updateGrid();
+    }
+
+    async function handleSyncClick() {
+        if (syncing || syncChecking || destroyed) return;
+        syncChecking = true;
+        let status = null;
+        try {
+            status = await syncBridge.getStatus().catch(() => null);
+        } finally {
+            syncChecking = false;
+        }
+        if (destroyed) return;
+        syncStatus = status;
+        updateSyncButton();
+        if (!status?.available) {
+            store.showToast('Start the TachiMeowmi desktop app to sync with Android.', 'info');
+            return;
+        }
+        if (!status?.isSignedIn) {
+            store.showToast('Sign in to Google Drive Sync first.', 'info');
+            store.navigate('#more');
+            return;
+        }
+        if (status?.isBusy) {
+            store.showToast('Sync already in progress.', 'info');
+            return;
+        }
+        syncing = true;
+        updateSyncButton();
+        try {
+            const res = await syncBridge.runSync();
+            if (destroyed) return;
+            if (res?.status) {
+                syncStatus = res.status;
+            }
+            if (res?.ok) {
+                if (res?.status?.pendingRemovalReview) {
+                    store.showToast('Sync paused: review pending removals under More -> Cloud Sync.', 'info');
+                    store.navigate('#more');
+                } else {
+                    const reloadVaultRevision = vaultRevision;
+                    const [libRes, catRes, vaultRes] = await Promise.all([
+                        api.getLibrary().catch(() => null),
+                        api.getCategories().catch(() => null),
+                        vaultBridge.getStatus().catch(() => null),
+                    ]);
+                    if (destroyed) return;
+                    if (libRes !== null) {
+                        mangas = Array.isArray(libRes) ? libRes : (libRes?.nodes || []);
+                    }
+                    if (catRes !== null) {
+                        categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
+                    }
+                    if (reloadVaultRevision === vaultRevision) {
+                        if (verifiedVaultStatus(vaultRes)) {
+                            vaultAvailable = true;
+                            vaultState = vaultRes.vault;
+                        } else {
+                            vaultAvailable = false;
+                            vaultState = { ...vaultState, isUnlocked: false };
+                        }
+                    }
+                    const visibleCats = filterCategoriesByVault(categories, vaultState);
+                    if (!visibleCats.some((category) => String(category.id) === String(activeCategoryId))) {
+                        activeCategoryId = 'all';
+                    }
+                    if (!syncStatus?.lastSyncedAt) {
+                        const refreshedStatus = await syncBridge.getStatus().catch(() => null);
+                        if (!destroyed && refreshedStatus) syncStatus = refreshedStatus;
+                    }
+                    renderFull();
+                    store.showToast('Synced with Google Drive.', 'success');
+                }
+            } else {
+                store.showToast(res?.error || 'Could not sync with Google Drive.', 'error');
+            }
+        } catch (err) {
+            if (!destroyed) {
+                store.showToast(err?.message || 'Could not sync with Google Drive.', 'error');
+            }
+        } finally {
+            syncing = false;
+            if (!destroyed) updateSyncButton();
+        }
+    }
+
+    function bindHomeSyncButton() {
+        const btn = container.querySelector('#home-sync-btn');
+        if (!btn) return;
+        btn.addEventListener('click', () => {
+            void handleSyncClick();
+        });
     }
 
     function bindHomeVaultButton() {

@@ -24,6 +24,7 @@ import mihon.icons.materialsymbols.rounded.FilterList
 import mihon.icons.materialsymbols.rounded.FlipToBack
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.SelectAll
+import mihon.icons.materialsymbols.rounded.Sync
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.Pill
 import tachiyomi.presentation.core.i18n.stringResource
@@ -53,6 +54,8 @@ fun LibraryToolbar(
     onClickSelect: (() -> Unit)? = null,
     hasActiveTagFilters: Boolean = false,
     onClickTags: (() -> Unit)? = null,
+    isCloudSyncing: Boolean = false,
+    onClickSync: (() -> Unit)? = null,
 ) = when {
     selectedCount > 0 -> LibrarySelectionToolbar(
         selectedCount = selectedCount,
@@ -78,6 +81,8 @@ fun LibraryToolbar(
         onClickSelect = onClickSelect,
         hasActiveTagFilters = hasActiveTagFilters,
         onClickTags = onClickTags,
+        isCloudSyncing = isCloudSyncing,
+        onClickSync = onClickSync,
     )
 }
 
@@ -100,6 +105,8 @@ private fun LibraryRegularToolbar(
     onClickSelect: (() -> Unit)?,
     hasActiveTagFilters: Boolean,
     onClickTags: (() -> Unit)?,
+    isCloudSyncing: Boolean,
+    onClickSync: (() -> Unit)?,
 ) {
     val pillAlpha = if (isSystemInDarkTheme()) 0.12f else 0.08f
     SearchToolbar(
@@ -147,6 +154,29 @@ private fun LibraryRegularToolbar(
                                 icon = MaterialSymbols.Rounded.Security,
                                 iconTint = vaultTint,
                                 onClick = onClickVault,
+                            ),
+                        )
+                    }
+                    if (onClickSync != null) {
+                        add(
+                            AppBar.Action(
+                                title = stringResource(
+                                    if (isCloudSyncing) {
+                                        MR.strings.meowmi_library_syncing
+                                    } else {
+                                        MR.strings.meowmi_library_sync_now
+                                    },
+                                ),
+                                icon = MaterialSymbols.Rounded.Sync,
+                                iconTint = if (isCloudSyncing) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    LocalContentColor.current
+                                },
+                                enabled = !isCloudSyncing,
+                                onClick = {
+                                    if (!isCloudSyncing) onClickSync()
+                                },
                             ),
                         )
                     }

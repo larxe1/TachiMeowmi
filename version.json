@@ -1,7 +1,7 @@
 {
-  "version": "1.0.25",
-  "build": 30,
+  "version": "1.0.26",
+  "build": 31,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.25: Restores PC Search Sources for titles containing colons or punctuation while keeping smart-shelf filter syntax local. Adds a Back navigation button with scroll restoration across the PC app and series pages, Alt+ArrowLeft and Mouse Back support, and Vault history pruning when locked. Replaces raw smart-shelf query syntax with a friendly visual Smart Shelf Builder featuring dropdown filters, checkboxes, a live match count, and a collapsed advanced rule option. Fixes the PC Check Updates button GraphQL error by querying jobsInfo."
+  "releaseNotes": "TachiMeowmi v1.0.26: Adds a 1-click manual Sync button on PC Home and Android Library with live syncing state, duplicate-tap guards, and clear signed-out/error feedback. Removes the redundant Related works button from series pages on PC and Android while keeping Discover and the inline Similar & Related Works carousel intact."
 }

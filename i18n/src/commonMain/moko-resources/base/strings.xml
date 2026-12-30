@@ -42,6 +42,8 @@
 
     <string name="meowmi_library_action_select">Select</string>
     <string name="meowmi_library_action_tags">Tags</string>
+    <string name="meowmi_library_sync_now">Sync library</string>
+    <string name="meowmi_library_syncing">Syncing…</string>
     <string name="meowmi_tags_sheet_title">Filter by tags</string>
     <string name="meowmi_tags_search_placeholder">Search tags</string>
     <string name="meowmi_tags_clear_search">Clear search</string>

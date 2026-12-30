@@ -2652,9 +2652,6 @@ export async function renderMangaView(container, params = {}) {
         const sourceName = sourceNameOf(manga);
         const statusRaw = manga.status ? String(manga.status).replace(/_/g, ' ').toLowerCase() : '';
         const status = statusRaw && statusRaw !== 'unknown' ? statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1) : '';
-        const settings = store.getAppSettings();
-        const showRelated = !settings.incognitoMode && !settings.downloadedOnly && manga.title &&
-            !isMangaHiddenByVault(manga, { ...vaultState, isUnlocked: false });
         // Counts are per chapter, not per upload: a chapter ten groups uploaded is one chapter.
         const arrangement = getArrangement();
         const allChapters = arrangement.shown;
@@ -2712,7 +2709,6 @@ export async function renderMangaView(container, params = {}) {
                 </button>
                 <div class="detail-actions-quiet">
                   <button type="button" class="btn-ghost" id="manga-categories-btn">Categories</button>
-                  ${showRelated ? `<a class="btn-ghost" id="manga-related" href="#browse/discover?q=${encodeURIComponent(manga.id)}">Related works</a>` : ''}
                   <button type="button" class="btn-ghost" id="manga-refresh-btn">Refresh</button>
                   <button type="button" class="btn-ghost tnum" id="manga-dl-unread-btn"${unreadCount === 0 ? ' disabled' : ''}>Download Unread (${unreadCount})</button>
                 </div>

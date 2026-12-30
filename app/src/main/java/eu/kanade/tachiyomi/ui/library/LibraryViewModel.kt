@@ -17,6 +17,8 @@ import app.tachimeowmi.data.MeowmiVaultVisibility
 import app.tachimeowmi.data.ShelfCategoryMeta
 import app.tachimeowmi.data.ShelfKind
 import app.tachimeowmi.data.TrackerTagEntry
+import app.tachimeowmi.sync.MeowmiCloudSyncManager
+import app.tachimeowmi.sync.SyncPhase
 import app.tachimeowmi.ui.home.ContinueReadingItem
 import app.tachimeowmi.ui.home.ShelfFilterItem
 import app.tachimeowmi.ui.home.SmartShelf
@@ -104,6 +106,7 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracksPerManga
 import tachiyomi.domain.track.model.Track
 import tachiyomi.source.local.isLocal
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
@@ -135,6 +138,7 @@ class LibraryViewModel(
     private val chapterFolder: MeowmiChapterFolder,
     private val smartShelfPreferences: SmartShelfPreferences,
     private val tagFetcher: MeowmiTagFetcher,
+    private val cloudSyncManager: MeowmiCloudSyncManager,
 ) : ViewModel() {
 
     init {
@@ -157,8 +161,13 @@ class LibraryViewModel(
     private val tagFilterState = MutableStateFlow(TagFilterState())
     private val tagEnrichmentProgress = MutableStateFlow(TagEnrichmentProgress())
     private val dismissedBannerKey = MutableStateFlow<String?>(null)
+    private val manualSyncInFlight = AtomicBoolean(false)
     private var tagFetchJob: Job? = null
     val shelfSettings = smartShelfPreferences.state
+
+    private val isCloudSyncing: Flow<Boolean> = cloudSyncManager.state
+        .map { it.phase == SyncPhase.SYNCING }
+        .distinctUntilChanged()
 
     private val selection = MutableStateFlow(emptySet</* Manga */ Long>())
 
@@ -458,11 +467,13 @@ class LibraryViewModel(
         combine(searchQuery, selection, dialog, ::Triple),
         combine(activeCategoryIndex, displayPreferences, hasActiveFilters, ::Triple),
         combine(tagFilterState, tagEnrichmentProgress, dismissedBannerKey, ::Triple),
+        isCloudSyncing,
     ) {
             library,
             (searchQuery, selection, dialog),
             (activeCategoryIndex, display, hasActiveFilters),
             (tagFilter, tagProgress, dismissedKey),
+            isCloudSyncing,
         ->
         State(
             isLoading = library == null,
@@ -479,6 +490,7 @@ class LibraryViewModel(
             tagFilter = tagFilter,
             tagEnrichmentProgress = tagProgress,
             dismissedBannerKey = dismissedKey,
+            isCloudSyncing = isCloudSyncing,
         )
     }
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State())
@@ -1229,6 +1241,38 @@ class LibraryViewModel(
         }
     }
 
+    fun syncCloudNow(onResult: (ok: Boolean, message: String) -> Unit) {
+        if (cloudSyncManager.state.value.phase == SyncPhase.SYNCING) return
+        if (!manualSyncInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (cloudSyncManager.state.value.phase == SyncPhase.SYNCING) return@launch
+                if (!cloudSyncManager.state.value.isSignedIn) {
+                    withContext(Dispatchers.Main) {
+                        onResult(false, "Sign in to Google Drive Sync under More first.")
+                    }
+                    return@launch
+                }
+                val result = cloudSyncManager.syncNow(reason = "manual")
+                withContext(Dispatchers.Main) {
+                    result.fold(
+                        onSuccess = {
+                            onResult(true, "Synced with Google Drive.")
+                        },
+                        onFailure = { err ->
+                            onResult(
+                                false,
+                                err.message?.takeIf { it.isNotBlank() } ?: "Could not sync with Google Drive.",
+                            )
+                        },
+                    )
+                }
+            } finally {
+                manualSyncInFlight.set(false)
+            }
+        }
+    }
+
     sealed interface Dialog {
         data object SettingsSheet : Dialog
         data class ChangeCategory(
@@ -1304,6 +1348,7 @@ class LibraryViewModel(
         val tagFilter: TagFilterState = TagFilterState(),
         val tagEnrichmentProgress: TagEnrichmentProgress = TagEnrichmentProgress(),
         val dismissedBannerKey: String? = null,
+        val isCloudSyncing: Boolean = false,
     ) {
         val displayedCategories: List<Category> = groupedFavorites.keys.toList()
 

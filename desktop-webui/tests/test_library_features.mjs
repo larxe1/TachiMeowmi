@@ -12,8 +12,10 @@ import {
     syncBridge,
     tagsBridge,
     trackerTagsFromMeta,
+    vaultBridge,
 } from '../js/graphql.js';
-import { getLatestChapterBadgeInfo } from '../js/views/home.js';
+import { store } from '../js/state.js';
+import { getLatestChapterBadgeInfo, renderHomeView } from '../js/views/home.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webuiRoot = path.resolve(__dirname, '..');
@@ -273,6 +275,7 @@ test('styles.css, home.js, and manga.js expose required selectors and zero emoji
 
     assert.match(homeJs, /id="home-select-toggle"/);
     assert.match(homeJs, /id="home-tags-toggle"/);
+    assert.match(homeJs, /id="home-sync-btn"/);
     assert.match(homeJs, /id="home-selection-bar"/);
     assert.match(homeJs, /id="home-tag-panel"/);
     assert.match(homeJs, /id="home-active-tags"/);
@@ -286,6 +289,8 @@ test('styles.css, home.js, and manga.js expose required selectors and zero emoji
     assert.match(mangaJs, /id="manga-back-btn"/);
     assert.match(mangaJs, /#home\?tag=/);
     assert.match(mangaJs, /is-tracker-tag/);
+    assert.doesNotMatch(mangaJs, /id="manga-related"/);
+    assert.match(mangaJs, /Similar &amp; Related Works/);
 
     const emojiRe = /\p{Extended_Pictographic}/u;
     for (const [name, src] of [
@@ -361,4 +366,207 @@ test('api.triggerLibraryUpdate queries updateStatus.jobsInfo and returns updateS
             assert.doesNotMatch(calls[0].query, /updateStatus\s*\{\s*isRunning\s*\}/);
         },
     );
+});
+
+function createHomeStage(t) {
+    const elements = new Map();
+    const routes = [];
+    const toasts = [];
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const prevStorage = globalThis.localStorage;
+    const storageData = new Map();
+    globalThis.window = new EventTarget();
+    globalThis.document = new EventTarget();
+    globalThis.localStorage = {
+        getItem: (k) => (storageData.has(k) ? storageData.get(k) : null),
+        setItem: (k, v) => storageData.set(k, String(v)),
+        removeItem: (k) => storageData.delete(k),
+    };
+    t.after(() => {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+        if (prevStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = prevStorage;
+    });
+    t.mock.method(store, 'navigate', (hash) => routes.push(hash));
+    t.mock.method(store, 'showToast', (msg, level = 'info') => toasts.push({ msg, level }));
+
+    const el = (selector) => elements.get(selector) ?? null;
+    function makeNode(selector) {
+        const attrs = new Map();
+        const classes = new Set();
+        const node = Object.assign(new EventTarget(), {
+            dataset: {},
+            value: '',
+            disabled: false,
+            focus() {},
+            classList: {
+                toggle(name, force) {
+                    if (force === undefined) {
+                        if (classes.has(name)) {
+                            classes.delete(name);
+                            return false;
+                        }
+                        classes.add(name);
+                        return true;
+                    }
+                    if (force) classes.add(name);
+                    else classes.delete(name);
+                    return Boolean(force);
+                },
+                contains: (name) => classes.has(name),
+            },
+            setAttribute(name, val) {
+                attrs.set(name, String(val));
+            },
+            getAttribute(name) {
+                return attrs.has(name) ? attrs.get(name) : null;
+            },
+            removeAttribute(name) {
+                attrs.delete(name);
+            },
+            querySelector: el,
+            querySelectorAll: () => [],
+        });
+        let html = '';
+        Object.defineProperty(node, 'innerHTML', {
+            get: () => html,
+            set: (value) => {
+                html = String(value);
+                for (const [, id] of html.matchAll(/\bid="([a-z][\w-]*)"/g)) {
+                    const child = makeNode('#' + id);
+                    const tagMatch = html.match(new RegExp(`<button[^>]*\\bid="${id}"[^>]*>`));
+                    if (tagMatch) {
+                        for (const [, attr, val] of tagMatch[0].matchAll(/\b(title|aria-label)="([^"]*)"/g)) {
+                            child.setAttribute(attr, val);
+                        }
+                    }
+                }
+            },
+        });
+        elements.set(selector, node);
+        return node;
+    }
+
+    const root = makeNode('root');
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const click = async (selector) => {
+        const target = el(selector);
+        assert.ok(target, `Expected ${selector} to exist`);
+        target.dispatchEvent(new Event('click'));
+        await settle();
+        await settle();
+    };
+    return { root, el, routes, toasts, settle, click };
+}
+
+test('home manual sync button renders tooltip, redirects signed-out user, reloads on success, and reports errors', async (t) => {
+    const initialLibrary = [{ id: 1, title: 'Alpha', categories: { nodes: [] }, unreadCount: 2, libraryChapters: { totalCount: 5 } }];
+    const updatedLibrary = [
+        ...initialLibrary,
+        { id: 2, title: 'Beta', categories: { nodes: [] }, unreadCount: 1, libraryChapters: { totalCount: 3 } },
+    ];
+    let libCalls = 0;
+    let statusResponse = { available: true, isSignedIn: false, lastSyncedAt: '' };
+    let runSyncImpl = async () => ({ ok: true, status: { available: true, isSignedIn: true, lastSyncedAt: new Date().toISOString() } });
+
+    t.mock.method(api, 'getLibrary', async () => {
+        libCalls += 1;
+        return libCalls === 1 ? initialLibrary : updatedLibrary;
+    });
+    t.mock.method(api, 'getCategories', async () => []);
+    t.mock.method(vaultBridge, 'getStatus', async () => ({
+        ok: true,
+        vault: { enabled: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] },
+    }));
+    t.mock.method(syncBridge, 'getStatus', async () => statusResponse);
+    t.mock.method(syncBridge, 'runSync', () => runSyncImpl());
+
+    const s = createHomeStage(t);
+    const cleanup = await renderHomeView(s.root);
+    t.after(cleanup);
+    await s.settle();
+
+    // 1. Button rendered with signed-out tooltip; clicking redirects to #more.
+    assert.ok(s.el('#home-sync-btn'), '#home-sync-btn must render on Home toolbar');
+    assert.equal(s.el('#home-sync-btn').getAttribute('title'), 'Set up Google Drive Sync');
+    await s.click('#home-sync-btn');
+    assert.deepEqual(s.routes, ['#more']);
+    assert.equal(s.toasts.at(-1)?.msg, 'Sign in to Google Drive Sync first.');
+
+    // 2. Signed-in successful sync reloads library, updates grid, and shows success toast.
+    statusResponse = { available: true, isSignedIn: true, lastSyncedAt: new Date().toISOString() };
+    await s.click('#home-sync-btn');
+    assert.equal(libCalls >= 2, true);
+    assert.match(s.el('#home-grid-container').innerHTML, /Beta/);
+    assert.equal(s.toasts.at(-1)?.msg, 'Synced with Google Drive.');
+    assert.equal(s.toasts.at(-1)?.level, 'success');
+    assert.equal(s.el('#home-sync-btn').disabled, false);
+
+    // 3. Failed sync shows error toast and restores button state.
+    runSyncImpl = async () => ({ ok: false, error: 'Drive quota exceeded.' });
+    await s.click('#home-sync-btn');
+    assert.equal(s.toasts.at(-1)?.msg, 'Drive quota exceeded.');
+    assert.equal(s.toasts.at(-1)?.level, 'error');
+    assert.equal(s.el('#home-sync-btn').disabled, false);
+
+    // 4. Busy sync status skips duplicate runSync call.
+    let runSyncCalled = false;
+    runSyncImpl = async () => {
+        runSyncCalled = true;
+        return { ok: true };
+    };
+    statusResponse = { available: true, isSignedIn: true, isBusy: true };
+    await s.click('#home-sync-btn');
+    assert.equal(runSyncCalled, false);
+    assert.equal(s.toasts.at(-1)?.msg, 'Sync already in progress.');
+    assert.equal(s.toasts.at(-1)?.level, 'info');
+});
+
+test('home post-sync reload fails closed when vaultBridge.getStatus rejects', async (t) => {
+    const lib = [
+        { id: 1, title: 'Public', categories: { nodes: [{ id: 1, name: 'General' }] } },
+        { id: 2, title: 'Secret Vault Title', categories: { nodes: [{ id: 9, name: 'Private' }] } },
+    ];
+    let vaultCalls = 0;
+    t.mock.method(api, 'getLibrary', async () => lib);
+    t.mock.method(api, 'getCategories', async () => [
+        { id: 1, name: 'General', order: 1 },
+        { id: 9, name: 'Private', order: 2 },
+    ]);
+    t.mock.method(vaultBridge, 'getStatus', async () => {
+        vaultCalls += 1;
+        if (vaultCalls === 1) {
+            return {
+                ok: true,
+                vault: { enabled: true, isUnlocked: true, hiddenCategoryNames: ['Private'], hiddenMangaKeys: [] },
+            };
+        }
+        throw new Error('vault bridge offline');
+    });
+    t.mock.method(syncBridge, 'getStatus', async () => ({ available: true, isSignedIn: true }));
+    t.mock.method(syncBridge, 'runSync', async () => ({
+        ok: true,
+        status: { available: true, isSignedIn: true, lastSyncedAt: new Date().toISOString() },
+    }));
+
+    const s = createHomeStage(t);
+    const cleanup = await renderHomeView(s.root);
+    t.after(cleanup);
+    await s.settle();
+    assert.match(s.el('#home-grid-container').innerHTML, /Secret Vault Title/);
+
+    await s.click('#home-sync-btn');
+    assert.doesNotMatch(s.el('#home-grid-container').innerHTML, /Secret Vault Title/);
+});
+
+test('manga.js does not render redundant #manga-related button while keeping Similar & Related Works carousel', () => {
+    const mangaJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'manga.js'), 'utf8');
+    assert.doesNotMatch(mangaJs, /id="manga-related"/);
+    assert.doesNotMatch(mangaJs, /\bshowRelated\b/);
+    assert.match(mangaJs, /id="manga-similar-section"/);
+    assert.match(mangaJs, /Similar &amp; Related Works/);
 });
