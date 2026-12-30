@@ -585,7 +585,7 @@ query MangaDetail($id: Int!) {
 
 const RECENT_UPDATES_QUERY = `
 query RecentChapters($first: Int!) {
-    chapters(orderBy: FETCHED_AT, orderByType: DESC, first: $first) {
+    chapters(orderBy: UPLOAD_DATE, orderByType: DESC, first: $first, filter: { inLibrary: { equalTo: true } }) {
         nodes {
             id
             name

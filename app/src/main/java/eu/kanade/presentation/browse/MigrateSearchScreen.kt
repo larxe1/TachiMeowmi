@@ -43,12 +43,14 @@ fun MigrateSearchScreen(
     ) { paddingValues ->
         GlobalSearchContent(
             fromSourceId = fromSourceId,
-            items = state.filteredItems,
+            items = state.items,
             contentPadding = paddingValues,
             getManga = getManga,
             onClickSource = onClickSource,
             onClickItem = onClickItem,
             onLongClickItem = onLongClickItem,
+            onlyShowHasResults = state.onlyShowHasResults,
+            searchQuery = state.searchQuery,
         )
     }
 }

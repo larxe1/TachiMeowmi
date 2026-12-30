@@ -298,6 +298,8 @@ class MangaScreen(
                 onResetToDefault = viewModel::resetToDefaultSettings,
                 scanlatorFilterActive = successState.scanlatorFilterActive,
                 onScanlatorFilterClicked = { showScanlatorsDialog = true },
+                hideDecimalChapters = successState.hideDecimalChapters,
+                onHideDecimalChaptersChanged = viewModel::setHideDecimalChapters,
             )
             MangaViewModel.Dialog.TrackSheet -> {
                 NavigatorAdaptiveSheet(

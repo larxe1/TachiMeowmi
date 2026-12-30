@@ -256,3 +256,50 @@ sealed interface SearchItemResult {
         return !onlyShowHasResults || (this is Success && !this.isEmpty)
     }
 }
+
+@Immutable
+data class GlobalSearchPartition(
+    val matched: List<Pair<Source, SearchItemResult.Success>>,
+    val loadingCount: Int,
+    val totalCount: Int,
+    val errors: List<Pair<Source, SearchItemResult.Error>>,
+    val empty: List<Pair<Source, SearchItemResult.Success>>,
+) {
+    val completedCount: Int
+        get() = (totalCount - loadingCount).coerceAtLeast(0)
+
+    val otherSourcesCount: Int
+        get() = errors.size + empty.size
+
+    val shouldAutoExpandOtherDrawer: Boolean
+        get() = loadingCount == 0 && matched.isEmpty() && otherSourcesCount > 0
+}
+
+fun partitionGlobalSearchItems(items: Map<Source, SearchItemResult>): GlobalSearchPartition {
+    val matched = mutableListOf<Pair<Source, SearchItemResult.Success>>()
+    var loadingCount = 0
+    val errors = mutableListOf<Pair<Source, SearchItemResult.Error>>()
+    val empty = mutableListOf<Pair<Source, SearchItemResult.Success>>()
+
+    items.forEach { (source, result) ->
+        when (result) {
+            SearchItemResult.Loading -> loadingCount++
+            is SearchItemResult.Error -> errors.add(source to result)
+            is SearchItemResult.Success -> {
+                if (result.isEmpty) {
+                    empty.add(source to result)
+                } else {
+                    matched.add(source to result)
+                }
+            }
+        }
+    }
+
+    return GlobalSearchPartition(
+        matched = matched,
+        loadingCount = loadingCount,
+        totalCount = items.size,
+        errors = errors,
+        empty = empty,
+    )
+}

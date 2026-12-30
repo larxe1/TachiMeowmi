@@ -11,6 +11,7 @@ const VALID_CONTENT_FILTERS = new Set(['safe', 'mixed', 'all', 'mature', 'nsfw',
 const THEME_STORAGE_KEY = 'tachimeowmi.theme';
 const READER_PREFS_STORAGE_KEY = 'tachimeowmi.readerPrefs';
 const APP_SETTINGS_STORAGE_KEY = 'tachimeowmi.appSettings';
+const HIDE_DECIMAL_CHAPTERS_STORAGE_KEY = 'tachimeowmi.hideDecimalChapters.v1';
 const SYNOPSES_CACHE_STORAGE_KEY = 'tachimeowmi.synopsesCache';
 const SYNOPSES_CACHE_MAX_ENTRIES = 300;
 
@@ -38,6 +39,7 @@ const DEFAULT_APP_SETTINGS = Object.freeze({
     // True once the language was picked by hand, so a saved 'all' is a decision and not the old default.
     sourceLanguageChosen: false,
     confirmMarkRead: false,
+    updatesHideDecimalChapters: false,
 });
 
 function hasStorage() {
@@ -112,7 +114,23 @@ function normalizeAppSettings(raw) {
         confirmMarkRead: src.confirmMarkRead !== undefined
             ? Boolean(src.confirmMarkRead)
             : DEFAULT_APP_SETTINGS.confirmMarkRead,
+        updatesHideDecimalChapters: src.updatesHideDecimalChapters !== undefined
+            ? Boolean(src.updatesHideDecimalChapters)
+            : DEFAULT_APP_SETTINGS.updatesHideDecimalChapters,
     };
+}
+
+function readHideDecimalChaptersMap() {
+    if (!hasStorage()) return {};
+    try {
+        const raw = localStorage.getItem(HIDE_DECIMAL_CHAPTERS_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        return parsed;
+    } catch {
+        return {};
+    }
 }
 
 function readSynopsesCacheMap() {
@@ -325,6 +343,32 @@ export const store = {
             }
         }
         dispatchSettingsChanged(next);
+        return next;
+    },
+
+    isDecimalChaptersHidden(mangaId) {
+        if (mangaId === null || mangaId === undefined) return false;
+        const key = String(mangaId).trim();
+        if (!key) return false;
+        const map = readHideDecimalChaptersMap();
+        return map[key] === true;
+    },
+
+    setDecimalChaptersHidden(mangaId, hidden) {
+        const next = Boolean(hidden);
+        if (mangaId === null || mangaId === undefined) return next;
+        const key = String(mangaId).trim();
+        if (!key) return next;
+        if (hasStorage()) {
+            try {
+                const map = readHideDecimalChaptersMap();
+                if (next) map[key] = true;
+                else delete map[key];
+                localStorage.setItem(HIDE_DECIMAL_CHAPTERS_STORAGE_KEY, JSON.stringify(map));
+            } catch {
+                // Ignore storage quota or privacy-mode errors.
+            }
+        }
         return next;
     },
 

@@ -200,6 +200,15 @@ export function choiceLabel(choice) {
     return name === '' ? 'Best available' : name;
 }
 
+export function isDecimalChapter(chapter) {
+    const n = Number(chapter?.chapterNumber);
+    if (Number.isFinite(n) && n >= 0) {
+        return Math.abs(n - Math.round(n)) > 1e-6;
+    }
+    const name = String(chapter?.name ?? '').trim();
+    return name.length > 0 && /\b(?:ch(?:apter|\.)?|ep(?:isode|\.)?)\s*\d+\.\d+\b/i.test(name);
+}
+
 /**
  * The choice saved for a title, read from the `meta { key value }` list the engine returns for it.
  * A title with no saved choice folds uploads and lets the app pick the group.

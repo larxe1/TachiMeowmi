@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,7 +56,9 @@ import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -102,6 +105,7 @@ import mihon.icons.materialsymbols.rounded.Public
 import mihon.icons.materialsymbols.rounded.Refresh
 import mihon.icons.materialsymbols.rounded.SelectAll
 import mihon.icons.materialsymbols.roundedfilled.Warning
+import tachiyomi.domain.manga.model.MangaCover
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.FastScrollLazyColumn
 import tachiyomi.presentation.core.components.material.PullRefresh
@@ -244,7 +248,28 @@ fun UpdateScreen(
                             )
                         }
                     } else {
+                        val uiModels = remember(state.items) { state.getUiModel() }
+                        val listState = rememberLazyListState()
+                        val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
+                        val dateJumpEntries = remember(uiModels) {
+                            buildList {
+                                uiModels.forEachIndexed { index, model ->
+                                    if (model is UpdatesUiModel.Header) {
+                                        // +2 for autoUpdaterControlBarItem and updatesDateJumpStripItem
+                                        add(UpdatesDateJumpEntry(header = model, lazyListIndex = index + 2))
+                                    }
+                                }
+                            }
+                        }
+                        val activeHeaderIndex by remember(dateJumpEntries, listState) {
+                            derivedStateOf {
+                                val firstVisible = listState.firstVisibleItemIndex
+                                dateJumpEntries.indexOfLast { it.lazyListIndex <= firstVisible }.coerceAtLeast(0)
+                            }
+                        }
+
                         FastScrollLazyColumn(
+                            state = listState,
                             contentPadding = contentPadding,
                         ) {
                             autoUpdaterControlBarItem(
@@ -259,9 +284,20 @@ fun UpdateScreen(
                                 onOpenFailures = { showFailuresSheet = true },
                             )
 
+                            updatesDateJumpStripItem(
+                                entries = dateJumpEntries,
+                                activeIndex = activeHeaderIndex,
+                                onJumpToDate = { targetIndex ->
+                                    scope.launch {
+                                        listState.animateScrollToItem(targetIndex)
+                                    }
+                                },
+                            )
+
                             updatesUiItems(
-                                uiModels = state.getUiModel(),
+                                uiModels = uiModels,
                                 selectionMode = state.selectionMode,
+                                expandedGroups = expandedGroups,
                                 onUpdateSelected = onUpdateSelected,
                                 onClickCover = onClickCover,
                                 onClickUpdate = onOpenChapter,
@@ -1043,6 +1079,16 @@ private fun UpdatesBottomBar(
 }
 
 sealed interface UpdatesUiModel {
-    data class Header(val date: LocalDate) : UpdatesUiModel
-    data class Item(val item: UpdatesItem) : UpdatesUiModel
+    data class Header(
+        val date: LocalDate,
+        val itemCount: Int,
+    ) : UpdatesUiModel
+
+    data class MangaGroup(
+        val date: LocalDate,
+        val mangaId: Long,
+        val mangaTitle: String,
+        val coverData: MangaCover,
+        val items: List<UpdatesItem>,
+    ) : UpdatesUiModel
 }

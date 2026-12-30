@@ -12,6 +12,7 @@ import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.DecimalChapterFilter
 import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.chapters.MeowmiChapterGroups
 import app.tachimeowmi.chapters.toGroupUpload
@@ -104,6 +105,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -122,6 +124,7 @@ import mihon.domain.source.interactor.UpdateMangaFromRemote
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
+import tachiyomi.core.common.preference.getAndSet
 import tachiyomi.core.common.preference.mapAsCheckboxState
 import tachiyomi.core.common.util.lang.SubscriberGate
 import tachiyomi.core.common.util.lang.pausedWhileUnsubscribed
@@ -335,10 +338,15 @@ class MangaViewModel(
 
     private val chapterGroupChoice = chapterFolder.choiceAsFlow(mangaId).distinctUntilChanged()
 
+    private val hideDecimalChapters = libraryPreferences.hideDecimalChaptersMangaIds
+        .changes()
+        .map { mangaId.toString() in it }
+        .distinctUntilChanged()
+
     private val scanlators = combine(
         getAvailableScanlators.subscribe(mangaId).distinctUntilChanged(),
         getExcludedScanlators.subscribe(mangaId).distinctUntilChanged(),
-        chapterGroupChoice,
+        combine(chapterGroupChoice, hideDecimalChapters, ::Pair),
         ::Triple,
     )
 
@@ -392,11 +400,12 @@ class MangaViewModel(
         combine(dialog, isRefreshingData, isFetchingSynopsis, ::Triple),
     ) {
             (mangaAndChapters, multiSource, historyByChapterId),
-            (availableScanlators, excludedScanlators, groupChoice),
+            (availableScanlators, excludedScanlators, chapterDisplayPrefs),
             (trackingCount, hasLoggedInTrackers),
             (selectedIds, downloads, similarState),
             (dialog, isRefreshingData, isFetchingSynopsis),
         ->
+        val (groupChoice, hideDecimals) = chapterDisplayPrefs
         var chapterUploads = emptyMap<Long, List<ChapterList.Item>>()
         var chapterGroups = emptyList<MeowmiChapterGroups.GroupInfo>()
         var uploadCount = 0
@@ -468,6 +477,7 @@ class MangaViewModel(
             isLoadingSimilarWorks = similarState.second,
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
+            hideDecimalChapters = hideDecimals,
             unifiedWork = multiSource.unifiedWork,
             linkedSources = multiSource.linkedSources,
             unifiedChapters = multiSource.unifiedChapters,
@@ -1075,7 +1085,14 @@ class MangaViewModel(
      */
     fun getNextUnreadChapter(): Chapter? {
         val successState = successState ?: return null
-        return successState.chapters.getNextUnread(successState.manga)
+        val sourceChapters = if (successState.hideDecimalChapters) {
+            successState.chapters.filterNot {
+                DecimalChapterFilter.isDecimalChapter(it.chapter.chapterNumber, it.chapter.name)
+            }
+        } else {
+            successState.chapters
+        }
+        return sourceChapters.getNextUnread(successState.manga)
     }
 
     private fun getUnreadChapters(): List<Chapter> {
@@ -1760,6 +1777,13 @@ class MangaViewModel(
         }
     }
 
+    fun setHideDecimalChapters(enabled: Boolean) {
+        val key = mangaId.toString()
+        libraryPreferences.hideDecimalChaptersMangaIds.getAndSet { current ->
+            if (enabled) current + key else current - key
+        }
+    }
+
     /**
      * Sets the active display mode.
      * @param mode the mode to set.
@@ -1799,6 +1823,8 @@ class MangaViewModel(
 
     fun resetToDefaultSettings() {
         val manga = successState?.manga ?: return
+        val key = mangaId.toString()
+        libraryPreferences.hideDecimalChaptersMangaIds.getAndSet { it - key }
         viewModelScope.launch {
             setMangaDefaultChapterFlags.await(manga)
         }
@@ -1962,6 +1988,7 @@ class MangaViewModel(
             val isLoadingSimilarWorks: Boolean = false,
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
+            val hideDecimalChapters: Boolean = false,
             val unifiedWork: UnifiedWork? = null,
             val linkedSources: List<LinkedSourceUi> = emptyList(),
             val unifiedChapters: List<UnifiedChapter> = emptyList(),
@@ -2007,7 +2034,14 @@ class MangaViewModel(
             }
 
             val nextUnreadChapter by lazy {
-                chapters.getNextUnread(manga)
+                val sourceChapters = if (hideDecimalChapters) {
+                    chapters.filterNot {
+                        DecimalChapterFilter.isDecimalChapter(it.chapter.chapterNumber, it.chapter.name)
+                    }
+                } else {
+                    chapters
+                }
+                sourceChapters.getNextUnread(manga)
             }
 
             val missingChapterCount by lazy {
@@ -2050,7 +2084,7 @@ class MangaViewModel(
                 get() = excludedScanlators.intersect(availableScanlators).isNotEmpty()
 
             val filterActive: Boolean
-                get() = scanlatorFilterActive || manga.chaptersFiltered()
+                get() = scanlatorFilterActive || hideDecimalChapters || manga.chaptersFiltered()
 
             /**
              * Applies the view filters to the list of chapters obtained from the database.
@@ -2079,6 +2113,12 @@ class MangaViewModel(
                         getChapterSort(manga)
                     }
                 return asSequence()
+                    .filterNot { (chapter) ->
+                        hideDecimalChapters && DecimalChapterFilter.isDecimalChapter(
+                            chapter.chapterNumber,
+                            chapter.name,
+                        )
+                    }
                     .filter { (chapter) -> applyFilter(unreadFilter) { !chapter.read } }
                     .filter { (chapter) -> applyFilter(bookmarkedFilter) { chapter.bookmark } }
                     .filter { applyFilter(downloadedFilter) { it.isDownloaded || isLocalManga } }

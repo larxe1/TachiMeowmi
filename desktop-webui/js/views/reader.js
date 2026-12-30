@@ -8,6 +8,7 @@ import {
     SHOW_EVERY_UPLOAD,
     arrangeChapters,
     choiceFromMeta,
+    isDecimalChapter,
     otherUploadsOfSameChapter,
 } from '../chapter-groups.js';
 import { isLinked, mergeLinkedChapters, sourceKey, workFromMeta } from '../linked-sources.js';
@@ -215,7 +216,10 @@ export async function renderReaderView(container, params = {}) {
 
     let destroyed = false;
     let manga = null;
+    let allChaptersAsc = [];
     let chaptersAsc = [];
+    let prev = null;
+    let next = null;
     // Every upload of the title, including the other translation groups' uploads folded out of chaptersAsc.
     let allUploads = [];
     // The translation group chosen for the title, read from the title once it has loaded.
@@ -310,9 +314,10 @@ export async function renderReaderView(container, params = {}) {
             const merged = mergeLinkedChapters(parts, chapterId);
             if (!merged.shown.some((c) => Number(c.id) === chapterId)) return;
 
-            chaptersAsc = [...merged.shown].sort((a, b) => (
+            allChaptersAsc = [...merged.shown].sort((a, b) => (
                 merged.orderById.get(Number(a.id)) - merged.orderById.get(Number(b.id))
             ));
+            applyDecimalChapterFilter();
             linkedCopies = primaryChoice === SHOW_EVERY_UPLOAD
                 ? []
                 : (merged.copiesByShownId.get(chapterId) || []).filter((c) => Number(c.id) !== chapterId);
@@ -771,6 +776,29 @@ export async function renderReaderView(container, params = {}) {
             prev: idx > 0 ? chaptersAsc[idx - 1] : null,
             next: idx >= 0 && idx < chaptersAsc.length - 1 ? chaptersAsc[idx + 1] : null,
         };
+    }
+
+    function updateAdjacentChapters() {
+        const adj = getAdjacentChapters();
+        prev = adj.prev;
+        next = adj.next;
+        const prevBtn = container.querySelector('#reader-prev-ch');
+        if (prevBtn) prevBtn.disabled = !prev;
+        const nextBtn = container.querySelector('#reader-next-ch');
+        if (nextBtn) nextBtn.disabled = !next;
+    }
+
+    function applyDecimalChapterFilter() {
+        const hideDec = !isDriveOnlyMode && store.isDecimalChaptersHidden(mangaId);
+        if (!hideDec) {
+            chaptersAsc = [...allChaptersAsc];
+        } else {
+            const activeId = String(chapterId);
+            chaptersAsc = allChaptersAsc.filter(
+                (ch) => String(ch.id) === activeId || !isDecimalChapter(ch),
+            );
+        }
+        updateAdjacentChapters();
     }
 
     function applyVisualFilters() {
@@ -1309,11 +1337,17 @@ export async function renderReaderView(container, params = {}) {
             });
         } else if (openDrawer === 'chapters') {
             const listDesc = [...chaptersAsc].reverse();
+            const hideDec = !isDriveOnlyMode && store.isDecimalChaptersHidden(mangaId);
             slot.innerHTML = `
               <aside class="reader-drawer" aria-label="Chapters drawer">
                 <div class="reader-drawer-head">
                   <h2>Chapters<span class="browse-count tnum">${listDesc.length}</span></h2>
-                  <button type="button" class="btn-ghost reader-icon-btn" id="drawer-close-btn" aria-label="Close">${CLOSE_ICON}</button>
+                  <div class="reader-drawer-head-actions">
+                    ${!isDriveOnlyMode
+                        ? `<button type="button" class="chip reader-hide-decimals-btn${hideDec ? ' active' : ''}" id="reader-hide-decimals-btn" aria-pressed="${hideDec ? 'true' : 'false'}">Hide decimals</button>`
+                        : ''}
+                    <button type="button" class="btn-ghost reader-icon-btn" id="drawer-close-btn" aria-label="Close">${CLOSE_ICON}</button>
+                  </div>
                 </div>
                 <div class="reader-chapter-list">
                   ${listDesc.map((ch) => {
@@ -1331,6 +1365,12 @@ export async function renderReaderView(container, params = {}) {
                 </div>
               </aside>`;
             slot.querySelector('.reader-chapter-row.active')?.scrollIntoView?.({ block: 'center' });
+            slot.querySelector('#reader-hide-decimals-btn')?.addEventListener('click', () => {
+                const nextHidden = !store.isDecimalChaptersHidden(mangaId);
+                store.setDecimalChaptersHidden(mangaId, nextHidden);
+                applyDecimalChapterFilter();
+                renderDrawer();
+            });
             slot.querySelector('#drawer-close-btn')?.addEventListener('click', () => { openDrawer = null; renderDrawer(); });
             slot.querySelectorAll('[data-jump-chapter]').forEach((btn) => {
                 btn.addEventListener('click', () => {
@@ -1435,7 +1475,8 @@ export async function renderReaderView(container, params = {}) {
                 isRead: false,
                 isDownloaded: false,
             };
-            chaptersAsc = siblingsSorted.length > 0 ? siblingsSorted : [currentChapter];
+            allChaptersAsc = siblingsSorted.length > 0 ? siblingsSorted : [currentChapter];
+            applyDecimalChapterFilter();
             manga = {
                 title: String(dRes.folderName || dRes.parentFolderName || libRes?.folderName || 'Google Drive Library'),
             };
@@ -1455,7 +1496,8 @@ export async function renderReaderView(container, params = {}) {
             const groupChoice = titleGroupChoice === BEST_AVAILABLE
                 ? String(opened?.scanlator || '').trim()
                 : titleGroupChoice;
-            chaptersAsc = arrangeChapters(allUploads, groupChoice, chapterId).shown;
+            allChaptersAsc = arrangeChapters(allUploads, groupChoice, chapterId).shown;
+            applyDecimalChapterFilter();
             currentChapter = opened;
             await loadLinkedTitle(groupChoice);
             if (stale()) return () => {};
@@ -1485,7 +1527,7 @@ export async function renderReaderView(container, params = {}) {
         return () => { destroyed = true; };
     }
 
-    const { prev, next } = getAdjacentChapters();
+    updateAdjacentChapters();
     const mangaTitle = store.escapeHtml(manga?.title || 'Reader');
     const chapterTitle = store.escapeHtml(currentChapter?.name || (currentChapter?.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(currentChapter.chapterNumber)}` : 'Chapter'));
     const pillMeta = getSourcePillMeta(pageSource);

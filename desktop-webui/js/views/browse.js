@@ -91,6 +91,196 @@ function renderSourceMangaCard(manga) {
       </a>`;
 }
 
+function formatDisambiguatedLangTag(code) {
+    const raw = String(code || '').trim();
+    const lower = raw.toLowerCase();
+    if (!raw || lower === 'other') return '';
+    if (lower === 'all') return 'MULTI';
+    if (lower === 'localsourcelang') return 'LOCAL';
+    return raw.replace('_', '-').toUpperCase();
+}
+
+/**
+ * Computes source display names, appending ` (LANG)` only when multiple searched sources
+ * share the same base name (case-insensitive).
+ */
+export function buildDisambiguatedSourceNames(items, { preferDisplayName = false } = {}) {
+    const list = Array.isArray(items) ? items : [];
+    const baseEntries = list.map((item) => {
+        const src = item?.source ?? item ?? {};
+        const id = String(src.id ?? '');
+        const baseName = String(
+            preferDisplayName
+                ? (src.displayName || src.name || 'Source')
+                : (src.name || src.displayName || 'Source'),
+        ).trim() || 'Source';
+        return { id, baseName, lang: src.lang };
+    });
+
+    const nameCounts = new Map();
+    for (const entry of baseEntries) {
+        const key = entry.baseName.toLowerCase();
+        nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+    }
+
+    const result = new Map();
+    for (const entry of baseEntries) {
+        const count = nameCounts.get(entry.baseName.toLowerCase()) || 0;
+        if (count > 1) {
+            const tag = formatDisambiguatedLangTag(entry.lang);
+            result.set(entry.id, tag ? `${entry.baseName} (${tag})` : entry.baseName);
+        } else {
+            result.set(entry.id, entry.baseName);
+        }
+    }
+    return result;
+}
+
+/**
+ * Partitions per-source search results into { matched, loading, errors, empty }.
+ * Preserves source order inside each bucket.
+ */
+export function partitionSearchResults(results, getVisibleMangas = null) {
+    const matched = [];
+    const loading = [];
+    const errors = [];
+    const empty = [];
+    const list = Array.isArray(results) ? results : [];
+    for (const entry of list) {
+        if (!entry) continue;
+        if (entry.status === 'loading') {
+            loading.push(entry);
+            continue;
+        }
+        if (entry.status === 'error') {
+            errors.push(entry);
+            continue;
+        }
+        const rawMangas = Array.isArray(entry.mangas) ? entry.mangas : [];
+        const visibleMangas = typeof getVisibleMangas === 'function'
+            ? getVisibleMangas(rawMangas)
+            : rawMangas;
+        if (visibleMangas.length > 0) {
+            matched.push({ ...entry, visibleMangas });
+        } else {
+            empty.push(entry);
+        }
+    }
+    return { matched, loading, errors, empty };
+}
+
+/**
+ * Formats the collapsible bottom drawer toggle label for non-matching search sources.
+ */
+export function formatOtherSourcesSummary(errorCount, emptyCount) {
+    const errs = Math.max(0, Math.trunc(Number(errorCount) || 0));
+    const empties = Math.max(0, Math.trunc(Number(emptyCount) || 0));
+    const total = errs + empties;
+    const head = `${total} other ${total === 1 ? 'source' : 'sources'}`;
+    const parts = [];
+    if (errs > 0) parts.push(`${errs} ${errs === 1 ? 'error' : 'errors'}`);
+    if (empties > 0) parts.push(`${empties} no match`);
+    return parts.length > 0 ? `${head} · ${parts.join(', ')}` : head;
+}
+
+/**
+ * Resolves whether the "other sources" drawer should render expanded.
+ * Explicit user toggle (boolean) wins; null defaults closed and auto-opens only
+ * once search finishes with zero matches and at least one other source.
+ */
+export function resolveOtherDrawerOpen(explicitState, { isSearching = false, matchedCount = 0, otherCount = 0 } = {}) {
+    if (otherCount <= 0) return false;
+    if (typeof explicitState === 'boolean') return explicitState;
+    return !isSearching && matchedCount === 0;
+}
+
+function renderSearchResultsMarkup({
+    results,
+    isSearching,
+    otherDrawerOpen,
+    getVisibleMangas,
+    preferDisplayName = false,
+    renderMatchBlock,
+}) {
+    if (!Array.isArray(results) || results.length === 0) return '';
+    const { matched, loading, errors, empty } = partitionSearchResults(results, getVisibleMangas);
+    const nameMap = buildDisambiguatedSourceNames(results, { preferDisplayName });
+    const parts = [];
+
+    for (const entry of matched) {
+        const sid = String(entry.source?.id ?? '');
+        const fallbackName = preferDisplayName
+            ? (entry.source?.displayName || entry.source?.name || 'Source')
+            : (entry.source?.name || entry.source?.displayName || 'Source');
+        parts.push(renderMatchBlock(entry, nameMap.get(sid) || fallbackName));
+    }
+
+    if (loading.length > 0) {
+        const total = results.length;
+        const done = total - loading.length;
+        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+        const barPct = total > 0 ? Math.max(4, pct) : 0;
+        parts.push(`
+          <div class="browse-search-progress" role="status" aria-live="polite">
+            <div class="browse-search-progress-line">
+              <span>Searching ${done} of ${total} ${total === 1 ? 'source' : 'sources'}…</span>
+            </div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+              <div class="progress-bar-fill" style="width:${barPct}%;"></div>
+            </div>
+          </div>`);
+    }
+
+    const otherCount = errors.length + empty.length;
+    if (otherCount > 0) {
+        const isOpen = resolveOtherDrawerOpen(otherDrawerOpen, {
+            isSearching,
+            matchedCount: matched.length,
+            otherCount,
+        });
+        const summaryText = formatOtherSourcesSummary(errors.length, empty.length);
+        const renderDrawerRow = (entry, isError) => {
+            const sid = String(entry.source?.id ?? '');
+            const fallbackName = preferDisplayName
+                ? (entry.source?.displayName || entry.source?.name || 'Source')
+                : (entry.source?.name || entry.source?.displayName || 'Source');
+            const label = store.escapeHtml(nameMap.get(sid) || fallbackName);
+            const detail = isError
+                ? `<span class="browse-other-source-detail">${store.escapeHtml(entry.error || 'Failed to load from source.')}</span>`
+                : '';
+            return `
+              <button type="button" class="browse-other-source-row${isError ? ' is-error' : ''}" data-open-source="${store.escapeHtml(sid)}">
+                <span class="browse-other-source-name">${label}</span>
+                ${detail}
+                <span class="browse-row-chevron">${CHEVRON_ICON}</span>
+              </button>`;
+        };
+        const errorRows = errors.map((entry) => renderDrawerRow(entry, true)).join('');
+        const emptyRows = empty.map((entry) => renderDrawerRow(entry, false)).join('');
+        parts.push(`
+          <div class="browse-other-sources-drawer${isOpen ? ' is-open' : ''}">
+            <button type="button" class="browse-other-sources-toggle" data-toggle-other-drawer aria-expanded="${isOpen ? 'true' : 'false'}">
+              <span class="browse-other-sources-summary tnum">${store.escapeHtml(summaryText)}</span>
+              <span class="browse-other-sources-chevron">${CHEVRON_ICON}</span>
+            </button>
+            <div class="browse-other-sources-panel"${isOpen ? '' : ' hidden'}>
+              ${errors.length > 0 ? `
+                <div class="browse-other-sources-group">
+                  <div class="browse-other-sources-group-label is-error">Errors</div>
+                  ${errorRows}
+                </div>` : ''}
+              ${empty.length > 0 ? `
+                <div class="browse-other-sources-group">
+                  <div class="browse-other-sources-group-label">No matches</div>
+                  ${emptyRows}
+                </div>` : ''}
+            </div>
+          </div>`);
+    }
+
+    return parts.join('');
+}
+
 export async function renderBrowseView(container, params = {}) {
     let destroyed = false;
     let activeTab = ['extensions', 'migrate', 'sources', 'discover'].includes(params?.tab)
@@ -182,6 +372,7 @@ export async function renderBrowseView(container, params = {}) {
             if (migrateManga && isMangaHiddenByVault(migrateManga, vaultState)) {
                 migrateManga = null;
                 migrateResults = [];
+                migrateOtherDrawerOpen = null;
             }
             if (activeTab === 'sources') {
                 void renderSourcesTab();
@@ -211,8 +402,10 @@ export async function renderBrowseView(container, params = {}) {
     let globalSearchQuery = '';
     let globalResults = [];
     let globalSearching = false;
+    let globalOtherDrawerOpen = null;
     // Counts searches, so an answer that arrives late is dropped once a newer search has started.
     let globalSearchSeq = 0;
+    const boundSearchContainers = new WeakSet();
 
     // Extensions tab state
     const initialSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
@@ -269,6 +462,7 @@ export async function renderBrowseView(container, params = {}) {
             globalSearching = false;
             globalSearchQuery = '';
             globalResults = [];
+            globalOtherDrawerOpen = null;
             void renderSourcesTab();
         }
     }
@@ -279,6 +473,46 @@ export async function renderBrowseView(container, params = {}) {
     let migrateQuery = '';
     let migrateResults = [];
     let migrateSearching = false;
+    let migrateOtherDrawerOpen = null;
+    let migrateSearchSeq = 0;
+
+    function openSourceById(id) {
+        const found = sources.find((s) => String(s.id) === String(id));
+        if (!found) return;
+        selectedSource = found;
+        sourceMode = 'POPULAR';
+        sourceQuery = '';
+        sourcePage = 1;
+        sourceItems = [];
+        sourceHasNext = false;
+        if (activeTab !== 'sources') {
+            activeTab = 'sources';
+            setActiveTabUI();
+        }
+        void loadSourcePage(true);
+    }
+
+    function bindSearchResultsDelegation(el, { getIsOpen, setOpen, repaint }) {
+        if (!el || boundSearchContainers.has(el)) return;
+        boundSearchContainers.add(el);
+        el.addEventListener('click', (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
+            const toggleBtn = target.closest('[data-toggle-other-drawer]');
+            if (toggleBtn) {
+                setOpen(!getIsOpen());
+                repaint();
+                return;
+            }
+            const srcBtn = target.closest('[data-open-source]');
+            if (srcBtn) {
+                const id = srcBtn.dataset?.openSource ?? srcBtn.getAttribute?.('data-open-source');
+                if (id !== undefined && id !== null && id !== '') {
+                    openSourceById(id);
+                }
+            }
+        });
+    }
 
     function getSubContainer() {
         return container.querySelector('#browse-tab-body');
@@ -441,6 +675,7 @@ export async function renderBrowseView(container, params = {}) {
             globalSearching = false;
             globalSearchQuery = '';
             globalResults = [];
+            globalOtherDrawerOpen = null;
             renderSourcesTab();
         });
 
@@ -449,18 +684,22 @@ export async function renderBrowseView(container, params = {}) {
             void runGlobalSearch(body.querySelector('#global-search-input')?.value || '');
         });
 
+        bindSearchResultsDelegation(body.querySelector('#global-search-results'), {
+            getIsOpen: () => {
+                const part = partitionSearchResults(globalResults, filterVisibleSourceMangas);
+                return resolveOtherDrawerOpen(globalOtherDrawerOpen, {
+                    isSearching: globalSearching,
+                    matchedCount: part.matched.length,
+                    otherCount: part.errors.length + part.empty.length,
+                });
+            },
+            setOpen: (next) => { globalOtherDrawerOpen = Boolean(next); },
+            repaint: paintGlobalSearch,
+        });
+
         body.querySelectorAll('[data-open-source]').forEach((row) => {
             row.addEventListener('click', () => {
-                const id = row.dataset.openSource;
-                const found = sources.find((s) => String(s.id) === String(id));
-                if (!found) return;
-                selectedSource = found;
-                sourceMode = 'POPULAR';
-                sourceQuery = '';
-                sourcePage = 1;
-                sourceItems = [];
-                sourceHasNext = false;
-                loadSourcePage(true);
+                openSourceById(row.dataset.openSource);
             });
         });
     }
@@ -486,6 +725,7 @@ export async function renderBrowseView(container, params = {}) {
         const seq = ++globalSearchSeq;
         globalSearchQuery = qVal;
         globalSearching = true;
+        globalOtherDrawerOpen = null;
         globalResults = targets.map((s) => ({ source: s, status: 'loading', mangas: [], error: null }));
         paintGlobalSearch();
 
@@ -508,25 +748,18 @@ export async function renderBrowseView(container, params = {}) {
     }
 
     function renderGlobalResultsHtml() {
-        if (!globalResults.length) return '';
-        return globalResults.map((entry) => {
-            const name = store.escapeHtml(entry.source.name || entry.source.displayName || 'Source');
-            if (entry.status === 'loading') {
-                return `<div class="browse-result-line">${name} · Searching...</div>`;
-            }
-            if (entry.status === 'error') {
-                return `<div class="browse-result-line is-error">${name} · ${store.escapeHtml(entry.error)}</div>`;
-            }
-            const visibleMangas = entry.mangas.length ? filterVisibleSourceMangas(entry.mangas) : [];
-            if (!visibleMangas.length) {
-                return `<div class="browse-result-line">${name} · No matches</div>`;
-            }
-            return `
+        return renderSearchResultsMarkup({
+            results: globalResults,
+            isSearching: globalSearching,
+            otherDrawerOpen: globalOtherDrawerOpen,
+            getVisibleMangas: filterVisibleSourceMangas,
+            preferDisplayName: false,
+            renderMatchBlock: (entry, displayName) => `
               <div class="browse-result-block">
-                <div class="browse-result-title">${name} <span class="tnum">${visibleMangas.length}</span></div>
-                <div class="manga-grid">${visibleMangas.map(renderSourceMangaCard).join('')}</div>
-              </div>`;
-        }).join('');
+                <div class="browse-result-title">${store.escapeHtml(displayName)} <span class="tnum">${entry.visibleMangas.length}</span></div>
+                <div class="manga-grid">${entry.visibleMangas.map(renderSourceMangaCard).join('')}</div>
+              </div>`,
+        });
     }
 
     async function loadSourcePage(reset) {
@@ -948,6 +1181,9 @@ export async function renderBrowseView(container, params = {}) {
             migrateSourceId = e.target.value;
             migrateManga = null;
             migrateResults = [];
+            migrateOtherDrawerOpen = null;
+            migrateSearchSeq += 1;
+            migrateSearching = false;
             renderMigrateTab();
         });
 
@@ -959,6 +1195,7 @@ export async function renderBrowseView(container, params = {}) {
                 migrateManga = found;
                 migrateQuery = found.title || '';
                 migrateResults = [];
+                migrateOtherDrawerOpen = null;
                 renderMigrateTab();
                 runMigrateSearch();
             });
@@ -969,29 +1206,47 @@ export async function renderBrowseView(container, params = {}) {
             migrateQuery = body.querySelector('#migrate-query-input')?.value.trim() || '';
             runMigrateSearch();
         });
+
+        bindSearchResultsDelegation(body.querySelector('#migrate-results'), {
+            getIsOpen: () => {
+                const part = partitionSearchResults(migrateResults, filterVisibleSourceMangas);
+                return resolveOtherDrawerOpen(migrateOtherDrawerOpen, {
+                    isSearching: migrateSearching,
+                    matchedCount: part.matched.length,
+                    otherCount: part.errors.length + part.empty.length,
+                });
+            },
+            setOpen: (next) => { migrateOtherDrawerOpen = Boolean(next); },
+            repaint: paintMigrateSearch,
+        });
+    }
+
+    function paintMigrateSearch() {
+        if (destroyed || activeTab !== 'migrate') return;
+        const cur = container.querySelector('#migrate-results');
+        if (cur) cur.innerHTML = renderMigrateResultsHtml();
+        const btn = container.querySelector('#migrate-search-form button[type="submit"]');
+        if (btn) {
+            btn.disabled = migrateSearching;
+            btn.textContent = migrateSearching ? 'Searching...' : 'Search Sources';
+        }
     }
 
     function renderMigrateResultsHtml() {
         if (!migrateResults.length) {
             return `<div style="font-size:13px;color:var(--ink-muted);">Results from other installed sources will appear here.</div>`;
         }
-        return migrateResults.map((entry) => {
-            const name = store.escapeHtml(entry.source.displayName || entry.source.name || 'Source');
-            if (entry.status === 'loading') {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · Searching...</div>`;
-            }
-            if (entry.status === 'error') {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--error);">${name} · ${store.escapeHtml(entry.error)}</div>`;
-            }
-            const visibleMatches = filterVisibleSourceMangas(entry.mangas);
-            if (!visibleMatches.length) {
-                return `<div style="padding:10px 0;border-top:1px solid var(--outline-variant);font-size:13px;color:var(--ink-muted);">${name} · No match</div>`;
-            }
-            return `
-              <div style="padding:12px 0;border-top:1px solid var(--outline-variant);">
-                <div style="font-size:13px;font-weight:600;margin-bottom:8px;">${name}</div>
+        return renderSearchResultsMarkup({
+            results: migrateResults,
+            isSearching: migrateSearching,
+            otherDrawerOpen: migrateOtherDrawerOpen,
+            getVisibleMangas: filterVisibleSourceMangas,
+            preferDisplayName: true,
+            renderMatchBlock: (entry, displayName) => `
+              <div class="browse-result-block">
+                <div class="browse-result-title">${store.escapeHtml(displayName)} <span class="tnum">${entry.visibleMangas.length}</span></div>
                 <div style="display:flex;flex-direction:column;gap:8px;">
-                  ${visibleMatches.slice(0, 4).map((m) => {
+                  ${entry.visibleMangas.slice(0, 4).map((m) => {
                       const cover = resolveAssetUrl(m.thumbnailUrl);
                       return `
                         <div style="display:flex;align-items:center;gap:10px;">
@@ -1003,8 +1258,8 @@ export async function renderBrowseView(container, params = {}) {
                         </div>`;
                   }).join('')}
                 </div>
-              </div>`;
-        }).join('');
+              </div>`,
+        });
     }
 
     async function runMigrateSearch() {
@@ -1014,29 +1269,27 @@ export async function renderBrowseView(container, params = {}) {
             store.showToast('Install another source to search alternatives.', 'info');
             return;
         }
+        const seq = ++migrateSearchSeq;
         migrateSearching = true;
+        migrateOtherDrawerOpen = null;
         migrateResults = targets.map((s) => ({ source: s, status: 'loading', mangas: [], error: null }));
-        const box = container.querySelector('#migrate-results');
-        if (box) box.innerHTML = renderMigrateResultsHtml();
+        paintMigrateSearch();
 
         await Promise.allSettled(targets.map(async (s, i) => {
+            let entry;
             try {
                 const res = await api.fetchSourceManga(String(s.id), 'SEARCH', 1, migrateQuery.trim());
-                if (destroyed) return;
-                migrateResults[i] = { source: s, status: 'done', mangas: res?.mangas || [], error: null };
+                entry = { source: s, status: 'done', mangas: res?.mangas || [], error: null };
             } catch (err) {
-                if (destroyed) return;
-                migrateResults[i] = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
+                entry = { source: s, status: 'error', mangas: [], error: formatSourceError(err) };
             }
-            const cur = container.querySelector('#migrate-results');
-            if (cur && activeTab === 'migrate') cur.innerHTML = renderMigrateResultsHtml();
+            if (destroyed || seq !== migrateSearchSeq) return;
+            migrateResults[i] = entry;
+            paintMigrateSearch();
         }));
+        if (destroyed || seq !== migrateSearchSeq) return;
         migrateSearching = false;
-        const btn = container.querySelector('#migrate-search-form button[type="submit"]');
-        if (btn) {
-            btn.disabled = false;
-            btn.textContent = 'Search Sources';
-        }
+        paintMigrateSearch();
     }
 
     // Main Shell

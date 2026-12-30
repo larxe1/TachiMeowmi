@@ -14,6 +14,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,6 +56,8 @@ fun ChapterSettingsDialog(
     onDisplayModeChanged: (Long) -> Unit,
     onSetAsDefault: (applyToExistingManga: Boolean) -> Unit,
     onResetToDefault: () -> Unit,
+    hideDecimalChapters: Boolean = false,
+    onHideDecimalChaptersChanged: ((Boolean) -> Unit)? = null,
 ) {
     var showSetAsDefaultDialog by rememberSaveable { mutableStateOf(false) }
     if (showSetAsDefaultDialog) {
@@ -108,6 +111,8 @@ fun ChapterSettingsDialog(
                         onBookmarkedFilterChanged = onBookmarkedFilterChanged,
                         scanlatorFilterActive = scanlatorFilterActive,
                         onScanlatorFilterClicked = onScanlatorFilterClicked,
+                        hideDecimalChapters = hideDecimalChapters,
+                        onHideDecimalChaptersChanged = onHideDecimalChaptersChanged,
                     )
                 }
                 1 -> {
@@ -138,6 +143,8 @@ private fun ColumnScope.FilterPage(
     onBookmarkedFilterChanged: (TriState) -> Unit,
     scanlatorFilterActive: Boolean,
     onScanlatorFilterClicked: (() -> Unit),
+    hideDecimalChapters: Boolean = false,
+    onHideDecimalChaptersChanged: ((Boolean) -> Unit)? = null,
 ) {
     TriStateItem(
         label = stringResource(MR.strings.label_downloaded),
@@ -158,6 +165,26 @@ private fun ColumnScope.FilterPage(
         active = scanlatorFilterActive,
         onClick = onScanlatorFilterClicked,
     )
+    if (onHideDecimalChaptersChanged != null) {
+        Row(
+            modifier = Modifier
+                .clickable { onHideDecimalChaptersChanged(!hideDecimalChapters) }
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(MR.strings.action_filter_decimal_chapters),
+                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Switch(
+                checked = hideDecimalChapters,
+                onCheckedChange = onHideDecimalChaptersChanged,
+            )
+        }
+    }
 }
 
 @Composable

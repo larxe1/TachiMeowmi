@@ -16,4 +16,9 @@ data class UpdatesWithRelations(
     val sourceId: Long,
     val dateFetch: Instant,
     val coverData: MangaCover,
-)
+    val dateUpload: Instant? = null,
+    val chapterNumber: Double = -1.0,
+) {
+    val effectiveDate: Instant
+        get() = dateUpload?.takeIf { it.toEpochMilliseconds() > 0L } ?: dateFetch
+}

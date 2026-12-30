@@ -40,6 +40,11 @@ class UpdatesPreferences(
         false,
     )
 
+    val filterDecimalChapters: Preference<Boolean> = preferenceStore.getBoolean(
+        "pref_filter_updates_hide_decimal_chapters",
+        false,
+    )
+
     val filterIncludedCategories: Preference<List<Long>> = preferenceStore.getLongArray(
         "pref_filter_updates_included_categories",
         emptyList(),

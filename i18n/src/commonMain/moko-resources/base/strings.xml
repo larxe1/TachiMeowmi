@@ -1353,4 +1353,21 @@
     <string name="meowmi_similar_works_no_synopsis">No synopsis available.</string>
     <string name="meowmi_similar_works_close">Close</string>
     <string name="meowmi_similar_works_loading">Finding similar works&#8230;</string>
+
+    <string name="global_search_searching_progress">Searching %1$d of %2$d sources…</string>
+    <string name="global_search_other_sources_summary">%1$d other sources</string>
+    <string name="global_search_other_sources_summary_one">1 other source</string>
+    <string name="global_search_errors_count">%1$d errors</string>
+    <string name="global_search_errors_count_one">1 error</string>
+    <string name="global_search_no_match_count">%1$d no match</string>
+    <string name="global_search_errors_section">Errors</string>
+    <string name="global_search_no_matches_section">No matches</string>
+
+    <string name="updates_show_more_chapters">Show %1$d more chapters</string>
+    <string name="updates_show_more_chapters_one">Show 1 more chapter</string>
+    <string name="updates_show_less_chapters">Show less</string>
+    <string name="updates_today_date">Today · %1$s</string>
+    <string name="updates_yesterday_date">Yesterday · %1$s</string>
+
+    <string name="action_filter_decimal_chapters">Hide decimal chapters</string>
 </resources>

@@ -119,6 +119,30 @@ private fun ColumnScope.FilterSheet(
             onCheckedChange = { toggleScanlatorFilter() },
         )
     }
+
+    val filterDecimalChapters by viewModel.updatesPreferences.filterDecimalChapters.collectAsState()
+
+    fun toggleDecimalChaptersFilter() = viewModel.updatesPreferences.filterDecimalChapters.getAndSet { !it }
+
+    Row(
+        modifier = Modifier
+            .clickable { toggleDecimalChaptersFilter() }
+            .fillMaxWidth()
+            .padding(horizontal = SettingsItemsPaddings.Horizontal),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = stringResource(MR.strings.action_filter_decimal_chapters),
+            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+
+        Switch(
+            checked = filterDecimalChapters,
+            onCheckedChange = { toggleDecimalChaptersFilter() },
+        )
+    }
 }
 
 @Composable

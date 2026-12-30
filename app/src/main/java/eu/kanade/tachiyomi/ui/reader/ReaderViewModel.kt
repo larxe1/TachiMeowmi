@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
+import app.tachimeowmi.chapters.DecimalChapterFilter
 import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiMultiSourceRepository
 import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
@@ -261,10 +262,13 @@ class ReaderViewModel(
         // never another group's upload of the one just read
         val chapters = foldGroupUploads(allChapters, selectedChapter)
 
+        val hideDecimalChapters = manga.id.toString() in libraryPreferences.hideDecimalChaptersMangaIds.get()
         val chaptersForReader = when {
-            (readerPreferences.skipRead.get() || readerPreferences.skipFiltered.get()) -> {
+            (readerPreferences.skipRead.get() || readerPreferences.skipFiltered.get() || hideDecimalChapters) -> {
                 val filteredChapters = chapters.filterNot {
                     when {
+                        hideDecimalChapters &&
+                            DecimalChapterFilter.isDecimalChapter(it.chapterNumber, it.name) -> true
                         readerPreferences.skipRead.get() && it.read -> true
                         readerPreferences.skipFiltered.get() -> {
                             (manga.unreadFilterRaw == Manga.CHAPTER_SHOW_READ && !it.read) ||

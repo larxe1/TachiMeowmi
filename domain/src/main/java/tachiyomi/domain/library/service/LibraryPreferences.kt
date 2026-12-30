@@ -206,6 +206,11 @@ class LibraryPreferences(
         "pref_hide_missing_chapter_indicators",
         false,
     )
+
+    val hideDecimalChaptersMangaIds: Preference<Set<String>> = preferenceStore.getStringSet(
+        "pref_hide_decimal_chapters_manga_ids",
+        emptySet(),
+    )
     // endregion
 
     // region Swipe Actions

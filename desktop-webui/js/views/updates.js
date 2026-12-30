@@ -1,4 +1,5 @@
 import { api, isMangaHiddenByVault, resolveAssetUrl, vaultBridge } from '../graphql.js';
+import { isDecimalChapter } from '../chapter-groups.js';
 import { store } from '../state.js';
 
 const DOWNLOAD_ICON = `
@@ -19,33 +20,111 @@ const REFRESH_ICON = `
   <path d="M16 4v3.5h-3.5"/>
 </svg>`;
 
-function toEpochMs(value) {
+export const MAX_VISIBLE_CHAPTERS_PER_CARD = 3;
+
+export function toEpochMs(value) {
     if (!value) return 0;
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return 0;
     return n < 1e12 ? n * 1000 : n;
 }
 
-function getDayLabel(epochMs) {
-    if (!epochMs) return 'Earlier';
-    const d = new Date(epochMs);
-    const now = new Date();
+export function getChapterUpdateMs(ch) {
+    return toEpochMs(ch?.uploadDate) || toEpochMs(ch?.fetchedAt);
+}
+
+export function getCalendarDayInfo(epochMs, nowMs = Date.now()) {
+    const ms = toEpochMs(epochMs);
+    if (!ms) {
+        return { key: 'earlier', label: 'Earlier', shortLabel: 'Earlier' };
+    }
+    const d = new Date(ms);
+    const now = new Date(nowMs);
+    const yyyy = String(d.getFullYear());
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const key = `${yyyy}-${mm}-${dd}`;
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const startOfDate = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
     const diffDays = Math.round((startOfToday - startOfDate) / 86400000);
-    if (diffDays <= 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
-    return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+    const diffYear = d.getFullYear() !== now.getFullYear();
+    const monthDay = d.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: diffYear ? 'numeric' : undefined,
+    });
+    if (diffDays <= 0) {
+        return { key, label: `Today · ${monthDay}`, shortLabel: `Today · ${monthDay}` };
+    }
+    if (diffDays === 1) {
+        return { key, label: `Yesterday · ${monthDay}`, shortLabel: monthDay };
+    }
+    const fullDay = d.toLocaleDateString('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: diffYear ? 'numeric' : undefined,
+    });
+    return { key, label: fullDay, shortLabel: monthDay };
+}
+
+export function compareUpdateChapters(a, b) {
+    const msDiff = getChapterUpdateMs(b) - getChapterUpdateMs(a);
+    if (msDiff !== 0) return msDiff;
+    const numA = Number(a?.chapterNumber);
+    const numB = Number(b?.chapterNumber);
+    const hasA = Number.isFinite(numA);
+    const hasB = Number.isFinite(numB);
+    if (hasA && hasB && numB !== numA) return numB - numA;
+    if (hasB !== hasA) return hasB ? 1 : -1;
+    const orderA = Number(a?.sourceOrder);
+    const orderB = Number(b?.sourceOrder);
+    return (Number.isFinite(orderB) ? orderB : 0) - (Number.isFinite(orderA) ? orderA : 0);
+}
+
+export function groupUpdatesByDayAndManga(chapters, nowMs = Date.now()) {
+    const sorted = (Array.isArray(chapters) ? chapters.filter(Boolean) : []).slice().sort(compareUpdateChapters);
+    const dayMap = new Map();
+    for (const ch of sorted) {
+        const dayInfo = getCalendarDayInfo(getChapterUpdateMs(ch), nowMs);
+        let dayGroup = dayMap.get(dayInfo.key);
+        if (!dayGroup) {
+            dayGroup = {
+                ...dayInfo,
+                chapterCount: 0,
+                mangaMap: new Map(),
+            };
+            dayMap.set(dayInfo.key, dayGroup);
+        }
+        dayGroup.chapterCount += 1;
+        const manga = ch.manga || {};
+        const mangaId = String(manga.id ?? 'unknown');
+        let mangaGroup = dayGroup.mangaMap.get(mangaId);
+        if (!mangaGroup) {
+            mangaGroup = { mangaId, manga, chapters: [] };
+            dayGroup.mangaMap.set(mangaId, mangaGroup);
+        }
+        mangaGroup.chapters.push(ch);
+    }
+    return Array.from(dayMap.values()).map(({ key, label, shortLabel, chapterCount, mangaMap }) => ({
+        key,
+        label,
+        shortLabel,
+        chapterCount,
+        mangaGroups: Array.from(mangaMap.values()),
+    }));
 }
 
 function groupByDay(items, getTs) {
     const groups = new Map();
     for (const item of items) {
-        const label = getDayLabel(getTs(item));
-        if (!groups.has(label)) groups.set(label, []);
-        groups.get(label).push(item);
+        const dayInfo = getCalendarDayInfo(getTs(item));
+        if (!groups.has(dayInfo.key)) {
+            groups.set(dayInfo.key, { ...dayInfo, items: [] });
+        }
+        groups.get(dayInfo.key).items.push(item);
     }
-    return Array.from(groups.entries());
+    return Array.from(groups.values());
 }
 
 export async function renderUpdatesView(container) {
@@ -56,6 +135,8 @@ export async function renderUpdatesView(container) {
     let rawLibrary = [];
     let updates = [];
     let historyItems = [];
+    const expandedMangaGroups = new Set();
+    const boundBodies = new WeakSet();
     let vaultState = {
         enabled: false,
         hasPin: false,
@@ -74,6 +155,9 @@ export async function renderUpdatesView(container) {
             }
         }
 
+        const hideAllDecimals = Boolean(
+            typeof store.getAppSettings === 'function' && store.getAppSettings()?.updatesHideDecimalChapters,
+        );
         updates = rawUpdates
             .filter((ch) => {
                 if (!ch) return false;
@@ -81,9 +165,12 @@ export async function renderUpdatesView(container) {
                 if (ch.manga && isMangaHiddenByVault(ch.manga, vaultState)) return false;
                 const full = ch.manga?.id !== undefined ? libById.get(String(ch.manga.id)) : null;
                 if (full && isMangaHiddenByVault(full, vaultState)) return false;
+                if (isDecimalChapter(ch)) {
+                    if (hideAllDecimals || store.isDecimalChaptersHidden(ch.manga?.id)) return false;
+                }
                 return true;
             })
-            .sort((a, b) => toEpochMs(b.fetchedAt || b.uploadDate) - toEpochMs(a.fetchedAt || a.uploadDate));
+            .sort(compareUpdateChapters);
 
         historyItems = rawLibrary
             .filter((m) => (
@@ -213,46 +300,88 @@ export async function renderUpdatesView(container) {
     function renderDayGroups(groups, renderRow) {
         return `
           <div class="browse-groups">
-            ${groups.map(([day, items]) => `
-              <section class="browse-group">
+            ${groups.map((group) => `
+              <section class="browse-group updates-day-section" id="updates-day-${store.escapeHtml(group.key)}">
                 <div class="browse-group-head">
-                  <h2 class="more-group-label">${store.escapeHtml(day)}<span class="browse-count tnum">${items.length}</span></h2>
+                  <h2 class="more-group-label">${store.escapeHtml(group.label)}<span class="browse-count tnum">${group.items.length}</span></h2>
                 </div>
                 <div class="settings-group">
-                  ${items.map(renderRow).join('')}
+                  ${group.items.map(renderRow).join('')}
                 </div>
               </section>`).join('')}
           </div>`;
     }
 
+    function renderChapterRow(ch, manga) {
+        const chLabel = ch.name
+            ? store.escapeHtml(ch.name)
+            : (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
+        const ts = store.formatRelativeTime(getChapterUpdateMs(ch));
+        const isDownloaded = Boolean(ch.isDownloaded);
+        const isRead = Boolean(ch.isRead);
+        const dlLabel = isDownloaded ? 'Downloaded' : 'Download chapter';
+        const chId = store.escapeHtml(String(ch.id ?? ''));
+        const mangaId = store.escapeHtml(String(manga.id ?? ''));
+        return `
+          <div class="update-chapter-row${isRead ? ' is-read' : ''}">
+            <div class="update-chapter-main">
+              ${isRead ? '' : '<span class="update-dot" aria-hidden="true"></span>'}
+              <span class="update-chapter-label">${chLabel}</span>
+              ${ts ? `<span class="update-chapter-time">${store.escapeHtml(ts)}</span>` : ''}
+            </div>
+            <div class="browse-row-actions">
+              <button type="button" class="btn-ghost update-row-icon${isDownloaded ? ' is-done' : ''}" data-dl-chapter="${chId}" data-downloaded="${isDownloaded ? '1' : '0'}" title="${dlLabel}" aria-label="${dlLabel}">
+                ${isDownloaded ? CHECK_ICON : DOWNLOAD_ICON}
+              </button>
+              <button type="button" class="btn-secondary update-row-action" data-read-manga="${mangaId}" data-read-chapter="${chId}">Read</button>
+            </div>
+          </div>`;
+    }
+
     function renderUpdatesList() {
         if (updates.length === 0) return renderEmpty('No recent updates');
-        const groups = groupByDay(updates, (ch) => toEpochMs(ch.fetchedAt || ch.uploadDate));
-        return renderDayGroups(groups, (ch) => {
-            const manga = ch.manga || {};
-            const mangaTitle = store.escapeHtml(manga.title || 'Unknown series');
-            const chLabel = ch.name
-                ? store.escapeHtml(ch.name)
-                : (ch.chapterNumber > 0 ? `Chapter ${store.formatChapterNum(ch.chapterNumber)}` : 'Chapter');
-            const ts = store.formatRelativeTime(toEpochMs(ch.fetchedAt || ch.uploadDate));
-            const isDownloaded = Boolean(ch.isDownloaded);
-            const isRead = Boolean(ch.isRead);
-            const dlLabel = isDownloaded ? 'Downloaded' : 'Download chapter';
-            return `
-              <div class="browse-row update-row${isRead ? ' is-read' : ''}">
-                ${renderCover(manga.id, resolveAssetUrl(manga.thumbnailUrl))}
-                <div class="browse-row-text">
-                  <a class="browse-row-title" href="#manga/${encodeURIComponent(manga.id)}">${mangaTitle}</a>
-                  <div class="browse-row-meta">${isRead ? '' : '<span class="update-dot" aria-hidden="true"></span>'}${chLabel}${ts ? ` · ${store.escapeHtml(ts)}` : ''}</div>
-                </div>
-                <div class="browse-row-actions">
-                  <button type="button" class="btn-ghost update-row-icon${isDownloaded ? ' is-done' : ''}" data-dl-chapter="${ch.id}" data-downloaded="${isDownloaded ? '1' : '0'}" title="${dlLabel}" aria-label="${dlLabel}">
-                    ${isDownloaded ? CHECK_ICON : DOWNLOAD_ICON}
-                  </button>
-                  <button type="button" class="btn-secondary update-row-action" data-read-manga="${manga.id}" data-read-chapter="${ch.id}">Read</button>
-                </div>
-              </div>`;
-        });
+        const dayGroups = groupUpdatesByDayAndManga(updates);
+        const dateStripHtml = `
+          <nav class="updates-date-strip" aria-label="Jump to date">
+            ${dayGroups.map((group) => `
+              <button type="button" class="updates-date-pill" data-jump-day="${store.escapeHtml(group.key)}">${store.escapeHtml(group.shortLabel)}</button>`).join('')}
+          </nav>`;
+
+        const sectionsHtml = dayGroups.map((group) => `
+          <section class="browse-group updates-day-section" id="updates-day-${store.escapeHtml(group.key)}">
+            <div class="browse-group-head">
+              <h2 class="more-group-label">${store.escapeHtml(group.label)}<span class="browse-count tnum">${group.chapterCount}</span></h2>
+            </div>
+            <div class="update-day-cards">
+              ${group.mangaGroups.map((mg) => {
+                  const manga = mg.manga || {};
+                  const mangaTitle = store.escapeHtml(manga.title || 'Unknown series');
+                  const groupKey = `${group.key}|${mg.mangaId}`;
+                  const isExpanded = expandedMangaGroups.has(groupKey);
+                  const hiddenCount = Math.max(0, mg.chapters.length - MAX_VISIBLE_CHAPTERS_PER_CARD);
+                  const visibleChapters = isExpanded
+                      ? mg.chapters
+                      : mg.chapters.slice(0, MAX_VISIBLE_CHAPTERS_PER_CARD);
+                  const allRead = mg.chapters.length > 0 && mg.chapters.every((ch) => Boolean(ch.isRead));
+                  return `
+                    <article class="update-manga-group${allRead ? ' is-read' : ''}">
+                      <div class="update-manga-head">
+                        ${renderCover(manga.id, resolveAssetUrl(manga.thumbnailUrl))}
+                        <a class="browse-row-title update-manga-title" href="#manga/${encodeURIComponent(manga.id)}">${mangaTitle}</a>
+                      </div>
+                      <div class="update-manga-chapters">
+                        ${visibleChapters.map((ch) => renderChapterRow(ch, manga)).join('')}
+                        ${hiddenCount > 0 ? `
+                          <button type="button" class="update-manga-expand" data-toggle-manga-group="${store.escapeHtml(groupKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+                            ${isExpanded ? 'Show less' : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'chapter' : 'chapters'}`}
+                          </button>` : ''}
+                      </div>
+                    </article>`;
+              }).join('')}
+            </div>
+          </section>`).join('');
+
+        return `${dateStripHtml}<div class="browse-groups">${sectionsHtml}</div>`;
     }
 
     function renderHistoryList() {
@@ -278,50 +407,89 @@ export async function renderUpdatesView(container) {
         });
     }
 
-    function renderBody() {
-        if (destroyed) return;
-        const body = container.querySelector('#updates-body');
-        if (!body) return;
-        body.innerHTML = activeTab === 'history' ? renderHistoryList() : renderUpdatesList();
+    function bindBodyEvents(body) {
+        if (!body || boundBodies.has(body)) return;
+        boundBodies.add(body);
+        body.addEventListener('click', async (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
 
-        body.querySelectorAll('[data-read-chapter]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                store.navigate(`#reader/${btn.dataset.readManga}/${btn.dataset.readChapter}`);
-            });
-        });
+            const jumpBtn = target.closest('[data-jump-day]');
+            if (jumpBtn) {
+                const dayKey = jumpBtn.dataset?.jumpDay ?? jumpBtn.getAttribute?.('data-jump-day');
+                if (dayKey) {
+                    const targetId = `updates-day-${dayKey}`;
+                    const section = Array.from(body.querySelectorAll('.updates-day-section'))
+                        .find((el) => el.id === targetId);
+                    section?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                }
+                return;
+            }
 
-        body.querySelectorAll('[data-dl-chapter]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                if (btn.dataset.downloaded === '1') {
+            const expandBtn = target.closest('[data-toggle-manga-group]');
+            if (expandBtn) {
+                const key = expandBtn.dataset?.toggleMangaGroup ?? expandBtn.getAttribute?.('data-toggle-manga-group');
+                if (!key) return;
+                if (expandedMangaGroups.has(key)) expandedMangaGroups.delete(key);
+                else expandedMangaGroups.add(key);
+                renderBody();
+                return;
+            }
+
+            const readBtn = target.closest('[data-read-chapter]');
+            if (readBtn) {
+                const mangaId = readBtn.dataset?.readManga ?? readBtn.getAttribute?.('data-read-manga');
+                const chapterId = readBtn.dataset?.readChapter ?? readBtn.getAttribute?.('data-read-chapter');
+                store.navigate(`#reader/${mangaId}/${chapterId}`);
+                return;
+            }
+
+            const dlBtn = target.closest('[data-dl-chapter]');
+            if (dlBtn) {
+                const downloaded = dlBtn.dataset?.downloaded ?? dlBtn.getAttribute?.('data-downloaded');
+                if (downloaded === '1') {
                     store.showToast('Chapter is already downloaded.', 'info');
                     return;
                 }
-                const chId = Number(btn.dataset.dlChapter);
-                btn.disabled = true;
+                const chId = Number(dlBtn.dataset?.dlChapter ?? dlBtn.getAttribute?.('data-dl-chapter'));
+                dlBtn.disabled = true;
                 try {
                     await api.enqueueDownloads([chId]);
                     store.showToast('Added chapter to download queue.', 'success');
                 } catch (err) {
                     store.showToast(err?.message || 'Failed to queue download.', 'error');
-                    btn.disabled = false;
+                    dlBtn.disabled = false;
                 }
-            });
+            }
         });
     }
 
+    function renderBody() {
+        if (destroyed) return;
+        const body = container.querySelector('#updates-body');
+        if (!body) return;
+        bindBodyEvents(body);
+        body.innerHTML = activeTab === 'history' ? renderHistoryList() : renderUpdatesList();
+    }
+
+    const initialHideDecimals = Boolean(
+        typeof store.getAppSettings === 'function' && store.getAppSettings()?.updatesHideDecimalChapters,
+    );
     container.innerHTML = `
       <div class="page-header updates-header">
         <div class="updates-header-title">
-          <h1>Updates</h1>
-          <div class="pill-tabs" role="tablist" aria-label="Updates view">
+          <div class="pill-tabs" role="tablist" aria-label="Updates and History">
             <button type="button" class="pill-tab active" data-tab="updates" role="tab" aria-selected="true">Updates</button>
             <button type="button" class="pill-tab" data-tab="history" role="tab" aria-selected="false">History</button>
           </div>
         </div>
-        <button type="button" class="btn-primary" id="updates-trigger-btn">
-          ${REFRESH_ICON}
-          <span>Check Updates</span>
-        </button>
+        <div class="updates-header-actions">
+          <button type="button" class="chip updates-hide-decimals-btn${initialHideDecimals ? ' active' : ''}" id="updates-hide-decimals-btn" aria-pressed="${initialHideDecimals ? 'true' : 'false'}">Hide decimals</button>
+          <button type="button" class="btn-primary" id="updates-trigger-btn">
+            ${REFRESH_ICON}
+            <span>Check Updates</span>
+          </button>
+        </div>
       </div>
       <div id="updates-progress-slot"></div>
       <div id="updates-body">
@@ -336,8 +504,27 @@ export async function renderUpdatesView(container) {
                 b.classList.toggle('active', b === tabBtn);
                 b.setAttribute('aria-selected', String(b === tabBtn));
             });
+            const hideBtn = container.querySelector('#updates-hide-decimals-btn');
+            if (hideBtn) hideBtn.hidden = activeTab === 'history';
             renderBody();
         });
+    });
+
+    container.querySelector('#updates-hide-decimals-btn')?.addEventListener('click', (e) => {
+        const current = Boolean(
+            typeof store.getAppSettings === 'function' && store.getAppSettings()?.updatesHideDecimalChapters,
+        );
+        const next = !current;
+        if (typeof store.setAppSettings === 'function') {
+            store.setAppSettings({ updatesHideDecimalChapters: next });
+        }
+        const btn = e.currentTarget || container.querySelector('#updates-hide-decimals-btn');
+        if (btn) {
+            btn.classList?.toggle('active', next);
+            btn.setAttribute?.('aria-pressed', String(next));
+        }
+        applyVaultFilters();
+        renderBody();
     });
 
     container.querySelector('#updates-trigger-btn')?.addEventListener('click', async () => {

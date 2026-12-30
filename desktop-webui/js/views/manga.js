@@ -21,6 +21,7 @@ import {
     arrangeChapters,
     choiceFromMeta,
     choiceLabel,
+    isDecimalChapter,
     otherUploadsOfSameChapter,
     unreadUploadsOfReadChapters,
 } from '../chapter-groups.js';
@@ -1530,10 +1531,16 @@ export async function renderMangaView(container, params = {}) {
     await markOtherUploadsOfReadChapters();
     if (destroyed) return () => {};
 
+    function isHideDecimals() {
+        return Boolean(manga && store.isDecimalChaptersHidden(manga.id));
+    }
+
     function getFilteredChapters() {
         const arrangement = getArrangement();
         const order = orderOf(arrangement);
+        const hideDecimals = isHideDecimals();
         const list = arrangement.shown.filter((ch) => {
+            if (hideDecimals && isDecimalChapter(ch)) return false;
             if (chapterFilter === 'unread') return !ch.isRead;
             if (chapterFilter === 'downloaded') return Boolean(ch.isDownloaded);
             if (chapterFilter === 'bookmarked') return Boolean(ch.isBookmarked);
@@ -1547,7 +1554,10 @@ export async function renderMangaView(container, params = {}) {
     function getChapterPair() {
         const arrangement = getArrangement();
         const order = orderOf(arrangement);
-        const all = [...arrangement.shown].sort((a, b) => order(a) - order(b));
+        const hideDecimals = isHideDecimals();
+        const all = [...arrangement.shown]
+            .filter((ch) => !(hideDecimals && isDecimalChapter(ch)))
+            .sort((a, b) => order(a) - order(b));
         return selectResumeAndNextChapters(all);
     }
 
@@ -2740,6 +2750,7 @@ export async function renderMangaView(container, params = {}) {
                 <button type="button" class="chip${chapterFilter === 'downloaded' ? ' active' : ''}" data-cf="downloaded">Downloaded</button>
                 <button type="button" class="chip${chapterFilter === 'bookmarked' ? ' active' : ''}" data-cf="bookmarked">Bookmarked</button>
                 <button type="button" class="chip${chapterFilter === 'drive' ? ' active' : ''}" data-cf="drive">${driveRowCount() > 0 ? `In Drive (${driveRowCount()})` : 'In Drive'}</button>
+                <button type="button" class="chip${isHideDecimals() ? ' active' : ''}" id="manga-hide-decimals-chip" aria-pressed="${isHideDecimals() ? 'true' : 'false'}">Hide decimals</button>
               </div>
               <div class="detail-head-actions">
                 <button type="button" class="btn-ghost browse-head-action" id="manga-sort-btn">${sortNewestFirst ? 'Newest First' : 'Oldest First'}</button>
@@ -2833,10 +2844,16 @@ export async function renderMangaView(container, params = {}) {
         });
 
         container.querySelector('#manga-ch-filters')?.addEventListener('click', (e) => {
+            const decChip = e.target.closest?.('#manga-hide-decimals-chip');
+            if (decChip) {
+                store.setDecimalChaptersHidden(manga.id, !store.isDecimalChaptersHidden(manga.id));
+                render();
+                return;
+            }
             const chip = e.target.closest('[data-cf]');
             if (!chip) return;
             chapterFilter = chip.dataset.cf;
-            container.querySelectorAll('#manga-ch-filters .chip').forEach((c) => {
+            container.querySelectorAll('#manga-ch-filters [data-cf]').forEach((c) => {
                 c.classList.toggle('active', c === chip);
             });
             renderChapterList();

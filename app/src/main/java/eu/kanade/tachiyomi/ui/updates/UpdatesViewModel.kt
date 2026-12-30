@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.util.fastFilter
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.chapters.DecimalChapterFilter
 import app.tachimeowmi.chapters.MeowmiChapterFolder
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiUpdateStateStore
@@ -22,7 +23,6 @@ import dev.zacsweers.metro.binding
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import eu.kanade.core.preference.asState
 import eu.kanade.core.util.addOrRemove
-import eu.kanade.core.util.insertSeparators
 import eu.kanade.domain.chapter.interactor.SetReadStatus
 import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
@@ -32,7 +32,6 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
 import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.lang.toLocalDate
 import eu.kanade.tachiyomi.util.system.workManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +54,7 @@ import kotlinx.coroutines.plus
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.minus
+import kotlinx.datetime.toLocalDateTime
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.source.interactor.UpdateMangaFromRemote
@@ -169,6 +169,7 @@ class UpdatesViewModel(
             )
                 .any { it != TriState.DISABLED } ||
                 prefs.filterExcludedScanlators ||
+                prefs.filterDecimalChapters ||
                 listOf(
                     prefs.filterIncludedCategories,
                     prefs.filterExcludedCategories,
@@ -235,15 +236,22 @@ class UpdatesViewModel(
             },
         downloadCache.changes.pausedWhileUnsubscribed(),
         downloadManager.queueState.pausedWhileUnsubscribed(),
-        // needed for Kotlin filters (downloaded)
-        getUpdatesItemPreferenceFlow().distinctUntilChanged { old, new ->
-            old.filterDownloaded == new.filterDownloaded
+        // needed for Kotlin filters (downloaded, decimal chapters)
+        combine(
+            getUpdatesItemPreferenceFlow().distinctUntilChanged { old, new ->
+                old.filterDownloaded == new.filterDownloaded &&
+                    old.filterDecimalChapters == new.filterDecimalChapters
+            },
+            libraryPreferences.hideDecimalChaptersMangaIds.changes().distinctUntilChanged(),
+        ) { itemPreferences, hideDecimalMangaIds ->
+            itemPreferences to hideDecimalMangaIds
         },
-    ) { updates, _, _, itemPreferences ->
+    ) { updates, _, _, (itemPreferences, hideDecimalMangaIds) ->
         updates
             .withoutFoldedUploads()
             .toUpdateItems()
-            .applyFilters(itemPreferences)
+            .applyFilters(itemPreferences, hideDecimalMangaIds)
+            .inDisplayOrder()
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope + subscriberGate, SharingStarted.Eagerly, null)
@@ -291,6 +299,7 @@ class UpdatesViewModel(
 
     private fun List<UpdatesItem>.applyFilters(
         preferences: ItemPreferences,
+        hideDecimalMangaIds: Set<String>,
     ): List<UpdatesItem> {
         val filterDownloaded = preferences.filterDownloaded
 
@@ -300,9 +309,14 @@ class UpdatesViewModel(
             }
         }
 
-        return fastFilter {
+        val downloadedFiltered = fastFilter {
             filterFnDownloaded(it)
         }
+        return filterDecimalUpdates(
+            items = downloadedFiltered,
+            hideAllDecimals = preferences.filterDecimalChapters,
+            hideDecimalMangaIds = hideDecimalMangaIds,
+        )
     }
 
     /**
@@ -623,6 +637,7 @@ class UpdatesViewModel(
             updatesPreferences.filterExcludedScanlators.changes(),
             updatesPreferences.filterIncludedCategories.changes(),
             updatesPreferences.filterExcludedCategories.changes(),
+            updatesPreferences.filterDecimalChapters.changes(),
         ) {
             @Suppress("UNCHECKED_CAST")
             ItemPreferences(
@@ -633,6 +648,7 @@ class UpdatesViewModel(
                 filterExcludedScanlators = it[4] as Boolean,
                 filterIncludedCategories = it[5] as List<Long>,
                 filterExcludedCategories = it[6] as List<Long>,
+                filterDecimalChapters = it[7] as Boolean,
             )
         }
     }
@@ -650,6 +666,7 @@ class UpdatesViewModel(
         val filterExcludedScanlators: Boolean,
         val filterIncludedCategories: List<Long>,
         val filterExcludedCategories: List<Long>,
+        val filterDecimalChapters: Boolean,
     )
 
     @Immutable
@@ -680,17 +697,7 @@ class UpdatesViewModel(
         val selectionMode = selected.isNotEmpty()
 
         fun getUiModel(): List<UpdatesUiModel> {
-            return items
-                .map { UpdatesUiModel.Item(it) }
-                .insertSeparators { before, after ->
-                    val beforeDate = before?.item?.update?.dateFetch?.toLocalDate()
-                    val afterDate = after?.item?.update?.dateFetch?.toLocalDate()
-                    when {
-                        beforeDate != afterDate && afterDate != null -> UpdatesUiModel.Header(afterDate)
-                        // Return null to avoid adding a separator between two items.
-                        else -> null
-                    }
-                }
+            return buildUpdatesUiModels(items)
         }
     }
 
@@ -724,3 +731,57 @@ data class UpdatesItem(
     val downloadProgressProvider: () -> Int,
     val selected: Boolean = false,
 )
+
+fun buildUpdatesUiModels(
+    items: List<UpdatesItem>,
+    timeZone: TimeZone = TimeZone.currentSystemDefault(),
+): List<UpdatesUiModel> {
+    if (items.isEmpty()) return emptyList()
+
+    val sortedItems = items.sortedByDescending { it.update.effectiveDate }
+    val itemsByDay = sortedItems.groupBy { it.update.effectiveDate.toLocalDateTime(timeZone).date }
+
+    return buildList {
+        itemsByDay.forEach { (day, dayItems) ->
+            add(UpdatesUiModel.Header(date = day, itemCount = dayItems.size))
+            dayItems
+                .groupBy { it.update.mangaId }
+                .forEach { (mangaId, mangaDayItems) ->
+                    val lead = mangaDayItems.first().update
+                    add(
+                        UpdatesUiModel.MangaGroup(
+                            date = day,
+                            mangaId = mangaId,
+                            mangaTitle = lead.mangaTitle,
+                            coverData = lead.coverData,
+                            items = mangaDayItems,
+                        ),
+                    )
+                }
+        }
+    }
+}
+
+fun filterDecimalUpdates(
+    items: List<UpdatesItem>,
+    hideAllDecimals: Boolean,
+    hideDecimalMangaIds: Set<String>,
+): List<UpdatesItem> {
+    if (!hideAllDecimals && hideDecimalMangaIds.isEmpty()) return items
+    return items.filterNot { item ->
+        val shouldHide = hideAllDecimals || item.update.mangaId.toString() in hideDecimalMangaIds
+        shouldHide && DecimalChapterFilter.isDecimalChapter(
+            chapterNumber = item.update.chapterNumber,
+            chapterName = item.update.chapterName,
+        )
+    }
+}
+
+private fun List<UpdatesItem>.inDisplayOrder(): List<UpdatesItem> {
+    return buildUpdatesUiModels(this).flatMap { model ->
+        when (model) {
+            is UpdatesUiModel.Header -> emptyList()
+            is UpdatesUiModel.MangaGroup -> model.items
+        }
+    }
+}
