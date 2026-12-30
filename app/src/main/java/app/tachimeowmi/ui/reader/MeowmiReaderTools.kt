@@ -60,6 +60,8 @@ internal suspend fun ReaderPage.localPreview(): Bitmap? {
     } catch (_: Exception) {
         // An evicted cache entry or unreadable image still has a selectable page number.
         null
+    } catch (_: OutOfMemoryError) {
+        null
     } finally {
         owner.unref()
     }

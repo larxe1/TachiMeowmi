@@ -1,7 +1,7 @@
 {
-  "version": "1.0.26",
-  "build": 31,
+  "version": "1.0.27",
+  "build": 32,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.26: Adds a 1-click manual Sync button on PC Home and Android Library with live syncing state, duplicate-tap guards, and clear signed-out/error feedback. Removes the redundant Related works button from series pages on PC and Android while keeping Discover and the inline Similar & Related Works carousel intact."
+  "releaseNotes": "TachiMeowmi v1.0.27: Fixes an Android force-close crash when opening downloaded CBZ chapters caused by archive stream read bounds overflow during BitmapFactory header probing. Hardens archive stream synchronization, memory-mapped archive lifetime reference counting, and bitmap preview OOM handling."
 }

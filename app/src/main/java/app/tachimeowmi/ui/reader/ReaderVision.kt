@@ -198,6 +198,8 @@ internal suspend fun ReaderPage.visionBitmap(): Bitmap? {
         throw e
     } catch (_: Exception) {
         null
+    } catch (_: OutOfMemoryError) {
+        null
     } finally {
         owner.unref()
     }
