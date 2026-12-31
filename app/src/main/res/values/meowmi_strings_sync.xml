@@ -41,6 +41,8 @@
     <string name="meowmi_sync_interval_hours">%1$dh</string>
     <string name="meowmi_sync_pref_interval_note">Foreground sync runs every 5 min, on resume, and after reading. Background sync runs at the selected interval.</string>
     <string name="meowmi_sync_pref_on_open">Sync when opening app</string>
+    <string name="meowmi_sync_live_connected">Live Sync: Connected</string>
+    <string name="meowmi_sync_live_standby">Live Sync: Standby (Google Drive active)</string>
 
     <string name="meowmi_sync_section_scope">What Gets Synced</string>
     <string name="meowmi_sync_scope_library">Library, read progress &amp; history</string>

@@ -16,6 +16,7 @@ import {
     isItemHiddenByVault,
     isMangaHiddenByVault,
     resolveAssetUrl,
+    supabaseBridge,
     syncBridge,
     synopsisBridge,
     updaterBridge,
@@ -1574,4 +1575,85 @@ test('createPostReadingSyncScheduler debounces, checks status guards, flushes, a
     failing.schedule();
     assert.equal(await failing.flush(), false);
     assert.equal(runCalls, 1);
+});
+
+test('supabaseBridge degrades gracefully offline and hits expected bridge endpoints', async () => {
+    const calls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        calls.push({ url: String(url), method: init.method || 'GET', body: init.body || '' });
+        if (String(url).includes('sync-config.json')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ apiBase: 'http://127.0.0.1:4568', token: 'tok-sb' }),
+                text: async () => JSON.stringify({ apiBase: 'http://127.0.0.1:4568', token: 'tok-sb' }),
+            };
+        }
+        if (String(url).endsWith('/supabase/status')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, configured: true, liveConnected: true, lastRemotePulse: null, lastPulseSentAt: '' }),
+                text: async () => JSON.stringify({ ok: true, configured: true, liveConnected: true, lastRemotePulse: null, lastPulseSentAt: '' }),
+            };
+        }
+        if (String(url).endsWith('/scores/cache-batch')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, hits: { berserk: { averageScore: 9.2, sites: {} } } }),
+                text: async () => JSON.stringify({ ok: true, hits: { berserk: { averageScore: 9.2, sites: {} } } }),
+            };
+        }
+        if (String(url).endsWith('/supabase/pulse')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, queued: true }),
+                text: async () => JSON.stringify({ ok: true, queued: true }),
+            };
+        }
+        throw new Error('network down');
+    };
+    try {
+        await syncBridge.loadConfig(true);
+        const st = await supabaseBridge.getStatus();
+        assert.equal(st.ok, true);
+        assert.equal(st.configured, true);
+        assert.equal(st.liveConnected, true);
+
+        const batch = await supabaseBridge.batchLookupScores(['Berserk', 'Berserk', '']);
+        assert.equal(batch.ok, true);
+        assert.equal(batch.hits.berserk.averageScore, 9.2);
+        const batchCall = calls.find((c) => c.url.endsWith('/scores/cache-batch'));
+        assert.deepEqual(JSON.parse(batchCall.body), { titles: ['Berserk'] });
+
+        const pulse = await supabaseBridge.sendReadingPulse({
+            manga_key: '1|/manga/10',
+            manga_title: 'Berserk',
+            chapter_number: 12,
+            page_index: 4,
+            page_count: 20,
+        });
+        assert.equal(pulse.ok, true);
+
+        // Offline fallback never throws.
+        globalThis.fetch = async () => { throw new Error('offline'); };
+        await syncBridge.loadConfig(true);
+        const offlineStatus = await supabaseBridge.getStatus();
+        assert.equal(offlineStatus.ok, false);
+        assert.equal(offlineStatus.liveConnected, false);
+        const offlineBatch = await supabaseBridge.batchLookupScores(['Berserk']);
+        assert.equal(offlineBatch.ok, false);
+        assert.deepEqual(offlineBatch.hits, {});
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+    assert.match(moreJs, /Live Sync &amp; Shared Score Cache/);
+    assert.match(moreJs, /Connected — instant sync active/);
+    assert.match(moreJs, /Using Google Drive fallback/);
+    assert.equal(/localStorage|sessionStorage/i.test(moreJs), false);
 });

@@ -938,6 +938,45 @@ private fun ScheduleCard(
             checked = state.autoSyncOnOpen,
             onCheckedChange = onSyncOnOpenChanged,
         )
+
+        if (state.isSignedIn) {
+            val dotColor = if (state.liveSyncConnected) {
+                MeowmiHealthColors.healthy()
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            }
+            val labelRes = if (state.liveSyncConnected) {
+                R.string.meowmi_sync_live_connected
+            } else {
+                R.string.meowmi_sync_live_standby
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = stringResource(labelRes),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

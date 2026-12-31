@@ -1,4 +1,12 @@
-import { api, bookmarksBridge, driveBridge, resolveAssetUrl, shouldCountChapterRead, syncBridge } from '../graphql.js';
+import {
+    api,
+    bookmarksBridge,
+    driveBridge,
+    resolveAssetUrl,
+    shouldCountChapterRead,
+    supabaseBridge,
+    syncBridge,
+} from '../graphql.js';
 // Reading activity: only the displayed chapter reports activity, never its propagated copies.
 import { isMangaHiddenByVault, vaultBridge } from '../graphql.js';
 import { isPublicReadingRoute, observeReadingPage, pendingActivity, trackActivity } from '../reading-activity.js';
@@ -274,8 +282,62 @@ export function createPostReadingSyncScheduler({
     };
 }
 
+export async function publishReadingPulseIfAllowed({
+    manga,
+    activityPrimary = null,
+    currentChapter,
+    pageIndex,
+    pageCount,
+    isDriveOnlyMode = false,
+    isIncognito = false,
+    getVaultStatus = () => vaultBridge.getStatus(),
+    sendPulse = (payload) => supabaseBridge.sendReadingPulse(payload),
+    isHiddenByVault = isMangaHiddenByVault,
+} = {}) {
+    if (isDriveOnlyMode || isIncognito || !manga || !currentChapter) return false;
+    try {
+        const vRes = await getVaultStatus();
+        if (!vRes || vRes.ok !== true || !vRes.vault) return false;
+        if (vRes.visibilityVerified === false || vRes.vault.visibilityVerified === false) return false;
+        const lockedVault = { ...vRes.vault, isUnlocked: false };
+        const primary = activityPrimary || manga;
+        if (isHiddenByVault(manga, lockedVault) || isHiddenByVault(primary, lockedVault)) {
+            return false;
+        }
+        const mangaKey = `${String(primary.sourceId ?? manga.sourceId ?? '')}|${String(primary.url ?? manga.url ?? '')}`;
+        const mangaTitle = String(primary.title ?? manga.title ?? '').trim();
+        if (!mangaKey && !mangaTitle) return false;
+        const res = await sendPulse({
+            manga_key: mangaKey,
+            manga_title: mangaTitle,
+            chapter_number: Number(currentChapter.chapterNumber) || 0,
+            page_index: Math.max(0, Math.trunc(Number(pageIndex) || 0)),
+            page_count: Math.max(0, Math.trunc(Number(pageCount) || 0)),
+        });
+        return Boolean(res?.ok);
+    } catch {
+        return false;
+    }
+}
+
 export async function renderReaderView(container, params = {}) {
     const postReadSync = createPostReadingSyncScheduler();
+    let lastReadingPulseAt = 0;
+    function maybeSendReadingPulse(pageIndex, pageCount) {
+        if (isDriveOnlyMode || isIncognitoEnabled() || !manga || !currentChapter) return;
+        const now = Date.now();
+        if (lastReadingPulseAt > 0 && (now - lastReadingPulseAt) < 5000) return;
+        lastReadingPulseAt = now;
+        void publishReadingPulseIfAllowed({
+            manga,
+            activityPrimary,
+            currentChapter,
+            pageIndex,
+            pageCount,
+            isDriveOnlyMode,
+            isIncognito: isIncognitoEnabled(),
+        });
+    }
     const driveFileId = String(params?.driveFileId || '').trim();
     const initialDriveFolderId = String(params?.driveFolderId || '').trim();
     const isDriveOnlyMode = Boolean(driveFileId);
@@ -849,6 +911,7 @@ export async function renderReaderView(container, params = {}) {
             : null;
         const result = enqueueProgress(mangaId, chapterId, patch, anchor);
         postReadSync.schedule();
+        maybeSendReadingPulse(patch.lastPageRead, pageCount);
         if (patch.isRead || document.hidden || debounced !== true) activity?.flush(result);
         return result;
     }
@@ -870,6 +933,7 @@ export async function renderReaderView(container, params = {}) {
                 : null;
             const result = enqueueProgress(mangaId, chapterId, patch, anchor);
             postReadSync.schedule();
+            maybeSendReadingPulse(effectivePage, pages.length);
             activity?.flush(result);
             return result;
         }

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.33",
-  "build": 38,
+  "version": "1.0.34",
+  "build": 39,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.33: Expands the Android reader top-tap menu zone to 16% across all navigators with quick controls in the top bar, aligns Android and PC on the same 12 library sort options, defaults fresh sessions to Last Updated while keeping sort choices constant within a session, automatically fetches missing library review scores on Android with progress and retry controls in Library Settings (skipping Incognito and Vault-locked titles), removes the duplicate back button bar on PC manga detail pages, and speeds up sync with a 5-minute PC default, 5-minute Android foreground sync loop, 15-second post-reading sync debounce on both platforms, 2-minute stale lock recovery, and minute-level Android background intervals (15m to 24h)."
+  "releaseNotes": "TachiMeowmi v1.0.34: Adds an optional Supabase-backed shared review-score cache (14-day TTL, normalized cross-platform title keys, and automatic fallback to direct lookups) and smart hybrid live sync nudges with throttled reading-position pulses over Google Drive on both Android and PC. Incognito sessions, Vault-hidden titles and categories (even while unlocked), and unverified Vault states are strictly excluded from all Supabase reads, score upserts, and reading pulses. Also adds live sync status indicators on both platforms."
 }

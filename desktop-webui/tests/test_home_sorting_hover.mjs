@@ -8,6 +8,7 @@ import {
     REVIEW_SCORES_META_KEY,
     api,
     scoreBridge,
+    supabaseBridge,
     syncBridge,
     synopsisBridge,
     vaultBridge,
@@ -24,6 +25,7 @@ import {
     getMangaReviewScores,
     getReviewScoreValue,
     normalizeReviewScoresData,
+    normalizeScoreCacheTitleKey,
     readCachedReviewScores,
     reviewScoresFromMeta,
     sanitizeReviewSummary,
@@ -144,6 +146,7 @@ async function createHomeStage(t, {
     library,
     categories = [],
     vaultRes = { ok: true, vault: { enabled: false, hasPin: false, isUnlocked: false, hiddenCategoryNames: [], hiddenMangaKeys: [] } },
+    syncStatus = { available: false },
     settings = {},
     savedShelves = null,
 } = {}) {
@@ -203,7 +206,7 @@ async function createHomeStage(t, {
     t.mock.method(api, 'getLibrary', async () => library);
     t.mock.method(api, 'getCategories', async () => categories);
     t.mock.method(vaultBridge, 'getStatus', async () => vaultRes);
-    t.mock.method(syncBridge, 'getStatus', async () => ({ available: false }));
+    t.mock.method(syncBridge, 'getStatus', async () => syncStatus);
     t.mock.method(store, 'getAppSettings', () => appSettings);
     t.mock.method(store, 'setAppSettings', (patch) => {
         appSettings = { ...appSettings, ...patch };
@@ -1524,4 +1527,85 @@ test('home view defaults to lastUpdated and keeps chosen sort constant across re
     assert.equal(third.el('#home-sort').value, 'lastUpdated');
     assert.equal(third.el('#home-sort-dir').getAttribute('data-sort-dir'), 'desc');
     assert.deepEqual(third.ids(), ['1', '2']);
+});
+
+test('normalizeScoreCacheTitleKey matches cross-platform contract', () => {
+    assert.equal(normalizeScoreCacheTitleKey('  Solo   Leveling: (ARISE)!  '), 'solo leveling arise');
+    assert.equal(normalizeScoreCacheTitleKey('\uFF22\uFF45\uFF52\uFF53\uFF45\uFF52\uFF4B'), 'berserk');
+    assert.equal(normalizeScoreCacheTitleKey('!!! ---'), '');
+    assert.equal(normalizeScoreCacheTitleKey('a'.repeat(210)).length, 160);
+});
+
+test('home.js hydrates missing scores from shared cache and strictly skips Vault-hidden, unlocked, and Incognito', async (t) => {
+    const flush = () => new Promise((r) => setTimeout(r, 20));
+    const library = [
+        { id: 1, title: 'Public Title', sourceId: '1', url: '/manga/1', meta: [] },
+        { id: 2, title: 'Hidden Title', sourceId: '1', url: '/manga/2', meta: [] },
+    ];
+    const batchCalls = [];
+    t.mock.method(supabaseBridge, 'batchLookupScores', async (titles) => {
+        batchCalls.push(titles);
+        return {
+            ok: true,
+            hits: {
+                'public title': {
+                    version: REVIEW_SCORES_SCHEMA_VERSION,
+                    updatedAt: Date.now(),
+                    reviewFetched: false,
+                    partial: false,
+                    averageScore: 8.75,
+                    sites: {
+                        anilist: { score: 8.75, rawScore: 87.5, scale: 100, votes: 1000, remoteId: 10 },
+                    },
+                    review: null,
+                },
+            },
+        };
+    });
+
+    // Offline bridge -> no batch call made.
+    const lockedVault = {
+        enabled: true,
+        hasPin: true,
+        isUnlocked: false,
+        hiddenCategoryNames: [],
+        hiddenMangaKeys: ['1|/manga/2'],
+    };
+    const stageOffline = await createHomeStage(t, {
+        library,
+        vaultRes: { ok: true, vault: lockedVault },
+    });
+    await flush();
+    assert.deepEqual(stageOffline.ids(), ['1']);
+    assert.equal(batchCalls.length, 0);
+
+    // Online bridge, locked Vault -> only public title sent and hydrated in place.
+    const stageOnline = await createHomeStage(t, {
+        library,
+        vaultRes: { ok: true, vault: lockedVault },
+        syncStatus: { available: true },
+    });
+    await flush();
+    assert.deepEqual(stageOnline.ids(), ['1']);
+    assert.deepEqual(batchCalls, [['Public Title']]);
+
+    // Online bridge, unlocked Vault -> strictly skipped.
+    const unlockedVault = { ...lockedVault, isUnlocked: true };
+    await createHomeStage(t, {
+        library,
+        vaultRes: { ok: true, vault: unlockedVault },
+        syncStatus: { available: true },
+    });
+    await flush();
+    assert.equal(batchCalls.length, 1);
+
+    // Online bridge, Incognito enabled -> strictly skipped.
+    await createHomeStage(t, {
+        library,
+        vaultRes: { ok: true, vault: lockedVault },
+        syncStatus: { available: true },
+        settings: { incognitoMode: true },
+    });
+    await flush();
+    assert.equal(batchCalls.length, 1);
 });

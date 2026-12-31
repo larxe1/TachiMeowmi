@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
 import androidx.core.content.edit
+import app.tachimeowmi.sync.MeowmiSupabaseClient
 import app.tachimeowmi.ui.home.SmartShelfSort
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
@@ -13,6 +14,7 @@ import eu.kanade.domain.source.interactor.GetIncognitoState
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.network.NetworkHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -38,6 +41,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import logcat.LogPriority
+import mihon.core.metro.AppCoroutineScope
 import okhttp3.CookieJar
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -179,6 +183,7 @@ private data class HostResponse(
 
 private data class MangaAccessCheck(
     val isPrivate: Boolean,
+    val isVaultHidden: Boolean,
     val manga: Manga?,
 )
 
@@ -194,6 +199,8 @@ class MeowmiReviewScoreFetcher(
     private val basePreferences: BasePreferences,
     private val getIncognitoState: GetIncognitoState,
     private val getManga: GetManga,
+    private val supabaseClient: MeowmiSupabaseClient,
+    @AppCoroutineScope private val appScope: CoroutineScope,
 ) {
     private val prefs: SharedPreferences = (context.applicationContext ?: context)
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -249,6 +256,23 @@ class MeowmiReviewScoreFetcher(
             return@withContext cached
         }
 
+        val cleanTitle = title.trim()
+        val allowSharedCache = !access.isPrivate && !access.isVaultHidden
+        if (!forceRefresh && allowSharedCache && cleanTitle.isNotEmpty() && supabaseClient.isConfigured) {
+            val remoteHit = supabaseClient.fetchBatchReviewScores(
+                titlesByMangaId = mapOf(mangaId to cleanTitle),
+                nowMs = nowMs,
+            )[mangaId]
+            if (remoteHit != null && (!includeReview || remoteHit.reviewFetched)) {
+                val adopted = remoteHit.copy(
+                    version = CURRENT_SCHEMA_VERSION,
+                    updatedAt = nowMs,
+                )
+                persistScore(mangaId, adopted)
+                return@withContext adopted
+            }
+        }
+
         val tracks = try {
             getTracks.await(mangaId)
         } catch (e: CancellationException) {
@@ -258,7 +282,6 @@ class MeowmiReviewScoreFetcher(
             emptyList()
         }
 
-        val cleanTitle = title.trim()
         val aniListId = tracks.firstOrNull {
             it.trackerId == trackerManager.aniList.id && it.remoteId > 0L
         }?.remoteId
@@ -438,6 +461,18 @@ class MeowmiReviewScoreFetcher(
             partial = anyHostFailedOrSkipped,
         )
         persistScore(mangaId, entry)
+        if (cleanTitle.isNotEmpty() &&
+            !basePreferences.incognitoMode.get() &&
+            allowSharedCache &&
+            supabaseClient.isConfigured &&
+            (entry.averageScore != null || entry.review != null)
+        ) {
+            appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    supabaseClient.upsertReviewScores(listOf(cleanTitle to entry))
+                }
+            }
+        }
         entry
     }
 
@@ -466,11 +501,46 @@ class MeowmiReviewScoreFetcher(
         onProgress(0, queue.size)
         if (queue.isEmpty()) return@coroutineScope 0
 
-        val semaphore = Semaphore(LIBRARY_FETCH_CONCURRENCY)
         val completed = AtomicInteger(0)
         val updatedCount = AtomicInteger(0)
+        val supabaseHitIds = mutableSetOf<Long>()
 
-        queue.map { (mangaId, title) ->
+        if (onlyMissing && !retryUnrated && !basePreferences.incognitoMode.get() && supabaseClient.isConfigured) {
+            val publicTitlesByMangaId = LinkedHashMap<Long, String>()
+            for ((mangaId, title) in queue) {
+                val access = checkMangaAccess(mangaId, isVaultUnlocked)
+                if (!access.isPrivate && !access.isVaultHidden) {
+                    publicTitlesByMangaId[mangaId] = title.trim()
+                }
+            }
+            if (publicTitlesByMangaId.isNotEmpty()) {
+                val batchHits = supabaseClient.fetchBatchReviewScores(
+                    titlesByMangaId = publicTitlesByMangaId,
+                    nowMs = nowMs,
+                )
+                for ((mangaId, remoteScores) in batchHits) {
+                    val adopted = remoteScores.copy(
+                        version = CURRENT_SCHEMA_VERSION,
+                        updatedAt = nowMs,
+                    )
+                    persistScore(mangaId, adopted)
+                    supabaseHitIds.add(mangaId)
+                    updatedCount.incrementAndGet()
+                    onProgress(completed.incrementAndGet(), queue.size)
+                }
+            }
+        }
+
+        val remainingQueue = if (supabaseHitIds.isEmpty()) {
+            queue
+        } else {
+            queue.filterNot { it.first in supabaseHitIds }
+        }
+        if (remainingQueue.isEmpty()) return@coroutineScope updatedCount.get()
+
+        val semaphore = Semaphore(LIBRARY_FETCH_CONCURRENCY)
+
+        remainingQueue.map { (mangaId, title) ->
             async {
                 semaphore.withPermit {
                     val fetched = fetchScores(
@@ -498,7 +568,7 @@ class MeowmiReviewScoreFetcher(
             throw e
         } catch (e: Exception) {
             logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed reading manga=$mangaId" }
-            return MangaAccessCheck(isPrivate = true, manga = null)
+            return MangaAccessCheck(isPrivate = true, isVaultHidden = true, manga = null)
         }
         if (manga != null) {
             val sourceIncognito = try {
@@ -507,33 +577,35 @@ class MeowmiReviewScoreFetcher(
                 throw e
             } catch (e: Exception) {
                 logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed checking incognito" }
-                return MangaAccessCheck(isPrivate = true, manga = manga)
+                return MangaAccessCheck(isPrivate = true, isVaultHidden = true, manga = manga)
             }
-            if (sourceIncognito) return MangaAccessCheck(isPrivate = true, manga = manga)
+            if (sourceIncognito) {
+                return MangaAccessCheck(isPrivate = true, isVaultHidden = true, manga = manga)
+            }
         }
 
-        if (!isVaultUnlocked) {
-            val hiddenCategoryIds = try {
-                meowmiShelfRepository.hiddenCategoryIds()
+        val hiddenCategoryIds = try {
+            meowmiShelfRepository.hiddenCategoryIds()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed reading hidden categories" }
+            return MangaAccessCheck(isPrivate = true, isVaultHidden = true, manga = manga)
+        }
+        val isVaultHidden = if (hiddenCategoryIds.isNotEmpty()) {
+            try {
+                getCategories.await(mangaId).any { it.id in hiddenCategoryIds }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed reading hidden categories" }
-                return MangaAccessCheck(isPrivate = true, manga = manga)
+                logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed checking categories" }
+                return MangaAccessCheck(isPrivate = true, isVaultHidden = true, manga = manga)
             }
-            if (hiddenCategoryIds.isNotEmpty()) {
-                val isVault = try {
-                    getCategories.await(mangaId).any { it.id in hiddenCategoryIds }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    logcat(LogPriority.WARN, e) { "MeowmiReviewScoreFetcher failed checking categories" }
-                    return MangaAccessCheck(isPrivate = true, manga = manga)
-                }
-                if (isVault) return MangaAccessCheck(isPrivate = true, manga = manga)
-            }
+        } else {
+            false
         }
-        return MangaAccessCheck(isPrivate = false, manga = manga)
+        val isPrivate = !isVaultUnlocked && isVaultHidden
+        return MangaAccessCheck(isPrivate = isPrivate, isVaultHidden = isVaultHidden, manga = manga)
     }
 
     private suspend fun fetchMangaDexMetadata(

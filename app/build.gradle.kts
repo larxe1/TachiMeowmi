@@ -47,6 +47,8 @@ val oauthProperties = Properties().apply {
 }
 val anilistClientId = oauthProperties.getProperty("anilistClientId", "").trim()
 val malClientId = oauthProperties.getProperty("malClientId", "").trim()
+val supabaseUrl = oauthProperties.getProperty("supabaseUrl", "").trim().trimEnd('/')
+val supabasePublishableKey = oauthProperties.getProperty("supabasePublishableKey", "").trim()
 
 android {
     namespace = "eu.kanade.tachiyomi"
@@ -59,13 +61,15 @@ android {
         val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
             .orNull?.takeIf { it.isNotBlank() }
 
-        versionCode = testVersionCodeOverride ?: 38
-        versionName = testVersionNameOverride ?: "1.0.33"
+        versionCode = testVersionCodeOverride ?: 39
+        versionName = testVersionNameOverride ?: "1.0.34"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
         buildConfigField("String", "ANILIST_CLIENT_ID", "\"${escapeForBuildConfig(anilistClientId)}\"")
         buildConfigField("String", "MAL_CLIENT_ID", "\"${escapeForBuildConfig(malClientId)}\"")
+        buildConfigField("String", "SUPABASE_URL", "\"${escapeForBuildConfig(supabaseUrl)}\"")
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"${escapeForBuildConfig(supabasePublishableKey)}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -2438,10 +2438,102 @@ export const scoreBridge = {
         if (src.forceRefresh === true) {
             body.forceRefresh = true;
         }
+        if (src.allowSharedCache === true) {
+            body.allowSharedCache = true;
+        }
         return syncRequest('/scores/lookup', {
             method: 'POST',
             body,
         });
+    },
+};
+
+export const supabaseBridge = {
+    async getStatus() {
+        try {
+            const result = await syncRequest('/supabase/status', { method: 'GET' });
+            if (!result || result.offline || result.ok === false) {
+                return {
+                    ok: false,
+                    offline: Boolean(result?.offline),
+                    configured: false,
+                    liveConnected: false,
+                    lastRemotePulse: null,
+                    lastPulseSentAt: '',
+                };
+            }
+            return {
+                ok: true,
+                offline: false,
+                configured: Boolean(result.configured),
+                liveConnected: Boolean(result.liveConnected),
+                lastRemotePulse: result.lastRemotePulse || null,
+                lastPulseSentAt: typeof result.lastPulseSentAt === 'string' ? result.lastPulseSentAt : '',
+            };
+        } catch {
+            return {
+                ok: false,
+                offline: true,
+                configured: false,
+                liveConnected: false,
+                lastRemotePulse: null,
+                lastPulseSentAt: '',
+            };
+        }
+    },
+
+    async sendReadingPulse(payload = {}) {
+        try {
+            const src = payload && typeof payload === 'object' ? payload : {};
+            const body = {
+                event_kind: 'reading_position',
+                manga_key: String(src.manga_key ?? src.mangaKey ?? '').trim(),
+                manga_title: String(src.manga_title ?? src.mangaTitle ?? '').trim(),
+                chapter_number: Number(src.chapter_number ?? src.chapterNumber) || 0,
+                page_index: Math.max(0, Math.trunc(Number(src.page_index ?? src.pageIndex) || 0)),
+                page_count: Math.max(0, Math.trunc(Number(src.page_count ?? src.pageCount) || 0)),
+            };
+            if (!body.manga_key && !body.manga_title) {
+                return { ok: false, skipped: true };
+            }
+            const result = await syncRequest('/supabase/pulse', {
+                method: 'POST',
+                body,
+            });
+            return result || { ok: false, offline: true };
+        } catch {
+            return { ok: false, offline: true };
+        }
+    },
+
+    async batchLookupScores(titles = []) {
+        try {
+            const clean = [];
+            const seen = new Set();
+            for (const raw of Array.isArray(titles) ? titles : []) {
+                const t = String(raw ?? '').trim();
+                if (!t || seen.has(t)) continue;
+                seen.add(t);
+                clean.push(t);
+            }
+            if (clean.length === 0) {
+                return { ok: true, hits: {} };
+            }
+            const result = await syncRequest('/scores/cache-batch', {
+                method: 'POST',
+                body: { titles: clean },
+            });
+            if (!result || result.offline || result.ok === false) {
+                return { ok: false, offline: Boolean(result?.offline), hits: {} };
+            }
+            return {
+                ok: true,
+                offline: false,
+                hits: result.hits && typeof result.hits === 'object' ? result.hits : {},
+            };
+        } catch {
+            return { ok: false, offline: true, hits: {} };
+        }
     },
 };
 

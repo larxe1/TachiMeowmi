@@ -6,6 +6,7 @@ import {
     filterMangasByVault,
     isMangaHiddenByVault,
     resolveAssetUrl,
+    supabaseBridge,
     syncBridge,
     updaterBridge,
     vaultBridge,
@@ -355,6 +356,7 @@ export async function renderMoreView(container, params = {}) {
     let categories = [];
     let downloadStatus = { state: 'STOPPED', queue: [] };
     let syncStatus = null;
+    let supabaseStatus = null;
     let updateStatus = null;
     let backupStatus = { ...DEFAULT_BACKUP_STATUS };
     let vaultAvailable = false;
@@ -1217,6 +1219,22 @@ export async function renderMoreView(container, params = {}) {
         });
     }
 
+    function renderLiveSyncStatusLine() {
+        const liveActive = Boolean(supabaseStatus?.liveConnected);
+        const text = liveActive
+            ? 'Connected — instant sync active'
+            : 'Using Google Drive fallback';
+        const dotColor = liveActive ? 'var(--tertiary)' : 'var(--ink-muted)';
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--ink-muted);margin-top:10px;padding-top:10px;border-top:1px solid var(--outline-variant);" id="sync-live-status-line">
+            <span style="font-weight:600;color:var(--ink);">Live Sync &amp; Shared Score Cache</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:7px;height:7px;border-radius:50%;background:${dotColor};display:inline-block;"></span>
+              ${store.escapeHtml(text)}
+            </span>
+          </div>`;
+    }
+
     function renderSyncSection() {
         if (!syncStatus || syncStatus.available === false) {
             return `
@@ -1318,6 +1336,8 @@ export async function renderMoreView(container, params = {}) {
               </label>
               <div class="sync-keep-drive-note" id="sync-keep-drive-note">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
             </div>
+
+            ${renderLiveSyncStatusLine()}
 
             <details id="sync-setup-details"${setupOpen || (!hasCreds && !authError) ? ' open' : ''} style="margin-top:14px;padding-top:12px;border-top:1px solid var(--outline-variant);">
               <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink-muted);user-select:none;">${hasCreds ? 'Advanced: Custom Google credentials' : 'Google Cloud Setup'}</summary>
@@ -1661,6 +1681,9 @@ export async function renderMoreView(container, params = {}) {
                 </label>
                 <div class="settings-row">
                   <div class="sync-keep-drive-note" style="margin-top:0;width:100%;">${store.escapeHtml(KEEP_DRIVE_COPY_NOTE)}</div>
+                </div>
+                <div class="settings-row">
+                  <div style="width:100%;">${renderLiveSyncStatusLine()}</div>
                 </div>
               </div>
               <div style="margin-top:16px;">
@@ -3008,13 +3031,15 @@ export async function renderMoreView(container, params = {}) {
           <div class="page-header"><h1 style="margin:0;">Settings</h1></div>
           ${renderSubNav()}
           <div class="section-card" style="padding:28px;text-align:center;color:var(--ink-muted);">Loading settings...</div>`;
-        const [sRes, tRes, vRes] = await Promise.all([
+        const [sRes, tRes, vRes, sbRes] = await Promise.all([
             syncBridge.getStatus().catch(() => ({ available: false })),
             api.getTrackers().then((list) => ({ ok: true, list })).catch((err) => ({ ok: false, error: err?.message || 'Could not load trackers.' })),
             vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
+            supabaseBridge.getStatus().catch(() => null),
         ]);
         if (destroyed) return cleanup;
         syncStatus = sRes || { available: false };
+        supabaseStatus = sbRes || null;
         vaultAvailable = vRes?.ok === true;
         if (vRes?.vault) vaultState = vRes.vault;
         if (tRes.ok) {
@@ -3045,18 +3070,20 @@ export async function renderMoreView(container, params = {}) {
     `;
 
     try {
-        const [catRes, dlRes, sStatus, uStatus, bStatus, vStatus] = await Promise.all([
+        const [catRes, dlRes, sStatus, uStatus, bStatus, vStatus, sbStatus] = await Promise.all([
             api.getCategories().catch(() => []),
             api.getDownloadStatus().catch(() => ({ state: 'STOPPED', queue: [] })),
             syncBridge.getStatus().catch(() => ({ available: false })),
             updaterBridge.getStatus().catch(() => ({ available: false })),
             driveBridge.getBackupStatus().catch(() => null),
             vaultBridge.getStatus().catch(() => ({ ok: false, vault: vaultState })),
+            supabaseBridge.getStatus().catch(() => null),
         ]);
         if (destroyed) return cleanup;
         categories = Array.isArray(catRes) ? catRes : (catRes?.nodes || []);
         downloadStatus = dlRes || { state: 'STOPPED', queue: [] };
         syncStatus = sStatus || { available: false };
+        supabaseStatus = sbStatus || null;
         updateStatus = uStatus || { available: false };
         vaultAvailable = vStatus?.ok === true;
         if (vStatus?.vault) vaultState = vStatus.vault;

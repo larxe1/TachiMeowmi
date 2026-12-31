@@ -20,6 +20,7 @@ import app.tachimeowmi.data.PanelBookmarkRecord
 import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import app.tachimeowmi.sync.MeowmiReadingActivity
 import app.tachimeowmi.sync.MeowmiReadingAnchor
+import app.tachimeowmi.sync.MeowmiSyncCodec
 import app.tachimeowmi.ui.reader.MeowmiReadCompletion
 import app.tachimeowmi.ui.reader.MeowmiReaderTools
 import app.tachimeowmi.ui.reader.ReaderPosition
@@ -419,6 +420,14 @@ class ReaderViewModel(
         deletePendingChapters()
         if (hasSavedReadingProgress && !isIncognito) {
             hasSavedReadingProgress = false
+            if (!isVaultManga) {
+                getCurrentChapter()?.let { readerChapter ->
+                    publishReadingPositionPulseIfAllowed(
+                        readerChapter = readerChapter,
+                        pageIndex = readerChapter.chapter.lastPageRead.coerceAtLeast(0),
+                    )
+                }
+            }
             meowmiCloudSyncManager.schedulePostReadingSync()
         }
     }
@@ -917,6 +926,10 @@ class ReaderViewModel(
     private fun writeChapterProgress(readerChapter: ReaderChapter, onComplete: Boolean) {
         if (!incognitoMode && !basePreferences.incognitoMode.get()) {
             hasSavedReadingProgress = true
+            publishReadingPositionPulseIfAllowed(
+                readerChapter = readerChapter,
+                pageIndex = readerChapter.chapter.lastPageRead.coerceAtLeast(0),
+            )
         }
         // Immediate and through the mutex, which is fair, so the writes land in the order they were made
         appScope.launch(Dispatchers.Main.immediate) {
@@ -941,6 +954,20 @@ class ReaderViewModel(
                 }
             }
         }
+    }
+
+    private fun publishReadingPositionPulseIfAllowed(readerChapter: ReaderChapter, pageIndex: Int) {
+        if (isIncognito || isVaultManga) return
+        val activeManga = manga ?: return
+        val chapter = readerChapter.chapter
+        val chapterNumber = chapter.chapterNumber.takeIf { chapter.isRecognizedNumber && it >= 0.0 }
+        meowmiCloudSyncManager.publishReadingPositionPulse(
+            mangaKey = MeowmiSyncCodec.mangaSyncKey(activeManga.source, activeManga.url),
+            mangaTitle = activeManga.title,
+            chapterNumber = chapterNumber,
+            pageIndex = pageIndex.coerceAtLeast(0),
+            pageCount = readerChapter.pages?.size ?: 0,
+        )
     }
 
     private suspend fun updateChapterProgressOnComplete(readerChapter: ReaderChapter) {

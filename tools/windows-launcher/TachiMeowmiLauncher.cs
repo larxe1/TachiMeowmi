@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -1359,6 +1360,97 @@ namespace TachiMeowmiLauncher
                 try { if (Directory.Exists(scoreTempDir)) Directory.Delete(scoreTempDir, true); } catch { }
             }
 
+            // SupabaseLiveService offline normalization, realtime parsing, and unconfigured fallback checks
+            try
+            {
+                string nk1 = SupabaseLiveService.NormalizeScoreCacheTitleKey("  Solo   Leveling: (ARISE)!  ");
+                if (nk1 != "solo leveling arise")
+                    errors.Add("SupabaseLiveService.NormalizeScoreCacheTitleKey failed for punctuation: got '" + nk1 + "'");
+
+                string nk2 = SupabaseLiveService.NormalizeScoreCacheTitleKey("\uFF22\uFF45\uFF52\uFF53\uFF45\uFF52\uFF4B");
+                if (nk2 != "berserk")
+                    errors.Add("SupabaseLiveService.NormalizeScoreCacheTitleKey failed NFKC: got '" + nk2 + "'");
+
+                string nkEmpty = SupabaseLiveService.NormalizeScoreCacheTitleKey("!!!   ---");
+                if (nkEmpty != "")
+                    errors.Add("SupabaseLiveService.NormalizeScoreCacheTitleKey expected empty for punctuation-only input");
+
+                string longTitle = new string('a', 210);
+                string nkLong = SupabaseLiveService.NormalizeScoreCacheTitleKey(longTitle);
+                if (nkLong.Length != 160)
+                    errors.Add("SupabaseLiveService.NormalizeScoreCacheTitleKey expected max length 160, got " + nkLong.Length);
+
+                string hbFrame = "{\"topic\":\"phoenix\",\"event\":\"phx_reply\",\"payload\":{\"status\":\"ok\",\"response\":{}},\"ref\":\"1\"}";
+                if (SupabaseLiveService.ParseRealtimePulseRecord(hbFrame) != null)
+                    errors.Add("SupabaseLiveService.ParseRealtimePulseRecord should ignore phx_reply/heartbeat");
+
+                string sysFrame = "{\"topic\":\"realtime:public:meowmi_sync_pulses\",\"event\":\"system\",\"payload\":{\"status\":\"ok\"}}";
+                if (SupabaseLiveService.ParseRealtimePulseRecord(sysFrame) != null)
+                    errors.Add("SupabaseLiveService.ParseRealtimePulseRecord should ignore system frames");
+
+                if (SupabaseLiveService.ParseRealtimePulseRecord("{not valid json") != null)
+                    errors.Add("SupabaseLiveService.ParseRealtimePulseRecord should return null for malformed JSON");
+
+                string pulseFrame = "{\"topic\":\"realtime:public:meowmi_sync_pulses\",\"event\":\"postgres_changes\",\"payload\":{\"data\":{\"type\":\"UPDATE\",\"record\":{\"device_id\":\"android-123\",\"platform\":\"android\",\"event_kind\":\"drive_synced\",\"drive_synced_at\":1700000000000}}}}";
+                Dictionary<string, object> parsedPulse = SupabaseLiveService.ParseRealtimePulseRecord(pulseFrame);
+                if (parsedPulse == null || Convert.ToString(parsedPulse["device_id"]) != "android-123" ||
+                    Convert.ToString(parsedPulse["event_kind"]) != "drive_synced")
+                {
+                    errors.Add("SupabaseLiveService.ParseRealtimePulseRecord failed to parse valid UPDATE frame");
+                }
+
+                string deleteFrame = "{\"topic\":\"realtime:public:meowmi_sync_pulses\",\"event\":\"postgres_changes\",\"payload\":{\"data\":{\"type\":\"DELETE\",\"record\":{\"device_id\":\"android-123\",\"event_kind\":\"drive_synced\"}}}}";
+                if (SupabaseLiveService.ParseRealtimePulseRecord(deleteFrame) != null)
+                    errors.Add("SupabaseLiveService.ParseRealtimePulseRecord should ignore DELETE frames");
+
+                if (!SupabaseLiveService.IsRealtimeJoinOkReply("{\"event\":\"phx_reply\",\"ref\":\"1\",\"payload\":{\"status\":\"ok\",\"response\":{}}}", "1"))
+                    errors.Add("SupabaseLiveService.IsRealtimeJoinOkReply should accept ok join reply");
+                if (SupabaseLiveService.IsRealtimeJoinOkReply("{\"event\":\"phx_reply\",\"ref\":\"1\",\"payload\":{\"status\":\"error\"}}", "1"))
+                    errors.Add("SupabaseLiveService.IsRealtimeJoinOkReply should reject error join reply");
+                if (SupabaseLiveService.IsRealtimeJoinOkReply("{\"event\":\"phx_reply\",\"ref\":\"2\",\"payload\":{\"status\":\"ok\"}}", "1"))
+                    errors.Add("SupabaseLiveService.IsRealtimeJoinOkReply should reject non-join ref");
+
+                string inFilter = SupabaseLiveService.BuildInQueryFilter(new string[] { "solo leveling", "berserk" }, 0, 2);
+                if (inFilter != "%22solo%20leveling%22,%22berserk%22")
+                    errors.Add("SupabaseLiveService.BuildInQueryFilter mismatch: " + inFilter);
+
+                string wsUrl = SupabaseLiveService.BuildRealtimeWebSocketUrl("https://example.supabase.co/", "pub-key-1");
+                if (wsUrl != "wss://example.supabase.co/realtime/v1/websocket?apikey=pub-key-1&vsn=1.0.0")
+                    errors.Add("SupabaseLiveService.BuildRealtimeWebSocketUrl mismatch: " + wsUrl);
+
+                string sbTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sb-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(sbTempDir);
+                    using (SupabaseLiveService unconfigured = new SupabaseLiveService(
+                        "",
+                        "",
+                        Path.Combine(sbTempDir, "sb_session.json"),
+                        Path.Combine(sbTempDir, "sb_device.txt"),
+                        null))
+                    {
+                        if (unconfigured.IsConfigured)
+                            errors.Add("SupabaseLiveService should report IsConfigured=false when url/key empty");
+                        Dictionary<string, object> batchEmpty = unconfigured.FetchCachedScoresBatch(new string[] { "Berserk" });
+                        if (batchEmpty == null || batchEmpty.Count != 0)
+                            errors.Add("SupabaseLiveService unconfigured batch lookup should return empty dictionary");
+                        if (unconfigured.PublishReadingPositionPulse(new Dictionary<string, object>()))
+                            errors.Add("SupabaseLiveService unconfigured pulse should return false");
+                        Dictionary<string, object> sbStatus = unconfigured.GetStatusSnapshot();
+                        if (sbStatus == null || (bool)sbStatus["configured"] || (bool)sbStatus["liveConnected"])
+                            errors.Add("SupabaseLiveService unconfigured status snapshot invalid");
+                    }
+                }
+                finally
+                {
+                    try { if (Directory.Exists(sbTempDir)) Directory.Delete(sbTempDir, true); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add("SupabaseLiveService self-test threw: " + ex.Message);
+            }
+
             // SYNC-001 Phase 1A/1B/1C offline self-tests
             string syncTempDir = Path.Combine(BridgeHelper.GetTempDir(), "tachimeowmi-selftest-sync-" + Guid.NewGuid().ToString("N"));
             try
@@ -1715,6 +1807,16 @@ namespace TachiMeowmiLauncher
             return Path.Combine(GetSyncStateDir(), "review-scores-cache.json");
         }
 
+        public static string GetSupabaseSessionPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "supabase_session.json");
+        }
+
+        public static string GetSupabaseDeviceIdPath()
+        {
+            return Path.Combine(GetSyncStateDir(), "supabase_device_id.txt");
+        }
+
         public static string GetVaultStatePath()
         {
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -1818,7 +1920,8 @@ namespace TachiMeowmiLauncher
             {
                 GetTokensPath(),
                 GetSyncSnapshotPath(),
-                GetLastSyncSummaryPath()
+                GetLastSyncSummaryPath(),
+                GetSupabaseSessionPath()
             };
             for (int i = 0; i < files.Length; i++)
             {
@@ -3630,6 +3733,7 @@ namespace TachiMeowmiLauncher
     {
         private readonly object stateLock = new object();
         private readonly VaultService vaultService;
+        private SupabaseLiveService supabaseService;
         private bool autoSync;
         private bool isBusy;
         private bool disposed;
@@ -3651,6 +3755,30 @@ namespace TachiMeowmiLauncher
         public VaultService Vault
         {
             get { return vaultService; }
+        }
+
+        public void SetSupabaseService(SupabaseLiveService service)
+        {
+            lock (stateLock)
+            {
+                this.supabaseService = service;
+            }
+        }
+
+        public void TriggerRealtimeSyncIfAllowed()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool shouldRun;
+                lock (stateLock)
+                {
+                    shouldRun = !disposed && autoSync && !isBusy;
+                }
+                if (!shouldRun) return;
+                if (!BridgeHelper.HasValidTokens()) return;
+                if (!BridgeHelper.TestSuwayomiGraphQL(BridgeHelper.GetSuwayomiBaseUrl())) return;
+                RunBridgeCommand("sync");
+            });
         }
 
         public SyncService()
@@ -3765,11 +3893,17 @@ namespace TachiMeowmiLauncher
             {
                 BridgeHelper.DeleteSyncStateForLogout();
                 BridgeHelper.SaveLauncherState(currentAuto, "");
+                SupabaseLiveService sbToClear;
                 lock (stateLock)
                 {
+                    sbToClear = supabaseService;
                     lastSyncedAt = "";
                     lastError = "";
                     statusText = BuildIdleStatusText();
+                }
+                if (sbToClear != null)
+                {
+                    sbToClear.ClearSession();
                 }
                 res.Ok = true;
                 res.HttpStatus = 200;
@@ -4757,9 +4891,32 @@ namespace TachiMeowmiLauncher
                         currentAuto = autoSync;
                         savedTime = lastSyncedAt;
                     }
-                    if (command == "sync")
+                    if (command == "login")
+                    {
+                        SupabaseLiveService sbToStart;
+                        lock (stateLock)
+                        {
+                            sbToStart = supabaseService;
+                        }
+                        if (sbToStart != null)
+                        {
+                            sbToStart.Start();
+                        }
+                    }
+                    else if (command == "sync")
                     {
                         BridgeHelper.SaveLauncherState(currentAuto, savedTime);
+                        SupabaseLiveService sbToNotify;
+                        lock (stateLock)
+                        {
+                            sbToNotify = supabaseService;
+                        }
+                        if (sbToNotify != null)
+                        {
+                            sbToNotify.Start();
+                            long epochMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                            sbToNotify.PublishDriveSyncedPulseAsync(epochMs);
+                        }
                     }
 
                     res.Ok = true;
@@ -11666,9 +11823,15 @@ namespace TachiMeowmiLauncher
         private readonly ReviewScoreHttpTransport transport;
         private readonly bool skipRateLimit;
         private readonly ReviewScoreClock clock;
+        private SupabaseLiveService supabaseService;
         private bool cacheLoaded;
         private readonly Dictionary<string, CachedScoreEntry> cache =
             new Dictionary<string, CachedScoreEntry>(StringComparer.Ordinal);
+
+        public void SetSupabaseService(SupabaseLiveService service)
+        {
+            this.supabaseService = service;
+        }
 
         public ReviewScoreService()
             : this(BridgeHelper.GetReviewScoresCachePath(), null, false, null)
@@ -11970,6 +12133,21 @@ namespace TachiMeowmiLauncher
             string sourceUrl,
             bool forceRefresh)
         {
+            return Lookup(title, alternativeTitles, malId, anilistId, mangaUpdatesId, includeReview, mangadexId, sourceUrl, forceRefresh, false);
+        }
+
+        public Dictionary<string, object> Lookup(
+            string title,
+            IEnumerable<string> alternativeTitles,
+            int malId,
+            int anilistId,
+            long mangaUpdatesId,
+            bool includeReview,
+            string mangadexId,
+            string sourceUrl,
+            bool forceRefresh,
+            bool allowSharedCache)
+        {
             string cleanTitle = (title ?? "").Trim();
             int safeMalId = malId > 0 ? malId : 0;
             int safeAnilistId = anilistId > 0 ? anilistId : 0;
@@ -12012,6 +12190,29 @@ namespace TachiMeowmiLauncher
                     if (!fresh)
                     {
                         cache.Remove(cacheKey);
+                    }
+                }
+            }
+
+            // Check shared Supabase review-score cache before hitting external APIs (only when caller confirms non-private).
+            if (allowSharedCache && !forceRefresh && !string.IsNullOrEmpty(cleanTitle) && supabaseService != null && supabaseService.IsConfigured)
+            {
+                Dictionary<string, object> sbHit = supabaseService.FetchCachedScoreSingle(cleanTitle);
+                if (sbHit != null)
+                {
+                    bool sbReviewFetched = GetDictBool(sbHit, "reviewFetched");
+                    if (!includeReview || sbReviewFetched)
+                    {
+                        long sbUpdatedAt = GetDictLong(sbHit, "updatedAt", nowMs);
+                        bool sbPartial = GetDictBool(sbHit, "partial");
+                        lock (cacheLock)
+                        {
+                            StoreCacheEntryLocked(cacheKey, sbUpdatedAt, sbReviewFetched, sbPartial, sbHit);
+                        }
+                        Dictionary<string, object> sbPayload = new Dictionary<string, object>();
+                        sbPayload["ok"] = true;
+                        sbPayload["data"] = CloneData(sbHit, includeReview);
+                        return sbPayload;
                     }
                 }
             }
@@ -12260,6 +12461,10 @@ namespace TachiMeowmiLauncher
                 lock (cacheLock)
                 {
                     StoreCacheEntryLocked(cacheKey, updatedAtMs, includeReview, hadTransientError, data);
+                }
+                if (allowSharedCache && !string.IsNullOrEmpty(cleanTitle) && supabaseService != null && supabaseService.IsConfigured)
+                {
+                    supabaseService.PushScoresAsync(cleanTitle, CloneData(data, true));
                 }
             }
 
@@ -13318,6 +13523,1082 @@ namespace TachiMeowmiLauncher
         }
     }
 
+    class SupabaseLiveService : IDisposable
+    {
+        public const long ScoreCacheTtlMs = 14L * 24L * 60L * 60L * 1000L;
+        public const int BatchChunkSize = 40;
+        public const int ReadingPulseThrottleMs = 5000;
+        public const int RealtimeSyncCooldownMs = 10000;
+        public const int HeartbeatIntervalMs = 30000;
+        public const int MinBackoffMs = 2000;
+        public const int MaxBackoffMs = 60000;
+
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly Regex NonAsciiAlnumRegex = new Regex("[^a-z0-9]+", RegexOptions.Compiled);
+
+        private readonly object stateLock = new object();
+        private readonly string supabaseUrl;
+        private readonly string publishableKey;
+        private readonly string sessionPath;
+        private readonly string deviceIdPath;
+        private readonly string localDeviceId;
+        private readonly Action onRemotePulseSync;
+
+        private bool sessionLoaded;
+        private string accessToken = "";
+        private string refreshToken = "";
+        private long expiresAtSec;
+        private string userId = "";
+
+        private volatile bool disposed;
+        private volatile bool liveConnected;
+        private CancellationTokenSource loopCts;
+        private Thread loopThread;
+        private ClientWebSocket activeSocket;
+        private Dictionary<string, object> lastRemotePulse;
+        private string lastPulseSentAt = "";
+        private long lastReadingPulseMs;
+        private long lastRealtimeSyncTriggerMs;
+        private int heartbeatRef;
+
+        public SupabaseLiveService(Action onRemotePulseSync)
+            : this(ResolveConfiguredUrl(), ResolveConfiguredKey(), BridgeHelper.GetSupabaseSessionPath(), BridgeHelper.GetSupabaseDeviceIdPath(), onRemotePulseSync)
+        {
+        }
+
+        public SupabaseLiveService(
+            string supabaseUrl,
+            string publishableKey,
+            string sessionPath,
+            string deviceIdPath,
+            Action onRemotePulseSync)
+        {
+            this.supabaseUrl = (supabaseUrl ?? "").Trim().TrimEnd('/');
+            this.publishableKey = (publishableKey ?? "").Trim();
+            this.sessionPath = sessionPath ?? BridgeHelper.GetSupabaseSessionPath();
+            this.deviceIdPath = deviceIdPath ?? BridgeHelper.GetSupabaseDeviceIdPath();
+            this.onRemotePulseSync = onRemotePulseSync;
+            this.localDeviceId = LoadOrCreateDeviceId(this.deviceIdPath);
+        }
+
+        private static string ResolveConfiguredUrl()
+        {
+            try
+            {
+                Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+                if (cfg != null && cfg.ContainsKey("supabaseUrl") && cfg["supabaseUrl"] != null)
+                {
+                    string ov = Convert.ToString(cfg["supabaseUrl"]).Trim();
+                    if (!string.IsNullOrEmpty(ov)) return ov;
+                }
+            }
+            catch { }
+            return BuiltInOAuthConfig.SupabaseUrl ?? "";
+        }
+
+        private static string ResolveConfiguredKey()
+        {
+            try
+            {
+                Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
+                if (cfg != null && cfg.ContainsKey("supabasePublishableKey") && cfg["supabasePublishableKey"] != null)
+                {
+                    string ov = Convert.ToString(cfg["supabasePublishableKey"]).Trim();
+                    if (!string.IsNullOrEmpty(ov)) return ov;
+                }
+            }
+            catch { }
+            return BuiltInOAuthConfig.SupabasePublishableKey ?? "";
+        }
+
+        private static string LoadOrCreateDeviceId(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    string existing = File.ReadAllText(path, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(existing)) return existing;
+                }
+            }
+            catch { }
+
+            string generated = "win-" + Guid.NewGuid().ToString("N").Substring(0, 16);
+            try
+            {
+                if (!string.IsNullOrEmpty(path))
+                {
+                    BridgeHelper.AtomicWriteText(path, generated);
+                }
+            }
+            catch { }
+            return generated;
+        }
+
+        public bool IsConfigured
+        {
+            get
+            {
+                return !string.IsNullOrEmpty(supabaseUrl) && !string.IsNullOrEmpty(publishableKey);
+            }
+        }
+
+        public string LocalDeviceId
+        {
+            get { return localDeviceId; }
+        }
+
+        public static string NormalizeScoreCacheTitleKey(string title)
+        {
+            if (string.IsNullOrEmpty(title)) return "";
+            string normalized;
+            try
+            {
+                normalized = title.Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+            }
+            catch
+            {
+                normalized = title.ToLowerInvariant();
+            }
+            string collapsed = NonAsciiAlnumRegex.Replace(normalized, " ").Trim();
+            if (collapsed.Length > 160)
+            {
+                collapsed = collapsed.Substring(0, 160).Trim();
+            }
+            return collapsed;
+        }
+
+        public static string BuildRealtimeWebSocketUrl(string baseUrl, string apiKey)
+        {
+            string clean = (baseUrl ?? "").Trim().TrimEnd('/');
+            string wsBase;
+            if (clean.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                wsBase = "wss://" + clean.Substring(8);
+            }
+            else if (clean.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                wsBase = "ws://" + clean.Substring(7);
+            }
+            else
+            {
+                wsBase = "wss://" + clean;
+            }
+            return wsBase + "/realtime/v1/websocket?apikey=" + Uri.EscapeDataString(apiKey ?? "") + "&vsn=1.0.0";
+        }
+
+        public static long ParseIsoToUnixMs(string iso)
+        {
+            if (string.IsNullOrWhiteSpace(iso)) return 0L;
+            DateTime dt;
+            if (DateTime.TryParse(
+                iso,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                out dt))
+            {
+                return (long)(dt - UnixEpochUtc).TotalMilliseconds;
+            }
+            return 0L;
+        }
+
+        public static Dictionary<string, object> ParseRealtimePulseRecord(string rawJson)
+        {
+            if (string.IsNullOrWhiteSpace(rawJson)) return null;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(rawJson);
+                if (root == null) return null;
+                string evt = GetString(root, "event");
+                if (!string.Equals(evt, "postgres_changes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                Dictionary<string, object> payload = GetDict(root, "payload");
+                if (payload == null) return null;
+                Dictionary<string, object> data = GetDict(payload, "data");
+                Dictionary<string, object> record = null;
+                if (data != null)
+                {
+                    string changeType = GetString(data, "type");
+                    if (string.Equals(changeType, "DELETE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
+                    record = GetDict(data, "record");
+                }
+                if (record == null)
+                {
+                    record = GetDict(payload, "record");
+                }
+                if (record == null) return null;
+                string deviceId = GetString(record, "device_id");
+                if (string.IsNullOrEmpty(deviceId)) return null;
+                return new Dictionary<string, object>(record);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool IsRealtimeJoinOkReply(string rawJson, string expectedRef)
+        {
+            if (string.IsNullOrWhiteSpace(rawJson)) return false;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(rawJson);
+                if (root == null) return false;
+                if (!string.Equals(GetString(root, "event"), "phx_reply", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                if (!string.Equals(GetString(root, "ref"), expectedRef ?? "1", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                Dictionary<string, object> payload = GetDict(root, "payload");
+                return payload != null && string.Equals(GetString(payload, "status"), "ok", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string BuildInQueryFilter(IList<string> keys, int offset, int count)
+        {
+            StringBuilder inList = new StringBuilder();
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0) inList.Append(',');
+                inList.Append("%22");
+                inList.Append(Uri.EscapeDataString(keys[offset + i]));
+                inList.Append("%22");
+            }
+            return inList.ToString();
+        }
+
+        public static Dictionary<string, object> ConvertSupabaseRowToScoreData(
+            Dictionary<string, object> row,
+            long nowUnixMs,
+            out bool isFresh)
+        {
+            isFresh = false;
+            if (row == null) return null;
+            string updatedIso = GetString(row, "updated_at");
+            long updatedMs = ParseIsoToUnixMs(updatedIso);
+            if (updatedMs <= 0L || (nowUnixMs - updatedMs) > ScoreCacheTtlMs || (updatedMs - nowUnixMs) > 86400000L)
+            {
+                return null;
+            }
+
+            Dictionary<string, object> sitesOut = new Dictionary<string, object>();
+            Dictionary<string, object> srcSites = GetDict(row, "sites");
+            if (srcSites != null)
+            {
+                foreach (KeyValuePair<string, object> kv in srcSites)
+                {
+                    Dictionary<string, object> siteDict = kv.Value as Dictionary<string, object>;
+                    if (siteDict == null) continue;
+                    Dictionary<string, object> copy = new Dictionary<string, object>(siteDict);
+                    if (!copy.ContainsKey("remoteId") && copy.ContainsKey("remoteKey") && copy["remoteKey"] != null)
+                    {
+                        copy["remoteId"] = copy["remoteKey"];
+                    }
+                    sitesOut[kv.Key] = copy;
+                }
+            }
+
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            int schemaVer = GetInt(row, "schema_version", ReviewScoreService.SchemaVersion);
+            result["version"] = schemaVer < ReviewScoreService.SchemaVersion ? ReviewScoreService.SchemaVersion : schemaVer;
+            result["updatedAt"] = updatedMs;
+            result["reviewFetched"] = GetBool(row, "review_fetched");
+            result["partial"] = GetBool(row, "partial");
+            result["averageScore"] = row.ContainsKey("average_score") ? row["average_score"] : null;
+            result["sites"] = sitesOut;
+            result["review"] = row.ContainsKey("review") && row["review"] is Dictionary<string, object>
+                ? (object)new Dictionary<string, object>((Dictionary<string, object>)row["review"])
+                : null;
+            isFresh = true;
+            return result;
+        }
+
+        public static Dictionary<string, object> ConvertScoreDataToSupabaseItem(
+            string title,
+            Dictionary<string, object> data)
+        {
+            string titleKey = NormalizeScoreCacheTitleKey(title);
+            if (string.IsNullOrEmpty(titleKey) || data == null) return null;
+
+            Dictionary<string, object> sitesOut = new Dictionary<string, object>();
+            Dictionary<string, object> srcSites = GetDict(data, "sites");
+            if (srcSites != null)
+            {
+                foreach (KeyValuePair<string, object> kv in srcSites)
+                {
+                    Dictionary<string, object> s = kv.Value as Dictionary<string, object>;
+                    if (s == null) continue;
+                    Dictionary<string, object> clean = new Dictionary<string, object>();
+                    if (s.ContainsKey("score") && s["score"] != null) clean["score"] = s["score"];
+                    if (s.ContainsKey("rawScore") && s["rawScore"] != null) clean["rawScore"] = s["rawScore"];
+                    if (s.ContainsKey("scale") && s["scale"] != null) clean["scale"] = s["scale"];
+                    if (s.ContainsKey("votes") && s["votes"] != null) clean["votes"] = s["votes"];
+                    if (s.ContainsKey("url") && s["url"] != null) clean["url"] = s["url"];
+                    if (s.ContainsKey("remoteId") && s["remoteId"] != null)
+                    {
+                        string ridStr = Convert.ToString(s["remoteId"], CultureInfo.InvariantCulture).Trim();
+                        int ridInt;
+                        if (int.TryParse(ridStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ridInt) && ridInt > 0)
+                        {
+                            clean["remoteId"] = ridInt;
+                        }
+                        else if (ridStr.Length > 0 && ridStr.Length <= 128)
+                        {
+                            clean["remoteKey"] = ridStr;
+                        }
+                    }
+                    sitesOut[kv.Key] = clean;
+                }
+            }
+
+            Dictionary<string, object> reviewOut = null;
+            Dictionary<string, object> srcReview = GetDict(data, "review");
+            if (srcReview != null)
+            {
+                string summary = GetString(srcReview, "summary").Trim();
+                if (summary.Length > 0)
+                {
+                    reviewOut = new Dictionary<string, object>();
+                    string srcName = GetString(srcReview, "source").Trim();
+                    reviewOut["source"] = srcName.Length > 0 ? srcName : "AniList";
+                    reviewOut["summary"] = summary.Length > 1200 ? summary.Substring(0, 1200) : summary;
+                    if (srcReview.ContainsKey("rating") && srcReview["rating"] != null) reviewOut["rating"] = srcReview["rating"];
+                    string author = GetString(srcReview, "author").Trim();
+                    if (author.Length > 0) reviewOut["author"] = author;
+                    string revUrl = GetString(srcReview, "url").Trim();
+                    if (revUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) reviewOut["url"] = revUrl;
+                }
+            }
+
+            Dictionary<string, object> item = new Dictionary<string, object>();
+            item["title_key"] = titleKey;
+            item["display_title"] = title.Trim().Length > 240 ? title.Trim().Substring(0, 240) : title.Trim();
+            item["schema_version"] = GetInt(data, "version", ReviewScoreService.SchemaVersion);
+            item["average_score"] = data.ContainsKey("averageScore") ? data["averageScore"] : null;
+            item["sites"] = sitesOut;
+            item["review"] = reviewOut;
+            item["review_fetched"] = GetBool(data, "reviewFetched");
+            item["partial"] = GetBool(data, "partial");
+            return item;
+        }
+
+        public Dictionary<string, object> GetStatusSnapshot()
+        {
+            Dictionary<string, object> status = new Dictionary<string, object>();
+            lock (stateLock)
+            {
+                status["ok"] = true;
+                status["configured"] = IsConfigured;
+                status["liveConnected"] = liveConnected;
+                status["lastRemotePulse"] = lastRemotePulse != null
+                    ? (object)new Dictionary<string, object>(lastRemotePulse)
+                    : null;
+                status["lastPulseSentAt"] = lastPulseSentAt ?? "";
+            }
+            return status;
+        }
+
+        public void Start()
+        {
+            if (!IsConfigured || disposed) return;
+            lock (stateLock)
+            {
+                if (loopThread != null && loopThread.IsAlive) return;
+                loopCts = new CancellationTokenSource();
+                CancellationToken token = loopCts.Token;
+                loopThread = new Thread(delegate() { RealtimeLoop(token); });
+                loopThread.IsBackground = true;
+                loopThread.Name = "TachiMeowmiSupabaseRealtime";
+                loopThread.Start();
+            }
+        }
+
+        public void Stop()
+        {
+            CancellationTokenSource ctsToCancel = null;
+            ClientWebSocket wsToAbort = null;
+            lock (stateLock)
+            {
+                liveConnected = false;
+                ctsToCancel = loopCts;
+                loopCts = null;
+                wsToAbort = activeSocket;
+                activeSocket = null;
+            }
+            if (ctsToCancel != null)
+            {
+                try { ctsToCancel.Cancel(); } catch { }
+            }
+            if (wsToAbort != null)
+            {
+                try { wsToAbort.Abort(); } catch { }
+                try { wsToAbort.Dispose(); } catch { }
+            }
+            if (ctsToCancel != null)
+            {
+                try { ctsToCancel.Dispose(); } catch { }
+            }
+        }
+
+        public void ClearSession()
+        {
+            lock (stateLock)
+            {
+                sessionLoaded = true;
+                accessToken = "";
+                refreshToken = "";
+                expiresAtSec = 0L;
+                userId = "";
+                lastRemotePulse = null;
+                lastPulseSentAt = "";
+            }
+            try
+            {
+                if (!string.IsNullOrEmpty(sessionPath) && File.Exists(sessionPath))
+                {
+                    File.Delete(sessionPath);
+                }
+            }
+            catch { }
+            Stop();
+        }
+
+        private void EnsureSessionLoadedLocked()
+        {
+            if (sessionLoaded) return;
+            sessionLoaded = true;
+            if (string.IsNullOrEmpty(sessionPath) || !File.Exists(sessionPath)) return;
+            try
+            {
+                string raw = File.ReadAllText(sessionPath, Encoding.UTF8);
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> parsed = js.Deserialize<Dictionary<string, object>>(raw);
+                if (parsed == null) return;
+                accessToken = GetString(parsed, "access_token");
+                refreshToken = GetString(parsed, "refresh_token");
+                expiresAtSec = GetLong(parsed, "expires_at", 0L);
+                userId = GetString(parsed, "user_id");
+            }
+            catch
+            {
+                accessToken = "";
+                refreshToken = "";
+                expiresAtSec = 0L;
+                userId = "";
+            }
+        }
+
+        private void SaveSessionLocked(string newAccess, string newRefresh, long newExpiresAt, string newUserId)
+        {
+            accessToken = newAccess ?? "";
+            refreshToken = newRefresh ?? "";
+            expiresAtSec = newExpiresAt;
+            userId = newUserId ?? "";
+            sessionLoaded = true;
+            if (string.IsNullOrEmpty(sessionPath)) return;
+            try
+            {
+                Dictionary<string, object> doc = new Dictionary<string, object>();
+                doc["access_token"] = accessToken;
+                doc["refresh_token"] = refreshToken;
+                doc["expires_at"] = expiresAtSec;
+                doc["user_id"] = userId;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                BridgeHelper.AtomicWriteText(sessionPath, js.Serialize(doc));
+            }
+            catch { }
+        }
+
+        public string EnsureValidAccessToken(out string resolvedUserId)
+        {
+            resolvedUserId = "";
+            if (!IsConfigured || disposed) return null;
+
+            long nowSec = (long)(DateTime.UtcNow - UnixEpochUtc).TotalSeconds;
+            string currentRefresh;
+            lock (stateLock)
+            {
+                EnsureSessionLoadedLocked();
+                if (!string.IsNullOrEmpty(accessToken) && !string.IsNullOrEmpty(userId) && (nowSec + 60L) < expiresAtSec)
+                {
+                    resolvedUserId = userId;
+                    return accessToken;
+                }
+                currentRefresh = refreshToken;
+            }
+
+            if (!string.IsNullOrEmpty(currentRefresh))
+            {
+                Dictionary<string, object> refreshBody = new Dictionary<string, object>();
+                refreshBody["refresh_token"] = currentRefresh;
+                string refreshJson = SendHttpJson(
+                    "POST",
+                    supabaseUrl + "/auth/v1/token?grant_type=refresh_token",
+                    refreshBody,
+                    null,
+                    null,
+                    8000);
+                if (!string.IsNullOrEmpty(refreshJson))
+                {
+                    try
+                    {
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        Dictionary<string, object> resp = js.Deserialize<Dictionary<string, object>>(refreshJson);
+                        string nextAccess = GetString(resp, "access_token");
+                        string nextRefresh = GetString(resp, "refresh_token");
+                        long nextExpires = GetLong(resp, "expires_at", nowSec + 3600L);
+                        string nextUserId = GetString(resp, "user_id");
+                        if (string.IsNullOrEmpty(nextUserId))
+                        {
+                            Dictionary<string, object> userObj = GetDict(resp, "user");
+                            if (userObj != null) nextUserId = GetString(userObj, "id");
+                        }
+                        if (!string.IsNullOrEmpty(nextAccess))
+                        {
+                            lock (stateLock)
+                            {
+                                if (string.IsNullOrEmpty(nextUserId)) nextUserId = userId;
+                                if (string.IsNullOrEmpty(nextRefresh)) nextRefresh = currentRefresh;
+                                SaveSessionLocked(nextAccess, nextRefresh, nextExpires, nextUserId);
+                                resolvedUserId = nextUserId;
+                            }
+                            return nextAccess;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            Dictionary<string, object> tokens = BridgeHelper.LoadTokensDict();
+            if (tokens == null) return null;
+            string googleAccessToken = GetString(tokens, "access_token");
+            if (string.IsNullOrEmpty(googleAccessToken))
+            {
+                googleAccessToken = GetString(tokens, "token");
+            }
+            if (string.IsNullOrEmpty(googleAccessToken)) return null;
+
+            Dictionary<string, object> exBody = new Dictionary<string, object>();
+            exBody["googleAccessToken"] = googleAccessToken;
+            string exJson = SendHttpJson(
+                "POST",
+                supabaseUrl + "/functions/v1/meowmi-sync-auth",
+                exBody,
+                null,
+                null,
+                10000);
+            if (string.IsNullOrEmpty(exJson)) return null;
+
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> resp = js.Deserialize<Dictionary<string, object>>(exJson);
+                if (resp == null) return null;
+                string nextAccess = GetString(resp, "access_token");
+                string nextRefresh = GetString(resp, "refresh_token");
+                long nextExpires = GetLong(resp, "expires_at", nowSec + 3600L);
+                string nextUserId = GetString(resp, "user_id");
+                if (string.IsNullOrEmpty(nextAccess) || string.IsNullOrEmpty(nextUserId)) return null;
+                lock (stateLock)
+                {
+                    SaveSessionLocked(nextAccess, nextRefresh, nextExpires, nextUserId);
+                    resolvedUserId = nextUserId;
+                }
+                return nextAccess;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public Dictionary<string, object> FetchCachedScoresBatch(IEnumerable<string> titles)
+        {
+            Dictionary<string, object> hits = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (!IsConfigured || titles == null || disposed) return hits;
+
+            List<string> uniqueKeys = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string raw in titles)
+            {
+                string key = NormalizeScoreCacheTitleKey(raw);
+                if (key.Length == 0 || !seen.Add(key)) continue;
+                uniqueKeys.Add(key);
+            }
+            if (uniqueKeys.Count == 0) return hits;
+
+            string uid;
+            string bearer = EnsureValidAccessToken(out uid);
+            if (string.IsNullOrEmpty(bearer)) bearer = publishableKey;
+            long nowUnixMs = (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = 8 * 1024 * 1024;
+
+            for (int offset = 0; offset < uniqueKeys.Count; offset += BatchChunkSize)
+            {
+                int count = Math.Min(BatchChunkSize, uniqueKeys.Count - offset);
+                string inFilter = BuildInQueryFilter(uniqueKeys, offset, count);
+                string url = supabaseUrl +
+                    "/rest/v1/meowmi_review_score_cache?title_key=in.(" + inFilter +
+                    ")&select=title_key,display_title,schema_version,average_score,sites,review,review_fetched,partial,updated_at";
+                string rawJson = SendHttpJson("GET", url, null, bearer, null, 8000);
+                if (string.IsNullOrEmpty(rawJson)) continue;
+                try
+                {
+                    object parsed = js.DeserializeObject(rawJson);
+                    object[] rows = parsed as object[];
+                    if (rows == null) continue;
+                    for (int r = 0; r < rows.Length; r++)
+                    {
+                        Dictionary<string, object> row = rows[r] as Dictionary<string, object>;
+                        if (row == null) continue;
+                        string tk = GetString(row, "title_key");
+                        if (string.IsNullOrEmpty(tk)) continue;
+                        bool isFresh;
+                        Dictionary<string, object> mapped = ConvertSupabaseRowToScoreData(row, nowUnixMs, out isFresh);
+                        if (isFresh && mapped != null)
+                        {
+                            hits[tk] = mapped;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return hits;
+        }
+
+        public Dictionary<string, object> FetchCachedScoreSingle(string title)
+        {
+            string key = NormalizeScoreCacheTitleKey(title);
+            if (string.IsNullOrEmpty(key)) return null;
+            Dictionary<string, object> hits = FetchCachedScoresBatch(new string[] { title });
+            Dictionary<string, object> result = null;
+            object raw;
+            if (hits != null && hits.TryGetValue(key, out raw))
+            {
+                result = raw as Dictionary<string, object>;
+            }
+            return result;
+        }
+
+        public void PushScoresAsync(string title, Dictionary<string, object> data)
+        {
+            if (!IsConfigured || disposed || string.IsNullOrEmpty(title) || data == null) return;
+            Dictionary<string, object> item = ConvertScoreDataToSupabaseItem(title, data);
+            if (item == null) return;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string uid;
+                    string token = EnsureValidAccessToken(out uid);
+                    if (string.IsNullOrEmpty(token)) return;
+                    Dictionary<string, object> payload = new Dictionary<string, object>();
+                    payload["items"] = new object[] { item };
+                    SendHttpJson(
+                        "POST",
+                        supabaseUrl + "/functions/v1/meowmi-score-cache",
+                        payload,
+                        token,
+                        null,
+                        8000);
+                }
+                catch { }
+            });
+        }
+
+        public void PublishDriveSyncedPulseAsync(long epochMs)
+        {
+            if (!IsConfigured || disposed) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string uid;
+                    string token = EnsureValidAccessToken(out uid);
+                    if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(uid)) return;
+                    string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    Dictionary<string, object> pulse = new Dictionary<string, object>();
+                    pulse["user_id"] = uid;
+                    pulse["device_id"] = localDeviceId;
+                    pulse["platform"] = "windows";
+                    pulse["event_kind"] = "drive_synced";
+                    pulse["drive_synced_at"] = epochMs;
+                    pulse["updated_at"] = nowIso;
+                    string resp = SendHttpJson(
+                        "POST",
+                        supabaseUrl + "/rest/v1/meowmi_sync_pulses?on_conflict=user_id,device_id",
+                        pulse,
+                        token,
+                        "resolution=merge-duplicates,return=minimal",
+                        6000);
+                    if (resp != null)
+                    {
+                        lock (stateLock) { lastPulseSentAt = nowIso; }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        public bool PublishReadingPositionPulse(Dictionary<string, object> input)
+        {
+            if (!IsConfigured || disposed || input == null) return false;
+            long nowMs = (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+            lock (stateLock)
+            {
+                if (lastReadingPulseMs > 0L && (nowMs - lastReadingPulseMs) < ReadingPulseThrottleMs)
+                {
+                    return false;
+                }
+                lastReadingPulseMs = nowMs;
+            }
+
+            string mangaKey = GetString(input, "manga_key").Trim();
+            string mangaTitle = GetString(input, "manga_title").Trim();
+            if (mangaKey.Length == 0 && mangaTitle.Length == 0) return false;
+            double chapterNumber = GetDouble(input, "chapter_number", 0.0);
+            int pageIndex = GetInt(input, "page_index", 0);
+            int pageCount = GetInt(input, "page_count", 0);
+            if (pageIndex < 0) pageIndex = 0;
+            if (pageCount < 0) pageCount = 0;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string uid;
+                    string token = EnsureValidAccessToken(out uid);
+                    if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(uid)) return;
+                    string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    Dictionary<string, object> pulse = new Dictionary<string, object>();
+                    pulse["user_id"] = uid;
+                    pulse["device_id"] = localDeviceId;
+                    pulse["platform"] = "windows";
+                    pulse["event_kind"] = "reading_position";
+                    pulse["manga_key"] = mangaKey;
+                    pulse["manga_title"] = mangaTitle;
+                    pulse["chapter_number"] = chapterNumber;
+                    pulse["page_index"] = pageIndex;
+                    pulse["page_count"] = pageCount;
+                    pulse["updated_at"] = nowIso;
+                    string resp = SendHttpJson(
+                        "POST",
+                        supabaseUrl + "/rest/v1/meowmi_sync_pulses?on_conflict=user_id,device_id",
+                        pulse,
+                        token,
+                        "resolution=merge-duplicates,return=minimal",
+                        6000);
+                    if (resp != null)
+                    {
+                        lock (stateLock) { lastPulseSentAt = nowIso; }
+                    }
+                }
+                catch { }
+            });
+            return true;
+        }
+
+        private void RealtimeLoop(CancellationToken token)
+        {
+            int backoffMs = MinBackoffMs;
+            while (!disposed && !token.IsCancellationRequested)
+            {
+                ClientWebSocket ws = null;
+                System.Threading.Timer hbTimer = null;
+                SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
+                try
+                {
+                    string uid;
+                    string jwt = EnsureValidAccessToken(out uid);
+                    if (string.IsNullOrEmpty(jwt))
+                    {
+                        WaitWithCancel(token, Math.Min(backoffMs, 15000));
+                        backoffMs = Math.Min(backoffMs * 2, MaxBackoffMs);
+                        continue;
+                    }
+
+                    string wsUrl = BuildRealtimeWebSocketUrl(supabaseUrl, publishableKey);
+                    ws = new ClientWebSocket();
+                    lock (stateLock) { activeSocket = ws; }
+                    ws.ConnectAsync(new Uri(wsUrl), token).GetAwaiter().GetResult();
+
+                    // Send phx_join on meowmi_sync_pulses; liveConnected flips true only on ok phx_reply for ref "1".
+                    string joinMsg = BuildJoinMessage(jwt);
+                    SendWebSocketText(ws, joinMsg, sendLock, token);
+
+                    ClientWebSocket hbSocket = ws;
+                    hbTimer = new System.Threading.Timer(delegate
+                    {
+                        try
+                        {
+                            if (disposed || token.IsCancellationRequested || hbSocket.State != WebSocketState.Open) return;
+                            int nextRef = Interlocked.Increment(ref heartbeatRef);
+                            string hb = "{\"topic\":\"phoenix\",\"event\":\"heartbeat\",\"payload\":{},\"ref\":\"" +
+                                nextRef.ToString(CultureInfo.InvariantCulture) + "\"}";
+                            SendWebSocketText(hbSocket, hb, sendLock, token);
+                        }
+                        catch { }
+                    }, null, HeartbeatIntervalMs, HeartbeatIntervalMs);
+
+                    byte[] buffer = new byte[4096];
+
+                    while (!disposed && !token.IsCancellationRequested && ws.State == WebSocketState.Open)
+                    {
+                        string frame = ReceiveWebSocketText(ws, buffer, token);
+                        if (frame == null) break;
+
+                        if (IsRealtimeJoinOkReply(frame, "1"))
+                        {
+                            lock (stateLock) { liveConnected = true; }
+                            backoffMs = MinBackoffMs;
+                            continue;
+                        }
+
+                        Dictionary<string, object> remoteRecord = ParseRealtimePulseRecord(frame);
+                        if (remoteRecord != null)
+                        {
+                            string remoteDeviceId = GetString(remoteRecord, "device_id");
+                            if (!string.Equals(remoteDeviceId, localDeviceId, StringComparison.Ordinal))
+                            {
+                                bool shouldSync = false;
+                                long pulseNowMs = (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+                                lock (stateLock)
+                                {
+                                    lastRemotePulse = new Dictionary<string, object>(remoteRecord);
+                                    if (lastRealtimeSyncTriggerMs == 0L || (pulseNowMs - lastRealtimeSyncTriggerMs) >= RealtimeSyncCooldownMs)
+                                    {
+                                        lastRealtimeSyncTriggerMs = pulseNowMs;
+                                        shouldSync = true;
+                                    }
+                                }
+                                if (shouldSync && onRemotePulseSync != null)
+                                {
+                                    try { onRemotePulseSync(); } catch { }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Silent reconnect with exponential backoff.
+                }
+                finally
+                {
+                    if (hbTimer != null)
+                    {
+                        try { hbTimer.Dispose(); } catch { }
+                    }
+                    lock (stateLock)
+                    {
+                        liveConnected = false;
+                        if (activeSocket == ws) activeSocket = null;
+                    }
+                    if (ws != null)
+                    {
+                        try { ws.Dispose(); } catch { }
+                    }
+                    try { sendLock.Dispose(); } catch { }
+                }
+
+                if (!disposed && !token.IsCancellationRequested)
+                {
+                    WaitWithCancel(token, backoffMs);
+                    backoffMs = Math.Min(backoffMs * 2, MaxBackoffMs);
+                }
+            }
+        }
+
+        private static string BuildJoinMessage(string accessToken)
+        {
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            Dictionary<string, object> change = new Dictionary<string, object>();
+            change["event"] = "*";
+            change["schema"] = "public";
+            change["table"] = "meowmi_sync_pulses";
+
+            Dictionary<string, object> config = new Dictionary<string, object>();
+            config["postgres_changes"] = new object[] { change };
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["config"] = config;
+            payload["access_token"] = accessToken;
+
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["topic"] = "realtime:public:meowmi_sync_pulses";
+            msg["event"] = "phx_join";
+            msg["payload"] = payload;
+            msg["ref"] = "1";
+            return js.Serialize(msg);
+        }
+
+        private static void SendWebSocketText(ClientWebSocket ws, string text, SemaphoreSlim sendLock, CancellationToken token)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            ArraySegment<byte> seg = new ArraySegment<byte>(bytes);
+            if (!sendLock.Wait(5000, token)) return;
+            try
+            {
+                if (ws.State == WebSocketState.Open)
+                {
+                    ws.SendAsync(seg, WebSocketMessageType.Text, true, token).GetAwaiter().GetResult();
+                }
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+
+        private static string ReceiveWebSocketText(ClientWebSocket ws, byte[] buffer, CancellationToken token)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                while (true)
+                {
+                    ArraySegment<byte> seg = new ArraySegment<byte>(buffer);
+                    WebSocketReceiveResult result = ws.ReceiveAsync(seg, token).GetAwaiter().GetResult();
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        return null;
+                    }
+                    if (result.Count > 0)
+                    {
+                        ms.Write(buffer, 0, result.Count);
+                    }
+                    if (result.EndOfMessage)
+                    {
+                        return Encoding.UTF8.GetString(ms.ToArray());
+                    }
+                }
+            }
+        }
+
+        private static void WaitWithCancel(CancellationToken token, int delayMs)
+        {
+            try
+            {
+                token.WaitHandle.WaitOne(delayMs);
+            }
+            catch { }
+        }
+
+        private string SendHttpJson(
+            string method,
+            string url,
+            object bodyObj,
+            string bearerToken,
+            string preferHeader,
+            int timeoutMs)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Accept = "application/json";
+                req.Headers.Add("apikey", publishableKey);
+                if (!string.IsNullOrEmpty(bearerToken))
+                {
+                    req.Headers.Add("Authorization", "Bearer " + bearerToken);
+                }
+                if (!string.IsNullOrEmpty(preferHeader))
+                {
+                    req.Headers.Add("Prefer", preferHeader);
+                }
+                if (bodyObj != null)
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(bodyObj));
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.ContentLength = payload.Length;
+                    using (Stream stream = req.GetRequestStream())
+                    {
+                        stream.Write(payload, 0, payload.Length);
+                    }
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code < 200 || code >= 300) return null;
+                    using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key)) return null;
+            return dict[key] as Dictionary<string, object>;
+        }
+
+        private static string GetString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key], CultureInfo.InvariantCulture);
+        }
+
+        private static bool GetBool(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return false;
+            if (dict[key] is bool) return (bool)dict[key];
+            bool parsed;
+            return bool.TryParse(Convert.ToString(dict[key], CultureInfo.InvariantCulture), out parsed) && parsed;
+        }
+
+        private static int GetInt(Dictionary<string, object> dict, string key, int defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            try { return Convert.ToInt32(dict[key], CultureInfo.InvariantCulture); }
+            catch { return defaultValue; }
+        }
+
+        private static long GetLong(Dictionary<string, object> dict, string key, long defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            try { return Convert.ToInt64(dict[key], CultureInfo.InvariantCulture); }
+            catch { return defaultValue; }
+        }
+
+        private static double GetDouble(Dictionary<string, object> dict, string key, double defaultValue)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return defaultValue;
+            try { return Convert.ToDouble(dict[key], CultureInfo.InvariantCulture); }
+            catch { return defaultValue; }
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            Stop();
+        }
+    }
+
     class SyncHttpServer : IDisposable
     {
         private static readonly string[] AllowedOrigins = new string[]
@@ -13337,6 +14618,7 @@ namespace TachiMeowmiLauncher
         private readonly TagLookupService tagLookupService;
         private readonly SimilarWorksService similarWorksService;
         private readonly ReviewScoreService reviewScoreService;
+        private readonly SupabaseLiveService supabaseService;
         private readonly PanelBookmarkStore bookmarkStore;
         private readonly MangaDexService mangaDexService;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
@@ -13350,17 +14632,33 @@ namespace TachiMeowmiLauncher
             SyncService syncService,
             AppUpdateService updateService,
             DriveLibraryService driveService)
+            : this(prefix, sessionToken, syncService, updateService, driveService, null)
+        {
+        }
+
+        public SyncHttpServer(
+            string prefix,
+            string sessionToken,
+            SyncService syncService,
+            AppUpdateService updateService,
+            DriveLibraryService driveService,
+            SupabaseLiveService supabaseService)
         {
             this.prefix = prefix;
             this.sessionToken = sessionToken;
             this.syncService = syncService;
             this.updateService = updateService;
             this.driveService = driveService;
+            this.supabaseService = supabaseService;
             this.vaultService = (syncService != null && syncService.Vault != null) ? syncService.Vault : new VaultService();
             this.synopsisService = new SynopsisService();
             this.tagLookupService = new TagLookupService();
             this.similarWorksService = new SimilarWorksService();
             this.reviewScoreService = new ReviewScoreService();
+            if (this.supabaseService != null)
+            {
+                this.reviewScoreService.SetSupabaseService(this.supabaseService);
+            }
             this.bookmarkStore = new PanelBookmarkStore();
             // MangaDex asks apps to name themselves honestly, so this is not a browser-like identity.
             this.mangaDexService = new MangaDexService(
@@ -14197,6 +15495,12 @@ namespace TachiMeowmiLauncher
                     if (body["forceRefresh"] is bool) forceRefresh = (bool)body["forceRefresh"];
                     else bool.TryParse(Convert.ToString(body["forceRefresh"], CultureInfo.InvariantCulture), out forceRefresh);
                 }
+                bool allowSharedCache = false;
+                if (body.ContainsKey("allowSharedCache") && body["allowSharedCache"] != null)
+                {
+                    if (body["allowSharedCache"] is bool) allowSharedCache = (bool)body["allowSharedCache"];
+                    else bool.TryParse(Convert.ToString(body["allowSharedCache"], CultureInfo.InvariantCulture), out allowSharedCache);
+                }
 
                 string mangadexUuid = ReviewScoreService.ExtractMangaDexUuid(mangadexId, sourceUrl) ?? "";
                 if (anilistId <= 0 && malId <= 0 && mangaUpdatesId <= 0 && mangadexUuid.Length == 0 && string.IsNullOrWhiteSpace(title))
@@ -14214,10 +15518,73 @@ namespace TachiMeowmiLauncher
                     includeReview,
                     mangadexId,
                     sourceUrl,
-                    forceRefresh);
+                    forceRefresh,
+                    allowSharedCache);
                 bool ok = lookupRes.ContainsKey("ok") && lookupRes["ok"] is bool && (bool)lookupRes["ok"];
                 int statusCode = ok ? 200 : 502;
                 WriteJson(resp, statusCode, lookupRes);
+                return;
+            }
+
+            if (method == "POST" && path == "/scores/cache-batch")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                List<string> titles = new List<string>();
+                if (body.ContainsKey("titles") && body["titles"] is System.Collections.IEnumerable &&
+                    !(body["titles"] is string) && !(body["titles"] is Dictionary<string, object>))
+                {
+                    foreach (object item in (System.Collections.IEnumerable)body["titles"])
+                    {
+                        if (item == null) continue;
+                        string s = Convert.ToString(item).Trim();
+                        if (s.Length > 0) titles.Add(s);
+                    }
+                }
+                Dictionary<string, object> hits = (supabaseService != null && supabaseService.IsConfigured)
+                    ? supabaseService.FetchCachedScoresBatch(titles)
+                    : new Dictionary<string, object>();
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["hits"] = hits;
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "GET" && path == "/supabase/status")
+            {
+                Dictionary<string, object> payload = supabaseService != null
+                    ? supabaseService.GetStatusSnapshot()
+                    : new Dictionary<string, object>();
+                if (supabaseService == null)
+                {
+                    payload["ok"] = true;
+                    payload["configured"] = false;
+                    payload["liveConnected"] = false;
+                    payload["lastRemotePulse"] = null;
+                    payload["lastPulseSentAt"] = "";
+                }
+                WriteJson(resp, 200, payload);
+                return;
+            }
+
+            if (method == "POST" && path == "/supabase/pulse")
+            {
+                Dictionary<string, object> body = ReadJsonBody(req);
+                if (body == null)
+                {
+                    WriteError(resp, 400, "INVALID_JSON", "Invalid JSON payload.");
+                    return;
+                }
+                bool queued = supabaseService != null && supabaseService.PublishReadingPositionPulse(body);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["ok"] = true;
+                payload["queued"] = queued;
+                WriteJson(resp, 200, payload);
                 return;
             }
 
@@ -14917,6 +16284,7 @@ namespace TachiMeowmiLauncher
         private NotifyIcon trayIcon;
         private ToolStripMenuItem updateMenuItem;
         private SyncService syncService;
+        private SupabaseLiveService supabaseService;
         private AppUpdateService updateService;
         private DriveLibraryService driveService;
         private SyncHttpServer httpServer;
@@ -15017,11 +16385,17 @@ namespace TachiMeowmiLauncher
                 //    and write sync-config.json BEFORE Suwayomi/Jetty starts so it never caches a stale token.
                 string sessionToken = BridgeHelper.GenerateSessionToken();
                 syncService = new SyncService();
+                supabaseService = new SupabaseLiveService(delegate
+                {
+                    if (syncService != null) syncService.TriggerRealtimeSyncIfAllowed();
+                });
+                syncService.SetSupabaseService(supabaseService);
                 updateService = new AppUpdateService(Application.ExecutablePath, RestartWithNewExecutable);
                 updateService.StatusChanged += OnUpdateStatusChanged;
                 driveService = new DriveLibraryService();
 
                 StartHttpServerWithRetry(sessionToken);
+                supabaseService.Start();
 
                 // Write sync-config.json ONLY after httpServer.Start() succeeded.
                 BridgeHelper.WriteSyncConfig(suwayomiDir, sessionToken);
@@ -15094,7 +16468,7 @@ namespace TachiMeowmiLauncher
             for (int attempt = 1; attempt <= 2; attempt++)
             {
                 SyncHttpServer server = new SyncHttpServer(
-                    Program.SyncApiPrefix, sessionToken, syncService, updateService, driveService);
+                    Program.SyncApiPrefix, sessionToken, syncService, updateService, driveService, supabaseService);
                 try
                 {
                     server.Start();
@@ -15456,6 +16830,11 @@ namespace TachiMeowmiLauncher
                 updateService.StatusChanged -= OnUpdateStatusChanged;
                 updateService.Dispose();
                 updateService = null;
+            }
+            if (supabaseService != null)
+            {
+                supabaseService.Dispose();
+                supabaseService = null;
             }
             if (syncService != null)
             {

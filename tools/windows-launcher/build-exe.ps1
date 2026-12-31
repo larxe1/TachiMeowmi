@@ -101,6 +101,8 @@ function Resolve-AppVersionInfo {
 function Resolve-BuiltInDesktopOAuth {
     $cid = ""
     $csec = ""
+    $sbUrl = ""
+    $sbKey = ""
 
     $oauthPropsPath = Join-Path $RepoRoot "oauth.properties"
     if (Test-Path $oauthPropsPath) {
@@ -109,8 +111,23 @@ function Resolve-BuiltInDesktopOAuth {
                 $cid = $matches[1].Trim()
             } elseif ($line -match '^\s*googleDesktopClientSecret\s*=\s*(.*)$') {
                 $csec = $matches[1].Trim()
+            } elseif ($line -match '^\s*supabaseUrl\s*=\s*(.*)$') {
+                $sbUrl = $matches[1].Trim()
+            } elseif ($line -match '^\s*supabasePublishableKey\s*=\s*(.*)$') {
+                $sbKey = $matches[1].Trim()
             }
         }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($sbUrl)) {
+        $sbUrl = ([string]$env:TACHIMEOWMI_SUPABASE_URL).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($sbKey)) {
+        $sbKey = ([string]$env:TACHIMEOWMI_SUPABASE_PUBLISHABLE_KEY).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($sbUrl) -or [string]::IsNullOrWhiteSpace($sbKey)) {
+        $sbUrl = ""
+        $sbKey = ""
     }
 
     if ([string]::IsNullOrWhiteSpace($cid) -or ($cid -eq $PlaceholderClientId)) {
@@ -148,6 +165,9 @@ function Resolve-BuiltInDesktopOAuth {
         ClientId = $cid
         ClientSecret = $csec
         Embedded = (-not [string]::IsNullOrWhiteSpace($cid))
+        SupabaseUrl = $sbUrl
+        SupabasePublishableKey = $sbKey
+        SupabaseConfigured = (-not [string]::IsNullOrWhiteSpace($sbUrl) -and -not [string]::IsNullOrWhiteSpace($sbKey))
     }
 }
 
@@ -263,12 +283,14 @@ namespace TachiMeowmiLauncher
     Write-Host "App version: $($versionInfo.Version) (build $buildNum)"
 
     $oauth = if ($DesktopTest -or $NoEmbeddedOAuth) {
-        @{ ClientId = ""; ClientSecret = ""; Embedded = $false }
+        @{ ClientId = ""; ClientSecret = ""; Embedded = $false; SupabaseUrl = ""; SupabasePublishableKey = ""; SupabaseConfigured = $false }
     } else {
         Resolve-BuiltInDesktopOAuth
     }
     $escId = ConvertTo-CSharpStringLiteral -Value $oauth.ClientId
     $escSec = ConvertTo-CSharpStringLiteral -Value $oauth.ClientSecret
+    $escSbUrl = ConvertTo-CSharpStringLiteral -Value $oauth.SupabaseUrl
+    $escSbKey = ConvertTo-CSharpStringLiteral -Value $oauth.SupabasePublishableKey
     $generatedCs = @"
 namespace TachiMeowmiLauncher
 {
@@ -276,6 +298,8 @@ namespace TachiMeowmiLauncher
     {
         public const string DesktopClientId = "$escId";
         public const string DesktopClientSecret = "$escSec";
+        public const string SupabaseUrl = "$escSbUrl";
+        public const string SupabasePublishableKey = "$escSbKey";
     }
 }
 "@
@@ -284,6 +308,11 @@ namespace TachiMeowmiLauncher
         Write-Host "Built-in Desktop OAuth: embedded"
     } else {
         Write-Host "Built-in Desktop OAuth: not embedded"
+    }
+    if ($oauth.SupabaseConfigured) {
+        Write-Host "Built-in Supabase Live Sync: configured"
+    } else {
+        Write-Host "Built-in Supabase Live Sync: not configured"
     }
 
     $target = if ($DesktopTest) { "exe" } else { "winexe" }

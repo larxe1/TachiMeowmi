@@ -135,6 +135,8 @@ data class CloudSyncUiState(
     val lastCounts: SyncCounts = SyncCounts(),
     val pendingMissingExtensions: List<PendingMissingExtension> = emptyList(),
     val isInstallingPendingExtensions: Boolean = false,
+    val liveSyncConnected: Boolean = false,
+    val liveSyncConfigured: Boolean = false,
     val pendingResolution: PendingIntent? = null,
 )
 
@@ -168,12 +170,16 @@ class MeowmiCloudSyncManager(
     private val basePreferences: BasePreferences,
     private val sourceManager: SourceManager,
     private val stubSourceRepository: StubSourceRepository,
+    private val supabaseClient: MeowmiSupabaseClient,
+    private val realtimeClient: MeowmiSupabaseRealtimeClient,
 ) {
     private val appContext = context.applicationContext
     private val syncMutex = Mutex()
     private val syncActive = AtomicBoolean(false)
     private val postReadingSyncJob = AtomicReference<Job?>(null)
     private val pendingBackupRestoreRevivalAt = AtomicLong(0L)
+    private val lastReadingPulseAt = AtomicLong(0L)
+    private val lastRealtimeSyncTriggerAt = AtomicLong(0L)
     private val pendingDriveFileConsent = AtomicBoolean(false)
     private val pendingDriveFileOnlyConsent = AtomicBoolean(false)
 
@@ -182,6 +188,24 @@ class MeowmiCloudSyncManager(
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<CloudSyncUiState> = _state.asStateFlow()
+
+    init {
+        scope.launch {
+            realtimeClient.isConnected.collect { connected ->
+                val configured = supabaseClient.isConfigured
+                _state.update { current ->
+                    if (current.liveSyncConnected == connected && current.liveSyncConfigured == configured) {
+                        current
+                    } else {
+                        current.copy(
+                            liveSyncConnected = connected,
+                            liveSyncConfigured = configured,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun beginSignIn(activity: Activity? = null): Result<Unit> {
         val includeDriveFile = preferences.backupDownloadedChapters
@@ -299,6 +323,8 @@ class MeowmiCloudSyncManager(
 
     suspend fun signOut() {
         syncMutex.withLock {
+            stopLiveSyncSession()
+            supabaseClient.clearSession()
             MeowmiSyncWorker.cancel(appContext)
             MeowmiChapterBackupWorker.cancelAll(appContext)
             pendingDriveFileConsent.set(false)
@@ -320,6 +346,7 @@ class MeowmiCloudSyncManager(
                     statusDetail = null,
                     pendingMissingExtensions = emptyList(),
                     isInstallingPendingExtensions = false,
+                    liveSyncConnected = false,
                     pendingResolution = null,
                 )
             }
@@ -583,6 +610,95 @@ class MeowmiCloudSyncManager(
             }
         }
         postReadingSyncJob.getAndSet(newJob)?.cancel()
+    }
+
+    fun startLiveSyncSession(lifecycleScope: CoroutineScope) {
+        if (!preferences.isSignedIn || !supabaseClient.isConfigured) {
+            stopLiveSyncSession()
+            return
+        }
+        realtimeClient.start(
+            scope = lifecycleScope,
+            localDeviceId = preferences.deviceId,
+            accessTokenProvider = { resolveSupabaseAccessToken() },
+            onRemotePulse = { triggerRealtimeSyncIfAllowed() },
+        )
+    }
+
+    fun stopLiveSyncSession() {
+        realtimeClient.stop()
+    }
+
+    fun triggerRealtimeSyncIfAllowed() {
+        if (!preferences.isSignedIn || !preferences.autoSyncEnabled) return
+        if (syncActive.get()) return
+        val now = System.currentTimeMillis()
+        val prev = lastRealtimeSyncTriggerAt.get()
+        if (prev > 0L && now - prev < REALTIME_SYNC_COOLDOWN_MS) return
+        if (!lastRealtimeSyncTriggerAt.compareAndSet(prev, now)) return
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                syncNow(reason = "realtime_nudge")
+            }.onFailure { e ->
+                if (e !is CancellationException) {
+                    logcat(LogPriority.WARN, e) { "Realtime-triggered cloud sync skipped or failed" }
+                }
+            }
+        }
+    }
+
+    fun publishReadingPositionPulse(
+        mangaKey: String,
+        mangaTitle: String,
+        chapterNumber: Double?,
+        pageIndex: Int,
+        pageCount: Int,
+    ) {
+        if (!preferences.isSignedIn || !preferences.autoSyncEnabled || !supabaseClient.isConfigured) return
+        if (basePreferences.incognitoMode.get()) return
+        if (mangaKey.isBlank()) return
+
+        val now = System.currentTimeMillis()
+        val prev = lastReadingPulseAt.get()
+        if (prev > 0L && now - prev < READING_PULSE_MIN_GAP_MS) return
+        if (!lastReadingPulseAt.compareAndSet(prev, now)) return
+
+        val localDeviceId = preferences.deviceId
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val googleToken = if (supabaseClient.getCachedSession()?.isValid(now) == true) {
+                    null
+                } else {
+                    (
+                        authManager.authorizeDriveAppData(
+                            includeDriveFile = preferences.backupDownloadedChapters,
+                        ) as? DriveAuthResult.Authorized
+                        )?.accessToken
+                }
+                supabaseClient.publishSyncPulse(
+                    deviceId = localDeviceId,
+                    eventKind = MeowmiSupabaseClient.EVENT_READING_POSITION,
+                    mangaKey = mangaKey,
+                    mangaTitle = mangaTitle,
+                    chapterNumber = chapterNumber,
+                    pageIndex = pageIndex,
+                    pageCount = pageCount,
+                    googleAccessToken = googleToken,
+                    nowMs = now,
+                )
+            }
+        }
+    }
+
+    private suspend fun resolveSupabaseAccessToken(): String? {
+        if (!preferences.isSignedIn || !supabaseClient.isConfigured) return null
+        supabaseClient.ensureValidSession()?.let { return it.accessToken }
+        val authResult = authManager.authorizeDriveAppData(
+            includeDriveFile = preferences.backupDownloadedChapters,
+        )
+        val googleToken = (authResult as? DriveAuthResult.Authorized)?.accessToken ?: return null
+        return supabaseClient.ensureValidSession(googleAccessToken = googleToken)?.accessToken
     }
 
     /**
@@ -956,6 +1072,17 @@ class MeowmiCloudSyncManager(
                     }
                     // Titles that just arrived may have no cover yet; repair them and share covers with the desktop.
                     runCatching { MeowmiCoverWorker.enqueue(appContext, manual = false) }
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            supabaseClient.publishSyncPulse(
+                                deviceId = activeDeviceId,
+                                eventKind = MeowmiSupabaseClient.EVENT_DRIVE_SYNCED,
+                                driveSyncedAt = completedAt,
+                                googleAccessToken = accessToken,
+                                nowMs = completedAt,
+                            )
+                        }
+                    }
                     Result.success(counts)
                 }
                 is DrivePerDeviceSyncResult.Paused -> {
@@ -3004,6 +3131,8 @@ class MeowmiCloudSyncManager(
             backupWifiOnly = preferences.backupWifiOnly,
             hasDriveFileAccess = preferences.hasDriveFileAccess,
             lastCounts = preferences.lastCounts,
+            liveSyncConnected = realtimeClient.isConnected.value,
+            liveSyncConfigured = supabaseClient.isConfigured,
         )
     }
 
@@ -3028,6 +3157,8 @@ class MeowmiCloudSyncManager(
         const val FOREGROUND_SYNC_INTERVAL_MS = 5L * 60L * 1000L
         const val FOREGROUND_SYNC_MIN_GAP_MS = 4L * 60L * 1000L
         const val POST_READING_DEBOUNCE_MS = 15_000L
+        const val READING_PULSE_MIN_GAP_MS = 5_000L
+        const val REALTIME_SYNC_COOLDOWN_MS = 10_000L
         private const val EXTENSION_INSTALL_TIMEOUT_MS = 60_000L
         private const val INTERACTIVE_EXTENSION_INSTALL_TIMEOUT_MS = 90_000L
 

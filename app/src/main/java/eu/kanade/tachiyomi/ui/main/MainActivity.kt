@@ -116,9 +116,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -257,6 +259,22 @@ class MainActivity : BaseActivity() {
                         while (true) {
                             delay(app.tachimeowmi.sync.MeowmiCloudSyncManager.FOREGROUND_SYNC_INTERVAL_MS)
                             graph.meowmiCloudSyncManager.triggerForegroundPeriodicSyncIfDue()
+                        }
+                    }
+                    launch {
+                        try {
+                            graph.meowmiCloudSyncManager.state
+                                .map { it.isSignedIn }
+                                .distinctUntilChanged()
+                                .collect { signedIn ->
+                                    if (signedIn) {
+                                        graph.meowmiCloudSyncManager.startLiveSyncSession(this)
+                                    } else {
+                                        graph.meowmiCloudSyncManager.stopLiveSyncSession()
+                                    }
+                                }
+                        } finally {
+                            graph.meowmiCloudSyncManager.stopLiveSyncSession()
                         }
                     }
                 }

@@ -1,11 +1,14 @@
 import {
+    REVIEW_SCORES_META_KEY,
     TRACKER_TAGS_META_KEY,
     api,
     filterCategoriesByVault,
     filterMangasByVault,
     getAllMangaTags,
     hasRequiredCategorySelection,
+    isMangaHiddenByVault,
     resolveAssetUrl,
+    supabaseBridge,
     syncBridge,
     synopsisBridge,
     tagsBridge,
@@ -31,13 +34,17 @@ import {
     writeSmartShelves,
 } from '../smart-shelves.js';
 import {
+    REVIEW_SCORES_SCHEMA_VERSION,
     classifyLibraryScoreCoverage,
     fetchAndCacheMangaScores,
     formatScoreBadge,
     getMangaReviewScores,
     getReviewScoreValue,
     isReviewSortKey,
+    normalizeReviewScoresData,
+    normalizeScoreCacheTitleKey,
     reviewSortSiteKey,
+    writeCachedReviewScores,
 } from '../review-scores.js';
 
 const CAT_BOOK_IMG = `
@@ -1595,6 +1602,14 @@ export async function renderHomeView(container, params = {}) {
         return true;
     }
 
+    function canUseSharedScoreCache(target) {
+        if (!target || !vaultAvailable || vaultState?.visibilityVerified === false) return false;
+        const currentSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        if (currentSettings?.incognitoMode) return false;
+        const lockedVault = { ...vaultState, isUnlocked: false };
+        return !isMangaHiddenByVault(target, lockedVault);
+    }
+
     async function runFetchReviewScores(rawIds, { forceRefresh = false } = {}) {
         if (scoresFetchState || destroyed) return;
         if (!vaultAvailable) {
@@ -1642,6 +1657,7 @@ export async function renderHomeView(container, params = {}) {
                     includeReview: false,
                     saveMeta: true,
                     forceRefresh: state.forceRefresh,
+                    allowSharedCache: canUseSharedScoreCache(target),
                 });
                 if (destroyed || state.cancelled) break;
                 if (res?.offline) {
@@ -1872,7 +1888,12 @@ export async function renderHomeView(container, params = {}) {
         positionHoverPreview(pop, cardEl);
 
         if (vaultAvailable && needsScoreFetch && getVisibleIdSet().has(mangaId)) {
-            void fetchAndCacheMangaScores(manga, { includeReview: true, saveMeta: true, timeoutMs: 12000 }).then((res) => {
+            void fetchAndCacheMangaScores(manga, {
+                includeReview: true,
+                saveMeta: true,
+                allowSharedCache: canUseSharedScoreCache(manga),
+                timeoutMs: 12000,
+            }).then((res) => {
                 hoverState.scoresLoading = false;
                 if (!res?.ok && !res?.offline && !getMangaReviewScores(manga)) {
                     hoverState.scoresEmpty = true;
@@ -2719,7 +2740,66 @@ export async function renderHomeView(container, params = {}) {
         document.addEventListener('mousedown', onGlobalPointerDown);
     }
 
+    async function hydrateMissingScoresFromSharedCache() {
+        const sStatus = await syncStatusPromise;
+        if (destroyed || !sStatus || sStatus.available === false) return;
+        const currentSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        if (currentSettings?.incognitoMode) return;
+        // Strictly skip shared cache when Vault status is unverified or unlocked.
+        if (!vaultAvailable || vaultState?.visibilityVerified === false || vaultState?.isUnlocked) return;
+
+        const visible = getVisibleLibrary();
+        if (!visible.length) return;
+        const missing = visible.filter((m) => (
+            !getMangaReviewScores(m) &&
+            typeof m?.title === 'string' &&
+            m.title.trim().length > 0
+        ));
+        if (!missing.length) return;
+
+        const titles = [];
+        const seen = new Set();
+        for (const m of missing) {
+            const t = m.title.trim();
+            if (!seen.has(t)) {
+                seen.add(t);
+                titles.push(t);
+            }
+        }
+
+        const res = await supabaseBridge.batchLookupScores(titles).catch(() => null);
+        if (destroyed || !res?.ok || !res.hits || typeof res.hits !== 'object') return;
+        const latestSettings = typeof store.getAppSettings === 'function' ? store.getAppSettings() : {};
+        if (latestSettings?.incognitoMode || !vaultAvailable || vaultState?.isUnlocked) return;
+
+        const visibleSet = getVisibleIdSet();
+        let changed = false;
+        for (const manga of missing) {
+            const id = Number(manga.id);
+            if (!visibleSet.has(id)) continue;
+            const key = normalizeScoreCacheTitleKey(manga.title);
+            const rawHit = key ? res.hits[key] : null;
+            if (!rawHit) continue;
+            const normalized = normalizeReviewScoresData(rawHit);
+            if (!normalized) continue;
+            normalized.version = REVIEW_SCORES_SCHEMA_VERSION;
+            writeCachedReviewScores(manga, normalized);
+            const existingMeta = Array.isArray(manga.meta) ? manga.meta : [];
+            manga.meta = [
+                ...existingMeta.filter((entry) => entry?.key !== REVIEW_SCORES_META_KEY),
+                { key: REVIEW_SCORES_META_KEY, value: JSON.stringify(normalized) },
+            ];
+            if (patchMangaCardScoreBadge(id)) {
+                changed = true;
+            }
+        }
+        if (changed && isReviewSortKey(sortBy) && !destroyed) {
+            updateGrid();
+        }
+    }
+
     renderFull();
+    void hydrateMissingScoresFromSharedCache();
 
     if (initialVaultOffline && !vaultAvailable && !destroyed) {
         vaultOfflineRetryTimer = setTimeout(() => {

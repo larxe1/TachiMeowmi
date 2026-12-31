@@ -7,6 +7,18 @@ export const REVIEW_SCORES_SCHEMA_VERSION = 2;
 export const REVIEW_SCORES_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const REVIEW_SCORES_PARTIAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const REVIEW_SCORES_MAX_ENTRIES = 500;
+export const SCORE_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+export function normalizeScoreCacheTitleKey(title) {
+    if (typeof title !== 'string' || !title) return '';
+    return title
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+        .slice(0, 160)
+        .trim();
+}
 
 const VALID_SITES = ['mangadex', 'anilist', 'mal', 'mangaupdates'];
 const REVIEW_SORT_SITE_MAP = Object.freeze({
@@ -329,7 +341,13 @@ export function classifyLibraryScoreCoverage(list, now = Date.now()) {
 
 export async function fetchAndCacheMangaScores(
     manga,
-    { includeReview = false, saveMeta = true, forceRefresh = false, timeoutMs = 12000 } = {},
+    {
+        includeReview = false,
+        saveMeta = true,
+        forceRefresh = false,
+        allowSharedCache = false,
+        timeoutMs = 12000,
+    } = {},
 ) {
     if (!manga || typeof manga !== 'object') {
         return { ok: false, offline: false, error: 'Missing series data.', data: null };
@@ -354,6 +372,7 @@ export async function fetchAndCacheMangaScores(
         if (mangadexId) payload.mangadexId = mangadexId;
         if (sourceUrl) payload.sourceUrl = sourceUrl;
         if (forceRefresh) payload.forceRefresh = true;
+        if (allowSharedCache === true) payload.allowSharedCache = true;
 
         if (!payload.title && !payload.malId && !payload.anilistId && !payload.mangaUpdatesId && !payload.mangadexId) {
             return { ok: false, offline: false, error: 'No title or tracker ID to look up.', data: null };
