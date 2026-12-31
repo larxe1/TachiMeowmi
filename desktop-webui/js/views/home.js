@@ -221,7 +221,7 @@ function readSettings() {
     return {
         downloadedOnly: Boolean(raw?.downloadedOnly),
         libraryGridColumns: VALID_DENSITIES.has(raw?.libraryGridColumns) ? raw.libraryGridColumns : 'comfortable',
-        libraryDefaultSort: VALID_SORTS.has(raw?.libraryDefaultSort) ? raw.libraryDefaultSort : 'lastRead',
+        libraryDefaultSort: VALID_SORTS.has(raw?.libraryDefaultSort) ? raw.libraryDefaultSort : 'lastUpdated',
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
         showContinueReading: raw?.showContinueReading !== false,
@@ -264,7 +264,7 @@ function renderContinueHero(manga) {
     </section>`;
 }
 
-function renderMangaCard(manga, settings, { selectionMode = false, isSelected = false, sortBy = 'lastRead' } = {}) {
+function renderMangaCard(manga, settings, { selectionMode = false, isSelected = false, sortBy = 'lastUpdated' } = {}) {
     const cover = resolveAssetUrl(manga.thumbnailUrl);
     const title = store.escapeHtml(manga.title || 'Untitled');
     const downloaded = Number(manga.downloadCount) || 0;
@@ -320,8 +320,13 @@ export async function renderHomeView(container, params = {}) {
     let smart = readSmartShelves();
     let activeShelf = null;
     let editorOpen = false;
-    let sortBy = appSettings.libraryDefaultSort;
-    let sortDir = defaultSortDirection(sortBy);
+    const sessionSort = typeof store.getSessionLibrarySort === 'function' ? store.getSessionLibrarySort() : null;
+    let sortBy = sessionSort && VALID_SORTS.has(sessionSort.sortBy)
+        ? sessionSort.sortBy
+        : appSettings.libraryDefaultSort;
+    let sortDir = sessionSort && VALID_SORTS.has(sessionSort.sortBy)
+        ? normalizeSortDir(sessionSort.sortDir, sortBy)
+        : defaultSortDirection(sortBy);
     let mangas = [];
     let categories = [];
     let vaultAvailable = false;
@@ -591,8 +596,14 @@ export async function renderHomeView(container, params = {}) {
             closeHoverPreview();
         }
         if (appSettings.libraryDefaultSort !== prevDefaultSort) {
-            sortBy = appSettings.libraryDefaultSort;
-            sortDir = defaultSortDirection(sortBy);
+            const nextSession = typeof store.getSessionLibrarySort === 'function' ? store.getSessionLibrarySort() : null;
+            if (nextSession && VALID_SORTS.has(nextSession.sortBy)) {
+                sortBy = nextSession.sortBy;
+                sortDir = normalizeSortDir(nextSession.sortDir, sortBy);
+            } else {
+                sortBy = appSettings.libraryDefaultSort;
+                sortDir = defaultSortDirection(sortBy);
+            }
         }
         renderFull();
     }
@@ -1989,6 +2000,7 @@ export async function renderHomeView(container, params = {}) {
     }
 
     function applyShelf(shelf) {
+        const prevShelf = activeShelf;
         activeShelf = shelf;
         if (shelf) {
             activeCategoryId = 'all';
@@ -1996,7 +2008,27 @@ export async function renderHomeView(container, params = {}) {
                 sortBy = shelf.sortBy;
                 sortDir = normalizeSortDir(shelf.sortDir, shelf.sortBy);
                 updateSortControls();
+            } else if (prevShelf?.sortBy && VALID_SORTS.has(prevShelf.sortBy)) {
+                const nextSession = typeof store.getSessionLibrarySort === 'function' ? store.getSessionLibrarySort() : null;
+                if (nextSession && VALID_SORTS.has(nextSession.sortBy)) {
+                    sortBy = nextSession.sortBy;
+                    sortDir = normalizeSortDir(nextSession.sortDir, sortBy);
+                } else {
+                    sortBy = appSettings.libraryDefaultSort;
+                    sortDir = defaultSortDirection(sortBy);
+                }
+                updateSortControls();
             }
+        } else if (prevShelf?.sortBy && VALID_SORTS.has(prevShelf.sortBy)) {
+            const nextSession = typeof store.getSessionLibrarySort === 'function' ? store.getSessionLibrarySort() : null;
+            if (nextSession && VALID_SORTS.has(nextSession.sortBy)) {
+                sortBy = nextSession.sortBy;
+                sortDir = normalizeSortDir(nextSession.sortDir, sortBy);
+            } else {
+                sortBy = appSettings.libraryDefaultSort;
+                sortDir = defaultSortDirection(sortBy);
+            }
+            updateSortControls();
         }
         searchQuery = shelf?.query ?? '';
         const input = container.querySelector('#home-search');
@@ -2455,14 +2487,20 @@ export async function renderHomeView(container, params = {}) {
         });
 
         container.querySelector('#home-sort')?.addEventListener('change', (e) => {
-            const nextSort = e.target.value || 'lastRead';
-            sortBy = VALID_SORTS.has(nextSort) ? nextSort : 'lastRead';
+            const nextSort = e.target.value || appSettings.libraryDefaultSort || 'lastUpdated';
+            sortBy = VALID_SORTS.has(nextSort) ? nextSort : (appSettings.libraryDefaultSort || 'lastUpdated');
             sortDir = defaultSortDirection(sortBy);
+            if (typeof store.setSessionLibrarySort === 'function') {
+                store.setSessionLibrarySort(sortBy, sortDir);
+            }
             updateSortControls();
             updateGrid();
         });
         container.querySelector('#home-sort-dir')?.addEventListener('click', () => {
             sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+            if (typeof store.setSessionLibrarySort === 'function') {
+                store.setSessionLibrarySort(sortBy, sortDir);
+            }
             updateSortControls();
             updateGrid();
         });

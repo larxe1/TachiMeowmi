@@ -1,4 +1,4 @@
-import { api, bookmarksBridge, driveBridge, resolveAssetUrl, shouldCountChapterRead } from '../graphql.js';
+import { api, bookmarksBridge, driveBridge, resolveAssetUrl, shouldCountChapterRead, syncBridge } from '../graphql.js';
 // Reading activity: only the displayed chapter reports activity, never its propagated copies.
 import { isMangaHiddenByVault, vaultBridge } from '../graphql.js';
 import { isPublicReadingRoute, observeReadingPage, pendingActivity, trackActivity } from '../reading-activity.js';
@@ -217,7 +217,65 @@ export function computePreloadPageIndices(currentPage, totalPages, mode, lookahe
     return indices;
 }
 
+export function createPostReadingSyncScheduler({
+    getStatus = () => syncBridge.getStatus(),
+    runSync = () => syncBridge.runSync(),
+    delayMs = 15000,
+} = {}) {
+    let timer = null;
+    let dirty = false;
+    let running = false;
+
+    async function trigger() {
+        if (running) return false;
+        running = true;
+        try {
+            const status = await getStatus();
+            if (status?.available !== false && status?.isSignedIn && status?.autoSync && !status?.isBusy) {
+                await runSync();
+                return true;
+            }
+            return false;
+        } catch {
+            // Swallow offline/busy errors so reading is never interrupted.
+            return false;
+        } finally {
+            running = false;
+        }
+    }
+
+    return {
+        schedule() {
+            dirty = true;
+            if (timer !== null) clearTimeout(timer);
+            timer = setTimeout(() => {
+                timer = null;
+                if (!dirty) return;
+                dirty = false;
+                void trigger();
+            }, delayMs);
+        },
+        flush() {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (!dirty) return Promise.resolve(false);
+            dirty = false;
+            return trigger();
+        },
+        cancel() {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            dirty = false;
+        },
+    };
+}
+
 export async function renderReaderView(container, params = {}) {
+    const postReadSync = createPostReadingSyncScheduler();
     const driveFileId = String(params?.driveFileId || '').trim();
     const initialDriveFolderId = String(params?.driveFolderId || '').trim();
     const isDriveOnlyMode = Boolean(driveFileId);
@@ -790,6 +848,7 @@ export async function renderReaderView(container, params = {}) {
             ? encodeReadingAnchor(chapterUrl, patch.lastPageRead, pageCount, offsetPpm)
             : null;
         const result = enqueueProgress(mangaId, chapterId, patch, anchor);
+        postReadSync.schedule();
         if (patch.isRead || document.hidden || debounced !== true) activity?.flush(result);
         return result;
     }
@@ -810,6 +869,7 @@ export async function renderReaderView(container, params = {}) {
                 ? encodeReadingAnchor(chapterUrl, effectivePage, pages.length, offsetPpm)
                 : null;
             const result = enqueueProgress(mangaId, chapterId, patch, anchor);
+            postReadSync.schedule();
             activity?.flush(result);
             return result;
         }
@@ -1798,6 +1858,7 @@ export async function renderReaderView(container, params = {}) {
     return () => {
         if (destroyed) return;
         flushPending();
+        void postReadSync.flush();
         activity?.stop();
         activityPage?.stop();
         destroyed = true;

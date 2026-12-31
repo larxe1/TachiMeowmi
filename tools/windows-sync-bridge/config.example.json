@@ -5,7 +5,7 @@
   "suwayomiAuthMode": "NONE",
   "suwayomiUsername": "",
   "suwayomiPassword": "",
-  "syncIntervalMinutes": 15,
+  "syncIntervalMinutes": 5,
   "backupDownloadedChapters": false,
   "deleteDriveBackupOnLocalDelete": true
 }

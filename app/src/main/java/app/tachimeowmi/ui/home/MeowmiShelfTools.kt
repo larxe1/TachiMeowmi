@@ -62,6 +62,7 @@ internal fun smartShelfSortLabel(sort: SmartShelfSort): String = when (sort) {
     SmartShelfSort.UNREAD_COUNT -> stringResource(MR.strings.meowmi_shelf_sort_unread)
     SmartShelfSort.TOTAL_CHAPTERS -> stringResource(MR.strings.meowmi_shelf_sort_total_chapters)
     SmartShelfSort.DATE_ADDED -> stringResource(MR.strings.meowmi_shelf_sort_date_added)
+    SmartShelfSort.DOWNLOADED -> stringResource(MR.strings.meowmi_shelf_sort_downloaded)
 }
 
 @Composable
@@ -291,7 +292,7 @@ private fun ShelfSortSelector(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            SmartShelfSort.entries.forEach { sort ->
+            (listOf(SmartShelfSort.LIBRARY_DEFAULT) + SmartShelfSort.PC_PARITY_ORDER).forEach { sort ->
                 val isSelected = selectedSort == sort
                 FilterChip(
                     selected = isSelected,

@@ -12,7 +12,7 @@ import {
 } from '../graphql.js';
 import { MANGADEX_ROUTE } from '../mangadex-follows.js';
 import { NHENTAI_ROUTE } from '../nhentai-favorites.js';
-import { SORT_OPTIONS, VALID_SORT_KEYS, store } from '../state.js';
+import { SORT_OPTIONS, VALID_SORT_KEYS, defaultSortDirection, store } from '../state.js';
 import {
     TRACKER_OAUTH_MAX_AGE_MS,
     cancelTrackerOAuth,
@@ -56,7 +56,7 @@ const SETTINGS_TABS = [
     { id: 'tracking', label: 'Tracking Accounts' },
 ];
 
-const SYNC_INTERVALS = [15, 30, 60, 180, 360];
+const SYNC_INTERVALS = [5, 10, 15, 30, 60, 180, 360];
 
 const LANGUAGES = [
     { value: 'all', label: 'All Languages' },
@@ -165,7 +165,7 @@ function readAppSettings() {
             : 'comfortable',
         libraryDefaultSort: VALID_SORT_KEYS.has(raw?.libraryDefaultSort)
             ? raw.libraryDefaultSort
-            : 'lastRead',
+            : 'lastUpdated',
         showUnreadBadge: raw?.showUnreadBadge !== false,
         showDownloadBadge: raw?.showDownloadBadge !== false,
         showContinueReading: raw?.showContinueReading !== false,
@@ -1239,7 +1239,7 @@ export async function renderMoreView(container, params = {}) {
         const usingBuiltIn = Boolean(syncStatus.usingBuiltInCredentials);
         const isBusy = Boolean(syncStatus.isBusy);
         const autoSync = Boolean(syncStatus.autoSync);
-        const intervalMin = Number(syncStatus.autoSyncIntervalMinutes) || 15;
+        const intervalMin = Number(syncStatus.autoSyncIntervalMinutes) || 5;
         const hasDriveFileScope = Boolean(syncStatus.hasDriveFileScope);
         const backupChapters = Boolean(syncStatus.backupDownloadedChapters);
         const authError = Boolean(syncStatus.authError);
@@ -1628,7 +1628,7 @@ export async function renderMoreView(container, params = {}) {
             const online = Boolean(syncStatus?.available);
             const signedIn = Boolean(syncStatus?.isSignedIn);
             const autoSync = Boolean(syncStatus?.autoSync);
-            const interval = Number(syncStatus?.autoSyncIntervalMinutes) || 15;
+            const interval = Number(syncStatus?.autoSyncIntervalMinutes) || 5;
             const backupDl = Boolean(syncStatus?.backupDownloadedChapters);
             const disabledAttr = !online || !signedIn || syncStatus?.authError ? ' disabled' : '';
 
@@ -1825,7 +1825,11 @@ export async function renderMoreView(container, params = {}) {
             store.showToast('Library grid density updated.', 'success');
         });
         container.querySelector('#set-default-sort')?.addEventListener('change', (e) => {
-            store.setAppSettings({ libraryDefaultSort: e.target.value });
+            const nextSort = e.target.value;
+            store.setAppSettings({ libraryDefaultSort: nextSort, libraryDefaultSortChosen: true });
+            if (typeof store.setSessionLibrarySort === 'function') {
+                store.setSessionLibrarySort(nextSort, defaultSortDirection(nextSort));
+            }
             store.showToast('Default library sort updated.', 'success');
         });
         container.querySelector('#set-show-unread')?.addEventListener('change', (e) => {

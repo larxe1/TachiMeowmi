@@ -32,6 +32,8 @@ import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,6 +80,7 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Instant
 
 enum class SyncPhase {
@@ -119,6 +122,7 @@ data class CloudSyncUiState(
     val statusDetail: String? = null,
     val autoSyncEnabled: Boolean = true,
     val autoSyncIntervalHours: Int = 6,
+    val autoSyncIntervalMinutes: Int = MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES,
     val autoSyncOnOpen: Boolean = true,
     val syncLibraryAndProgress: Boolean = true,
     val syncShelvesAndVault: Boolean = true,
@@ -168,6 +172,7 @@ class MeowmiCloudSyncManager(
     private val appContext = context.applicationContext
     private val syncMutex = Mutex()
     private val syncActive = AtomicBoolean(false)
+    private val postReadingSyncJob = AtomicReference<Job?>(null)
     private val pendingBackupRestoreRevivalAt = AtomicLong(0L)
     private val pendingDriveFileConsent = AtomicBoolean(false)
     private val pendingDriveFileOnlyConsent = AtomicBoolean(false)
@@ -546,6 +551,40 @@ class MeowmiCloudSyncManager(
         }
     }
 
+    fun triggerForegroundPeriodicSyncIfDue() {
+        if (!preferences.isSignedIn || !preferences.autoSyncEnabled) return
+        if (syncActive.get()) return
+        val elapsed = System.currentTimeMillis() - preferences.lastSyncedAt
+        if (preferences.lastSyncedAt > 0L && elapsed < FOREGROUND_SYNC_MIN_GAP_MS) return
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                syncNow(reason = "foreground_periodic")
+            }.onFailure { e ->
+                if (e !is CancellationException) {
+                    logcat(LogPriority.WARN, e) { "Foreground periodic cloud sync skipped or failed" }
+                }
+            }
+        }
+    }
+
+    fun schedulePostReadingSync() {
+        if (!preferences.isSignedIn || !preferences.autoSyncEnabled) return
+        val newJob = scope.launch(Dispatchers.IO) {
+            delay(POST_READING_DEBOUNCE_MS)
+            if (!preferences.isSignedIn || !preferences.autoSyncEnabled) return@launch
+            if (syncActive.get()) return@launch
+            runCatching {
+                syncNow(reason = "post_reading")
+            }.onFailure { e ->
+                if (e !is CancellationException) {
+                    logcat(LogPriority.WARN, e) { "Post-reading cloud sync skipped or failed" }
+                }
+            }
+        }
+        postReadingSyncJob.getAndSet(newJob)?.cancel()
+    }
+
     /**
      * Called after a `.tachibk` backup restore succeeds on Android.
      * Clears local deletion tombstones so restored entries revive cleanly with `nowMs` instead of
@@ -579,6 +618,22 @@ class MeowmiCloudSyncManager(
         reschedulePeriodicWork()
     }
 
+    fun setAutoSyncIntervalMinutes(minutes: Int) {
+        val normalized = if (minutes in MeowmiSyncPreferences.VALID_INTERVAL_MINUTES) {
+            minutes
+        } else {
+            MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES
+        }
+        preferences.autoSyncIntervalMinutes = normalized
+        _state.update {
+            it.copy(
+                autoSyncIntervalMinutes = normalized,
+                autoSyncIntervalHours = preferences.autoSyncIntervalHours,
+            )
+        }
+        reschedulePeriodicWork()
+    }
+
     fun setAutoSyncIntervalHours(hours: Int) {
         val normalized = if (hours in MeowmiSyncPreferences.VALID_INTERVAL_HOURS) {
             hours
@@ -586,7 +641,12 @@ class MeowmiCloudSyncManager(
             MeowmiSyncPreferences.DEFAULT_INTERVAL_HOURS
         }
         preferences.autoSyncIntervalHours = normalized
-        _state.update { it.copy(autoSyncIntervalHours = normalized) }
+        _state.update {
+            it.copy(
+                autoSyncIntervalHours = preferences.autoSyncIntervalHours,
+                autoSyncIntervalMinutes = preferences.autoSyncIntervalMinutes,
+            )
+        }
         reschedulePeriodicWork()
     }
 
@@ -2911,11 +2971,11 @@ class MeowmiCloudSyncManager(
 
     private fun reschedulePeriodicWork() {
         val current = _state.value
-        if (current.isSignedIn && current.autoSyncEnabled && current.autoSyncIntervalHours > 0) {
-            MeowmiSyncWorker.setupTask(
+        if (current.isSignedIn && current.autoSyncEnabled && current.autoSyncIntervalMinutes > 0) {
+            MeowmiSyncWorker.setupTaskMinutes(
                 context = appContext,
                 enabled = true,
-                intervalHours = current.autoSyncIntervalHours,
+                intervalMinutes = current.autoSyncIntervalMinutes,
             )
         } else {
             MeowmiSyncWorker.cancel(appContext)
@@ -2933,6 +2993,7 @@ class MeowmiCloudSyncManager(
             oldWriterWarning = preferences.oldWriterWarning,
             autoSyncEnabled = preferences.autoSyncEnabled,
             autoSyncIntervalHours = preferences.autoSyncIntervalHours,
+            autoSyncIntervalMinutes = preferences.autoSyncIntervalMinutes,
             autoSyncOnOpen = preferences.autoSyncOnOpen,
             syncLibraryAndProgress = preferences.syncLibraryAndProgress,
             syncShelvesAndVault = preferences.syncShelvesAndVault,
@@ -2963,7 +3024,10 @@ class MeowmiCloudSyncManager(
 
     companion object {
         private const val PLATFORM_ANDROID = "android"
-        const val STALE_SYNC_THRESHOLD_MS = 15L * 60L * 1000L
+        const val STALE_SYNC_THRESHOLD_MS = 2L * 60L * 1000L
+        const val FOREGROUND_SYNC_INTERVAL_MS = 5L * 60L * 1000L
+        const val FOREGROUND_SYNC_MIN_GAP_MS = 4L * 60L * 1000L
+        const val POST_READING_DEBOUNCE_MS = 15_000L
         private const val EXTENSION_INSTALL_TIMEOUT_MS = 60_000L
         private const val INTERACTIVE_EXTENSION_INSTALL_TIMEOUT_MS = 90_000L
 

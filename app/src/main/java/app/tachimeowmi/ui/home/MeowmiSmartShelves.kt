@@ -38,16 +38,17 @@ import kotlin.time.Instant
 enum class SmartShelfSort {
     LIBRARY_DEFAULT,
     LAST_UPDATED,
+    LAST_READ,
     REVIEW_AVG,
     REVIEW_ANILIST,
     REVIEW_MAL,
     REVIEW_MANGA_UPDATES,
     REVIEW_MANGADEX,
-    LAST_READ,
     ALPHABETICAL,
     UNREAD_COUNT,
-    TOTAL_CHAPTERS,
     DATE_ADDED,
+    TOTAL_CHAPTERS,
+    DOWNLOADED,
     ;
 
     val defaultAscending: Boolean
@@ -59,6 +60,23 @@ enum class SmartShelfSort {
             this == REVIEW_MAL ||
             this == REVIEW_MANGA_UPDATES ||
             this == REVIEW_MANGADEX
+
+    companion object {
+        val PC_PARITY_ORDER: List<SmartShelfSort> = listOf(
+            LAST_UPDATED,
+            LAST_READ,
+            REVIEW_AVG,
+            REVIEW_ANILIST,
+            REVIEW_MAL,
+            REVIEW_MANGA_UPDATES,
+            REVIEW_MANGADEX,
+            ALPHABETICAL,
+            UNREAD_COUNT,
+            DATE_ADDED,
+            TOTAL_CHAPTERS,
+            DOWNLOADED,
+        )
+    }
 }
 
 @Serializable
@@ -172,8 +190,10 @@ internal fun sortSmartShelfItems(
                 if (sort == SmartShelfSort.ALPHABETICAL && !ascending) -cmp else cmp
             }
             SmartShelfSort.LAST_UPDATED -> compareNullableLong(
-                a.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L },
-                b.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L },
+                a.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L }
+                    ?: a.libraryManga.manga.lastUpdate?.toEpochMilliseconds()?.takeIf { it > 0L },
+                b.libraryManga.latestUpload?.toEpochMilliseconds()?.takeIf { it > 0L }
+                    ?: b.libraryManga.manga.lastUpdate?.toEpochMilliseconds()?.takeIf { it > 0L },
             )
             SmartShelfSort.REVIEW_AVG,
             SmartShelfSort.REVIEW_ANILIST,
@@ -199,6 +219,11 @@ internal fun sortSmartShelfItems(
                 val totalA = a.libraryManga.totalChapters
                 val totalB = b.libraryManga.totalChapters
                 if (ascending) totalA.compareTo(totalB) else totalB.compareTo(totalA)
+            }
+            SmartShelfSort.DOWNLOADED -> {
+                val dlA = a.downloadCount.takeIf { it > 0 } ?: if (a.isLocal) 1 else 0
+                val dlB = b.downloadCount.takeIf { it > 0 } ?: if (b.isLocal) 1 else 0
+                if (ascending) dlA.compareTo(dlB) else dlB.compareTo(dlA)
             }
         }
         if (primary != 0) primary else titleTieBreaker(a, b)

@@ -100,9 +100,8 @@ test('store navigation helpers fall back gracefully when unbound and delegate wh
     }
 });
 
-test('manga view renders #manga-back-btn and invokes store.goBack("#home")', async (t) => {
+test('manga view does not render redundant #manga-back-btn', async (t) => {
     const elements = new Map();
-    const goBackCalls = [];
     const prevWindow = globalThis.window;
     Object.defineProperty(globalThis, 'window', {
         configurable: true,
@@ -139,11 +138,6 @@ test('manga view renders #manga-back-btn and invokes store.goBack("#home")', asy
             hiddenMangaKeys: [],
         },
     }));
-    t.mock.method(store, 'previousRouteLabel', () => 'Browse');
-    t.mock.method(store, 'goBack', (fallback) => {
-        goBackCalls.push(fallback);
-        return null;
-    });
 
     function makeNode(selector) {
         const node = Object.assign(new EventTarget(), {
@@ -174,12 +168,9 @@ test('manga view renders #manga-back-btn and invokes store.goBack("#home")', asy
     const cleanup = await renderMangaView(root, { id: '7' });
     t.after(cleanup);
 
-    assert.match(root.innerHTML, /id="manga-back-btn"/);
-    assert.match(root.innerHTML, /Back to Browse/);
-    const btn = elements.get('#manga-back-btn');
-    assert.ok(btn, '#manga-back-btn must exist');
-    btn.dispatchEvent(new Event('click'));
-    assert.deepEqual(goBackCalls, ['#home']);
+    assert.doesNotMatch(root.innerHTML, /id="manga-back-btn"/);
+    assert.doesNotMatch(root.innerHTML, /class="manga-back-bar"/);
+    assert.equal(elements.get('#manga-back-btn'), undefined);
 });
 
 test('index.html, app.js, and styles.css wire back buttons and shortcuts cleanly', () => {
@@ -196,7 +187,8 @@ test('index.html, app.js, and styles.css wire back buttons and shortcuts cleanly
     assert.match(appJs, /event\.button !== 3/);
     assert.match(css, /\.nav-back-btn\s*\{/);
     assert.match(css, /\.nav-bottom-back-btn\s*\{/);
-    assert.match(css, /\.manga-back-btn\s*\{/);
+    assert.doesNotMatch(css, /\.manga-back-btn\s*\{/);
+    assert.doesNotMatch(css, /\.manga-back-bar\s*\{/);
 });
 
 test('createNavigationHistory.prune removes matching entries and collapses adjacent duplicates', () => {

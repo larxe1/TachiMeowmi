@@ -253,6 +253,12 @@ class MainActivity : BaseActivity() {
                             logcat(LogPriority.ERROR, e)
                         }
                     }
+                    launch {
+                        while (true) {
+                            delay(app.tachimeowmi.sync.MeowmiCloudSyncManager.FOREGROUND_SYNC_INTERVAL_MS)
+                            graph.meowmiCloudSyncManager.triggerForegroundPeriodicSyncIfDue()
+                        }
+                    }
                 }
             }
         }

@@ -54,12 +54,6 @@ const PLAY_ICON = `
   <path d="M4.5 2.8l8.5 5.2-8.5 5.2V2.8z"/>
 </svg>`;
 
-const BACK_ARROW_ICON = `
-<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M19 12H5"/>
-  <path d="M11 18l-6-6 6-6"/>
-</svg>`;
-
 const BOOKMARK_ICON = `
 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
   <path d="M5.5 3.5h9a1 1 0 0 1 1 1v12l-5.5-3.2L4.5 16.5v-12a1 1 0 0 1 1-1z"/>
@@ -2713,16 +2707,8 @@ export async function renderMangaView(container, params = {}) {
             : (hasReadAny ? 'Resume Reading' : 'Start Reading');
 
         const facts = [sourceName, status, `${allChapters.length} chapter${allChapters.length === 1 ? '' : 's'}`].filter(Boolean);
-        const prevRouteLabel = typeof store.previousRouteLabel === 'function' ? store.previousRouteLabel() : '';
-        const backLabel = prevRouteLabel ? `Back to ${prevRouteLabel}` : 'Back';
 
         container.innerHTML = `
-          <div class="manga-back-bar">
-            <button type="button" class="manga-back-btn" id="manga-back-btn" title="${store.escapeHtml(backLabel)}" aria-label="${store.escapeHtml(backLabel)}">
-              ${BACK_ARROW_ICON}
-              <span>Back</span>
-            </button>
-          </div>
           <div class="detail-hero">
             ${cover
                 ? `<img class="detail-cover" src="${store.escapeHtml(cover)}" alt="${title}"/>`
@@ -2794,10 +2780,6 @@ export async function renderMangaView(container, params = {}) {
             <div class="chapter-list" id="manga-chapter-list"></div>
           </section>
         `;
-
-        container.querySelector('#manga-back-btn')?.addEventListener('click', () => {
-            store.goBack('#home');
-        });
 
         container.querySelector('#manga-continue-btn')?.addEventListener('click', () => {
             if (resumeChapter) store.navigate(readerHash(resumeChapter.id));

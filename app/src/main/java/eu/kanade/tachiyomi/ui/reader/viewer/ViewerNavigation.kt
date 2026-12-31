@@ -30,7 +30,7 @@ abstract class ViewerNavigation {
         }
     }
 
-    private var constantMenuRegion: RectF = RectF(0f, 0f, 1f, 0.05f)
+    private var constantMenuRegion: RectF = RectF(0f, 0f, 1f, TOP_MENU_REGION_BOTTOM)
 
     var invertMode: ReaderPreferences.TappingInvertMode = ReaderPreferences.TappingInvertMode.NONE
 
@@ -42,13 +42,83 @@ abstract class ViewerNavigation {
     }
 
     fun getAction(pos: PointF): NavigationRegion {
-        val x = pos.x
-        val y = pos.y
-        val region = getRegions().find { it.rectF.contains(x, y) }
+        val topMenu = NormalizedRect(
+            constantMenuRegion.left,
+            constantMenuRegion.top,
+            constantMenuRegion.right,
+            constantMenuRegion.bottom,
+        )
+        val regions = regionList.map {
+            NormalizedRect(it.rectF.left, it.rectF.top, it.rectF.right, it.rectF.bottom) to it.type.toKind()
+        }
+        return resolveNavigationAction(
+            x = pos.x,
+            y = pos.y,
+            topMenuRect = topMenu,
+            regions = regions,
+            invertMode = invertMode,
+        ).toRegion()
+    }
+}
+
+internal const val TOP_MENU_REGION_BOTTOM = 0.16f
+
+internal data class NormalizedRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    fun contains(x: Float, y: Float): Boolean {
+        return left < right && top < bottom && x >= left && x < right && y >= top && y < bottom
+    }
+
+    fun invert(invertMode: ReaderPreferences.TappingInvertMode): NormalizedRect {
+        val horizontal = invertMode.shouldInvertHorizontal
+        val vertical = invertMode.shouldInvertVertical
         return when {
-            region != null -> region.type
-            constantMenuRegion.contains(x, y) -> NavigationRegion.MENU
-            else -> NavigationRegion.MENU
+            horizontal && vertical -> NormalizedRect(1f - right, 1f - bottom, 1f - left, 1f - top)
+            vertical -> NormalizedRect(left, 1f - bottom, right, 1f - top)
+            horizontal -> NormalizedRect(1f - right, top, 1f - left, bottom)
+            else -> this
         }
     }
+}
+
+internal val CONSTANT_TOP_MENU_RECT = NormalizedRect(0f, 0f, 1f, TOP_MENU_REGION_BOTTOM)
+
+internal enum class NavigationKind {
+    MENU,
+    PREV,
+    NEXT,
+    LEFT,
+    RIGHT,
+}
+
+internal fun resolveNavigationAction(
+    x: Float,
+    y: Float,
+    regions: List<Pair<NormalizedRect, NavigationKind>>,
+    invertMode: ReaderPreferences.TappingInvertMode,
+    topMenuRect: NormalizedRect = CONSTANT_TOP_MENU_RECT,
+): NavigationKind {
+    if (topMenuRect.contains(x, y)) return NavigationKind.MENU
+    val match = regions.find { (rect, _) -> rect.invert(invertMode).contains(x, y) }
+    return match?.second ?: NavigationKind.MENU
+}
+
+private fun ViewerNavigation.NavigationRegion.toKind(): NavigationKind = when (this) {
+    ViewerNavigation.NavigationRegion.MENU -> NavigationKind.MENU
+    ViewerNavigation.NavigationRegion.PREV -> NavigationKind.PREV
+    ViewerNavigation.NavigationRegion.NEXT -> NavigationKind.NEXT
+    ViewerNavigation.NavigationRegion.LEFT -> NavigationKind.LEFT
+    ViewerNavigation.NavigationRegion.RIGHT -> NavigationKind.RIGHT
+}
+
+private fun NavigationKind.toRegion(): ViewerNavigation.NavigationRegion = when (this) {
+    NavigationKind.MENU -> ViewerNavigation.NavigationRegion.MENU
+    NavigationKind.PREV -> ViewerNavigation.NavigationRegion.PREV
+    NavigationKind.NEXT -> ViewerNavigation.NavigationRegion.NEXT
+    NavigationKind.LEFT -> ViewerNavigation.NavigationRegion.LEFT
+    NavigationKind.RIGHT -> ViewerNavigation.NavigationRegion.RIGHT
 }

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.32",
-  "build": 37,
+  "version": "1.0.33",
+  "build": 38,
   "apkAssetName": "TachiMeowmi-arm64-v8a-release.apk",
   "windowsAssetName": "TachiMeowmi.exe",
-  "releaseNotes": "TachiMeowmi v1.0.32: Removes duplicate native hover tooltips on PC home cards and badges when the hover preview is enabled, always shows review rating badges on both PC and Android library views (average star score by default or site-specific scores on review sorts), speeds up image loading with async decoding, 2-page reader preloading, in-place score badge updates, and a 4-worker search pool, preserves global search results on Back navigation for 15 minutes, and adds a bot-safe latest-chapter checker on PC search with sequential pacing, caching, cancel support, and per-source rate-limit cooldowns."
+  "releaseNotes": "TachiMeowmi v1.0.33: Expands the Android reader top-tap menu zone to 16% across all navigators with quick controls in the top bar, aligns Android and PC on the same 12 library sort options, defaults fresh sessions to Last Updated while keeping sort choices constant within a session, automatically fetches missing library review scores on Android with progress and retry controls in Library Settings (skipping Incognito and Vault-locked titles), removes the duplicate back button bar on PC manga detail pages, and speeds up sync with a 5-minute PC default, 5-minute Android foreground sync loop, 15-second post-reading sync debounce on both platforms, 2-minute stale lock recovery, and minute-level Android background intervals (15m to 24h)."
 }

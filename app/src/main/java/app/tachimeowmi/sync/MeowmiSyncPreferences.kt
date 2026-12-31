@@ -119,6 +119,12 @@ class MeowmiSyncPreferences(
             core.autoSyncIntervalHours = value
         }
 
+    var autoSyncIntervalMinutes: Int
+        get() = core.autoSyncIntervalMinutes
+        set(value) {
+            core.autoSyncIntervalMinutes = value
+        }
+
     var autoSyncOnOpen: Boolean
         get() = core.autoSyncOnOpen
         set(value) {
@@ -265,6 +271,8 @@ class MeowmiSyncPreferences(
         private const val FINGERPRINT_PREFS_NAME = "meowmi_cloud_sync_fingerprints"
         const val DEFAULT_INTERVAL_HOURS = 6
         val VALID_INTERVAL_HOURS = setOf(0, 1, 6, 12, 24)
+        const val DEFAULT_INTERVAL_MINUTES = 15
+        val VALID_INTERVAL_MINUTES = setOf(15, 30, 60, 360, 720, 1440)
         const val CURRENT_CLOUD_DELETE_POLICY_VERSION = 2
 
         private fun readAndroidIdFingerprint(context: Context): String? {
@@ -341,9 +349,36 @@ internal class MeowmiSyncPreferencesCore(
         get() = prefs.getBoolean(KEY_AUTO_SYNC_ENABLED, true)
         set(value) = prefs.putBoolean(KEY_AUTO_SYNC_ENABLED, value)
 
+    var autoSyncIntervalMinutes: Int
+        get() {
+            val storedMinutes = prefs.getInt(KEY_AUTO_SYNC_INTERVAL_MINUTES, -1)
+            if (storedMinutes in MeowmiSyncPreferences.VALID_INTERVAL_MINUTES) {
+                return storedMinutes
+            }
+            val legacyHours = prefs.getInt(KEY_AUTO_SYNC_INTERVAL_HOURS, -1)
+            return if (legacyHours > 0 && legacyHours != MeowmiSyncPreferences.DEFAULT_INTERVAL_HOURS) {
+                (legacyHours * 60).takeIf { it in MeowmiSyncPreferences.VALID_INTERVAL_MINUTES }
+                    ?: MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES
+            } else {
+                MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES
+            }
+        }
+        set(value) {
+            val normalized = if (value in MeowmiSyncPreferences.VALID_INTERVAL_MINUTES) {
+                value
+            } else {
+                MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES
+            }
+            prefs.putInt(KEY_AUTO_SYNC_INTERVAL_MINUTES, normalized)
+            prefs.putInt(KEY_AUTO_SYNC_INTERVAL_HOURS, (normalized / 60).coerceAtLeast(1))
+        }
+
     var autoSyncIntervalHours: Int
-        get() = prefs.getInt(KEY_AUTO_SYNC_INTERVAL_HOURS, MeowmiSyncPreferences.DEFAULT_INTERVAL_HOURS)
-        set(value) = prefs.putInt(KEY_AUTO_SYNC_INTERVAL_HOURS, value)
+        get() = (autoSyncIntervalMinutes / 60).coerceAtLeast(1)
+        set(value) {
+            val minutes = if (value > 0) value * 60 else MeowmiSyncPreferences.DEFAULT_INTERVAL_MINUTES
+            autoSyncIntervalMinutes = minutes
+        }
 
     var autoSyncOnOpen: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SYNC_ON_OPEN, true)
@@ -581,7 +616,8 @@ internal class MeowmiSyncPreferencesCore(
         private const val KEY_ACCOUNT_DISPLAY_NAME = "account_display_name"
         private const val KEY_LAST_SYNCED_AT = "last_synced_at"
         private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
-        private const val KEY_AUTO_SYNC_INTERVAL_HOURS = "auto_sync_interval_hours"
+        internal const val KEY_AUTO_SYNC_INTERVAL_HOURS = "auto_sync_interval_hours"
+        internal const val KEY_AUTO_SYNC_INTERVAL_MINUTES = "auto_sync_interval_minutes"
         private const val KEY_AUTO_SYNC_ON_OPEN = "auto_sync_on_open"
         private const val KEY_SYNC_LIBRARY_AND_PROGRESS = "sync_library_and_progress"
         private const val KEY_SYNC_SHELVES_AND_VAULT = "sync_shelves_and_vault"

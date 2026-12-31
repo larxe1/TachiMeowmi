@@ -2,6 +2,9 @@ package eu.kanade.tachiyomi.ui.library
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.tachimeowmi.ui.home.LibrarySessionSortState
+import app.tachimeowmi.ui.home.MeowmiLibrarySessionSort
+import app.tachimeowmi.ui.home.SmartShelfSort
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -9,6 +12,7 @@ import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import tachiyomi.core.common.preference.Preference
@@ -30,8 +34,11 @@ class LibrarySettingsViewModel(
     val libraryPreferences: LibraryPreferences,
     private val setDisplayMode: SetDisplayMode,
     private val setSortModeForCategory: SetSortModeForCategory,
+    private val librarySessionSort: MeowmiLibrarySessionSort,
     trackerManager: TrackerManager,
 ) : ViewModel() {
+
+    val sessionSort: StateFlow<LibrarySessionSortState> = librarySessionSort.state
 
     val trackersFlow = trackerManager.loggedInTrackersFlow()
         .stateIn(
@@ -52,6 +59,10 @@ class LibrarySettingsViewModel(
 
     fun setDisplayMode(mode: LibraryDisplayMode) {
         setDisplayMode.await(mode)
+    }
+
+    fun selectSessionSort(sort: SmartShelfSort) {
+        librarySessionSort.selectSort(sort)
     }
 
     fun setSort(category: Category?, mode: LibrarySort.Type, direction: LibrarySort.Direction) {

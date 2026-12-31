@@ -1,34 +1,46 @@
 package eu.kanade.presentation.library
 
 import android.content.res.Configuration
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.tachimeowmi.data.ReviewScoreFetchProgress
+import app.tachimeowmi.ui.home.SmartShelfSort
+import app.tachimeowmi.ui.home.smartShelfSortLabel
 import eu.kanade.presentation.components.TabbedDialog
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.library.LibrarySettingsViewModel
 import eu.kanade.tachiyomi.util.system.isReleaseBuildType
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.rounded.Refresh
+import mihon.icons.materialsymbols.rounded.Sync
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.model.LibraryDisplayMode
-import tachiyomi.domain.library.model.LibrarySort
-import tachiyomi.domain.library.model.sort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.i18n.MR
-import tachiyomi.presentation.core.components.BaseSortItem
 import tachiyomi.presentation.core.components.CheckboxItem
 import tachiyomi.presentation.core.components.HeadingItem
 import tachiyomi.presentation.core.components.SettingsChipRow
@@ -43,6 +55,11 @@ fun LibrarySettingsDialog(
     onDismissRequest: () -> Unit,
     viewModel: LibrarySettingsViewModel,
     category: Category?,
+    reviewScoreProgress: ReviewScoreFetchProgress = ReviewScoreFetchProgress(),
+    hasCachedReviewScores: Boolean = false,
+    onFetchReviewScores: () -> Unit = {},
+    onRetryUnratedScores: () -> Unit = onFetchReviewScores,
+    onCancelReviewScoreFetch: () -> Unit = {},
 ) {
     TabbedDialog(
         onDismissRequest = onDismissRequest,
@@ -64,6 +81,11 @@ fun LibrarySettingsDialog(
                 1 -> SortPage(
                     category = category,
                     viewModel = viewModel,
+                    reviewScoreProgress = reviewScoreProgress,
+                    hasCachedReviewScores = hasCachedReviewScores,
+                    onFetchReviewScores = onFetchReviewScores,
+                    onRetryUnratedScores = onRetryUnratedScores,
+                    onCancelReviewScoreFetch = onCancelReviewScoreFetch,
                 )
                 2 -> DisplayPage(
                     viewModel = viewModel,
@@ -155,65 +177,113 @@ private fun ColumnScope.FilterPage(
 
 @Composable
 private fun ColumnScope.SortPage(
-    category: Category?,
+    @Suppress("UNUSED_PARAMETER") category: Category?,
     viewModel: LibrarySettingsViewModel,
+    reviewScoreProgress: ReviewScoreFetchProgress = ReviewScoreFetchProgress(),
+    hasCachedReviewScores: Boolean = false,
+    onFetchReviewScores: () -> Unit = {},
+    onRetryUnratedScores: () -> Unit = onFetchReviewScores,
+    onCancelReviewScoreFetch: () -> Unit = {},
 ) {
-    val trackers by viewModel.trackersFlow.collectAsState()
-    val sortingMode = category.sort.type
-    val sortDescending = !category.sort.isAscending
+    val sessionSort by viewModel.sessionSort.collectAsState()
 
-    val options = remember(trackers.isEmpty()) {
-        val trackerMeanPair = if (trackers.isNotEmpty()) {
-            MR.strings.action_sort_tracker_score to LibrarySort.Type.TrackerMean
-        } else {
-            null
-        }
-        listOfNotNull(
-            MR.strings.action_sort_alpha to LibrarySort.Type.Alphabetical,
-            MR.strings.action_sort_total to LibrarySort.Type.TotalChapters,
-            MR.strings.action_sort_last_read to LibrarySort.Type.LastRead,
-            MR.strings.action_sort_last_manga_update to LibrarySort.Type.LastUpdate,
-            MR.strings.action_sort_unread_count to LibrarySort.Type.UnreadCount,
-            MR.strings.action_sort_latest_chapter to LibrarySort.Type.LatestChapter,
-            MR.strings.action_sort_chapter_fetch_date to LibrarySort.Type.ChapterFetchDate,
-            MR.strings.action_sort_date_added to LibrarySort.Type.DateAdded,
-            trackerMeanPair,
-            MR.strings.action_sort_random to LibrarySort.Type.Random,
+    SmartShelfSort.PC_PARITY_ORDER.forEach { sort ->
+        SortItem(
+            label = smartShelfSortLabel(sort),
+            sortDescending = (!sessionSort.ascending).takeIf { sessionSort.sort == sort },
+            onClick = { viewModel.selectSessionSort(sort) },
         )
     }
 
-    options.map { (titleRes, mode) ->
-        if (mode == LibrarySort.Type.Random) {
-            BaseSortItem(
-                label = stringResource(titleRes),
-                icon = MaterialSymbols.Rounded.Refresh
-                    .takeIf { sortingMode == LibrarySort.Type.Random },
-                onClick = {
-                    viewModel.setSort(category, mode, LibrarySort.Direction.Ascending)
-                },
-            )
-            return@map
-        }
-        SortItem(
-            label = stringResource(titleRes),
-            sortDescending = sortDescending.takeIf { sortingMode == mode },
-            onClick = {
-                val isTogglingDirection = sortingMode == mode
-                val direction = when {
-                    isTogglingDirection -> if (sortDescending) {
-                        LibrarySort.Direction.Ascending
-                    } else {
-                        LibrarySort.Direction.Descending
+    val unchecked = reviewScoreProgress.uncheckedCount
+    val unrated = reviewScoreProgress.unratedCount
+    if (reviewScoreProgress.isRunning || unchecked > 0 || unrated > 0) {
+        HorizontalDivider(
+            modifier = Modifier.padding(top = 8.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (reviewScoreProgress.isRunning) {
+                    Text(
+                        text = stringResource(
+                            MR.strings.meowmi_review_scores_fetching,
+                            reviewScoreProgress.completed,
+                            reviewScoreProgress.total,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onCancelReviewScoreFetch) {
+                        Text(stringResource(MR.strings.meowmi_review_scores_cancel))
                     }
-                    else -> if (sortDescending) {
-                        LibrarySort.Direction.Descending
+                } else {
+                    val showRetryUnrated = unchecked == 0 && unrated > 0
+                    val buttonLabel = if (showRetryUnrated) {
+                        MR.strings.meowmi_review_scores_retry_unrated
                     } else {
-                        LibrarySort.Direction.Ascending
+                        MR.strings.meowmi_review_scores_fetch_missing
+                    }
+                    OutlinedButton(
+                        onClick = if (showRetryUnrated) onRetryUnratedScores else onFetchReviewScores,
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Sync,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(buttonLabel),
+                            modifier = Modifier.padding(start = 6.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val scored = reviewScoreProgress.scoredCount
+                    if (scored > 0 || unrated > 0) {
+                        Text(
+                            text = stringResource(
+                                MR.strings.meowmi_review_scores_status_summary,
+                                scored,
+                                unrated,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (!hasCachedReviewScores) {
+                        Text(
+                            text = stringResource(MR.strings.meowmi_review_scores_missing_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                viewModel.setSort(category, mode, direction)
-            },
-        )
+            }
+            if (reviewScoreProgress.isRunning && reviewScoreProgress.total > 0) {
+                val fraction = (reviewScoreProgress.completed.toFloat() / reviewScoreProgress.total.toFloat())
+                    .coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 }
 

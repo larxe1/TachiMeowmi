@@ -21,12 +21,12 @@ export function defaultSortDirection(sortBy) {
     return sortBy === 'title' ? 'asc' : 'desc';
 }
 
-export function normalizeSortKey(value, fallback = 'lastRead') {
+export function normalizeSortKey(value, fallback = 'lastUpdated') {
     const key = String(value ?? '');
     return VALID_SORT_KEYS.has(key) ? key : fallback;
 }
 
-export function normalizeSortDir(value, sortBy = 'lastRead') {
+export function normalizeSortDir(value, sortBy = 'lastUpdated') {
     const dir = String(value ?? '').toLowerCase();
     if (dir === 'asc' || dir === 'desc') return dir;
     return defaultSortDirection(sortBy);
@@ -43,6 +43,7 @@ const VALID_CONTENT_FILTERS = new Set(['safe', 'mixed', 'all', 'mature', 'nsfw',
 const THEME_STORAGE_KEY = 'tachimeowmi.theme';
 const READER_PREFS_STORAGE_KEY = 'tachimeowmi.readerPrefs';
 const APP_SETTINGS_STORAGE_KEY = 'tachimeowmi.appSettings';
+const SESSION_LIBRARY_SORT_KEY = 'tachimeowmi.sessionLibrarySort.v1';
 const HIDE_DECIMAL_CHAPTERS_STORAGE_KEY = 'tachimeowmi.hideDecimalChapters.v1';
 const SYNOPSES_CACHE_STORAGE_KEY = 'tachimeowmi.synopsesCache';
 const SEARCH_CHAPTER_CACHE_STORAGE_KEY = 'tachimeowmi.searchChapterCache.v1';
@@ -62,7 +63,8 @@ const DEFAULT_APP_SETTINGS = Object.freeze({
     downloadedOnly: false,
     autoFetchSynopsis: true,
     libraryGridColumns: 'comfortable',
-    libraryDefaultSort: 'lastRead',
+    libraryDefaultSort: 'lastUpdated',
+    libraryDefaultSortChosen: false,
     showUnreadBadge: true,
     showDownloadBadge: true,
     showContinueReading: true,
@@ -83,6 +85,16 @@ function hasStorage() {
         return false;
     }
 }
+
+function hasSessionStorage() {
+    try {
+        return typeof sessionStorage !== 'undefined' && sessionStorage !== null;
+    } catch {
+        return false;
+    }
+}
+
+let sessionLibrarySortMemory = null;
 
 function hasDocument() {
     return typeof document !== 'undefined' && document !== null;
@@ -118,9 +130,12 @@ function normalizeAppSettings(raw) {
     const filter = String(src.contentFilterMode ?? '').toLowerCase();
     const lang = typeof src.preferredLanguage === 'string' ? src.preferredLanguage.trim().toLowerCase() : '';
     const sourceLanguageChosen = src.sourceLanguageChosen === true;
+    const libraryDefaultSortChosen = src.libraryDefaultSortChosen === true;
     // 'all' used to be the saved default and only preset the Extensions dropdown. It now decides which
     // sources are listed, so an 'all' nobody picked by hand is read as the new default.
     const savedLanguage = lang === 'all' && !sourceLanguageChosen ? '' : lang;
+    // 'lastRead' used to be the saved default, so an untouched 'lastRead' migrates to 'lastUpdated'.
+    const savedSort = sort === 'lastRead' && !libraryDefaultSortChosen ? '' : sort;
     return {
         incognitoMode: src.incognitoMode !== undefined
             ? Boolean(src.incognitoMode)
@@ -132,7 +147,8 @@ function normalizeAppSettings(raw) {
             ? Boolean(src.autoFetchSynopsis)
             : DEFAULT_APP_SETTINGS.autoFetchSynopsis,
         libraryGridColumns: VALID_GRID_COLUMNS.has(cols) ? cols : DEFAULT_APP_SETTINGS.libraryGridColumns,
-        libraryDefaultSort: VALID_LIBRARY_SORTS.has(sort) ? sort : DEFAULT_APP_SETTINGS.libraryDefaultSort,
+        libraryDefaultSort: VALID_LIBRARY_SORTS.has(savedSort) ? savedSort : DEFAULT_APP_SETTINGS.libraryDefaultSort,
+        libraryDefaultSortChosen,
         showUnreadBadge: src.showUnreadBadge !== undefined
             ? Boolean(src.showUnreadBadge)
             : DEFAULT_APP_SETTINGS.showUnreadBadge,
@@ -403,6 +419,61 @@ export const store = {
         }
         dispatchSettingsChanged(next);
         return next;
+    },
+
+    getSessionLibrarySort() {
+        if (sessionLibrarySortMemory && VALID_SORT_KEYS.has(sessionLibrarySortMemory.sortBy)) {
+            return {
+                sortBy: sessionLibrarySortMemory.sortBy,
+                sortDir: normalizeSortDir(sessionLibrarySortMemory.sortDir, sessionLibrarySortMemory.sortBy),
+            };
+        }
+        if (hasSessionStorage()) {
+            try {
+                const raw = sessionStorage.getItem(SESSION_LIBRARY_SORT_KEY);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    const sortBy = String(parsed?.sortBy ?? '');
+                    if (VALID_SORT_KEYS.has(sortBy)) {
+                        const entry = {
+                            sortBy,
+                            sortDir: normalizeSortDir(parsed?.sortDir, sortBy),
+                        };
+                        sessionLibrarySortMemory = entry;
+                        return { ...entry };
+                    }
+                }
+            } catch {
+                // Ignore storage access or JSON errors.
+            }
+        }
+        return null;
+    },
+
+    setSessionLibrarySort(sortBy, sortDir) {
+        const normalizedSortBy = normalizeSortKey(sortBy, DEFAULT_APP_SETTINGS.libraryDefaultSort);
+        const normalizedSortDir = normalizeSortDir(sortDir, normalizedSortBy);
+        const entry = { sortBy: normalizedSortBy, sortDir: normalizedSortDir };
+        sessionLibrarySortMemory = entry;
+        if (hasSessionStorage()) {
+            try {
+                sessionStorage.setItem(SESSION_LIBRARY_SORT_KEY, JSON.stringify(entry));
+            } catch {
+                // Ignore storage quota or privacy-mode errors.
+            }
+        }
+        return { ...entry };
+    },
+
+    clearSessionLibrarySort() {
+        sessionLibrarySortMemory = null;
+        if (hasSessionStorage()) {
+            try {
+                sessionStorage.removeItem(SESSION_LIBRARY_SORT_KEY);
+            } catch {
+                // Ignore storage errors.
+            }
+        }
     },
 
     isDecimalChaptersHidden(mangaId) {

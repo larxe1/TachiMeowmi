@@ -1,5 +1,9 @@
 package app.tachimeowmi.data
 
+import app.tachimeowmi.ui.home.SmartShelfSort
+import app.tachimeowmi.ui.home.sortSmartShelfItems
+import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import eu.kanade.tachiyomi.ui.library.LibraryItem
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
@@ -7,12 +11,16 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import tachiyomi.domain.category.interactor.CreateCategoryWithName
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.model.Category
+import tachiyomi.domain.library.model.LibraryManga
+import tachiyomi.domain.manga.model.Manga
+import kotlin.time.Instant
 
 @Execution(ExecutionMode.CONCURRENT)
 class MeowmiVaultAndShelfTest {
@@ -89,5 +97,118 @@ class MeowmiVaultAndShelfTest {
         vault.isUnlocked.value shouldBe false
         vault.requireSecureScreen.value shouldBe false
         vault.effectiveHiddenCategoryIds() shouldContainExactlyInAnyOrder setOf(7L, 9L)
+    }
+
+    private fun testLibraryItem(
+        id: Long,
+        title: String,
+        downloadCount: Int = 0,
+        isLocal: Boolean = false,
+        latestUploadMs: Long? = null,
+        lastUpdateMs: Long? = null,
+    ): LibraryItem {
+        val manga = Manga(
+            id = id,
+            source = 1L,
+            lastUpdate = lastUpdateMs?.let(Instant::fromEpochMilliseconds),
+            nextUpdate = null,
+            fetchInterval = 0,
+            favoriteAt = null,
+            viewerFlags = 0L,
+            chapterFlags = 0L,
+            coverLastModified = null,
+            url = "/manga/$id",
+            title = title,
+            artist = null,
+            author = null,
+            description = null,
+            genre = null,
+            status = 0L,
+            thumbnailUrl = null,
+            updateStrategy = UpdateStrategy.ALWAYS_UPDATE,
+            initialized = true,
+            notes = "",
+            memo = JsonObject(emptyMap()),
+        )
+        val libraryManga = LibraryManga(
+            manga = manga,
+            categories = listOf(1L),
+            totalChapters = 10L,
+            readCount = 0L,
+            bookmarkCount = 0L,
+            latestUpload = latestUploadMs?.let(Instant::fromEpochMilliseconds),
+            chapterFetchedAt = null,
+            lastRead = null,
+        )
+        return LibraryItem(
+            libraryManga = libraryManga,
+            downloadCount = downloadCount,
+            unreadCount = 10L,
+            isLocal = isLocal,
+            sourceName = "Test",
+            sourceLanguage = "en",
+            badges = LibraryItem.Badges(
+                downloadCount = downloadCount,
+                unreadCount = 10L,
+                isLocal = isLocal,
+                sourceLanguage = "en",
+            ),
+        )
+    }
+
+    @Test
+    fun `SmartShelfSort PC_PARITY_ORDER matches exact 12-option contract`() {
+        SmartShelfSort.PC_PARITY_ORDER shouldBe listOf(
+            SmartShelfSort.LAST_UPDATED,
+            SmartShelfSort.LAST_READ,
+            SmartShelfSort.REVIEW_AVG,
+            SmartShelfSort.REVIEW_ANILIST,
+            SmartShelfSort.REVIEW_MAL,
+            SmartShelfSort.REVIEW_MANGA_UPDATES,
+            SmartShelfSort.REVIEW_MANGADEX,
+            SmartShelfSort.ALPHABETICAL,
+            SmartShelfSort.UNREAD_COUNT,
+            SmartShelfSort.DATE_ADDED,
+            SmartShelfSort.TOTAL_CHAPTERS,
+            SmartShelfSort.DOWNLOADED,
+        )
+        SmartShelfSort.DOWNLOADED.defaultAscending shouldBe false
+        SmartShelfSort.ALPHABETICAL.defaultAscending shouldBe true
+        SmartShelfSort.LAST_UPDATED.defaultAscending shouldBe false
+    }
+
+    @Test
+    fun `sortSmartShelfItems supports DOWNLOADED with local fallback and LAST_UPDATED fallback`() {
+        val none = testLibraryItem(id = 1L, title = "Alpha", downloadCount = 0, isLocal = false, lastUpdateMs = 100L)
+        val local = testLibraryItem(id = 2L, title = "Beta", downloadCount = 0, isLocal = true, lastUpdateMs = 500L)
+        val many = testLibraryItem(
+            id = 3L,
+            title = "Gamma",
+            downloadCount = 5,
+            isLocal = false,
+            latestUploadMs = 300L,
+            lastUpdateMs = 50L,
+        )
+
+        sortSmartShelfItems(
+            items = listOf(none, local, many),
+            sort = SmartShelfSort.DOWNLOADED,
+            ascending = false,
+            scoresByMangaId = emptyMap(),
+        ).map { it.id } shouldBe listOf(3L, 2L, 1L)
+
+        sortSmartShelfItems(
+            items = listOf(none, local, many),
+            sort = SmartShelfSort.DOWNLOADED,
+            ascending = true,
+            scoresByMangaId = emptyMap(),
+        ).map { it.id } shouldBe listOf(1L, 2L, 3L)
+
+        sortSmartShelfItems(
+            items = listOf(none, local, many),
+            sort = SmartShelfSort.LAST_UPDATED,
+            ascending = false,
+            scoresByMangaId = emptyMap(),
+        ).map { it.id } shouldBe listOf(2L, 3L, 1L)
     }
 }

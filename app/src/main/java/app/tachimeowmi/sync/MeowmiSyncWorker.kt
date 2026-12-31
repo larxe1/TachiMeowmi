@@ -60,14 +60,30 @@ class MeowmiSyncWorker(
                 cancel(context)
                 return
             }
+            setupTaskMinutes(
+                context = context,
+                enabled = true,
+                intervalMinutes = intervalHours * 60,
+            )
+        }
+
+        fun setupTaskMinutes(
+            context: Context,
+            enabled: Boolean,
+            intervalMinutes: Int,
+        ) {
+            if (!enabled || intervalMinutes <= 0) {
+                cancel(context)
+                return
+            }
 
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
             val request = PeriodicWorkRequestBuilder<MeowmiSyncWorker>(
-                intervalHours.toLong(),
-                TimeUnit.HOURS,
+                intervalMinutes.coerceAtLeast(15).toLong(),
+                TimeUnit.MINUTES,
             )
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)

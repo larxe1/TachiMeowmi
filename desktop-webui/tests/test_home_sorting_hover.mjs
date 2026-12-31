@@ -182,6 +182,7 @@ async function createHomeStage(t, {
     Object.defineProperty(globalThis, 'innerHeight', { configurable: true, value: 720 });
 
     t.after(() => {
+        store.clearSessionLibrarySort();
         for (const [k, desc] of Object.entries(prev)) {
             if (desc) Object.defineProperty(globalThis, k, desc);
             else delete globalThis[k];
@@ -191,7 +192,7 @@ async function createHomeStage(t, {
     let appSettings = {
         downloadedOnly: false,
         libraryGridColumns: 'comfortable',
-        libraryDefaultSort: 'lastRead',
+        libraryDefaultSort: 'lastUpdated',
         showUnreadBadge: true,
         showDownloadBadge: true,
         showContinueReading: true,
@@ -1097,6 +1098,7 @@ test('manga.js Add to Library auto-fetches scores for public series and skips Va
     });
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage.api });
     t.after(() => {
+        store.clearSessionLibrarySort();
         for (const [k, desc] of Object.entries(prev)) {
             if (desc) Object.defineProperty(globalThis, k, desc);
             else delete globalThis[k];
@@ -1470,4 +1472,56 @@ test('runFetchReviewScores and hover score fetch patch badges in place without w
     assert.equal(patchedBadge2.textContent, '\u2605 9.1');
     // Only the single final re-sort wipe in finally should occur for review sort.
     assert.equal(innerHtmlWrites - writesBeforeBatch, 1, 'Batch fetch should patch in place and re-sort once in finally');
+});
+
+test('home view defaults to lastUpdated and keeps chosen sort constant across re-renders until cleared', async (t) => {
+    store.clearSessionLibrarySort();
+    t.after(() => store.clearSessionLibrarySort());
+
+    const now = Date.now();
+    const library = [
+        {
+            id: 1,
+            title: 'Zeta',
+            latestUploadedChapter: { id: 101, chapterNumber: 1, uploadDate: now - 1000 },
+            libraryChapters: { totalCount: 1 },
+            downloadCount: 0,
+            meta: [],
+        },
+        {
+            id: 2,
+            title: 'Alpha',
+            latestUploadedChapter: { id: 102, chapterNumber: 1, uploadDate: now - 5000 },
+            libraryChapters: { totalCount: 1 },
+            downloadCount: 0,
+            meta: [],
+        },
+    ];
+
+    const first = await createHomeStage(t, { library });
+    assert.equal(first.el('#home-sort').value, 'lastUpdated');
+    assert.deepEqual(first.ids(), ['1', '2']);
+
+    // Pick title (asc) and verify it persists in session sort.
+    first.el('#home-sort').value = 'title';
+    first.fire('#home-sort', 'change');
+    assert.deepEqual(first.ids(), ['2', '1']);
+    assert.deepEqual(store.getSessionLibrarySort(), { sortBy: 'title', sortDir: 'asc' });
+
+    // Flip direction to desc and verify it persists across re-invoking renderHomeView (navigating away and back).
+    first.fire('#home-sort-dir');
+    assert.deepEqual(first.ids(), ['1', '2']);
+    assert.deepEqual(store.getSessionLibrarySort(), { sortBy: 'title', sortDir: 'desc' });
+
+    const second = await createHomeStage(t, { library });
+    assert.equal(second.el('#home-sort').value, 'title');
+    assert.equal(second.el('#home-sort-dir').getAttribute('data-sort-dir'), 'desc');
+    assert.deepEqual(second.ids(), ['1', '2']);
+
+    // Clearing session sort restores fresh default (lastUpdated desc).
+    store.clearSessionLibrarySort();
+    const third = await createHomeStage(t, { library });
+    assert.equal(third.el('#home-sort').value, 'lastUpdated');
+    assert.equal(third.el('#home-sort-dir').getAttribute('data-sort-dir'), 'desc');
+    assert.deepEqual(third.ids(), ['1', '2']);
 });

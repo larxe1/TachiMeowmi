@@ -145,6 +145,7 @@ fun ReaderAppBars(
                 sourceName = sourceName,
                 onClickSnapshotPanel = onClickSnapshotPanel,
                 onClickOpenChapterDrawer = onClickOpenChapterDrawer,
+                onClickOpenQuickControls = onClickOpenQuickControls,
             )
         }
 

@@ -199,7 +199,7 @@ data object MeowmiCloudSyncScreen : Screen() {
                     ScheduleCard(
                         state = state,
                         onAutoSyncChanged = syncManager::setAutoSyncEnabled,
-                        onIntervalSelected = syncManager::setAutoSyncIntervalHours,
+                        onIntervalSelected = syncManager::setAutoSyncIntervalMinutes,
                         onSyncOnOpenChanged = syncManager::setAutoSyncOnOpen,
                     )
                 }
@@ -870,7 +870,7 @@ private fun ScheduleCard(
     onIntervalSelected: (Int) -> Unit,
     onSyncOnOpenChanged: (Boolean) -> Unit,
 ) {
-    val intervals = remember { listOf(1, 6, 12, 24) }
+    val intervals = remember { listOf(15, 30, 60, 360, 720, 1440) }
 
     SectionCard {
         Text(
@@ -897,15 +897,20 @@ private fun ScheduleCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                intervals.forEach { hours ->
-                    val selected = state.autoSyncIntervalHours == hours
+                intervals.forEach { minutes ->
+                    val selected = state.autoSyncIntervalMinutes == minutes
+                    val labelText = if (minutes < 60) {
+                        stringResource(R.string.meowmi_sync_interval_minutes, minutes)
+                    } else {
+                        stringResource(R.string.meowmi_sync_interval_hours, minutes / 60)
+                    }
                     FilterChip(
                         selected = selected,
                         enabled = state.autoSyncEnabled,
-                        onClick = { onIntervalSelected(hours) },
+                        onClick = { onIntervalSelected(minutes) },
                         label = {
                             Text(
-                                text = stringResource(R.string.meowmi_sync_interval_hours, hours),
+                                text = labelText,
                                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             )
                         },
@@ -916,6 +921,11 @@ private fun ScheduleCard(
                     )
                 }
             }
+            Text(
+                text = stringResource(R.string.meowmi_sync_pref_interval_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         HorizontalDivider(

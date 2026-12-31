@@ -2222,7 +2222,8 @@ namespace TachiMeowmiLauncher
             cfg["suwayomiAuthMode"] = "NONE";
             cfg["suwayomiUsername"] = "";
             cfg["suwayomiPassword"] = "";
-            cfg["syncIntervalMinutes"] = 15;
+            cfg["syncIntervalMinutes"] = 5;
+            cfg["syncIntervalDefaultMigrated"] = true;
             cfg["backupDownloadedChapters"] = false;
             cfg["deleteDriveBackupOnLocalDelete"] = false;
             cfg["cloudDeletePolicyVersion"] = 2;
@@ -2246,18 +2247,31 @@ namespace TachiMeowmiLauncher
                     }
                     bool hadVersion = loaded.ContainsKey("cloudDeletePolicyVersion") && loaded["cloudDeletePolicyVersion"] != null;
                     int policyVer = hadVersion ? GetConfigInt(loaded, "cloudDeletePolicyVersion", 0, 0, int.MaxValue) : 0;
+                    bool intervalMigrated = GetConfigBool(loaded, "syncIntervalDefaultMigrated", false);
+                    bool configChanged = false;
                     if (policyVer < 2)
                     {
                         cfg["deleteDriveBackupOnLocalDelete"] = false;
                         cfg["cloudDeletePolicyVersion"] = 2;
-                        if (persistMigration)
+                        configChanged = true;
+                    }
+                    if (!intervalMigrated)
+                    {
+                        int currentInterval = GetConfigInt(loaded, "syncIntervalMinutes", 5, 5, 1440);
+                        if (currentInterval == 15)
                         {
-                            try
-                            {
-                                SaveConfigDict(cfg, configPath);
-                            }
-                            catch { }
+                            cfg["syncIntervalMinutes"] = 5;
                         }
+                        cfg["syncIntervalDefaultMigrated"] = true;
+                        configChanged = true;
+                    }
+                    if (configChanged && persistMigration)
+                    {
+                        try
+                        {
+                            SaveConfigDict(cfg, configPath);
+                        }
+                        catch { }
                     }
                 }
             }
@@ -2351,7 +2365,11 @@ namespace TachiMeowmiLauncher
             }
             if (!cfg.ContainsKey("syncIntervalMinutes"))
             {
-                cfg["syncIntervalMinutes"] = 15;
+                cfg["syncIntervalMinutes"] = 5;
+            }
+            if (!cfg.ContainsKey("syncIntervalDefaultMigrated"))
+            {
+                cfg["syncIntervalDefaultMigrated"] = true;
             }
             if (!cfg.ContainsKey("backupDownloadedChapters"))
             {
@@ -2392,6 +2410,7 @@ namespace TachiMeowmiLauncher
                 if (clamped < 5) clamped = 5;
                 if (clamped > 1440) clamped = 1440;
                 cfg["syncIntervalMinutes"] = clamped;
+                cfg["syncIntervalDefaultMigrated"] = true;
             }
             if (autoSynopsisEnabled.HasValue)
             {
@@ -3617,7 +3636,7 @@ namespace TachiMeowmiLauncher
         private string statusText;
         private string lastSyncedAt;
         private string lastError = "";
-        private int autoSyncIntervalMinutes = 15;
+        private int autoSyncIntervalMinutes = 5;
         private System.Threading.Timer autoSyncTimer;
 
         private bool backupIsRunning;
@@ -3648,7 +3667,7 @@ namespace TachiMeowmiLauncher
             statusText = BuildIdleStatusText();
 
             Dictionary<string, object> cfg = BridgeHelper.LoadConfig();
-            autoSyncIntervalMinutes = BridgeHelper.GetConfigInt(cfg, "syncIntervalMinutes", 15, 5, 1440);
+            autoSyncIntervalMinutes = BridgeHelper.GetConfigInt(cfg, "syncIntervalMinutes", 5, 5, 1440);
             int intervalMs = autoSyncIntervalMinutes * 60 * 1000;
             autoSyncTimer = new System.Threading.Timer(OnAutoSyncTick, null, intervalMs, intervalMs);
         }

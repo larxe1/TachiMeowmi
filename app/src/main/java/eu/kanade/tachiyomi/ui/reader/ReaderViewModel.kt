@@ -17,6 +17,7 @@ import app.tachimeowmi.data.MeowmiPanelBookmarkRepository
 import app.tachimeowmi.data.MeowmiShelfRepository
 import app.tachimeowmi.data.MeowmiVaultController
 import app.tachimeowmi.data.PanelBookmarkRecord
+import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import app.tachimeowmi.sync.MeowmiReadingActivity
 import app.tachimeowmi.sync.MeowmiReadingAnchor
 import app.tachimeowmi.ui.reader.MeowmiReadCompletion
@@ -155,6 +156,7 @@ class ReaderViewModel(
     private val meowmiShelfRepository: MeowmiShelfRepository,
     private val meowmiVaultController: MeowmiVaultController,
     private val chapterFolder: MeowmiChapterFolder,
+    private val meowmiCloudSyncManager: MeowmiCloudSyncManager,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -343,6 +345,7 @@ class ReaderViewModel(
     }
 
     private var incognitoMode: Boolean = false
+    private var hasSavedReadingProgress: Boolean = false
     internal val isIncognito: Boolean
         get() = incognitoMode || basePreferences.incognitoMode.get()
     private var isVaultManga: Boolean = false
@@ -414,6 +417,10 @@ class ReaderViewModel(
      */
     fun onActivityFinish() {
         deletePendingChapters()
+        if (hasSavedReadingProgress && !isIncognito) {
+            hasSavedReadingProgress = false
+            meowmiCloudSyncManager.schedulePostReadingSync()
+        }
     }
 
     /**
@@ -675,6 +682,7 @@ class ReaderViewModel(
         if (resumePosition == position) return
         // Retain a synchronous copy for activity recreation, even if the IO write hasn't run yet.
         resumePosition = position
+        hasSavedReadingProgress = true
         appScope.launch(Dispatchers.Main.immediate) {
             progressWrites.withLock {
                 withContext(Dispatchers.IO) {
@@ -907,6 +915,9 @@ class ReaderViewModel(
      * Writes the progress of [readerChapter] on the app scope, so it's saved even when the reader is closing.
      */
     private fun writeChapterProgress(readerChapter: ReaderChapter, onComplete: Boolean) {
+        if (!incognitoMode && !basePreferences.incognitoMode.get()) {
+            hasSavedReadingProgress = true
+        }
         // Immediate and through the mutex, which is fair, so the writes land in the order they were made
         appScope.launch(Dispatchers.Main.immediate) {
             progressWrites.withLock {
@@ -1038,6 +1049,9 @@ class ReaderViewModel(
         saveChapterProgress()
         if (incognitoMode || basePreferences.incognitoMode.get()) return
         if (activity.isEmpty() && !isVaultManga) return
+        if (activity.isNotEmpty()) {
+            hasSavedReadingProgress = true
+        }
         getCurrentChapter()?.let { readerChapter ->
             val chapter = readerChapter.chapter
             val endTime = Clock.System.now()

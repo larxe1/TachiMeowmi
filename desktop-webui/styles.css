@@ -1685,28 +1685,6 @@ img {
 
 /* Manga Detail View */
 /* The series header sits straight on the canvas; only lists below it are cards. */
-.manga-back-bar {
-    margin-bottom: 14px;
-}
-
-.manga-back-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 36px;
-    padding: 0 12px 0 8px;
-    border-radius: 8px;
-    color: var(--ink-muted);
-    font-size: 13px;
-    font-weight: 500;
-    transition: background var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
-}
-
-.manga-back-btn:hover {
-    background: var(--surface);
-    color: var(--ink);
-}
-
 .detail-hero {
     display: grid;
     grid-template-columns: 200px minmax(0, 1fr);

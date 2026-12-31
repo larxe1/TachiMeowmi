@@ -72,7 +72,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "suwayomiAuthMode": "NONE",
     "suwayomiUsername": "",
     "suwayomiPassword": "",
-    "syncIntervalMinutes": 15,
+    "syncIntervalMinutes": 5,
     "backupDownloadedChapters": False,
     "deleteDriveBackupOnLocalDelete": False,
     "cloudDeletePolicyVersion": CLOUD_DELETE_POLICY_VERSION,
@@ -1364,7 +1364,7 @@ def cmd_backup_chapter(args: argparse.Namespace) -> int:
 
 def cmd_daemon(args: argparse.Namespace) -> int:
     cfg = _load_config()
-    interval_min = int(args.interval if args.interval is not None else cfg.get("syncIntervalMinutes", 15))
+    interval_min = int(args.interval if args.interval is not None else cfg.get("syncIntervalMinutes", 5))
     if interval_min < 1:
         print("Interval must be at least 1 minute.", file=sys.stderr)
         return 1
@@ -1500,7 +1500,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.set_defaults(func=cmd_backup_chapter)
 
     p_daemon = sub.add_parser("daemon", help="Run periodic sync every N minutes.")
-    p_daemon.add_argument("--interval", type=int, default=None, help="Sync interval in minutes (default: 15).")
+    p_daemon.add_argument("--interval", type=int, default=None, help="Sync interval in minutes (default: 5).")
     p_daemon.set_defaults(func=cmd_daemon)
 
     p_status = sub.add_parser("status", help="Show config, Google auth, Suwayomi health, and last sync.")

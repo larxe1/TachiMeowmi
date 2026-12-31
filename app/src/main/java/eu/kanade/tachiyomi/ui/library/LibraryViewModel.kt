@@ -23,6 +23,7 @@ import app.tachimeowmi.data.TrackerTagEntry
 import app.tachimeowmi.sync.MeowmiCloudSyncManager
 import app.tachimeowmi.sync.SyncPhase
 import app.tachimeowmi.ui.home.ContinueReadingItem
+import app.tachimeowmi.ui.home.MeowmiLibrarySessionSort
 import app.tachimeowmi.ui.home.QuickPreviewData
 import app.tachimeowmi.ui.home.ShelfFilterItem
 import app.tachimeowmi.ui.home.SmartShelf
@@ -73,6 +74,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -89,7 +91,6 @@ import mihon.core.metro.AppCoroutineScope
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.util.lang.SubscriberGate
-import tachiyomi.core.common.util.lang.compareToWithCollator
 import tachiyomi.core.common.util.lang.pausedWhileUnsubscribed
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
@@ -115,7 +116,6 @@ import tachiyomi.domain.track.interactor.GetTracksPerManga
 import tachiyomi.domain.track.model.Track
 import tachiyomi.source.local.isLocal
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -149,6 +149,7 @@ class LibraryViewModel(
     private val tagFetcher: MeowmiTagFetcher,
     private val reviewScoreFetcher: MeowmiReviewScoreFetcher,
     private val cloudSyncManager: MeowmiCloudSyncManager,
+    private val librarySessionSort: MeowmiLibrarySessionSort,
 ) : ViewModel() {
 
     init {
@@ -174,6 +175,7 @@ class LibraryViewModel(
     private val quickPreviewState = MutableStateFlow<QuickPreviewData?>(null)
     private val dismissedBannerKey = MutableStateFlow<String?>(null)
     private val manualSyncInFlight = AtomicBoolean(false)
+    private val autoFetchedReviewMangaIds = HashSet<Long>()
     private var tagFetchJob: Job? = null
     private var reviewScoreFetchJob: Job? = null
     private var quickPreviewJob: Job? = null
@@ -257,8 +259,8 @@ class LibraryViewModel(
         getCategories.subscribe(),
         getFavoritesFlow(),
         auxInputs,
-        activeShelf,
-    ) { searchQuery, categories, favorites, aux, requestedShelf ->
+        combine(activeShelf, librarySessionSort.state, ::Pair),
+    ) { searchQuery, categories, favorites, aux, (requestedShelf, sessionSort) ->
         val (tracksMap, trackingFilters) = aux.tracksAndFilters
         val itemPreferences = aux.itemPreferences
         val allHiddenCategoryIds = MeowmiVaultVisibility.vaultCategoryIds(aux.shelfMeta.values)
@@ -449,8 +451,19 @@ class LibraryViewModel(
             emptyList()
         }
 
+        val effectiveSort = if (shelf != null && shelf.sort != SmartShelfSort.LIBRARY_DEFAULT) {
+            shelf.sort
+        } else {
+            sessionSort.sort
+        }
+        val effectiveAscending = if (shelf != null && shelf.sort != SmartShelfSort.LIBRARY_DEFAULT) {
+            shelf.sortAscending
+        } else {
+            sessionSort.ascending
+        }
+
         val scoredFavorites = filteredFavorites.map { item ->
-            val badge = formatReviewScoreBadge(aux.reviewScoresMap[item.id], shelf?.sort)
+            val badge = formatReviewScoreBadge(aux.reviewScoresMap[item.id], effectiveSort)
             val label = badge?.first
             val description = badge?.second
             if (label == item.badges.reviewScoreBadge && description == item.badges.reviewScoreDescription) {
@@ -471,6 +484,8 @@ class LibraryViewModel(
             isInitialized = true,
             appliedSearch = searchQuery,
             activeShelf = shelf,
+            effectiveSort = effectiveSort,
+            effectiveAscending = effectiveAscending,
             showSystemCategory = showSystemCategory,
             categories = visibleCategories,
             favorites = scoredFavorites,
@@ -491,36 +506,17 @@ class LibraryViewModel(
     }
         .distinctUntilChanged()
         .map { data ->
-            val shelf = data.activeShelf
-            val sortedData = if (shelf != null) {
-                val sortedShelfFavorites = if (shelf.sort == SmartShelfSort.LIBRARY_DEFAULT) {
-                    val activeCatSort = data.categories
-                        .getOrNull(activeCategoryIndex.value.coerceIn(0, (data.categories.size - 1).coerceAtLeast(0)))
-                        ?.sort
-                        ?: libraryPreferences.sortingMode.get()
-                    sortItemsByLibrarySort(
-                        items = data.favorites,
-                        sort = activeCatSort,
-                        trackMap = data.tracksMap,
-                        loggedInTrackerIds = data.loggedInTrackerIds,
-                    )
-                } else {
-                    sortSmartShelfItems(
-                        items = data.favorites,
-                        sort = shelf.sort,
-                        ascending = shelf.sortAscending,
-                        scoresByMangaId = data.reviewScoresMap,
-                    )
-                }
-                data.copy(favorites = sortedShelfFavorites)
-            } else {
-                data
-            }
+            val sortedFavorites = sortSmartShelfItems(
+                items = data.favorites,
+                sort = data.effectiveSort,
+                ascending = data.effectiveAscending,
+                scoresByMangaId = data.reviewScoresMap,
+            )
+            val sortedData = data.copy(favorites = sortedFavorites)
             Library(
                 data = sortedData,
                 groupedFavorites = sortedData.favorites
-                    .applyGrouping(sortedData.categories, sortedData.showSystemCategory)
-                    .applySort(sortedData.favoritesById, sortedData.tracksMap, sortedData.loggedInTrackerIds),
+                    .applyGrouping(sortedData.categories, sortedData.showSystemCategory),
             )
         }
         .flowOn(Dispatchers.Default)
@@ -700,84 +696,6 @@ class LibraryViewModel(
         }
         return categories.filter { showSystemCategory || !it.isSystemCategory }
             .associateWith { groupCache[it.id]?.toList().orEmpty() }
-    }
-
-    private fun sortItemsByLibrarySort(
-        items: List<LibraryItem>,
-        sort: LibrarySort,
-        trackMap: Map<Long, List<Track>>,
-        loggedInTrackerIds: Set<Long>,
-    ): List<LibraryItem> {
-        if (sort.type == LibrarySort.Type.Random) {
-            val seed = libraryPreferences.randomSortSeed.get()
-            return items.shuffled(Random(seed))
-        }
-        val sortAlphabetically: (LibraryItem, LibraryItem) -> Int = { manga1, manga2 ->
-            manga1.libraryManga.manga.title.compareToWithCollator(manga2.libraryManga.manga.title)
-        }
-        val defaultTrackerScoreSortValue = -1.0
-        val trackerScores by lazy {
-            val trackerMap = trackerManager.getAll(loggedInTrackerIds).associateBy { e -> e.id }
-            trackMap.mapValues { entry ->
-                when {
-                    entry.value.isEmpty() -> null
-                    else ->
-                        entry.value
-                            .mapNotNull { trackerMap[it.trackerId]?.get10PointScore(it) }
-                            .average()
-                }
-            }
-        }
-        val comparator = Comparator<LibraryItem> { manga1, manga2 ->
-            when (sort.type) {
-                LibrarySort.Type.Alphabetical -> sortAlphabetically(manga1, manga2)
-                LibrarySort.Type.LastRead -> compareValues(manga1.libraryManga.lastRead, manga2.libraryManga.lastRead)
-                LibrarySort.Type.LastUpdate -> {
-                    compareValues(manga1.libraryManga.manga.lastUpdate, manga2.libraryManga.manga.lastUpdate)
-                }
-                LibrarySort.Type.UnreadCount -> when {
-                    manga1.libraryManga.unreadCount == manga2.libraryManga.unreadCount -> 0
-                    manga1.libraryManga.unreadCount == 0L -> if (sort.isAscending) 1 else -1
-                    manga2.libraryManga.unreadCount == 0L -> if (sort.isAscending) -1 else 1
-                    else -> manga1.libraryManga.unreadCount.compareTo(manga2.libraryManga.unreadCount)
-                }
-                LibrarySort.Type.TotalChapters -> {
-                    manga1.libraryManga.totalChapters.compareTo(manga2.libraryManga.totalChapters)
-                }
-                LibrarySort.Type.LatestChapter -> {
-                    compareValues(manga1.libraryManga.latestUpload, manga2.libraryManga.latestUpload)
-                }
-                LibrarySort.Type.ChapterFetchDate -> {
-                    compareValues(manga1.libraryManga.chapterFetchedAt, manga2.libraryManga.chapterFetchedAt)
-                }
-                LibrarySort.Type.DateAdded -> {
-                    compareValues(manga1.libraryManga.manga.favoriteAt, manga2.libraryManga.manga.favoriteAt)
-                }
-                LibrarySort.Type.TrackerMean -> {
-                    val item1Score = trackerScores[manga1.id] ?: defaultTrackerScoreSortValue
-                    val item2Score = trackerScores[manga2.id] ?: defaultTrackerScoreSortValue
-                    item1Score.compareTo(item2Score)
-                }
-                LibrarySort.Type.Random -> 0
-            }
-        }
-            .let { if (sort.isAscending) it else it.reversed() }
-            .thenComparator(sortAlphabetically)
-        return items.sortedWith(comparator)
-    }
-
-    private fun Map<Category, List</* LibraryItem */ Long>>.applySort(
-        favoritesById: Map<Long, LibraryItem>,
-        trackMap: Map<Long, List<Track>>,
-        loggedInTrackerIds: Set<Long>,
-    ): Map<Category, List</* LibraryItem */ Long>> {
-        return mapValues { (key, value) ->
-            if (key.sort.type == LibrarySort.Type.Random) {
-                return@mapValues value.shuffled(Random(libraryPreferences.randomSortSeed.get()))
-            }
-            val manga = value.mapNotNull { favoritesById[it] }
-            sortItemsByLibrarySort(manga, key.sort, trackMap, loggedInTrackerIds).map { it.id }
-        }
     }
 
     private fun getLibraryItemPreferencesFlow(): Flow<ItemPreferences> {
@@ -1125,13 +1043,19 @@ class LibraryViewModel(
         return ReviewScoreCounts(scored = scored, unchecked = unchecked, unrated = unrated)
     }
 
-    fun fetchReviewScoresForVisibleLibrary(retryUnrated: Boolean = false) {
+    fun fetchReviewScoresForVisibleLibrary(
+        retryUnrated: Boolean = false,
+        targetsOverride: List<TagFetchTarget>? = null,
+    ) {
         if (reviewScoreFetchJob?.isActive == true) return
         val vaultUnlocked = meowmiVaultController.isUnlocked.value
         reviewScoreFetchJob = appScope.launch(Dispatchers.IO) {
             val hiddenCategoryIds = meowmiVaultController.effectiveHiddenCategoryIds()
+            val sourceTargets = targetsOverride
+                ?: library.value?.data?.visibleTagFetchTargets
+                ?: state.value.libraryData.visibleTagFetchTargets
             val targets = MeowmiVaultVisibility.visibleItems(
-                state.value.libraryData.visibleTagFetchTargets,
+                sourceTargets,
                 hiddenCategoryIds,
             ) { it.categories }.map { it.mangaId to it.title }
             val uniqueTargets = targets.distinctBy { it.first }.filter { it.second.isNotBlank() }
@@ -1276,7 +1200,54 @@ class LibraryViewModel(
                 wasUnlocked = unlocked
             }
         }
+
+        // Automatically fetch missing review scores once per session for visible non-Vault titles.
+        viewModelScope.launch {
+            combine(
+                library.filterNotNull(),
+                preferences.incognitoMode.changes(),
+                reviewScoreFetchProgress.map { it.isRunning }.distinctUntilChanged(),
+            ) { lib, incognito, isRunning ->
+                AutoScoreTrigger(
+                    targets = lib.data.visibleTagFetchTargets,
+                    scoresMap = lib.data.reviewScoresMap,
+                    isVaultUnlocked = lib.data.isVaultUnlocked,
+                    incognito = incognito,
+                    isRunning = isRunning,
+                )
+            }
+                .debounce(600.milliseconds)
+                .collect { trigger ->
+                    if (trigger.incognito || trigger.isVaultUnlocked || trigger.isRunning) return@collect
+                    if (reviewScoreFetchJob?.isActive == true) return@collect
+                    val nowMs = System.currentTimeMillis()
+                    val pendingIds = trigger.targets
+                        .asSequence()
+                        .filter { it.title.isNotBlank() && it.mangaId !in autoFetchedReviewMangaIds }
+                        .filter { target ->
+                            val cached = trigger.scoresMap[target.mangaId]
+                            cached == null || !MeowmiReviewScoreFetcher.isCacheValid(cached, nowMs)
+                        }
+                        .map { it.mangaId }
+                        .distinct()
+                        .toList()
+                    if (pendingIds.isEmpty()) return@collect
+                    autoFetchedReviewMangaIds.addAll(pendingIds)
+                    fetchReviewScoresForVisibleLibrary(
+                        retryUnrated = false,
+                        targetsOverride = trigger.targets,
+                    )
+                }
+        }
     }
+
+    private data class AutoScoreTrigger(
+        val targets: List<TagFetchTarget>,
+        val scoresMap: Map<Long, MangaReviewScores>,
+        val isVaultUnlocked: Boolean,
+        val incognito: Boolean,
+        val isRunning: Boolean,
+    )
 
     /**
      * Reads from [selection] rather than [state], which is derived asynchronously and can still
@@ -1578,6 +1549,8 @@ class LibraryViewModel(
         val isInitialized: Boolean = false,
         val appliedSearch: String? = null,
         val activeShelf: SmartShelf? = null,
+        val effectiveSort: SmartShelfSort = SmartShelfSort.LAST_UPDATED,
+        val effectiveAscending: Boolean = false,
         val showSystemCategory: Boolean = false,
         val categories: List<Category> = emptyList(),
         val favorites: List<LibraryItem> = emptyList(),

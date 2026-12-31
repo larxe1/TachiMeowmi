@@ -398,6 +398,11 @@ data object LibraryTab : Tab {
                     onDismissRequest = onDismissRequest,
                     viewModel = settingsViewModel,
                     category = state.activeCategory,
+                    reviewScoreProgress = state.reviewScoreProgress,
+                    hasCachedReviewScores = state.libraryData.reviewScoresMap.isNotEmpty(),
+                    onFetchReviewScores = { viewModel.fetchReviewScoresForVisibleLibrary() },
+                    onRetryUnratedScores = { viewModel.fetchReviewScoresForVisibleLibrary(retryUnrated = true) },
+                    onCancelReviewScoreFetch = viewModel::cancelReviewScoreFetch,
                 )
             }
             is LibraryViewModel.Dialog.ChangeCategory -> {

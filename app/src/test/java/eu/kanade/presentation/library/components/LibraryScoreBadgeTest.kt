@@ -39,6 +39,7 @@ class LibraryScoreBadgeTest {
         formatReviewScoreBadge(scores, sort = SmartShelfSort.UNREAD_COUNT) shouldBe expected
         formatReviewScoreBadge(scores, sort = SmartShelfSort.TOTAL_CHAPTERS) shouldBe expected
         formatReviewScoreBadge(scores, sort = SmartShelfSort.DATE_ADDED) shouldBe expected
+        formatReviewScoreBadge(scores, sort = SmartShelfSort.DOWNLOADED) shouldBe expected
         formatReviewScoreBadge(scores, sort = SmartShelfSort.REVIEW_AVG) shouldBe expected
     }
 

@@ -33,6 +33,7 @@ import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.ArrowBack
 import mihon.icons.materialsymbols.automirroredrounded.FormatListBulleted
 import mihon.icons.materialsymbols.rounded.Bookmark
+import mihon.icons.materialsymbols.rounded.Settings
 import mihon.icons.materialsymbols.roundedfilled.Bookmark
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -52,8 +53,11 @@ fun ReaderTopBar(
     sourceName: String = "",
     onClickSnapshotPanel: (() -> Unit)? = null,
     onClickOpenChapterDrawer: (() -> Unit)? = null,
+    onClickOpenQuickControls: (() -> Unit)? = null,
 ) {
-    val useEditorialHud = onClickSnapshotPanel != null || onClickOpenChapterDrawer != null
+    val useEditorialHud = onClickSnapshotPanel != null ||
+        onClickOpenChapterDrawer != null ||
+        onClickOpenQuickControls != null
     val subtitleText = remember(chapterTitle, sourceName) {
         buildList {
             chapterTitle?.takeIf { it.isNotBlank() }?.let(::add)
@@ -178,6 +182,17 @@ fun ReaderTopBar(
                     Icon(
                         imageVector = MaterialSymbols.AutoMirroredRounded.FormatListBulleted,
                         contentDescription = androidStringResource(R.string.meowmi_reader_chapters),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            if (onClickOpenQuickControls != null) {
+                IconButton(onClick = onClickOpenQuickControls) {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Settings,
+                        contentDescription = androidStringResource(R.string.meowmi_reader_controls),
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(22.dp),
                     )

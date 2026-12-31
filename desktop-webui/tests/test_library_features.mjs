@@ -286,7 +286,7 @@ test('styles.css, home.js, and manga.js expose required selectors and zero emoji
     assert.match(homeJs, /Remove from library/);
 
     assert.match(mangaJs, /id="tags-fetch-btn"/);
-    assert.match(mangaJs, /id="manga-back-btn"/);
+    assert.doesNotMatch(mangaJs, /id="manga-back-btn"/);
     assert.match(mangaJs, /#home\?tag=/);
     assert.match(mangaJs, /is-tracker-tag/);
     assert.doesNotMatch(mangaJs, /id="manga-related"/);

@@ -221,10 +221,10 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
         val syncState = graph.meowmiCloudSyncManager.state.value
         if (syncState.isSignedIn && syncState.autoSyncEnabled) {
-            MeowmiSyncWorker.setupTask(
+            MeowmiSyncWorker.setupTaskMinutes(
                 context = this,
                 enabled = true,
-                intervalHours = syncState.autoSyncIntervalHours,
+                intervalMinutes = syncState.autoSyncIntervalMinutes,
             )
         }
 

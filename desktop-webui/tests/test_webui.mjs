@@ -24,6 +24,7 @@ import {
 import { store } from '../js/state.js';
 import { renderMoreView } from '../js/views/more.js';
 import { renderHomeView } from '../js/views/home.js';
+import { createPostReadingSyncScheduler } from '../js/views/reader.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -897,12 +898,26 @@ test('store appSettings and synopsesCache normalize values and dispatch settings
         assert.equal(defaults.downloadedOnly, false);
         assert.equal(defaults.autoFetchSynopsis, true);
         assert.equal(defaults.libraryGridColumns, 'comfortable');
-        assert.equal(defaults.libraryDefaultSort, 'lastRead');
+        assert.equal(defaults.libraryDefaultSort, 'lastUpdated');
+        assert.equal(defaults.libraryDefaultSortChosen, false);
         assert.equal(defaults.showUnreadBadge, true);
         assert.equal(defaults.showDownloadBadge, true);
         assert.equal(defaults.contentFilterMode, 'safe');
         assert.equal(defaults.preferredLanguage, 'en');
         assert.equal(defaults.confirmMarkRead, false);
+
+        // Legacy untouched default 'lastRead' migrates cleanly to 'lastUpdated'.
+        backing.set('tachimeowmi.appSettings', JSON.stringify({ libraryDefaultSort: 'lastRead' }));
+        assert.equal(store.getAppSettings().libraryDefaultSort, 'lastUpdated');
+        assert.equal(store.getAppSettings().libraryDefaultSortChosen, false);
+
+        // Explicit user choice preserves 'lastRead'.
+        backing.set('tachimeowmi.appSettings', JSON.stringify({
+            libraryDefaultSort: 'lastRead',
+            libraryDefaultSortChosen: true,
+        }));
+        assert.equal(store.getAppSettings().libraryDefaultSort, 'lastRead');
+        assert.equal(store.getAppSettings().libraryDefaultSortChosen, true);
 
         const updated = store.setAppSettings({
             incognitoMode: 1,
@@ -1484,4 +1499,79 @@ test('Phase 1A-1C UI contracts, XSS escaping, and zero-storage PIN rules hold', 
     ]) {
         assert.equal(emojiRe.test(src), false, `${name} must not contain emojis`);
     }
+});
+
+test('more.js offers 5-min auto-sync interval default and session sort persists cleanly', () => {
+    const moreJs = fs.readFileSync(path.join(webuiRoot, 'js', 'views', 'more.js'), 'utf8');
+    assert.match(moreJs, /const SYNC_INTERVALS = \[5, 10, 15, 30, 60, 180, 360\];/);
+    assert.match(moreJs, /libraryDefaultSortChosen:\s*true/);
+    assert.match(moreJs, /setSessionLibrarySort/);
+
+    const originalSession = globalThis.sessionStorage;
+    const sessionData = new Map();
+    globalThis.sessionStorage = {
+        getItem: (k) => (sessionData.has(k) ? sessionData.get(k) : null),
+        setItem: (k, v) => sessionData.set(k, String(v)),
+        removeItem: (k) => sessionData.delete(k),
+    };
+    try {
+        store.clearSessionLibrarySort();
+        assert.equal(store.getSessionLibrarySort(), null);
+        assert.deepEqual(store.setSessionLibrarySort('title', 'asc'), { sortBy: 'title', sortDir: 'asc' });
+        assert.deepEqual(store.getSessionLibrarySort(), { sortBy: 'title', sortDir: 'asc' });
+        assert.ok(sessionData.has('tachimeowmi.sessionLibrarySort.v1'));
+        store.clearSessionLibrarySort();
+        assert.equal(store.getSessionLibrarySort(), null);
+        assert.equal(sessionData.has('tachimeowmi.sessionLibrarySort.v1'), false);
+    } finally {
+        globalThis.sessionStorage = originalSession;
+        store.clearSessionLibrarySort();
+    }
+});
+
+test('createPostReadingSyncScheduler debounces, checks status guards, flushes, and swallows errors', async () => {
+    let runCalls = 0;
+    let status = { available: true, isSignedIn: true, autoSync: true, isBusy: false };
+    const scheduler = createPostReadingSyncScheduler({
+        getStatus: async () => status,
+        runSync: async () => {
+            runCalls += 1;
+        },
+        delayMs: 25,
+    });
+
+    // Debounces rapid calls into a single run.
+    scheduler.schedule();
+    scheduler.schedule();
+    assert.equal(runCalls, 0);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(runCalls, 1);
+
+    // Guards: offline, signed out, autoSync off, or busy skip sync.
+    for (const blocked of [
+        { available: false, isSignedIn: true, autoSync: true, isBusy: false },
+        { available: true, isSignedIn: false, autoSync: true, isBusy: false },
+        { available: true, isSignedIn: true, autoSync: false, isBusy: false },
+        { available: true, isSignedIn: true, autoSync: true, isBusy: true },
+    ]) {
+        status = blocked;
+        scheduler.schedule();
+        const didSync = await scheduler.flush();
+        assert.equal(didSync, false);
+    }
+    assert.equal(runCalls, 1);
+
+    // Errors are swallowed quietly.
+    const failing = createPostReadingSyncScheduler({
+        getStatus: async () => {
+            throw new Error('offline');
+        },
+        runSync: async () => {
+            runCalls += 1;
+        },
+        delayMs: 25,
+    });
+    failing.schedule();
+    assert.equal(await failing.flush(), false);
+    assert.equal(runCalls, 1);
 });
